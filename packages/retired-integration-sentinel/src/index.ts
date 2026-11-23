@@ -27,7 +27,7 @@ function hasControlCharacter(value: string): boolean {
 export function resolveRetiredIntegrationStatus(
   options: RetiredIntegrationSentinelOptions,
 ): RetiredIntegrationStatus {
-  if (!INTEGRATION_ID_RE.test(options.id)) {
+  if (typeof options.id !== "string" || !INTEGRATION_ID_RE.test(options.id)) {
     throw new Error("integration id must be a lowercase stable identifier");
   }
   const reason = options.reason.trim();
