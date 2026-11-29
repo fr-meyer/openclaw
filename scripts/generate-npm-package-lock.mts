@@ -92,9 +92,12 @@ function isApprovedNpmArchiveLock(packages: UnknownRecord) {
   );
 }
 function bindApprovedNpmArchiveLock(packages: UnknownRecord, artifacts: NpmLocalPackageArtifact[]) {
-  if (!verifiedLocalPackageArtifactSets.has(artifacts))
+  if (!verifiedLocalPackageArtifactSets.has(artifacts)) {
     throw new Error("unverified local artifact binding");
-  if (!artifacts.some(isExactApprovedNpmArchive)) return;
+  }
+  if (!artifacts.some(isExactApprovedNpmArchive)) {
+    return;
+  }
   const npm = recordAt(packages, "node_modules/npm");
   if (
     (npm?.name !== undefined && npm.name !== "npm") ||
@@ -102,8 +105,9 @@ function bindApprovedNpmArchiveLock(packages: UnknownRecord, artifacts: NpmLocal
     npm.integrity !== APPROVED_NPM_ARCHIVE.integrity ||
     npm.resolved !== APPROVED_NPM_ARCHIVE.spec.replace(/^file:\.\//u, "file:") ||
     recordAt(recordAt(packages, ""), "dependencies")?.npm !== APPROVED_NPM_ARCHIVE.spec
-  )
+  ) {
     throw new Error("npm lock differs from approved archive identity");
+  }
   approvedNpmArchivePackageSets.add(packages);
 }
 
@@ -953,8 +957,9 @@ function validateLocalPackageArtifacts(packageDir: string, artifacts: NpmLocalPa
       artifact.spec === APPROVED_NPM_ARCHIVE.spec &&
       (!isExactApprovedNpmArchive(artifact) ||
         createHash("sha256").update(tarball).digest("hex") !== APPROVED_NPM_ARCHIVE.sha256)
-    )
+    ) {
       throw new Error("corrected npm archive byte binding mismatch");
+    }
     if (artifact.integrity !== integrity) {
       throw new Error(`local package artifact integrity mismatch: ${artifact.name}`);
     }
@@ -1330,8 +1335,9 @@ function isApprovedNpmBundledDependency(packages: UnknownRecord, lockPath: strin
       dependency?.inBundle === true &&
       dependency.version === expected &&
       (dependency.name === undefined || dependency.name === lockPath.split("/").at(-1))
-    )
+    ) {
       return true;
+    }
   }
   const npm = recordAt(packages, "node_modules/npm");
   const npmVersion = typeof npm?.version === "string" ? npm.version : undefined;
@@ -1509,8 +1515,9 @@ function collectUnallowedOverrideViolations(
       artifactPolicies.set(artifact.name, { artifact, policy });
     }
   }
-  if (packages && artifactContext)
+  if (packages && artifactContext) {
     bindApprovedNpmArchiveLock(packages, artifactContext.localPackageArtifacts);
+  }
   const broadViolations = collectOverrideViolations(lockfile, overrideRules);
   if (!packages) {
     return [];
@@ -1647,25 +1654,25 @@ function collectUnallowedOverrideViolations(
         childPolicies = owned.policies;
       }
       reachedPaths.add(dependencyPath);
-      for (const matched of matches) {
+      for (const match of matches) {
         if (
-          matched.expectedSpec &&
+          match.expectedSpec &&
           !isApprovedNpmBundledDependency(packages, dependencyPath) &&
           (installedVersion === undefined ||
-            !semver.satisfies(installedVersion, matched.expectedSpec, {
+            !semver.satisfies(installedVersion, match.expectedSpec, {
               includePrerelease: true,
             }) ||
-            (matched.expectedPackageName !== undefined &&
-              installedPackageName !== matched.expectedPackageName))
+            (match.expectedPackageName !== undefined &&
+              installedPackageName !== match.expectedPackageName))
         ) {
-          const key = `${dependencyPath}\0${matched.expectedPackageName ?? ""}\0${matched.expectedSpec}`;
+          const key = `${dependencyPath}\0${match.expectedPackageName ?? ""}\0${match.expectedSpec}`;
           const finding = findings.get(key) ?? {
             shrinkwrapSources: new Set<string>(),
             violation: {
               actualVersion: installedVersion ?? "<missing>",
               actualPackageName: installedPackageName,
-              expectedPackageName: matched.expectedPackageName,
-              expectedSpec: matched.expectedSpec,
+              expectedPackageName: match.expectedPackageName,
+              expectedSpec: match.expectedSpec,
               packageName: dependencyName,
               packagePath: parseLockPackagePath(dependencyPath),
               path: dependencyPath,
@@ -1987,8 +1994,9 @@ function verifiedNpmBundlePackages(
     throw parseError;
   }
   if (isApprovedNpmArchiveLock(packages)) {
-    if (createHash("sha256").update(tarball).digest("hex") !== APPROVED_NPM_ARCHIVE.sha256)
+    if (createHash("sha256").update(tarball).digest("hex") !== APPROVED_NPM_ARCHIVE.sha256) {
       throw new Error("approved npm tarball byte binding mismatch");
+    }
     for (const [relative, version] of [
       ["", "12.2.3"],
       ["node_modules/minimatch", "10.2.5"],
@@ -1998,8 +2006,9 @@ function verifiedNpmBundlePackages(
       ["node_modules/brace-expansion", "5.0.12"],
     ] as const) {
       const actual = manifests.get(relative);
-      if (actual?.version !== version || actual.name !== (relative.split("/").at(-1) || "npm"))
+      if (actual?.version !== version || actual.name !== (relative.split("/").at(-1) || "npm")) {
         throw new Error("approved npm bundled identity mismatch: " + relative);
+      }
     }
   }
   const root = manifests.get("");
@@ -2191,8 +2200,9 @@ function assertNpmLockMatchesPnpmLock(
   npmBundleTarball?: Buffer,
 ) {
   const packages = recordAt(npmLock, "packages");
-  if (packages && localPackageArtifacts.length > 0)
+  if (packages && localPackageArtifacts.length > 0) {
     bindApprovedNpmArchiveLock(packages, localPackageArtifacts);
+  }
   for (const artifact of localPackageArtifacts) {
     const metadata = recordAt(packages, `node_modules/${artifact.name}`);
     if (

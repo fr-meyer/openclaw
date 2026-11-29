@@ -570,6 +570,7 @@ void test("ingress transitions retain every unsettled exact worker identity", ()
     ["review terminal failure", () => applyReviewResult(state, review("failed_terminal"))],
   ];
   for (const [name, transition] of cases) {
+    assert.ok(typeof name === "string");
     const next = transition().state;
     assert.equal(
       next.activeWorker?.runId === worker.runId || next.orphanedWorker?.runId === worker.runId,
@@ -999,6 +1000,7 @@ void test("concurrent Promise ingress converges in the inert native transaction 
     ["synchronize", { headSha: "c".repeat(40) }, { headSha: "c".repeat(40) }],
     ["edited", { baseSha: "c".repeat(40) }, { baseSha: "c".repeat(40) }],
   ]) {
+    assert.ok(typeof action === "string");
     const f = fixture();
     // Both lookups suspend before their empty result, reproducing the original create race.
     const outcomes = await Promise.all([

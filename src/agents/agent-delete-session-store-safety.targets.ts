@@ -12,7 +12,7 @@ import type {
   AgentDeletionSessionStoreSafetyInput,
   AgentDeletionSessionStoreTargets,
 } from "./agent-delete-session-store-safety.worker-contract.js";
-import { listAgentIds } from "./agent-scope-config.js";
+import { listAgentIds } from "./agent-roster.js";
 
 function captureCandidates(stores: readonly string[]) {
   return [

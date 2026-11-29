@@ -1,5 +1,4 @@
 import { createHash } from "node:crypto";
-import { isRecord, isStringRecord } from "@openclaw/normalization-core/record-coerce";
 import { resolveSessionAgentIdStrict } from "openclaw/plugin-sdk/agent-scope-runtime";
 import {
   getAgentWorkspaceAccess,
@@ -8,6 +7,7 @@ import {
 import { resolveAgentWorkspaceDir } from "openclaw/plugin-sdk/memory-core-host-engine-foundation";
 import { jsonResult } from "openclaw/plugin-sdk/memory-core-host-runtime-core";
 import type { AnyAgentTool, OpenClawPluginToolContext } from "openclaw/plugin-sdk/plugin-entry";
+import { isRecord } from "openclaw/plugin-sdk/string-coerce-runtime";
 import { withBoundedOwnerCleanup } from "./bounded-admission-cleanup.js";
 import { openBoundedMemoryWorkerOwner } from "./bounded-admission-worker-owner.js";
 import type { BoundedAllocation } from "./bounded-admission-worker-task.js";
@@ -32,6 +32,10 @@ export type BoundedOwnerBinding = {
   assertFinancialAdmissionCurrent(): void;
   assertSelectedIndexRecoveryPrepared(): void;
 };
+
+function isStringRecord(value: unknown): value is Record<string, string> {
+  return isRecord(value) && Object.values(value).every((entry) => typeof entry === "string");
+}
 
 function isAllocation(value: unknown): value is BoundedAllocation {
   return (

@@ -69,7 +69,7 @@ import {
   registerOpenClawStateDatabaseLifecycleListener,
   retainOpenClawStateDatabaseForIdle,
 } from "./openclaw-state-db-cache.js";
-import { OPENCLAW_SQLITE_BUSY_TIMEOUT_MS } from "./openclaw-state-db.js";
+import { OPENCLAW_SQLITE_BUSY_TIMEOUT_MS } from "./openclaw-state-db-contract.js";
 import { resolveOpenClawStateSqlitePath } from "./openclaw-state-db.paths.js";
 
 const agentDbLog = createSubsystemLogger("state/agent-db");

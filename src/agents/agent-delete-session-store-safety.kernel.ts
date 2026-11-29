@@ -12,7 +12,7 @@ import type {
   AgentDeletionSessionStoreReadOperations,
   AgentDeletionSessionStoreTargets,
 } from "./agent-delete-session-store-safety.worker-contract.js";
-import { listAgentIds } from "./agent-scope-config.js";
+import { listAgentIds } from "./agent-roster.js";
 
 /** The caller owns the current shared-state read or write transaction. */
 export function findAgentSessionStoreDeletionBlocker(
