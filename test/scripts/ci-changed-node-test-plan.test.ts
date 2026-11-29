@@ -670,16 +670,18 @@ describe("CI changed Node test plan", () => {
     );
     const e2eTargets = Array.from({ length: 4 }, (_, i) => `src/infra/row-cap-${i}.e2e.test.ts`);
     const serialTargets = Array.from(
-      { length: 4 },
+      { length: 5 },
       (_, i) => `extensions/memory-core/row-cap-${i}.test.ts`,
     );
-    const selectedTestTargets = [
+    const expectedTestTargets = [
       ...Array.from({ length: 1_000 }, (_, i) => `src/infra/row-cap-${i}.test.ts`),
       ...runtimeTargets,
       ...e2eTargets,
       ...serialTargets,
-      serialTargets[0]!,
     ];
+    expect(expectedTestTargets).toHaveLength(1_013);
+    // Retain a duplicate input while the coverage oracle contains only distinct targets.
+    const selectedTestTargets = [...expectedTestTargets, serialTargets[0]!];
     const seconds = Object.fromEntries(selectedTestTargets.map((target) => [target, 20]));
     const plans = vi.spyOn(testProjects, "buildVitestRunPlans").mockImplementation((targets) => [
       {
@@ -709,6 +711,7 @@ describe("CI changed Node test plan", () => {
         "broad changed-target plan",
       );
       expect(original.filter((shard) => !shard.requiresDist).length).toBeGreaterThan(130);
+      expect(selectedFiles(original).toSorted()).toEqual(expectedTestTargets.toSorted());
       const packed = expectDefined(
         createChangedNodeTestShardsWithSmoke(selectedTestTargets, {
           ...options,
@@ -717,7 +720,7 @@ describe("CI changed Node test plan", () => {
         "packed changed-target plan",
       );
       expect(packed.filter((shard) => !shard.requiresDist)).toHaveLength(130);
-      expect(selectedFiles(packed).toSorted()).toEqual(selectedTestTargets.toSorted());
+      expect(selectedFiles(packed).toSorted()).toEqual(expectedTestTargets.toSorted());
       expect(packed.filter((shard) => !shard.targets)).toEqual(
         original.filter((shard) => !shard.targets),
       );

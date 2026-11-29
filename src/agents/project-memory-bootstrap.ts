@@ -222,15 +222,12 @@ export async function prepareProjectMemoryBootstrap(
   let timer: ReturnType<typeof setTimeout> | undefined;
   let onAbort: (() => void) | undefined;
   try {
-    const lines = await new Promise<string[]>((resolve, reject) => {
+    const outcome = await new Promise<
+      { kind: "lines"; lines: string[] } | { kind: "aborted"; reason: unknown }
+    >((resolve, reject) => {
       onAbort = () => {
         active = false;
-        const abortReason = signal?.reason;
-        reject(
-          abortReason !== undefined
-            ? abortReason
-            : new Error("Project memory recall aborted", { cause: abortReason }),
-        );
+        resolve({ kind: "aborted", reason: signal?.reason });
       };
       signal?.addEventListener("abort", onAbort, { once: true });
       if (signal?.aborted) {
@@ -240,25 +237,30 @@ export async function prepareProjectMemoryBootstrap(
       timer = setTimeout(() => {
         active = false;
         if (signal?.aborted) {
-          const abortReason = signal.reason;
-          reject(
-            abortReason !== undefined
-              ? abortReason
-              : new Error("Project memory recall aborted", { cause: abortReason }),
-          );
+          resolve({ kind: "aborted", reason: signal.reason });
         } else {
           log.debug("optional project recall exceeded 1000ms; continuing without recall");
-          resolve([]);
+          resolve({ kind: "lines", lines: [] });
         }
       }, budget.remainingMs());
       // Both handlers remain attached after the caller leaves. The loader owns late
       // provider release; timeout never aborts storage or closes a borrowed manager.
-      loadProjectMemoryBootstrap(params, budget).then(resolve, reject);
+      loadProjectMemoryBootstrap(params, budget).then(
+        (lines) => resolve({ kind: "lines", lines }),
+        reject,
+      );
     });
+    if (outcome.kind === "aborted") {
+      // Keep native AbortSignal authoritative for defined caller-owned reasons.
+      if (outcome.reason !== undefined) {
+        signal?.throwIfAborted();
+      }
+      throw new Error("Project memory recall aborted", { cause: outcome.reason });
+    }
     signal?.throwIfAborted();
     try {
       budget.assertCurrent();
-      return lines;
+      return outcome.lines;
     } catch {
       signal?.throwIfAborted();
       return [];
