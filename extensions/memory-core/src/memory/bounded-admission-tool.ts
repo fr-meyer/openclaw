@@ -33,10 +33,6 @@ export type BoundedOwnerBinding = {
   assertSelectedIndexRecoveryPrepared(): void;
 };
 
-function isStringRecord(value: unknown): value is Record<string, string> {
-  return isRecord(value) && Object.values(value).every((entry) => typeof entry === "string");
-}
-
 function isAllocation(value: unknown): value is BoundedAllocation {
   return (
     isRecord(value) &&
@@ -73,8 +69,12 @@ function isBoundedOwnerBinding(value: unknown): value is BoundedOwnerBinding {
     typeof provider.model === "string" &&
     typeof provider.key === "string" &&
     isRecord(cohort) &&
-    isStringRecord(cohort.forward) &&
-    isStringRecord(cohort.recovery) &&
+    (["forward", "recovery"] as const).every((phase) => {
+      const entries = cohort[phase];
+      return (
+        isRecord(entries) && Object.values(entries).every((entry) => typeof entry === "string")
+      );
+    }) &&
     isAllocation(allocation.forward) &&
     isAllocation(allocation.recovery)
   );
