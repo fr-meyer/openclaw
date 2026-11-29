@@ -1,3 +1,4 @@
+import { channel } from "node:diagnostics_channel";
 import { extractErrorCode } from "@openclaw/normalization-core/error-coercion";
 import { throwSqliteLifecycleErrors } from "../infra/sqlite-lifecycle-errors.js";
 import {
@@ -26,6 +27,18 @@ export {
   observeOpenClawDatabaseMaintenanceResource,
   runOutsideOpenClawDatabaseMaintenanceScope,
 } from "./openclaw-state-maintenance-context.js";
+
+const coldHostPhase = channel("openclaw.internal.cold-host.phase");
+
+function publishColdHostPhase(phase: string, count?: number): void {
+  try {
+    if (coldHostPhase.hasSubscribers) {
+      coldHostPhase.publish({ phase, count });
+    }
+  } catch {
+    // Observation must not replace an operation or cleanup failure.
+  }
+}
 
 const STATE_DATABASE_READ_ADMISSION_INVALIDATED = "STATE_DATABASE_READ_ADMISSION_INVALIDATED";
 
@@ -633,8 +646,10 @@ export function createOpenClawStateDatabaseAsyncLifecycle() {
       // settles resources those readers entered.
       attempt.seal ??= seal(record);
       const current = attempt;
+      publishColdHostPhase("state-tail:queued");
       const pending = tail
         .then(async () => {
+          publishColdHostPhase("state-tail:admitted");
           const closing = new Set([...resources, ...current.retained]);
           for (const entry of attempts.values()) {
             for (const resource of entry.retained) {
@@ -658,6 +673,10 @@ export function createOpenClawStateDatabaseAsyncLifecycle() {
             for (const resource of batch) {
               current.queue.delete(resource);
             }
+            publishColdHostPhase(
+              ordinary.length ? "state-ordinary:start" : "state-after:start",
+              batch.length,
+            );
             await Promise.all(
               batch.map(async (resource) => {
                 try {
@@ -669,6 +688,10 @@ export function createOpenClawStateDatabaseAsyncLifecycle() {
                   errors.push(error);
                 }
               }),
+            );
+            publishColdHostPhase(
+              ordinary.length ? "state-ordinary:settled" : "state-after:settled",
+              batch.length,
             );
           }
           if (

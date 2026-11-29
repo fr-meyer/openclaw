@@ -120,6 +120,7 @@ it("refuses actual native cold state before dispatch instead of restore/material
         },
       },
       target.env,
+      "worker-projection",
     );
     const owner = openOpenClawAgentDatabase({ agentId: "main", env: target.env });
     expect(

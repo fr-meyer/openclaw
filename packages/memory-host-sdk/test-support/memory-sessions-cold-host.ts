@@ -15,6 +15,7 @@ import { cleanupSessionStateForTest } from "../../../src/test-utils/session-stat
 export async function prepareSessionColdStateInHost(
   config: OpenClawConfig,
   env: NodeJS.ProcessEnv,
+  diagnosticCase?: "worker-projection" | "owned-no-restore",
 ): Promise<void> {
   const stateDir = env.OPENCLAW_STATE_DIR;
   assert.ok(stateDir, "Cold-state setup requires its isolated state directory");
@@ -40,6 +41,7 @@ export async function prepareSessionColdStateInHost(
   );
   const runtimeArgs = resolveRuntimeWorkerThreadExecArgv(maintenance, resolveTestNodeExecPath());
   const preload = runtimeArgs[1];
+  const spawnStartedAt = process.hrtime.bigint();
   const child = spawnNodeEvalSync(
     `
       import assert from "node:assert/strict";
@@ -68,7 +70,7 @@ export async function prepareSessionColdStateInHost(
       const { closeOpenClawStateDatabaseAsync } = await import(${JSON.stringify(state.href)});
       mark("import-state:fulfilled");
       const phaseChannel = channel("openclaw.internal.cold-host.phase");
-      const allowedPhases = new Set(["configured-stores:start","configured-stores:settled","archive-batch:start","archive-batch:settled","dependent-drain:start","dependent-drain:settled","native-retire:start","native-retire:settled","pending-opens:start","pending-opens:settled","wal-stop:start","wal-stop:settled","native-close:start","native-close:settled"]);
+      const allowedPhases = new Set(["configured-stores:start","configured-stores:settled","archive-batch:start","archive-batch:settled","dependent-drain:start","dependent-drain:settled","native-retire:start","native-retire:settled","pending-opens:start","pending-opens:settled","wal-stop:start","wal-stop:settled","native-close:start","native-close:settled","archive-fifo:request","archive-fifo:admitted","prepare-life:request","prepare-life:settled","prepare-worker:create-start","prepare-worker:created","prepare-worker:reply","prepare-worker:exit","mutation:start","mutation:settled","mutation-write:request","mutation-write:admitted","mutation-worker:create-start","mutation-worker:created","mutation-worker:exit","mutation-worker:fulfilled","mutation-worker:rejected","mutation-pages:start","mutation-pages:settled","mutation-release:start","mutation-release:settled","state-tail:queued","state-tail:admitted","state-ordinary:start","state-ordinary:settled","state-after:start","state-after:settled","state-worker:start","state-worker:settled","state-wal:start","state-wal:settled","state-native:start","state-native:settled","state-handle:start","state-handle:settled","prepare-worker:queued","prepare-worker:admitted","mutation-worker:queued","mutation-worker:admitted","state-checkpoint:start","state-checkpoint:settled"]);
       let nestedRecords = 0;
       const observe = (message) => {
         try {
@@ -139,20 +141,29 @@ export async function prepareSessionColdStateInHost(
       maxBuffer: 1024 * 1024,
     },
   );
+  const spawnFinishedAt = process.hrtime.bigint();
   if (child.error) {
     // Surface only bounded phase records, never arbitrary child config, paths or database data.
     try {
+      const safeCase =
+        diagnosticCase === "worker-projection" || diagnosticCase === "owned-no-restore"
+          ? diagnosticCase
+          : "unknown";
+      const prefix = `[cold-state-host] case=${safeCase} `;
+      const spawnElapsedMs = Math.round(Number(spawnFinishedAt - spawnStartedAt) / 1e6);
       const stdout = child.stdout ?? "";
       const stderr = child.stderr ?? "";
       const phases = stderr
         .match(/^\[cold-state-host\] [a-z:-]{1,40} \d{1,12}ms(?: count=\d{1,6})?$/gmu)
-        ?.slice(-112);
+        ?.slice(-112)
+        .map((line) => prefix + line.slice("[cold-state-host] ".length));
       writeSync(
         2,
         [
-          ...(phases ?? ["[cold-state-host] no eval phase captured"]),
-          `[cold-state-host] captured stdoutBytes=${Buffer.byteLength(stdout)} ` +
-            `stderrBytes=${Buffer.byteLength(stderr)}`,
+          ...(phases ?? [prefix + "no eval phase captured"]),
+          prefix +
+            `captured stdoutBytes=${Buffer.byteLength(stdout)} ` +
+            `stderrBytes=${Buffer.byteLength(stderr)} spawnElapsedMs=${spawnElapsedMs}`,
           "",
         ].join("\n"),
       );

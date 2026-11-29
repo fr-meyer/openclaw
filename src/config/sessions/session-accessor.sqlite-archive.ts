@@ -1,3 +1,4 @@
+import { channel } from "node:diagnostics_channel";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
 import { isMainThread, threadId, type Worker } from "node:worker_threads";
@@ -62,6 +63,34 @@ type TranscriptArchiveWorkerOperation<Result> = {
     }
 );
 
+const coldHostPhase = channel("openclaw.internal.cold-host.phase");
+
+function publishColdWorkerPhase(
+  input: { expectedMessageType: string; workerData: object },
+  stage:
+    | "queued"
+    | "admitted"
+    | "create-start"
+    | "created"
+    | "reply"
+    | "exit"
+    | "fulfilled"
+    | "rejected",
+): void {
+  try {
+    if (!coldHostPhase.hasSubscribers) {
+      return;
+    }
+    if (input.expectedMessageType === "reclaimed") {
+      coldHostPhase.publish({ phase: "mutation-worker:" + stage });
+    } else if ("operation" in input.workerData && input.workerData.operation === "cold-prepare") {
+      coldHostPhase.publish({ phase: "prepare-worker:" + stage });
+    }
+  } catch {
+    // Ignore synchronous faults; the owned subscriber catches its entire callback.
+  }
+}
+
 function spawnSqliteTranscriptArchiveWorkerOperation<Result>(
   input: TranscriptArchiveWorkerOperation<Result>,
 ): Promise<Result[]> {
@@ -76,7 +105,9 @@ function spawnSqliteTranscriptArchiveWorkerOperation<Result>(
       : input;
   let worker: Worker;
   try {
+    publishColdWorkerPhase(params, "create-start");
     worker = createSqliteTranscriptArchiveWorker(params.workerData);
+    publishColdWorkerPhase(params, "created");
   } catch (error) {
     return Promise.reject(toStringifiedError(error));
   }
@@ -103,11 +134,13 @@ function spawnSqliteTranscriptArchiveWorkerOperation<Result>(
           validationOwner: params.validationOwner,
           onExit: (code) => {
             exitCode = code;
+            publishColdWorkerPhase(params, "exit");
           },
           dispatch: () => worker.postMessage({ type: "mutate", coordination }, []),
         }),
     ).then((result) => [result]);
     const observe = (outcome: "resolved" | "rejected") => {
+      publishColdWorkerPhase(params, outcome === "resolved" ? "fulfilled" : "rejected");
       const elapsedMs = Math.round(performance.now() - startedAt);
       if (elapsedMs >= 1_000) {
         createSubsystemLogger("session-sqlite").warn("slow SQLite reclamation Worker operation", {
@@ -136,6 +169,7 @@ function spawnSqliteTranscriptArchiveWorkerOperation<Result>(
     let workerError: Error | undefined;
     worker.on("message", (message: { results: Result[]; type: string }) => {
       if (message.type === params.expectedMessageType) {
+        publishColdWorkerPhase(params, "reply");
         (results ??= []).push(...message.results);
       }
     });
@@ -145,6 +179,7 @@ function spawnSqliteTranscriptArchiveWorkerOperation<Result>(
       workerError ??= toStringifiedError(error);
     });
     worker.once("exit", (code) => {
+      publishColdWorkerPhase(params, "exit");
       worker.removeAllListeners();
       if (workerError) {
         reject(workerError);
@@ -211,7 +246,9 @@ export function runExclusiveSqliteTranscriptArchiveWorker<T>(
 export function runSqliteTranscriptArchiveWorkerOperation<Result>(
   params: TranscriptArchiveWorkerOperation<Result>,
 ): Promise<Result[]> {
+  publishColdWorkerPhase(params, "queued");
   return runExclusiveSqliteTranscriptArchiveWorker(() => {
+    publishColdWorkerPhase(params, "admitted");
     params.assertCurrent?.();
     return spawnSqliteTranscriptArchiveWorkerOperation<Result>(params);
   }, params.signal);

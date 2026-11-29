@@ -1,3 +1,4 @@
+import { channel } from "node:diagnostics_channel";
 import { existsSync } from "node:fs";
 import type { DatabaseSync } from "node:sqlite";
 import {
@@ -62,6 +63,18 @@ import { assertExistingOpenClawStateSchemaCacheAdmission } from "./openclaw-stat
 import { openClawStateSnapshotOwners } from "./openclaw-state-db-snapshot-owner.js";
 import { resolveDatabasePath } from "./openclaw-state-db.paths.js";
 import type { OpenClawStateWorkerContext } from "./openclaw-state-worker-context.types.js";
+
+const coldHostPhase = channel("openclaw.internal.cold-host.phase");
+
+function publishColdHostPhase(phase: string, count?: number): void {
+  try {
+    if (coldHostPhase.hasSubscribers) {
+      coldHostPhase.publish({ phase, count });
+    }
+  } catch {
+    // Observation must not replace an operation or cleanup failure.
+  }
+}
 
 const STATE_DATABASE_LIFECYCLE_KEY = Symbol.for("openclaw.stateDatabaseLifecycle");
 const stateDatabaseLifecycle = resolveGlobalSingleton<StateDatabaseLifecycle>(
@@ -258,7 +271,12 @@ function closeOpenClawStateDatabaseHandle(
   openClawStateSnapshotOwners.release(database.db);
   try {
     void cancelSqliteWalWriteAdmission(database.db);
-    database.walMaintenance?.close(options);
+    publishColdHostPhase("state-checkpoint:start");
+    try {
+      database.walMaintenance?.close(options);
+    } finally {
+      publishColdHostPhase("state-checkpoint:settled");
+    }
   } catch (error) {
     errors.push(error);
   }
@@ -268,7 +286,12 @@ function closeOpenClawStateDatabaseHandle(
     errors.push(error);
   }
   try {
-    closeTrackedStateDatabase(database.db);
+    publishColdHostPhase("state-handle:start");
+    try {
+      closeTrackedStateDatabase(database.db);
+    } finally {
+      publishColdHostPhase("state-handle:settled");
+    }
   } catch (error) {
     errors.push(error);
   }
@@ -618,8 +641,18 @@ export async function closeOpenClawStateDatabaseAsync(
   options?: OpenClawStateDatabaseCloseOptions,
 ): Promise<void> {
   await asyncResources.close(undefined, async () => {
-    await stopOpenClawStateDatabaseMaintenance();
-    return retireOpenClawStateDatabaseHandles(undefined, options);
+    publishColdHostPhase("state-wal:start");
+    try {
+      await stopOpenClawStateDatabaseMaintenance();
+    } finally {
+      publishColdHostPhase("state-wal:settled");
+    }
+    publishColdHostPhase("state-native:start");
+    try {
+      return retireOpenClawStateDatabaseHandles(undefined, options);
+    } finally {
+      publishColdHostPhase("state-native:settled");
+    }
   });
 }
 

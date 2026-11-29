@@ -123,6 +123,7 @@ it("refuses actual cold native source without restoring/materializing", async ()
         },
       },
       target.env,
+      "owned-no-restore",
     );
     const owner = openOpenClawAgentDatabase({ agentId: "main", env: target.env });
     expect(
