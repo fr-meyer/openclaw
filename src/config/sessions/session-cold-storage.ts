@@ -1,3 +1,4 @@
+import { channel } from "node:diagnostics_channel";
 import { statSync } from "node:fs";
 import path from "node:path";
 import { iterateProjectedAgentRunSessionKeys } from "../../infra/agent-run-projection.js";
@@ -78,6 +79,18 @@ import {
 import { normalizeStoreSessionKey } from "./store-entry.js";
 import { listConfiguredSessionStoreAgentIds } from "./targets.js";
 import { captureSessionTranscriptStorageEnvironment } from "./transcript-target-binding.js";
+
+const coldHostPhase = channel("openclaw.internal.cold-host.phase");
+
+function publishColdHostPhase(phase: string, count?: number): void {
+  try {
+    if (coldHostPhase.hasSubscribers) {
+      coldHostPhase.publish({ phase, count });
+    }
+  } catch {
+    // Observation must not replace an operation or cleanup failure.
+  }
+}
 
 const operations = new Map<string, StoreWriterQueue>();
 const log = createSubsystemLogger("session-cold-storage");
@@ -672,7 +685,14 @@ export async function runSessionColdStorageMaintenance(params: {
     return result;
   }
   const beforeMs = Date.now() - (config.afterDays ?? 30) * 24 * 60 * 60 * 1000;
-  const { stores, assertCurrent } = await configuredStores(params.config, params.assertCurrent);
+  let configured: Awaited<ReturnType<typeof configuredStores>>;
+  publishColdHostPhase("configured-stores:start");
+  try {
+    configured = await configuredStores(params.config, params.assertCurrent);
+  } finally {
+    publishColdHostPhase("configured-stores:settled");
+  }
+  const { stores, assertCurrent } = configured;
   assertCurrent();
   const start = stores.length ? nextStore % stores.length : 0;
   nextStore = start + 1;
@@ -686,14 +706,20 @@ export async function runSessionColdStorageMaintenance(params: {
       break;
     }
     assertCurrent();
-    const batch = await archiveSessionColdBatch({
-      databaseOptions,
-      ownerStorePath,
-      beforeMs,
-      maxTranscripts: remainingTranscripts,
-      maxBytes: remainingBytes,
-      assertCurrent,
-    });
+    let batch: SessionColdBatchResult;
+    publishColdHostPhase("archive-batch:start");
+    try {
+      batch = await archiveSessionColdBatch({
+        databaseOptions,
+        ownerStorePath,
+        beforeMs,
+        maxTranscripts: remainingTranscripts,
+        maxBytes: remainingBytes,
+        assertCurrent,
+      });
+    } finally {
+      publishColdHostPhase("archive-batch:settled");
+    }
     assertCurrent();
     result.archivedTranscripts += batch.archivedTranscripts;
     result.externalizedTranscripts += batch.externalizedTranscripts;

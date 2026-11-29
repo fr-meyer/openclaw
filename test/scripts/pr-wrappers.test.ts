@@ -1372,6 +1372,9 @@ exit 99
       const fixture = makeMismatchedWrapperRepo({ realModules: true });
       parkCanonicalOffAnchor(fixture);
       const anchor = materializeAnchor(fixture);
+      expect(readFileSync(join(anchor, "scripts/fork-release/native_tests.mjs"), "utf8")).toBe(
+        readScript("scripts/fork-release/native_tests.mjs"),
+      );
       writeFileSync(join(fixture.bin, "gh"), "#!/bin/sh\necho forbidden-gh >&2\nexit 99\n");
       const nodeExecPath = requireNodeTool("node");
       const run = (args: string[]) =>
@@ -1504,8 +1507,8 @@ exit 99
   );
 
   itPosix.each(
-    ["scripts/lib/anchor-review-record.mjs"].flatMap((resource) =>
-      ["tampered", "missing"].map((fault) => ({ resource, fault })),
+    ["scripts/fork-release/native_tests.mjs", "scripts/lib/anchor-review-record.mjs"].flatMap(
+      (resource) => ["tampered", "missing"].map((fault) => ({ resource, fault })),
     ),
   )(
     "refuses an extracted anchor with a $fault source/resource $resource",

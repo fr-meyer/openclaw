@@ -43,14 +43,16 @@ export async function prepareSessionColdStateInHost(
   const child = spawnNodeEvalSync(
     `
       import assert from "node:assert/strict";
+      import { channel } from "node:diagnostics_channel";
       import { writeSync } from "node:fs";
       import { isMainThread } from "node:worker_threads";
       assert.equal(isMainThread, true, "Cold maintenance requires a genuine host owner");
       const startedAt = process.hrtime.bigint();
-      const mark = (phase) => {
+      const mark = (phase, count) => {
         try {
           const elapsedMs = Math.round(Number(process.hrtime.bigint() - startedAt) / 1e6);
-          writeSync(2, "[cold-state-host] " + phase + " " + elapsedMs + "ms\\n");
+          const suffix = count === undefined ? "" : " count=" + count;
+          writeSync(2, "[cold-state-host] " + phase + " " + elapsedMs + "ms" + suffix + "\\n");
         } catch {
           // Passive diagnostics must not replace an operation or cleanup failure.
         }
@@ -65,34 +67,70 @@ export async function prepareSessionColdStateInHost(
       mark("import-state:start");
       const { closeOpenClawStateDatabaseAsync } = await import(${JSON.stringify(state.href)});
       mark("import-state:fulfilled");
-      const errors = [];
-      mark("maintenance:start");
-      try {
-        await runSessionColdStorageMaintenance({ config: ${JSON.stringify(config)} });
-        mark("maintenance:fulfilled");
-      } catch (error) {
-        errors.push(error);
-        mark("maintenance:rejected");
-      }
-      // Native agent actors settle before the state authority that lent their admission.
-      for (const [phase, close] of [
-        ["agent-close", closeOpenClawAgentDatabasesAsync],
-        ["state-close", closeOpenClawStateDatabaseAsync],
-      ]) {
-        mark(phase + ":start");
+      const phaseChannel = channel("openclaw.internal.cold-host.phase");
+      const allowedPhases = new Set(["configured-stores:start","configured-stores:settled","archive-batch:start","archive-batch:settled","dependent-drain:start","dependent-drain:settled","native-retire:start","native-retire:settled","pending-opens:start","pending-opens:settled","wal-stop:start","wal-stop:settled","native-close:start","native-close:settled"]);
+      let nestedRecords = 0;
+      const observe = (message) => {
         try {
-          await close();
-          mark(phase + ":fulfilled");
+          if (!message || typeof message !== "object" || !allowedPhases.has(message.phase)) {
+            return;
+          }
+          const count = message.count;
+          if (count !== undefined && (!Number.isSafeInteger(count) || count < 0)) {
+            return;
+          }
+          if (nestedRecords < 96) {
+            nestedRecords++;
+            mark("nested:" + message.phase, count === undefined ? undefined : Math.min(count, 999999));
+          } else if (nestedRecords === 96) {
+            nestedRecords++;
+            mark("nested:truncated");
+          }
+        } catch {
+          // Node defers thrown subscriber errors; this owned callback must never throw.
+        }
+      };
+      try {
+        phaseChannel.subscribe(observe);
+      } catch {
+        // An unavailable observer must not prevent real maintenance or cleanup.
+      }
+      try {
+        const errors = [];
+        mark("maintenance:start");
+        try {
+          await runSessionColdStorageMaintenance({ config: ${JSON.stringify(config)} });
+          mark("maintenance:fulfilled");
         } catch (error) {
           errors.push(error);
-          mark(phase + ":rejected");
+          mark("maintenance:rejected");
+        }
+        // Native agent actors settle before the state authority that lent their admission.
+        for (const [phase, close] of [
+          ["agent-close", closeOpenClawAgentDatabasesAsync],
+          ["state-close", closeOpenClawStateDatabaseAsync],
+        ]) {
+          mark(phase + ":start");
+          try {
+            await close();
+            mark(phase + ":fulfilled");
+          } catch (error) {
+            errors.push(error);
+            mark(phase + ":rejected");
+          }
+        }
+        if (errors.length) {
+          mark("finished:errors");
+          throw new AggregateError(errors, "Cold-state host setup or owned cleanup failed");
+        }
+        mark("finished");
+      } finally {
+        try {
+          phaseChannel.unsubscribe(observe);
+        } catch {
+          // Observer cleanup cannot replace the original operation or aggregate error.
         }
       }
-      if (errors.length) {
-        mark("finished:errors");
-        throw new AggregateError(errors, "Cold-state host setup or owned cleanup failed");
-      }
-      mark("finished");
     `,
     {
       env: { ...process.env, ...env },
@@ -106,7 +144,9 @@ export async function prepareSessionColdStateInHost(
     try {
       const stdout = child.stdout ?? "";
       const stderr = child.stderr ?? "";
-      const phases = stderr.match(/^\[cold-state-host\] [a-z:-]{1,40} \d{1,12}ms$/gmu)?.slice(-16);
+      const phases = stderr
+        .match(/^\[cold-state-host\] [a-z:-]{1,40} \d{1,12}ms(?: count=\d{1,6})?$/gmu)
+        ?.slice(-112);
       writeSync(
         2,
         [
