@@ -32,9 +32,15 @@ const resolveCommandSecretRefsViaGateway = vi.hoisted(() =>
   })),
 );
 
-vi.mock("./memory-forget.js", () => ({ forgetMemoryEntries }));
+vi.mock("./memory-forget.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./memory-forget.js")>()),
+  forgetMemoryEntries,
+}));
 
-vi.mock("./memory/index.js", () => ({ getMemorySearchManager }));
+vi.mock("./memory/index.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./memory/index.js")>()),
+  getMemorySearchManager,
+}));
 vi.mock("openclaw/plugin-sdk/memory-core-host-runtime-cli", async (importOriginal) => ({
   ...(await importOriginal<typeof import("openclaw/plugin-sdk/memory-core-host-runtime-cli")>()),
   resolveCommandSecretRefsViaGateway,

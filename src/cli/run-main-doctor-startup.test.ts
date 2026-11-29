@@ -2,7 +2,10 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { prepareDoctorCliStartup } from "./run-main-doctor-startup.js";
 
 const preflightUpdateDoctorCli = vi.hoisted(() => vi.fn());
-vi.mock("../commands/doctor-update-schema-guard.js", () => ({ preflightUpdateDoctorCli }));
+vi.mock("../commands/doctor-update-schema-guard.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../commands/doctor-update-schema-guard.js")>()),
+  preflightUpdateDoctorCli,
+}));
 
 describe("Doctor CLI startup reuse proof", () => {
   afterEach(() => {

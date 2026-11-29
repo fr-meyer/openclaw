@@ -29,22 +29,35 @@ vi.mock("../../runtime.js", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../../runtime.js")>()),
   defaultRuntime: fixture.runtime,
 }));
-vi.mock("../daemon-cli/register-service-commands.js", () => ({
+vi.mock("../daemon-cli/register-service-commands.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../daemon-cli/register-service-commands.js")>()),
   addGatewayServiceCommands: () => {},
 }));
-vi.mock("./run-command.js", () => ({ addGatewayRunCommand: (command: Command) => command }));
-vi.mock("./register-restart-handoff.js", () => ({ addGatewayRestartHandoffCommands: () => {} }));
-vi.mock("../../config/gateway-dispatch-config.js", () => ({
+vi.mock("./run-command.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./run-command.js")>()),
+  addGatewayRunCommand: (command: Command) => command,
+}));
+vi.mock("./register-restart-handoff.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./register-restart-handoff.js")>()),
+  addGatewayRestartHandoffCommands: () => {},
+}));
+vi.mock("../../config/gateway-dispatch-config.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../config/gateway-dispatch-config.js")>()),
   readGatewayDispatchConfig: () => fixture.config,
   readGatewayDispatchConfigWithShellEnvFallback: async () => fixture.config,
 }));
-vi.mock("../../config/runtime-snapshot.js", () => ({
+vi.mock("../../config/runtime-snapshot.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../config/runtime-snapshot.js")>()),
   getRuntimeConfigSnapshot: () => fixture.config,
 }));
-vi.mock("../../infra/device-identity.js", () => ({
+vi.mock("../../infra/device-identity.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../infra/device-identity.js")>()),
   loadDeviceIdentityIfPresent: () => null,
 }));
-vi.mock("../../../packages/gateway-client/src/event-loop-ready.js", () => ({
+vi.mock("../../../packages/gateway-client/src/event-loop-ready.js", async (importOriginal) => ({
+  ...(await importOriginal<
+    typeof import("../../../packages/gateway-client/src/event-loop-ready.js")
+  >()),
   waitForEventLoopReady: async () => ({
     ready: true,
     elapsedMs: 0,
@@ -53,7 +66,8 @@ vi.mock("../../../packages/gateway-client/src/event-loop-ready.js", () => ({
     aborted: false,
   }),
 }));
-vi.mock("../../gateway/client.js", () => ({
+vi.mock("../../gateway/client.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../gateway/client.js")>()),
   isGatewayConnectAssemblyError: () => false,
   prepareGatewayClientDeviceAuth: async () => {},
   GatewayClient: class {

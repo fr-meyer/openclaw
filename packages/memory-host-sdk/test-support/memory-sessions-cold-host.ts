@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { writeSync } from "node:fs";
 import type { OpenClawConfig } from "../../../src/config/types.js";
 import {
   resolveRuntimeWorkerThreadExecArgv,
@@ -42,24 +43,56 @@ export async function prepareSessionColdStateInHost(
   const child = spawnNodeEvalSync(
     `
       import assert from "node:assert/strict";
+      import { writeSync } from "node:fs";
       import { isMainThread } from "node:worker_threads";
       assert.equal(isMainThread, true, "Cold maintenance requires a genuine host owner");
+      const startedAt = process.hrtime.bigint();
+      const mark = (phase) => {
+        try {
+          const elapsedMs = Math.round(Number(process.hrtime.bigint() - startedAt) / 1e6);
+          writeSync(2, "[cold-state-host] " + phase + " " + elapsedMs + "ms\\n");
+        } catch {
+          // Passive diagnostics must not replace an operation or cleanup failure.
+        }
+      };
+      mark("eval:start");
+      mark("import-maintenance:start");
       const { runSessionColdStorageMaintenance } = await import(${JSON.stringify(maintenance.href)});
+      mark("import-maintenance:fulfilled");
+      mark("import-agents:start");
       const { closeOpenClawAgentDatabasesAsync } = await import(${JSON.stringify(agents.href)});
+      mark("import-agents:fulfilled");
+      mark("import-state:start");
       const { closeOpenClawStateDatabaseAsync } = await import(${JSON.stringify(state.href)});
+      mark("import-state:fulfilled");
       const errors = [];
+      mark("maintenance:start");
       try {
         await runSessionColdStorageMaintenance({ config: ${JSON.stringify(config)} });
+        mark("maintenance:fulfilled");
       } catch (error) {
         errors.push(error);
+        mark("maintenance:rejected");
       }
       // Native agent actors settle before the state authority that lent their admission.
-      for (const close of [closeOpenClawAgentDatabasesAsync, closeOpenClawStateDatabaseAsync]) {
-        try { await close(); } catch (error) { errors.push(error); }
+      for (const [phase, close] of [
+        ["agent-close", closeOpenClawAgentDatabasesAsync],
+        ["state-close", closeOpenClawStateDatabaseAsync],
+      ]) {
+        mark(phase + ":start");
+        try {
+          await close();
+          mark(phase + ":fulfilled");
+        } catch (error) {
+          errors.push(error);
+          mark(phase + ":rejected");
+        }
       }
       if (errors.length) {
+        mark("finished:errors");
         throw new AggregateError(errors, "Cold-state host setup or owned cleanup failed");
       }
+      mark("finished");
     `,
     {
       env: { ...process.env, ...env },
@@ -68,6 +101,25 @@ export async function prepareSessionColdStateInHost(
       maxBuffer: 1024 * 1024,
     },
   );
+  if (child.error) {
+    // Surface only bounded phase records, never arbitrary child config, paths or database data.
+    try {
+      const stdout = child.stdout ?? "";
+      const stderr = child.stderr ?? "";
+      const phases = stderr.match(/^\[cold-state-host\] [a-z:-]{1,40} \d{1,12}ms$/gmu)?.slice(-16);
+      writeSync(
+        2,
+        [
+          ...(phases ?? ["[cold-state-host] no eval phase captured"]),
+          `[cold-state-host] captured stdoutBytes=${Buffer.byteLength(stdout)} ` +
+            `stderrBytes=${Buffer.byteLength(stderr)}`,
+          "",
+        ].join("\n"),
+      );
+    } catch {
+      // Keep the original spawn error and assertion as the failure even if reporting fails.
+    }
+  }
   assert.ifError(child.error);
   assert.equal(child.signal, null, child.stderr);
   assert.equal(child.status, 0, child.stderr);
