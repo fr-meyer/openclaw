@@ -1,14 +1,8 @@
 import type { DatabaseSync } from "node:sqlite";
-import { sql } from "kysely";
 import { resolveStateDir } from "../config/paths.js";
 import { isGatewayExternallySupervised } from "../infra/gateway-supervision.js";
 import { registerNodeSqliteDisposeCallback } from "../infra/kysely-sync-cache-state.js";
-import {
-  enableNodeSqliteKyselyStatementCache,
-  executeSqliteQuerySync,
-  executeSqliteQueryTakeFirstSync,
-  getNodeSqliteKysely,
-} from "../infra/kysely-sync.js";
+import { enableNodeSqliteKyselyStatementCache } from "../infra/kysely-sync.js";
 import {
   openNodeSqliteDatabase,
   resolveExistingSqliteFileUri,
@@ -98,6 +92,10 @@ import {
   agentDatabaseIntegrityBeforeMutationSteps,
   ensureOpenClawAgentSchema,
 } from "./openclaw-agent-db-schema.js";
+import {
+  configureIncognitoAgentWorkerTempStore,
+  configureDurableAgentWorkerTempStore,
+} from "./openclaw-agent-db-temp-store.worker.js";
 import { revalidateAgentDatabaseTerminalOpen } from "./openclaw-agent-db-terminal.js";
 import {
   adoptOpenClawAgentDatabaseValidation,
@@ -188,22 +186,7 @@ export function createOpenClawAgentDatabaseOpenSteps(
       const db = openNodeSqliteDatabase(":memory:", { allowExtension });
       db.enableLoadExtension(false);
       if (!openingRefusal.mainThread) {
-        // Worker-owned incognito must never spill SQLite temporary content to disk.
-        executeSqliteQuerySync(db, {
-          compile: () => sql`PRAGMA temp_store=MEMORY`.compile(getNodeSqliteKysely(db)),
-        });
-        // Admit the memory-only policy before schema work can use temporary pages.
-        const tempStore = executeSqliteQueryTakeFirstSync(db, {
-          compile: () => sql`PRAGMA temp_store`.compile(getNodeSqliteKysely(db)),
-        });
-        if (
-          !tempStore ||
-          typeof tempStore !== "object" ||
-          !("temp_store" in tempStore) ||
-          tempStore.temp_store !== 2
-        ) {
-          throw new Error("Incognito actor requires memory-only SQLite temporary storage");
-        }
+        configureIncognitoAgentWorkerTempStore(db);
       }
       configureSqlitePreSchemaPragmas(db, {
         busyTimeoutMs: OPENCLAW_SQLITE_BUSY_TIMEOUT_MS,
@@ -331,10 +314,7 @@ export function createOpenClawAgentDatabaseOpenSteps(
       db.enableLoadExtension(false);
       enableNodeSqliteKyselyStatementCache(db);
       if (preparedLease) {
-        // Worker TEMP policy precedes schema/session caches and any exposed connection.
-        executeSqliteQuerySync(db, {
-          compile: () => sql`PRAGMA temp_store = FILE`.compile(getNodeSqliteKysely(db)),
-        });
+        configureDurableAgentWorkerTempStore(db);
       }
       finishPhase("open");
       // Eviction churn must avoid migration/convergence and registry busy waits.

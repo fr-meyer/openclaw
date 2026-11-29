@@ -43,6 +43,7 @@ import type {
 } from "./session-accessor.sqlite-contract.js";
 import { readSessionStateDeleteSnapshot } from "./session-accessor.sqlite-delete-snapshot.js";
 import type { SessionStateDeleteSnapshot } from "./session-accessor.sqlite-delete-snapshot.types.js";
+import { readSessionKeyBySessionIdInDatabase } from "./session-accessor.sqlite-entry-read.js";
 import { resolveSqliteSessionKey } from "./session-accessor.sqlite-scope-helpers.js";
 import {
   getSessionKysely,
@@ -171,14 +172,7 @@ export function readTranscriptExportSnapshotReadOnlySync(
           const fence = resolveSqliteSessionTranscriptReadFence({ database, ...resolved });
           const sessionKey =
             resolved.sessionKey ??
-            executeSqliteQueryTakeFirstSync(
-              database.db,
-              getSessionKysely(database.db)
-                .selectFrom("session_windows")
-                .select("session_key")
-                .where("session_id", "=", resolved.sessionId)
-                .limit(1),
-            )?.session_key;
+            readSessionKeyBySessionIdInDatabase(database, resolved.sessionId);
           return {
             events: loadTranscriptEventsFromDatabase(database, resolved.sessionId, {
               ...options,
