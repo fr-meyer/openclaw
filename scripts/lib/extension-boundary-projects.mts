@@ -15,7 +15,7 @@ import {
 } from "./extension-boundary-inputs.mts";
 import { createDeclarationInputBoundary } from "./local-check-runtime.mts";
 import { readNativeTypeScriptConfig } from "./native-typescript-config.mts";
-import { createNativeTypeScriptProjectAsync } from "./native-typescript.mts";
+import { createNativeTypeScriptProjectSessionAsync } from "./native-typescript.mts";
 import { isRecord } from "./record-shared.mjs";
 
 /** Best-effort monotonic spans stay useful when the parent prints buffered output later. */
@@ -212,6 +212,67 @@ export async function resolveExtensionBoundaryPreparation(
     boundary.root,
     extensionIds,
   ).map(({ config }) => ({ config }));
+  await using nativeSession = await createNativeTypeScriptProjectSessionAsync({
+    cwd: boundary.root,
+    fs: {
+      fileExists(file) {
+        return owned(file) ? currentSdkDeclaration(file) || declaration(file) !== null : undefined;
+      },
+      readFile(file) {
+        // The first pass never consumes cache contents. A later pass follows only
+        // the SDK tree just validated by its owner, discovering further producers.
+        return owned(file) && !currentSdkDeclaration(file)
+          ? declaration(file)
+            ? ""
+            : null
+          : undefined;
+      },
+      directoryExists(directory) {
+        if (!owned(directory)) {
+          return undefined;
+        }
+        if (boundary.resolve(directory) === pluginOutput) {
+          return true;
+        }
+        const location = sourceLocation(directory);
+        return Boolean(
+          location && fs.statSync(location.source, { throwIfNoEntry: false })?.isDirectory(),
+        );
+      },
+      getAccessibleEntries(directory) {
+        if (!owned(directory)) {
+          return undefined;
+        }
+        if (boundary.resolve(directory) === pluginOutput) {
+          return { files: [], directories: [...producerIds] };
+        }
+        const location = sourceLocation(directory);
+        if (!location || !fs.statSync(location.source, { throwIfNoEntry: false })?.isDirectory()) {
+          return { files: [], directories: [] };
+        }
+        const entries = fs.readdirSync(location.source, { withFileTypes: true });
+        return {
+          files: [
+            ...new Set(
+              entries
+                .filter((entry) => entry.isFile() && !/\.d\.[cm]?ts$/u.test(entry.name))
+                .flatMap((entry) =>
+                  /\.tsx?$/u.test(entry.name)
+                    ? [entry.name.replace(/\.tsx?$/u, ".d.ts")]
+                    : /\.[cm]ts$/u.test(entry.name)
+                      ? [entry.name.replace(/\.([cm]ts)$/u, ".d.$1")]
+                      : [],
+                ),
+            ),
+          ],
+          directories: entries.filter((entry) => entry.isDirectory()).map((entry) => entry.name),
+        };
+      },
+      realpath(file) {
+        return owned(file) ? boundary.assert(file) : undefined;
+      },
+    },
+  });
   const visited = new Set<string>();
   let projectIndex = 0;
   for (const { config: candidate, producerId } of queue) {
@@ -222,73 +283,7 @@ export async function resolveExtensionBoundaryPreparation(
     visited.add(config);
     const observation = `phase=${preparedSdk ? "post-emit" : "initial"} project=${++projectIndex} role=${producerId ? "producer" : "selected"} producer=${producerId ?? "none"}`;
     const finishAcquire = beginDiscoveryObservation(`${observation} stage=acquire`);
-    await using project = await createNativeTypeScriptProjectAsync({
-      cwd: boundary.root,
-      configFileName: config,
-      fs: {
-        fileExists(file) {
-          return owned(file)
-            ? currentSdkDeclaration(file) || declaration(file) !== null
-            : undefined;
-        },
-        readFile(file) {
-          // The first pass never consumes cache contents. A later pass follows only
-          // the SDK tree just validated by its owner, discovering further producers.
-          return owned(file) && !currentSdkDeclaration(file)
-            ? declaration(file)
-              ? ""
-              : null
-            : undefined;
-        },
-        directoryExists(directory) {
-          if (!owned(directory)) {
-            return undefined;
-          }
-          if (boundary.resolve(directory) === pluginOutput) {
-            return true;
-          }
-          const location = sourceLocation(directory);
-          return Boolean(
-            location && fs.statSync(location.source, { throwIfNoEntry: false })?.isDirectory(),
-          );
-        },
-        getAccessibleEntries(directory) {
-          if (!owned(directory)) {
-            return undefined;
-          }
-          if (boundary.resolve(directory) === pluginOutput) {
-            return { files: [], directories: [...producerIds] };
-          }
-          const location = sourceLocation(directory);
-          if (
-            !location ||
-            !fs.statSync(location.source, { throwIfNoEntry: false })?.isDirectory()
-          ) {
-            return { files: [], directories: [] };
-          }
-          const entries = fs.readdirSync(location.source, { withFileTypes: true });
-          return {
-            files: [
-              ...new Set(
-                entries
-                  .filter((entry) => entry.isFile() && !/\.d\.[cm]?ts$/u.test(entry.name))
-                  .flatMap((entry) =>
-                    /\.tsx?$/u.test(entry.name)
-                      ? [entry.name.replace(/\.tsx?$/u, ".d.ts")]
-                      : /\.[cm]ts$/u.test(entry.name)
-                        ? [entry.name.replace(/\.([cm]ts)$/u, ".d.$1")]
-                        : [],
-                  ),
-              ),
-            ],
-            directories: entries.filter((entry) => entry.isDirectory()).map((entry) => entry.name),
-          };
-        },
-        realpath(file) {
-          return owned(file) ? boundary.assert(file) : undefined;
-        },
-      },
-    }).then(
+    await using project = await nativeSession.openProject(config).then(
       (resource) => {
         finishAcquire("finish");
         return {

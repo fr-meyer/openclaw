@@ -227,7 +227,7 @@ export async function prepareProjectMemoryBootstrap(
         active = false;
         const abortReason = signal?.reason;
         reject(
-          abortReason instanceof Error
+          abortReason !== undefined
             ? abortReason
             : new Error("Project memory recall aborted", { cause: abortReason }),
         );
@@ -242,7 +242,7 @@ export async function prepareProjectMemoryBootstrap(
         if (signal?.aborted) {
           const abortReason = signal.reason;
           reject(
-            abortReason instanceof Error
+            abortReason !== undefined
               ? abortReason
               : new Error("Project memory recall aborted", { cause: abortReason }),
           );
