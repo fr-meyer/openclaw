@@ -1,5 +1,18 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { revalidatePublishedSecurityClearance } from "../../scripts/github/guard-review.mjs";
+
+vi.mock("../../scripts/github/security-review-policy.mjs", async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import("../../scripts/github/security-review-policy.mjs")>();
+  return {
+    ...actual,
+    // Exercise the fixture rollout API independently of the checkout policy.
+    loadSecurityReviewPolicy: () => ({
+      ...actual.loadSecurityReviewPolicy(),
+      rolloutPullRequest: 152415,
+    }),
+  };
+});
 
 const head = "a".repeat(40);
 const rolloutCommit = "b".repeat(40);
