@@ -61,7 +61,7 @@ import {
   registryRecord,
 } from "./full-release-validation-state.test-support.js";
 
-const REPOSITORY_UNDER_TEST = process.env.GITHUB_REPOSITORY || "openclaw/openclaw";
+const REPOSITORY_UNDER_TEST = "openclaw/openclaw";
 const tempDirs = useAutoCleanupTempDirTracker(afterEach);
 
 function runPlanSubprocess(overrides: Record<string, unknown>, env: Record<string, string> = {}) {
