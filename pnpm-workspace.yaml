@@ -10,6 +10,8 @@ minimumReleaseAgeStrict: true
 
 # Trusted Codex runtimes are outside the dependency cooldown.
 minimumReleaseAgeExclude:
+  # Owner-approved critical fix; remove after 2026-12-06T03:57:00.653Z.
+  - cross-spawn@7.1.2
   # Reviewed ACPX release; remove after 2026-09-29T10:05:37.124Z.
   - acpx@0.19.1
   # Reviewed running-adapter evidence contract; remove after 2026-09-24T01:40:08.183Z.
@@ -35,6 +37,7 @@ verifyDepsBeforeRun: false
 blockExoticSubdeps: true
 
 overrides:
+  "cross-spawn@>=7.0.0 <7.1.0": 7.1.2
   # Exact consumers below are migrated by version-qualified native-v4 patches.
   "@a2ui/lit@0.12.0>zod": 4.6.6
   "@a2ui/web_core@0.12.0>zod": 4.6.6
