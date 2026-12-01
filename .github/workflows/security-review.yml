@@ -2,6 +2,7 @@ name: Security Review
 
 on:
   pull_request_target: # zizmor: ignore[dangerous-triggers] executes trusted workflow scripts only; never checks out PR code
+    branches: [main]
     types: [opened, reopened, synchronize, ready_for_review, edited, closed]
   issue_comment:
     types: [created, edited, deleted]
