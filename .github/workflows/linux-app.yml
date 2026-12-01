@@ -2,6 +2,7 @@ name: Linux App
 
 on:
   pull_request:
+    branches: [main]
     paths:
       - "apps/linux/**"
       - ".github/workflows/linux-app.yml"

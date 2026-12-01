@@ -8,6 +8,7 @@ on:
       - scripts/docker/sandbox/Dockerfile.common
       - scripts/sandbox-common-setup.sh
   pull_request:
+    branches: [main]
     types: [opened, reopened, synchronize, ready_for_review, converted_to_draft]
     paths:
       - scripts/docker/sandbox/Dockerfile
