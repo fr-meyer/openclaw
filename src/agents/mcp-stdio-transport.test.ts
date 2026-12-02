@@ -110,6 +110,73 @@ afterEach(async () => {
 });
 
 describe("OpenClawStdioClientTransport", () => {
+  it("does not spawn when managed identity preparation refuses admission", async () => {
+    const transport = createTransport({
+      command: "must-not-start",
+      githubIdentity: {
+        prepareLaunch: async () => {
+          throw new Error("managed identity unavailable");
+        },
+        assertCurrent: async () => {},
+        assertSelected: () => {},
+      },
+    });
+    await expect(transport.start()).rejects.toThrow("managed identity unavailable");
+    expect(spawnMock).not.toHaveBeenCalled();
+  });
+
+  it("retires before sending any bytes after managed identity authority changes", async () => {
+    const fixture = createChild();
+    closeMock.mockResolvedValue(undefined);
+    const assertCurrent = vi.fn().mockRejectedValue(new Error("managed identity changed"));
+    const transport = createTransport({
+      command: "fixture",
+      githubIdentity: {
+        prepareLaunch: async (argv, env) => ({ argv, env }),
+        assertCurrent,
+        assertSelected: () => {},
+      },
+    });
+    await transport.start();
+    await expect(transport.send({ jsonrpc: "2.0", id: 1, method: "tools/call" })).rejects.toThrow(
+      "managed identity changed",
+    );
+    expect(fixture.stdin.readableLength).toBe(0);
+    expect(closeMock).toHaveBeenCalledOnce();
+    expect(spawnMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        exactEnv: true,
+        assertCurrent: expect.any(Function),
+      }),
+    );
+  });
+
+  it("fences authority publication crossing asynchronous validation settlement", async () => {
+    const fixture = createChild();
+    closeMock.mockResolvedValue(undefined);
+    let active = true;
+    const transport = createTransport({
+      command: "fixture",
+      githubIdentity: {
+        prepareLaunch: async (argv, env) => ({ argv, env }),
+        assertCurrent: async () => {
+          queueMicrotask(() => {
+            active = false;
+          });
+        },
+        assertSelected: () => {
+          if (!active) throw new Error("published authority changed");
+        },
+      },
+    });
+    await transport.start();
+    await expect(transport.send({ jsonrpc: "2.0", id: 1, method: "tools/call" })).rejects.toThrow(
+      "published authority changed",
+    );
+    expect(fixture.stdin.readableLength).toBe(0);
+    expect(closeMock).toHaveBeenCalledOnce();
+  });
+
   it("preserves the configured command, target environment and stderr stream", async () => {
     createChild();
     const transport = createTransport({

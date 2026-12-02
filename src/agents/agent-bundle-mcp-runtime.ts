@@ -9,6 +9,8 @@ import {
   type Tool,
 } from "@modelcontextprotocol/sdk/types.js";
 import { isRecord } from "@openclaw/normalization-core/record-coerce";
+import { hasMcpGitHubIdentity } from "../config/mcp-config-normalize.js";
+import { createRuntimeConfigReader } from "../config/runtime-snapshot.js";
 import { racePromiseWithAbortSignal } from "../infra/abort-signal.js";
 import { logWarn } from "../logger.js";
 import { resolveGlobalSingleton } from "../shared/global-singleton.js";
@@ -74,6 +76,7 @@ type BundleMcpSession = {
   connectPromise?: Promise<void>;
   disposePromise?: Promise<void>;
   detachStderr?: () => void;
+  validateIdentity?: () => Promise<void>;
   toolMetadata?: McpToolCatalogMetadata;
 };
 
@@ -199,7 +202,10 @@ function createDisposedError(sessionId: string): Error {
   return new Error(`bundle-mcp runtime disposed for session ${sessionId}`);
 }
 
-type ServerMcpRuntime = SessionMcpRuntime & { readonly pluginOwned: boolean };
+type ServerMcpRuntime = SessionMcpRuntime & {
+  readonly pluginOwned: boolean;
+  updateConfig: (cfg: Parameters<CreateSessionMcpRuntime>[0]["cfg"]) => void;
+};
 
 export function createSessionMcpRuntime(
   params: Parameters<CreateSessionMcpRuntime>[0],
@@ -248,9 +254,11 @@ export function createSessionMcpRuntime(
     const existing = previous.get(serverName);
     if (
       existing?.configFingerprint === fingerprint &&
+      existing.managedGitHubScopeKey === serverConfig.managedGitHubScopeKey &&
       existing.workspaceDir === params.workspaceDir &&
       existing.agentDir === params.agentDir
     ) {
+      existing.updateConfig(params.cfg);
       owned.set(serverName, existing);
       previous.delete(serverName);
     } else {
@@ -299,6 +307,7 @@ export function createSessionMcpRuntime(
     serverOwners: new Map(owned),
   });
   runtime.configFingerprint = params.configFingerprint ?? config.fingerprint;
+  runtime.managedGitHubScopeKey = config.managedGitHubScopeKey;
   runtime.requesterScope = params.requesterScope;
   runtime.requesterConnect = requesterConnect && {
     ...requesterConnect,
@@ -376,6 +385,10 @@ export function createSessionMcpRuntime(
       }
     },
     async reload({ cfg, manifestRegistry, reloadPlugins }) {
+      // Publish authority before any filesystem or transport cleanup can yield.
+      for (const part of owned.values()) {
+        part.updateConfig(cfg);
+      }
       const nextParams = { ...params, cfg, manifestRegistry };
       const nextConfig = loadSessionMcpConfig({
         ...nextParams,
@@ -431,6 +444,11 @@ function createServerMcpRuntime(
   const serverName = params.serverName;
   const configFingerprint = params.configFingerprint ?? computedFingerprint;
   const mcpAppsEnabled = params.cfg?.mcp?.apps?.enabled === true;
+  let readCurrentConfig = params.cfg ? createRuntimeConfigReader(params.cfg) : () => undefined;
+  const diagnosticError = (error: unknown) =>
+    hasMcpGitHubIdentity(loaded.mcpServers[serverName])
+      ? "Managed GitHub MCP server failed. Verify the selected GitHub Identity and local server, then retry."
+      : redactMcpDiagnosticError(error);
   const createdAt = Date.now();
   let lastUsedAt = createdAt;
   let activeLeases = 0;
@@ -477,6 +495,8 @@ function createServerMcpRuntime(
   const catalogRetryIsDue = (): boolean =>
     catalogRetryAfterMs !== undefined && Date.now() >= catalogRetryAfterMs;
   let currentSession: BundleMcpSession | undefined;
+  // A rejected barrier stays installed: uncertain cleanup cannot admit a replacement child.
+  let managedRetirement: Promise<void> | undefined;
   let disposal: Promise<void> | undefined;
   let cleanupFailed = false;
   const pendingDisposals = new Set<Promise<void>>();
@@ -566,11 +586,22 @@ function createServerMcpRuntime(
   };
   const retireSessionIfCurrent = async (session: BundleMcpSession): Promise<boolean> => {
     if (currentSession !== session) {
+      if (session.validateIdentity) {
+        await managedRetirement;
+        await session.disposePromise;
+        if (cleanupFailed) throw new Error("MCP runtime cleanup could not confirm closure");
+      }
       return false;
     }
     session.retiring = true;
+    const retirement = disposeSession(session);
+    if (session.validateIdentity) {
+      managedRetirement = retirement.then(() => {
+        if (cleanupFailed) throw new Error("MCP runtime cleanup could not confirm closure");
+      });
+    }
     currentSession = undefined;
-    await disposeSession(session);
+    await (session.validateIdentity ? managedRetirement : retirement);
     return true;
   };
   const localRequestTimeouts = new WeakSet<object>();
@@ -715,94 +746,115 @@ function createServerMcpRuntime(
       const transportSource = override
         ? applyMcpConnectionOverride(rawServer, override)
         : rawServer;
-      const resolved = resolveMcpTransport(serverName, transportSource, {
-        cfg: params.cfg,
-        agentDir: params.agentDir,
-        prepareDataDir: loaded.prepareDataDirsByServer?.[serverName]?.dataDir,
-        requesterScope: params.requesterScope,
-      });
-      if (!resolved) {
-        return { version: 1, generatedAt: Date.now(), servers: {}, tools: [] };
-      }
       const safeServerName = params.safeServerNamesByServer?.get(serverName) ?? serverName;
-      // Resolved requester URLs are credentials and never enter catalog text.
-      const launchDescription = override
-        ? `${serverName}: requester-scoped connection`
-        : resolved.description;
-      failIfDisposed();
-
-      let session = currentSession;
-      while (session && !session.retiring && !session.connected && !session.connectPromise) {
-        // A closed SDK client cannot reconnect cleanly on the same transport.
-        await retireSessionIfCurrent(session);
-        // Retirement yields while closing. Preserve any replacement that a
-        // newer catalog generation installed during that await.
-        session = currentSession;
-      }
-      if (session?.retiring) {
-        session = undefined;
-      }
-      const reusedSession = Boolean(session);
-      const schemaValidator = createMcpJsonSchemaValidator();
-      if (!session) {
-        const client = new Client(
-          {
-            name: "openclaw-bundle-mcp",
-            version: "0.0.0",
+      let launchDescription = serverName;
+      let session: BundleMcpSession | undefined;
+      let reusedSession = false;
+      try {
+        while (managedRetirement) {
+          const retirement = managedRetirement;
+          await retirement;
+          if (managedRetirement === retirement) managedRetirement = undefined;
+        }
+        if (hasMcpGitHubIdentity(rawServer) && cleanupFailed) {
+          throw new Error("MCP runtime cleanup could not confirm closure");
+        }
+        failIfDisposed();
+        const resolved = resolveMcpTransport(serverName, transportSource, {
+          cfg: params.cfg,
+          agentDir: params.agentDir,
+          prepareDataDir: loaded.prepareDataDirsByServer?.[serverName]?.dataDir,
+          requesterScope: params.requesterScope,
+          githubIdentityScope: params,
+          getCurrentConfig: () => readCurrentConfig(),
+          assertActive: () => {
+            failIfDisposed();
+            if (!session || currentSession !== session || session.retiring) {
+              throw new Error("MCP session authority retired");
+            }
           },
-          {
-            capabilities: buildMcpClientCapabilities(mcpAppsEnabled),
-            jsonSchemaValidator: schemaValidator,
-            listChanged: {
-              tools: {
-                autoRefresh: false,
-                debounceMs: 0,
-                onChanged: (error) => {
-                  if (error) {
-                    logWarn(
-                      `bundle-mcp: failed to refresh changed tool list for server "${serverName}": ${redactMcpDiagnosticError(error)}`,
-                    );
-                  }
-                  invalidateCatalog();
+        });
+        if (!resolved) {
+          return { version: 1, generatedAt: Date.now(), servers: {}, tools: [] };
+        }
+        // Resolved requester URLs are credentials and never enter catalog text.
+        launchDescription = override
+          ? `${serverName}: requester-scoped connection`
+          : resolved.description;
+        failIfDisposed();
+
+        session = currentSession;
+        while (session && !session.retiring && !session.connected && !session.connectPromise) {
+          // A closed SDK client cannot reconnect cleanly on the same transport.
+          await retireSessionIfCurrent(session);
+          // Retirement yields while closing. Preserve any replacement that a
+          // newer catalog generation installed during that await.
+          session = currentSession;
+        }
+        if (session?.retiring) {
+          session = undefined;
+        }
+        reusedSession = Boolean(session);
+        const schemaValidator = createMcpJsonSchemaValidator();
+        if (!session) {
+          const client = new Client(
+            {
+              name: "openclaw-bundle-mcp",
+              version: "0.0.0",
+            },
+            {
+              capabilities: buildMcpClientCapabilities(mcpAppsEnabled),
+              jsonSchemaValidator: schemaValidator,
+              listChanged: {
+                tools: {
+                  autoRefresh: false,
+                  debounceMs: 0,
+                  onChanged: (error) => {
+                    if (error) {
+                      logWarn(
+                        `bundle-mcp: failed to refresh changed tool list for server "${serverName}": ${diagnosticError(error)}`,
+                      );
+                    }
+                    invalidateCatalog();
+                  },
                 },
               },
             },
-          },
-        );
-        const createdSession: BundleMcpSession = {
-          serverName,
-          client,
-          transport: resolved.transport,
-          transportType: resolved.transportType,
-          requestTimeoutMs: resolved.requestTimeoutMs,
-          connected: false,
-          retiring: false,
-          detachStderr: resolved.detachStderr,
-        };
-        // The SDK exposes lifecycle hooks as callback properties. A close is
-        // terminal for this client/transport pair.
-        // oxlint-disable-next-line unicorn/prefer-add-event-listener -- MCP Client is not an EventTarget.
-        client.onclose = () => {
-          const wasConnected = createdSession.connected;
-          createdSession.connected = false;
-          createdSession.disconnectReason = "mcp transport closed";
-          // Only established current sessions invalidate the catalog. Startup closes
-          // already belong to catalog loading, and retirement must not start a rebuild.
-          if (
-            wasConnected &&
-            !retiredCatalog &&
-            !createdSession.retiring &&
-            currentSession === createdSession
-          ) {
-            scheduleCatalogServerRetry("mcp transport closed");
-            logWarn(`bundle-mcp: server "${serverName}" closed; next request reconnects`);
-          }
-        };
-        session = createdSession;
-        currentSession = session;
-      }
+          );
+          const createdSession: BundleMcpSession = {
+            serverName,
+            client,
+            transport: resolved.transport,
+            transportType: resolved.transportType,
+            requestTimeoutMs: resolved.requestTimeoutMs,
+            connected: false,
+            retiring: false,
+            detachStderr: resolved.detachStderr,
+            validateIdentity: resolved.validateIdentity,
+          };
+          // The SDK exposes lifecycle hooks as callback properties. A close is
+          // terminal for this client/transport pair.
+          // oxlint-disable-next-line unicorn/prefer-add-event-listener -- MCP Client is not an EventTarget.
+          client.onclose = () => {
+            const wasConnected = createdSession.connected;
+            createdSession.connected = false;
+            createdSession.disconnectReason = "mcp transport closed";
+            // Only established current sessions invalidate the catalog. Startup closes
+            // already belong to catalog loading, and retirement must not start a rebuild.
+            if (
+              wasConnected &&
+              !retiredCatalog &&
+              !createdSession.retiring &&
+              currentSession === createdSession
+            ) {
+              scheduleCatalogServerRetry("mcp transport closed");
+              logWarn(`bundle-mcp: server "${serverName}" closed; next request reconnects`);
+            }
+          };
+          session = createdSession;
+          currentSession = session;
+        }
 
-      try {
         failIfDisposed();
         await ensureSessionConnected(session, resolved.connectionTimeoutMs);
         failIfDisposed();
@@ -917,7 +969,7 @@ function createServerMcpRuntime(
           sessionDeniedTools: toolEntries.filter((tool) => tool.deniedBySession),
         };
       } catch (error) {
-        const message = redactMcpDiagnosticError(error);
+        const message = diagnosticError(error);
         if (!retiredCatalog) {
           const action = reusedSession ? "refresh" : "start";
           logWarn(
@@ -932,11 +984,15 @@ function createServerMcpRuntime(
             message,
           },
         ];
-        if (!session.connected || isMcpHttpSessionExpired(session, error)) {
+        if (session && (!session.connected || isMcpHttpSessionExpired(session, error))) {
           // A close is terminal for every catalog generation sharing this
           // session. The identity guard preserves any newer replacement.
           await retireSessionIfCurrent(session);
-        } else if (!reusedSession && catalogInvalidationGeneration === catalogGeneration) {
+        } else if (
+          session &&
+          !reusedSession &&
+          catalogInvalidationGeneration === catalogGeneration
+        ) {
           // An isolated startup failure gets a fresh process on retry. When a
           // notification superseded this list, the queued generation reuses it.
           await retireSessionIfCurrent(session);
@@ -965,6 +1021,31 @@ function createServerMcpRuntime(
 
   const getCatalog = async (): Promise<McpToolCatalog> => {
     failIfDisposed();
+    while (managedRetirement) {
+      // The startup catch contains an uncertain-cleanup diagnostic within this server.
+      const retirement = managedRetirement;
+      try {
+        await retirement;
+      } catch {
+        return await loadCatalog();
+      }
+      if (managedRetirement === retirement) managedRetirement = undefined;
+    }
+    const session = currentSession;
+    if (session?.validateIdentity && !session.connectPromise) {
+      try {
+        await session.validateIdentity();
+      } catch {
+        // Rebind before the next operation, but never replay an operation already sent.
+        await retireSessionIfCurrent(session);
+        invalidateCatalog();
+      }
+      failIfDisposed();
+      if (currentSession === session && !session.connected && !session.connectPromise) {
+        await retireSessionIfCurrent(session);
+        invalidateCatalog();
+      }
+    }
     if (catalog && !catalogRetryIsDue()) {
       return catalog;
     }
@@ -999,6 +1080,9 @@ function createServerMcpRuntime(
   };
 
   const runtime: ServerMcpRuntime = {
+    updateConfig: (cfg) => {
+      readCurrentConfig = cfg ? createRuntimeConfigReader(cfg) : () => undefined;
+    },
     // Provenance travels with the transport; a later explicit definition cannot relabel it.
     pluginOwned:
       !Object.hasOwn(params.cfg?.mcp?.servers ?? {}, serverName) ||
@@ -1008,6 +1092,7 @@ function createServerMcpRuntime(
     workspaceDir: params.workspaceDir,
     agentDir: params.agentDir,
     configFingerprint,
+    managedGitHubScopeKey: params.serverConfig.managedGitHubScopeKey,
     ...(params.requesterScope ? { requesterScope: params.requesterScope } : {}),
     ...(params.requesterConnect ? { requesterConnect: params.requesterConnect } : {}),
     // A runtime partition hosts either only static or only requester-scoped servers.

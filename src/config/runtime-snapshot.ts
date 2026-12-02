@@ -129,6 +129,8 @@ export type RuntimeConfigSnapshotMetadata = {
 };
 
 let runtimeConfigSnapshot: OpenClawConfig | null = null;
+// Retained captures can first bind after a later publication; only this owner admits origins.
+let publishedRuntimeConfigOrigins = new WeakSet<OpenClawConfig>();
 let runtimeConfigSourceSnapshot: OpenClawConfig | null = null;
 let runtimeConfigSnapshotMetadata: RuntimeConfigSnapshotMetadata | null = null;
 let runtimeConfigAppliedHash: string | null = null;
@@ -239,6 +241,8 @@ function publishRuntimeConfigSnapshot(config: OpenClawConfig, sourceConfig?: Ope
   runtimeConfigSnapshotGeneration += 1;
   clearExecutablePathCache();
   runtimeConfigSnapshot = config;
+  publishedRuntimeConfigOrigins.add(config);
+  if (sourceConfig) publishedRuntimeConfigOrigins.add(sourceConfig);
   runtimeConfigSourceSnapshot = sourceConfig ?? null;
   runtimeConfigSnapshotMetadata = createRuntimeConfigSnapshotMetadata(config, sourceConfig);
   sessionChanges.emit({ all: true, scope: "config" });
@@ -348,6 +352,7 @@ export function resetConfigRuntimeState(options: { preserveConfigEnv?: boolean }
   runtimeConfigSnapshotGeneration += 1;
   clearExecutablePathCache();
   runtimeConfigSnapshot = null;
+  publishedRuntimeConfigOrigins = new WeakSet();
   runtimeConfigSourceSnapshot = null;
   runtimeConfigSnapshotMetadata = null;
   runtimeConfigAppliedHash = null;
@@ -419,7 +424,7 @@ export function selectApplicableRuntimeConfig(params: {
 export function createRuntimeConfigReader(inputConfig: OpenClawConfig): () => OpenClawConfig {
   const origin = getRuntimeConfigCapture(inputConfig)?.origin ?? inputConfig;
   const followsRuntimeConfig =
-    runtimeConfigSnapshot === origin ||
+    publishedRuntimeConfigOrigins.has(origin) ||
     (runtimeConfigSourceSnapshot !== null &&
       configSnapshotsMatch(inputConfig, runtimeConfigSourceSnapshot));
   return () => (followsRuntimeConfig ? runtimeConfigSnapshot : null) ?? inputConfig;
