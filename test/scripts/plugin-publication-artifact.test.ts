@@ -1743,6 +1743,8 @@ describe("plugin publication artifact", () => {
     },
     {
       label: "hidden link-path padding",
+      // node-tar 8 stops at the first NUL and keeps this entry's body opaque.
+      consumerPath: "package/decoy",
       mutate(header: Buffer) {
         header.fill(0, 157, 257);
         Buffer.from("\0\nhidden-link", "utf8").copy(header, 157);
@@ -1775,7 +1777,7 @@ describe("plugin publication artifact", () => {
       },
       message: new RegExp(`${field} must not use base-256 encoding`, "u"),
     })),
-  ])("rejects $label headers that make npm consume a nested manifest", (testCase) => {
+  ])("rejects $label headers before publication manifest selection", (testCase) => {
     const root = tempDir();
     const artifactDir = path.join(root, "artifact");
     const markerPath = path.join(root, "marker");
@@ -1812,14 +1814,25 @@ describe("plugin publication artifact", () => {
     );
 
     const consumerPaths: string[] = [];
+    let consumerDecoyBytes: Buffer | undefined;
     tar.listSync({
       file: tarballPath,
-      onReadEntry: (entry) => consumerPaths.push(entry.path),
+      onReadEntry: (entry) => {
+        consumerPaths.push(entry.path);
+        if (entry.path === "package/decoy") {
+          consumerDecoyBytes = Buffer.from(entry.bytes());
+        }
+      },
       onwarn: () => undefined,
     });
-    expect(consumerPaths.filter((entryPath) => entryPath === "package/package.json")).toHaveLength(
-      2,
-    );
+    expect(consumerPaths).toEqual([
+      "package/",
+      "package/package.json",
+      testCase.consumerPath ?? "package/package.json",
+    ]);
+    if (testCase.consumerPath) {
+      expect(consumerDecoyBytes).toEqual(nestedManifest);
+    }
     expect(() => createPluginPublicationArtifact(publicationParams(artifactDir))).toThrow(
       testCase.message,
     );
