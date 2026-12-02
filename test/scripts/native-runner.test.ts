@@ -1,6 +1,16 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, symlinkSync, existsSync, realpathSync, statSync } from "node:fs";
+import {
+  mkdtempSync,
+  mkdirSync,
+  writeFileSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  existsSync,
+  realpathSync,
+  statSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -19,12 +29,12 @@ import {
   runNativeTests,
 } from "../../scripts/fork-release/native_tests.mjs";
 
-const availabilityRoot = realpathSync(path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../.."));
+const availabilityRoot = realpathSync(
+  path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../.."),
+);
 
 const roots: string[] = [];
-const helper = fileURLToPath(
-  new URL("../../scripts/fork-release/native_tests.mjs", import.meta.url),
-);
+const helper = fileURLToPath(new URL("../../scripts/fork-release/native_tests.mjs", import.meta.url));
 const safeEnv = () => ({
   PATH: process.env.PATH ?? "",
   LANG: "C.UTF-8",
@@ -78,9 +88,7 @@ afterEach(() => {
 });
 
 it("keeps the import/ownership mapper dependency-free and precise", () => {
-  expect(nativeSecurityAdapterForPath("test\\undici-security.test.mjs")).toBe(
-    NATIVE_SECURITY_ADAPTER,
-  );
+  expect(nativeSecurityAdapterForPath("test\\undici-security.test.mjs")).toBe(NATIVE_SECURITY_ADAPTER);
   expect(nativeSecurityAdapterForPath(NATIVE_SECURITY_ADAPTER)).toBe(NATIVE_SECURITY_ADAPTER);
   expect(nativeSecurityAdapterForPath("scripts/fork-release/native_tests.mjs")).toBe(
     NATIVE_SECURITY_ADAPTER,
@@ -264,8 +272,11 @@ it("suppresses only successfully completed adapter members and retains other own
 
 // Preserved real-source availability assertions, moved from the R2 standalone
 // node:test file into this recovered actual Node-runtime Vitest owner.
-const mandatory = [NATIVE_SECURITY_ADAPTER, NATIVE_RUNNER_PROOF,
-  ...NATIVE_SECURITY_TEST_FILES.filter((file) => !OPTIONAL_NATIVE_SECURITY_TEST_FILES.includes(file))];
+const mandatory = [
+  NATIVE_SECURITY_ADAPTER,
+  NATIVE_RUNNER_PROOF,
+  ...NATIVE_SECURITY_TEST_FILES.filter((file) => !OPTIONAL_NATIVE_SECURITY_TEST_FILES.includes(file)),
+];
 
 it("security source availability reports every real mandatory owner, not a passing suite", () => {
   const status = nativeSecurityIntegrationStatus(availabilityRoot);
@@ -273,7 +284,11 @@ it("security source availability reports every real mandatory owner, not a passi
   assert.equal(mandatory.length, 8);
   for (const file of mandatory) {
     assert.ok(status.required.includes(file), file);
-    assert.equal(status.missing.includes(file), !existsSync(path.join(availabilityRoot, file)), file);
+    assert.equal(
+      status.missing.includes(file),
+      !existsSync(path.join(availabilityRoot, file)),
+      file,
+    );
   }
   assert.equal(status.interfaceComplete, status.missing.length === 0);
 });
@@ -283,23 +298,37 @@ it("security mapping cannot advertise absent adapters or silently omit mandatory
   const owners = [NATIVE_SECURITY_ADAPTER, NATIVE_RUNNER_PROOF];
   const realOwnersPresent = owners.every((owner) => existsSync(path.join(availabilityRoot, owner)));
   if (realOwnersPresent) {
-    assert.equal(nativeSecurityAdapterForPath("scripts/fork-release/native_tests.mjs", availabilityRoot), NATIVE_SECURITY_ADAPTER);
-    assert.deepEqual(nativeSecurityTargetsForPath("scripts/fork-release/native_tests.mjs", availabilityRoot), owners);
+    assert.equal(
+      nativeSecurityAdapterForPath("scripts/fork-release/native_tests.mjs", availabilityRoot),
+      NATIVE_SECURITY_ADAPTER,
+    );
+    assert.deepEqual(
+      nativeSecurityTargetsForPath("scripts/fork-release/native_tests.mjs", availabilityRoot),
+      owners,
+    );
   } else {
-    assert.throws(() => nativeSecurityTargetsForPath("scripts/fork-release/native_tests.mjs", availabilityRoot), IncompleteNativeSecurityIntegration);
+    assert.throws(
+      () => nativeSecurityTargetsForPath("scripts/fork-release/native_tests.mjs", availabilityRoot),
+      IncompleteNativeSecurityIntegration,
+    );
   }
   if (!status.interfaceComplete) {
     // This is a REAL incomplete-interface denial, not a skipped security test.
     // The entire security/application qualification obligation stays OPEN.
-    for (const call of [
-      () => listNativeSecurityTests(availabilityRoot),
-    ]) {
-      assert.throws(call, (error) => error instanceof IncompleteNativeSecurityIntegration &&
-        error.code === "NATIVE_SECURITY_INTEGRATION_INCOMPLETE" &&
-        status.missing.every((file) => error.missing.includes(file)));
+    for (const call of [() => listNativeSecurityTests(availabilityRoot)]) {
+      assert.throws(
+        call,
+        (error) =>
+          error instanceof IncompleteNativeSecurityIntegration &&
+          error.code === "NATIVE_SECURITY_INTEGRATION_INCOMPLETE" &&
+          status.missing.every((file) => error.missing.includes(file)),
+      );
     }
   } else {
-    const targets = nativeSecurityTargetsForPath("scripts/fork-release/native_tests.mjs", availabilityRoot);
+    const targets = nativeSecurityTargetsForPath(
+      "scripts/fork-release/native_tests.mjs",
+      availabilityRoot,
+    );
     assert.deepEqual(targets, [NATIVE_SECURITY_ADAPTER, NATIVE_RUNNER_PROOF]);
     for (const file of [...targets, ...listNativeSecurityTests(availabilityRoot)]) {
       assert.ok(statSync(realpathSync(path.join(availabilityRoot, file))).isFile());

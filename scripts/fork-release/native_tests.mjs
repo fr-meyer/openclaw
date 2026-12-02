@@ -11,13 +11,21 @@ import { pathToFileURL } from "node:url";
 // Compatibility exports retain the requested interfaces, but they now fail
 // closed with an explicit incomplete-join error before returning absent targets.
 import {
-  NATIVE_SECURITY_ADAPTER, listNativeSecurityTests, requireNativeSecurityIntegration,
+  NATIVE_SECURITY_ADAPTER,
+  listNativeSecurityTests,
+  requireNativeSecurityIntegration,
 } from "./native_security.mjs";
 export {
-  NATIVE_SECURITY_ADAPTER, NATIVE_RUNNER_PROOF, NATIVE_SECURITY_TEST_FILES,
-  OPTIONAL_NATIVE_SECURITY_TEST_FILES, IncompleteNativeSecurityIntegration,
-  nativeSecurityIntegrationStatus, requireNativeSecurityIntegration,
-  nativeSecurityAdapterForPath, nativeSecurityTargetsForPath, listNativeSecurityTests,
+  NATIVE_SECURITY_ADAPTER,
+  NATIVE_RUNNER_PROOF,
+  NATIVE_SECURITY_TEST_FILES,
+  OPTIONAL_NATIVE_SECURITY_TEST_FILES,
+  IncompleteNativeSecurityIntegration,
+  nativeSecurityIntegrationStatus,
+  requireNativeSecurityIntegration,
+  nativeSecurityAdapterForPath,
+  nativeSecurityTargetsForPath,
+  listNativeSecurityTests,
 } from "./native_security.mjs";
 const NATIVE_ENV_KEYS = ["PATH", "LANG", "LC_ALL", "TZ", "TMPDIR", "CI"];
 const NATIVE_PLATFORM_ENV_KEYS = ["SystemRoot", "SYSTEMROOT", "WINDIR", "TMP", "TEMP"];

@@ -60,9 +60,14 @@ function ownedFile(root, file) {
 
 export function nativeSecurityIntegrationStatus(sourceRoot) {
   const root = sourceDirectory(sourceRoot);
-  const mandatory = [NATIVE_SECURITY_ADAPTER, NATIVE_RUNNER_PROOF,
-    ...NATIVE_SECURITY_TEST_FILES.filter((file) => !OPTIONAL_NATIVE_SECURITY_TEST_FILES.includes(file))];
-  const ownsLegacyMcp = existsSync(path.join(root, "src/agents/mcp-http-tool-schema-compatibility.ts"));
+  const mandatory = [
+    NATIVE_SECURITY_ADAPTER,
+    NATIVE_RUNNER_PROOF,
+    ...NATIVE_SECURITY_TEST_FILES.filter((file) => !OPTIONAL_NATIVE_SECURITY_TEST_FILES.includes(file)),
+  ];
+  const ownsLegacyMcp = existsSync(
+    path.join(root, "src/agents/mcp-http-tool-schema-compatibility.ts"),
+  );
   const optional = OPTIONAL_NATIVE_SECURITY_TEST_FILES.filter(
     (file) => ownsLegacyMcp || existsSync(path.join(root, file)),
   );
@@ -90,7 +95,8 @@ export function nativeSecurityAdapterForPath(file, sourceRoot = DEFAULT_SOURCE_R
     return null;
   }
   const normalized = file.replaceAll("\\", "/").replace(/^\.\//u, "");
-  const mapped = normalized === NATIVE_SECURITY_ADAPTER ||
+  const mapped =
+    normalized === NATIVE_SECURITY_ADAPTER ||
     normalized === "scripts/fork-release/native_tests.mjs" ||
     normalized === "scripts/fork-release/native_security.mjs" ||
     NATIVE_SECURITY_TEST_FILES.includes(normalized);
@@ -98,8 +104,9 @@ export function nativeSecurityAdapterForPath(file, sourceRoot = DEFAULT_SOURCE_R
     return null;
   }
   const root = sourceDirectory(sourceRoot);
-  const missingOwners = [NATIVE_SECURITY_ADAPTER, NATIVE_RUNNER_PROOF]
-    .filter((owner) => !ownedFile(root, owner));
+  const missingOwners = [NATIVE_SECURITY_ADAPTER, NATIVE_RUNNER_PROOF].filter(
+    (owner) => !ownedFile(root, owner),
+  );
   if (missingOwners.length) {
     throw new IncompleteNativeSecurityIntegration(missingOwners);
   }
@@ -112,7 +119,9 @@ export function nativeSecurityTargetsForPath(file, sourceRoot = DEFAULT_SOURCE_R
     return null;
   }
   const normalized = file.replaceAll("\\", "/").replace(/^\.\//u, "");
-  return ["scripts/fork-release/native_tests.mjs", "scripts/fork-release/native_security.mjs"].includes(normalized)
+  return ["scripts/fork-release/native_tests.mjs", "scripts/fork-release/native_security.mjs"].includes(
+    normalized,
+  )
     ? [NATIVE_SECURITY_ADAPTER, NATIVE_RUNNER_PROOF]
     : [adapter];
 }

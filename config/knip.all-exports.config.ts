@@ -50,6 +50,8 @@ const ROOT_TEST_ENTRY_GLOBS = [
   "*.{test,spec}.{js,mjs,cjs,ts,mts,cts}!",
   "src/**/*.{test,spec}.{js,mjs,cjs,ts,mts,cts}!",
   "scripts/**/*.{test,spec}.{js,mjs,cjs,ts,mts,cts}!",
+  // Standalone node:test entry owns image CLI subprocess and GCP context regressions.
+  "scripts/fork-release/gcp-image-context.node.mjs!",
   "test/**/*.{test,spec}.{js,mjs,cjs,ts,mts,cts}!",
   // The PR artifact Vitest suite launches this standalone Node regression by path.
   "test/scripts/pr-review-artifacts.node.mjs!",

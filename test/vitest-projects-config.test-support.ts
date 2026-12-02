@@ -103,10 +103,14 @@ export function expandNativeSecurityTestOwnership(files: string[]): string[] {
   if (!files.includes(NATIVE_SECURITY_ADAPTER)) {
     return files;
   }
-  const legacyOwner = existsSync(path.join(process.cwd(), "src/agents/mcp-http-tool-schema-compatibility.ts"));
-  const members = NATIVE_SECURITY_TEST_FILES.filter((file) =>
-    !OPTIONAL_NATIVE_SECURITY_TEST_FILES.includes(file) ||
-    legacyOwner || existsSync(path.join(process.cwd(), file)),
+  const legacyOwner = existsSync(
+    path.join(process.cwd(), "src/agents/mcp-http-tool-schema-compatibility.ts"),
+  );
+  const members = NATIVE_SECURITY_TEST_FILES.filter(
+    (file) =>
+      !OPTIONAL_NATIVE_SECURITY_TEST_FILES.includes(file) ||
+      legacyOwner ||
+      existsSync(path.join(process.cwd(), file)),
   );
   return [...files, ...members];
 }

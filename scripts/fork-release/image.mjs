@@ -1037,15 +1037,13 @@ function resourceRecord(
 }
 
 function resourceAdmission(plan, context, at, evidence) {
-  if (at === undefined) {
-    at = nowUtc();
-  }
+  const admittedAt = at === undefined ? nowUtc() : at;
   const { value } = resourceRecord(plan, context, evidence);
   need(
-    canonicalUtc(at) && value.checkedAt <= at && at <= value.expiresAt,
+    canonicalUtc(admittedAt) && value.checkedAt <= admittedAt && admittedAt <= value.expiresAt,
     "retained.resource_admission_refused",
   );
-  return at;
+  return admittedAt;
 }
 
 const RESOURCE_BOUNDARIES = ["import", "workspace", "plugins"];
