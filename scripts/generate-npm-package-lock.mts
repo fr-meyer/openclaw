@@ -669,8 +669,7 @@ function readNpmLockOverrides(
   );
   const plannedOverrides =
     mergeOverrides(plan.versionOverrides, plan.scopedVersionOverrides, {}) ?? {};
-  const mergedOverrides =
-    mergeOverrides(undefined, workspaceOverrides, plannedOverrides) ?? {};
+  const mergedOverrides = mergeOverrides(undefined, workspaceOverrides, plannedOverrides) ?? {};
   return expandScopedOverrideChildren(mergedOverrides);
 }
 

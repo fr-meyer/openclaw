@@ -442,9 +442,11 @@ async function captureControlUiE2eFailureDiagnosticsUnsafe(
             } catch {
               // Storage failures must not suppress the remaining diagnostic capture.
             }
-            const sortEvents = (window as Window & {
-              openclawE2eSidebarSortEvents?: unknown;
-            }).openclawE2eSidebarSortEvents;
+            const sortEvents = (
+              window as Window & {
+                openclawE2eSidebarSortEvents?: unknown;
+              }
+            ).openclawE2eSidebarSortEvents;
             const fixturePositions = (projectedRows: readonly { key: string }[]) =>
               projectedRows.slice(0, 32).map((row) => sortKeys.indexOf(row.key));
             return {
