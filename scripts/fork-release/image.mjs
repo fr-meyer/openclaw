@@ -583,7 +583,7 @@ function retainedPlan(planPath, qualification, kind = "gcp") {
     !Object.hasOwn(plan, "smokeTransport") || plan.smokeTransport === "loaded",
     "retained.plan_refused",
   );
-  for (const key of fields.filter((key) => key.endsWith("Path") || key.endsWith("Dir"))) {
+  for (const key of fields.filter((field) => field.endsWith("Path") || field.endsWith("Dir"))) {
     need(
       typeof plan[key] === "string" && isAbsolute(plan[key]) && resolve(plan[key]) === plan[key],
       "retained.plan_refused",
@@ -764,11 +764,12 @@ function originAuthenticationFields(kind) {
 }
 
 function retainedOriginAuthentication(plan, context, kind, directory) {
-  if (kind === "gcp")
+  if (kind === "gcp") {
     return {
       originalExecutionSha256: plan.executionSha256,
       originalToolingSha: plan.originalToolingSha,
     };
+  }
   const path = join(directory, "hosted-authentication.json");
   writeRetained(path, context);
   return {
@@ -779,11 +780,12 @@ function retainedOriginAuthentication(plan, context, kind, directory) {
 }
 
 function matchesOriginAuthentication(proof, plan, context, kind, directory) {
-  if (kind === "gcp")
+  if (kind === "gcp") {
     return (
       proof.originalExecutionSha256 === plan.executionSha256 &&
       proof.originalToolingSha === plan.originalToolingSha
     );
+  }
   const path = join(directory, "hosted-authentication.json");
   privateOwned(path);
   const original = diagnosticJson(path);
@@ -839,7 +841,9 @@ function retainedOperationId(context) {
 }
 
 function authenticatedRetainedContext(plan, kind = "gcp") {
-  if (kind === "hosted") return authenticatedHostedContext(plan);
+  if (kind === "hosted") {
+    return authenticatedHostedContext(plan);
+  }
   inspectionTooling(plan.inspectionToolingSha);
   const manifestInput = diagnosticJson(plan.manifestPath),
     inventoryInput = diagnosticJson(plan.inventoryPath);
@@ -1032,7 +1036,10 @@ function resourceRecord(
   return input;
 }
 
-function resourceAdmission(plan, context, at = nowUtc(), evidence) {
+function resourceAdmission(plan, context, at, evidence) {
+  if (at === undefined) {
+    at = nowUtc();
+  }
   const { value } = resourceRecord(plan, context, evidence);
   need(
     canonicalUtc(at) && value.checkedAt <= at && at <= value.expiresAt,
@@ -1123,13 +1130,15 @@ function readResourceRefresh(plan, context, directory, qualificationId, entry) {
 function freshResourceBoundary(session, boundary) {
   const { plan, context, directory, qualificationId } = session;
   need(RESOURCE_BOUNDARIES[session.checks.length] === boundary, "retained.resource_order_refused");
-  let at = nowUtc(),
-    record = resourceRecord(plan, context, session.current);
+  let at = nowUtc();
+  const record = resourceRecord(plan, context, session.current);
   need(record.value.checkedAt <= at, "retained.resource_admission_refused");
   if (record.value.expiresAt < at) {
     const sequence = session.refreshes.length + 1,
       paths = refreshPaths(directory, sequence);
-    if (sequence === 1) mkdirSync(paths.root, { mode: 0o700 });
+    if (sequence === 1) {
+      mkdirSync(paths.root, { mode: 0o700 });
+    }
     privateOwned(paths.root, true);
     const request = {
       schema: "openclaw.retained-resource-request.v1",
@@ -1227,8 +1236,9 @@ function verifyResourceHistory(plan, context, directory, admission) {
           refreshed.request.requestedAt <= check.checkedAt,
         "retained.resource_history_refused",
       );
-      if (!used.has(check.refreshSequence))
+      if (!used.has(check.refreshSequence)) {
         need(refreshed.request.boundary === check.boundary, "retained.resource_history_refused");
+      }
       used.add(check.refreshSequence);
     }
     need(check.resourceAdmissionSha256 === evidence.sha256, "retained.resource_history_refused");
@@ -1239,11 +1249,12 @@ function verifyResourceHistory(plan, context, directory, admission) {
 }
 
 function originalResources(plan, context, kind = "gcp") {
-  if (kind === "hosted")
+  if (kind === "hosted") {
     need(
       plan.originalResourcesSha256 === context.resourcesSha256,
       "retained.original_resources_refused",
     );
+  }
   privateOwned(plan.originalResourcesPath);
   need(
     diagnosticJson(plan.originalResourcesPath).sha256 === plan.originalResourcesSha256,
@@ -1574,7 +1585,9 @@ function lstatMaybe(path) {
   try {
     return lstatSync(path);
   } catch (error) {
-    if (error.code === "ENOENT") return null;
+    if (error.code === "ENOENT") {
+      return null;
+    }
     throw error;
   }
 }

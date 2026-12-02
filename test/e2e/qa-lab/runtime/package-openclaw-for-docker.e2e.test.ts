@@ -1030,7 +1030,7 @@ describe("package-openclaw-for-docker", () => {
       let bodyBlocks = 0;
       let ended = false;
       const drain = () => {
-        for (let event; (event = rawParser.next()) !== undefined; ) {
+        for (let event; (event = rawParser.next()) !== undefined;) {
           if (event.type === "entry") {
             bodyBlocks = Math.ceil(event.entry.size / 512);
           } else if (event.type === "end") {
