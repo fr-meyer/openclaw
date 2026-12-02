@@ -8,6 +8,8 @@ import {
   SessionDeliverySafeRetryError,
   type QueuedSessionDelivery,
 } from "../infra/session-delivery-queue.records.js";
+import { resolveSystemEventQueueKey } from "../infra/system-event-ownership.js";
+import { peekSystemEventEntries } from "../infra/system-events.js";
 import type { OpenClawStateWorkerContext } from "../state/openclaw-state-worker-context.types.js";
 
 export async function deliverRestartSentinelEvent(
@@ -40,11 +42,22 @@ export async function deliverRestartSentinelEvent(
       : entry.deliveryContext;
   let adopted = false;
   let adoptionError: Error | undefined;
+  const contextKey = `task:restart-sentinel:${entry.id}`;
+  const occurrences = peekSystemEventEntries(
+    resolveSystemEventQueueKey(sessionKey, agentId),
+  ).filter((event) => event.contextKey === contextKey);
+  if (occurrences.length > 1) {
+    throw new SessionDeliveryDeadLetteredError(
+      "Restart session event has multiple retained occurrences; reconcile before retrying",
+    );
+  }
   const receipt = enqueueSessionEventForHost(message, {
     agentId,
     sessionKey,
     source: "restart",
-    contextKey: `task:restart-sentinel:${entry.id}`,
+    contextKey,
+    // This durable delivery row alone retries its exact original after source invalidation.
+    ...(occurrences.length ? { occurrences } : {}),
     ...(deliveryContext ? { deliveryContext } : {}),
     expectedTarget,
     assertCurrent,

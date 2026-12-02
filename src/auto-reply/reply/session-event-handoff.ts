@@ -1,7 +1,11 @@
 import { truncateUtf16Safe } from "@openclaw/normalization-core/utf16-slice";
 import { isAgentDeletionBlocked } from "../../agents/agent-lifecycle-registry.js";
 import { resolveConfiguredAgentId } from "../../agents/agent-scope-config.js";
-import { getRuntimeConfigSnapshotMetadata } from "../../config/runtime-snapshot.js";
+import {
+  getRuntimeConfigSnapshot,
+  getRuntimeConfigSnapshotMetadata,
+  subscribeRuntimeConfigPublication,
+} from "../../config/runtime-snapshot.js";
 import { resolveSessionStorePathCore } from "../../config/sessions/paths.js";
 import type { SessionEntryCreationOperation } from "../../config/sessions/session-accessor.sqlite-entry-cache.types.js";
 import { runWithoutOwnedSessionTranscriptWrites } from "../../config/sessions/transcript-write-context.js";
@@ -21,6 +25,8 @@ import {
 import {
   claimSystemEventTurn,
   enqueueRequiredSystemEventEntry,
+  holdSystemEventDelivery,
+  peekSystemEventEntries,
   type SystemEvent,
 } from "../../infra/system-events.js";
 import { createSubsystemLogger } from "../../logging/subsystem.js";
@@ -125,6 +131,7 @@ export function enqueueSessionEventForHost(
   assertAgentRunLifecycleGenerationCurrent(generation);
   let route = structuredClone(options.deliveryContext ?? options.expectedTarget?.deliveryContext);
   const controller = new AbortController();
+  const invalidationController = new AbortController();
   const execRequestOwners = options.occurrences
     ? [
         ...new Set(
@@ -136,9 +143,11 @@ export function enqueueSessionEventForHost(
       ]
     : readExecRequestOwners(options);
   const requestSignal = execRequestAbortSignal(execRequestOwners, options.abortSignal);
-  const signal = requestSignal
-    ? AbortSignal.any([requestSignal, controller.signal])
-    : controller.signal;
+  const signal = AbortSignal.any([
+    ...(requestSignal ? [requestSignal] : []),
+    controller.signal,
+    invalidationController.signal,
+  ]);
   signal.throwIfAborted();
   if (options.preserveOccurrenceOnRejection && !options.occurrences?.length) {
     throw new Error("Preserving a rejected event requires its original queued occurrence");
@@ -201,6 +210,26 @@ export function enqueueSessionEventForHost(
   let summary: string | undefined;
   let failure: string | undefined;
   let settlement: "settling" | "finished" | undefined;
+  let stopObservingPublication: (() => void) | undefined;
+  const stopPublicationSubscription = () => {
+    stopObservingPublication?.();
+    stopObservingPublication = undefined;
+  };
+  const invalidatePublication = () => {
+    if (
+      adopted ||
+      started ||
+      settlement === "finished" ||
+      signal.aborted ||
+      (getRuntimeConfigSnapshot() === cfg &&
+        getRuntimeConfigSnapshotMetadata() === configPublication)
+    ) {
+      return;
+    }
+    invalidationController.abort(
+      new Error("Session event configuration changed; retry under the current policy"),
+    );
+  };
   let settings = options.expectedTarget?.settings;
   let settingsAdmitted = false;
   const toolsAllow = options.expectedTarget?.toolsAllow;
@@ -272,6 +301,7 @@ export function enqueueSessionEventForHost(
     }
     for (let read = generationLease?.prepareRead(); read; read = generationLease?.prepareRead()) {
       await read;
+      assertOwnerCurrent();
     }
     assertCurrent();
   };
@@ -280,10 +310,44 @@ export function enqueueSessionEventForHost(
       return;
     }
     settlement = "settling";
+    stopPublicationSubscription();
     const complete = () => {
       settlement = "finished";
       acceptanceAssertion = undefined;
-      const status = signal.aborted ? "cancelled" : failure ? "failed" : "completed";
+      // Explicit cancellation remains terminal even if it followed source invalidation.
+      const sourceInvalidated =
+        invalidationController.signal.aborted &&
+        !controller.signal.aborted &&
+        !requestSignal?.aborted &&
+        !adopted &&
+        !started;
+      if (sourceInvalidated) {
+        failure = String(invalidationController.signal.reason);
+      }
+      const status = sourceInvalidated
+        ? "failed"
+        : signal.aborted
+          ? "cancelled"
+          : failure
+            ? "failed"
+            : "completed";
+      signal.removeEventListener("abort", onAbort);
+      generationLease?.release();
+      let retainedOccurrenceIds: string[] | undefined;
+      if (sourceInvalidated) {
+        const queueKey = resolveSystemEventQueueKey(sessionKey, agentId);
+        const ids = new Set(occurrences.map((event) => event.id));
+        retainedOccurrenceIds = peekSystemEventEntries(queueKey).flatMap((event) =>
+          event.id && ids.has(event.id) ? [event.id] : [],
+        );
+        // Release admission, not producer custody. A normal prompt cannot re-authorize these.
+        holdSystemEventDelivery(queueKey, occurrences);
+        ownership.release();
+      } else if (options.preserveOccurrenceOnRejection && !adopted && !started) {
+        ownership.release();
+      } else {
+        ownership.cancel();
+      }
       if (status === "failed") {
         log.error("session event execution failed", {
           source: options.source,
@@ -291,20 +355,15 @@ export function enqueueSessionEventForHost(
           sessionKey,
           eventId: occurrence.id,
           error: failure,
+          ...(sourceInvalidated ? { admissionDeferred: true, retainedOccurrenceIds } : {}),
         });
       }
       if (!accepted) {
         acceptance.resolve({
           ok: false,
           error: failure ?? "Session event was cancelled before acceptance",
+          ...(sourceInvalidated ? { retainedOccurrenceIds } : {}),
         });
-      }
-      signal.removeEventListener("abort", onAbort);
-      generationLease?.release();
-      if (options.preserveOccurrenceOnRejection && !adopted && !started) {
-        ownership.release();
-      } else {
-        ownership.cancel();
       }
       resolve({
         status,
@@ -314,9 +373,11 @@ export function enqueueSessionEventForHost(
         deliveryAmbiguous,
         deliverySuppressionReason,
         admissionDeferred:
-          !started &&
-          operation?.result?.kind === "aborted" &&
-          operation.result.code === "aborted_for_supersession",
+          sourceInvalidated ||
+          (!started &&
+            operation?.result?.kind === "aborted" &&
+            operation.result.code === "aborted_for_supersession"),
+        ...(sourceInvalidated ? { retainedOccurrenceIds } : {}),
         summary,
         ...(failure ? { error: failure } : {}),
       });
@@ -383,6 +444,9 @@ export function enqueueSessionEventForHost(
     }
   };
   signal.addEventListener("abort", onAbort, { once: true });
+  stopObservingPublication = subscribeRuntimeConfigPublication(invalidatePublication);
+  // Close check/subscribe races before entering any asynchronous preparation.
+  invalidatePublication();
   // Completion outlives the producer's request scope and transcript writer.
   // Keep detached work through settlement; explicit request/Stop signals above
   // still cancel the occurrence and join its native execution owner.
@@ -501,6 +565,7 @@ export function enqueueSessionEventForHost(
               assertCurrent();
               ownership.start();
               started = true;
+              stopPublicationSubscription();
               accept();
             },
             onTerminal: (_runId, outcome) => {
@@ -534,7 +599,9 @@ export function enqueueSessionEventForHost(
               return true;
             },
             onAdopted: async () => {
+              signal.throwIfAborted();
               adopted = true;
+              stopPublicationSubscription();
               operation = replyRunRegistry.get(sessionKey);
               if (!operation) {
                 throw new Error("Session event has no admitted reply owner");
@@ -593,7 +660,10 @@ export function enqueueSessionEventForHost(
       finish();
       return settled.then(() => undefined);
     })
-    .finally(() => generationLease?.release());
+    .finally(() => {
+      stopPublicationSubscription();
+      generationLease?.release();
+    });
   return {
     id: occurrence.id,
     cancel: () => {

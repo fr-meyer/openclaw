@@ -308,7 +308,7 @@ async function verifyOverlappingRetainedWork(createRecoveryFixture: RecoveryFixt
 async function verifyExplicitDrainWait(
   createFixture: RecoveryFixtureFactory,
   kind: "retained work" | "retained consumer" | "active call",
-  outcome: "complete" | "cancel",
+  outcome: "cancel" | "timeout",
 ) {
   const controller = new AbortController();
   const fixture = await createFixture({
@@ -346,7 +346,8 @@ async function verifyExplicitDrainWait(
   try {
     await Promise.race([drainEntered.promise, reloading]);
     expect(fixture.owner.getReloadStatus()?.reason).toBeTruthy();
-    await vi.advanceTimersByTimeAsync(70_000);
+    expect(fixture.owner.getReloadStatus()?.deadlineAtMs).toBe(Date.now() + 60_000);
+    await vi.advanceTimersByTimeAsync(59_999);
     expect(settled).toBe(false);
     expect(fixture.candidates).toHaveLength(0);
     expect(fixture.firstStop).not.toHaveBeenCalled();
@@ -355,22 +356,23 @@ async function verifyExplicitDrainWait(
     if (outcome === "cancel") {
       controller.abort(new Error("operator cancelled reload"));
       await vi.advanceTimersByTimeAsync(0);
-      expect(settled).toBe(true);
-      expect(await reloading).toMatchObject({ details: { phase: "drain", committed: false } });
-      expect(fixture.registryOwner.registry).toBe(fixture.previousRegistry);
-      expect(instance.run(() => "still serving")).toBe("still serving");
-      expect(instance.disposing).toBe(false);
-      instance.retainWork()();
-      expect(fixture.firstStop).not.toHaveBeenCalled();
-      expect(fixture.rollbackConfigEffects).toHaveBeenCalledOnce();
     } else {
-      release();
-      await call;
-      expect(await reloading).toMatchObject({ runtime: { pluginIds: ["first"] } });
-      expect(fixture.registryOwner.registry).not.toBe(fixture.previousRegistry);
-      expect(fixture.candidates).toHaveLength(1);
-      expect(instance.disposing).toBe(true);
+      await vi.advanceTimersByTimeAsync(1);
     }
+    expect(settled).toBe(true);
+    expect(await reloading).toMatchObject({ details: { phase: "drain", committed: false } });
+    if (outcome === "timeout") {
+      expect(await reloading).toMatchObject({
+        cause: { message: expect.stringContaining("admitted work did not settle within 60s") },
+      });
+      expect(controller.signal.aborted).toBe(false);
+    }
+    expect(fixture.registryOwner.registry).toBe(fixture.previousRegistry);
+    expect(instance.run(() => "still serving")).toBe("still serving");
+    expect(instance.disposing).toBe(false);
+    instance.retainWork()();
+    expect(fixture.firstStop).not.toHaveBeenCalled();
+    expect(fixture.rollbackConfigEffects).toHaveBeenCalledOnce();
     expect(fixture.owner.getReloadStatus()).toBeUndefined();
     expect(fixture.siblingStart).toHaveBeenCalledOnce();
     expect(fixture.siblingStop).not.toHaveBeenCalled();
@@ -512,13 +514,13 @@ export function registerPluginRetainedWorkReloadTests(
     verifyDrainConfigObservation(createRecoveryFixture, kind, observation),
   );
   it.each([
-    ["retained work", "complete"],
+    ["retained work", "timeout"],
     ["retained work", "cancel"],
-    ["retained consumer", "complete"],
+    ["retained consumer", "timeout"],
     ["retained consumer", "cancel"],
-    ["active call", "complete"],
+    ["active call", "timeout"],
     ["active call", "cancel"],
-  ] as const)("explicit drain wait preserves %s beyond 60s and can %s", (kind, outcome) =>
+  ] as const)("explicit drain wait preserves %s within 60s and can %s", (kind, outcome) =>
     verifyExplicitDrainWait(createRecoveryFixture, kind, outcome),
   );
   it.each(["before publication", "after publication"] as const)(
