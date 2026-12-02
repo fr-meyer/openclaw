@@ -48,6 +48,21 @@ supported-upgrade proof or move it to `removal-pending` with a documented
 blocker. `removal-pending` records do not fail the date guard, but remain in the
 explicit review queue until their upgrade conditions are met.
 
+Expired doctor records awaiting supported-upgrade retirement proof belong in
+`removal-pending`, with the blocker recorded in each registry entry. This is not
+a renewed deadline or removal approval: keep the original dates, migration,
+replacement, and regression coverage intact.
+
+Before clearing a supported-upgrade blocker, the owning area must document the
+Doctor upgrade window, identify the shipped legacy inputs it covers, and show
+that supported upgrades either no longer need that repair or have a documented
+intermediate-version migration path. Existing migration tests are evidence of
+behavior, not proof that no supported installation still needs it. Revalidate
+provider and plugin ownership, including bootstrap migrations needed before an
+external plugin is installed, before deleting any repair. Record the evidence
+with the removal change; do not infer retirement readiness from the date guard
+or advance a date merely to make CI pass.
+
 A maintainer-approved doctor deadline renewal preserves the original date as
 `previousRemoveAfter`, records the approval date as `renewedAt`, and sets a new
 `removeAfter` no more than three months later. Renewal changes review timing
