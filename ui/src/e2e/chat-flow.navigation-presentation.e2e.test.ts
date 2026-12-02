@@ -1,4 +1,5 @@
 import { expect, it } from "vitest";
+import { captureControlUiE2eFailureDiagnostics } from "../test-helpers/control-ui-e2e-diagnostics.ts";
 import { controlUiBundledSettingsStorageKey } from "../test-helpers/control-ui-e2e.ts";
 import {
   SESSION_DRAG_MIME,
@@ -793,6 +794,12 @@ suite.define(() => {
       await filterAndSort.click();
       await page.getByRole("main").click();
       await expect.poll(() => page.getByRole("menuitemradio", { name: "Created" }).count()).toBe(0);
+    } catch (error) {
+      await captureControlUiE2eFailureDiagnostics(page, {
+        error: error instanceof Error ? error : new Error("Sidebar session sort scenario failed"),
+        label: "sidebar session stability and sort modes",
+      });
+      throw error;
     } finally {
       await suite.closeBrowserContext(context);
     }
