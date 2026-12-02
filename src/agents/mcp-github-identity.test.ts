@@ -100,7 +100,7 @@ beforeEach(async () => {
 
 afterEach(async () => {
   const cleanup = await Promise.allSettled([
-    ...managers.splice(0).map((manager) => manager.disposeAll()),
+    ...managers.splice(0).map((owner) => owner.disposeAll()),
     ...runtimes.splice(0).map(async (value) => {
       await value.dispose();
       await value.joinCleanup?.();
@@ -110,7 +110,9 @@ afterEach(async () => {
   vi.unstubAllEnvs();
   clearRuntimeConfigSnapshot();
   const failure = cleanup.find((result) => result.status === "rejected");
-  if (failure?.status === "rejected") throw failure.reason;
+  if (failure?.status === "rejected") {
+    throw failure.reason;
+  }
 });
 
 function server(managed = true) {
@@ -178,7 +180,9 @@ function manager() {
 async function probe(value: SessionMcpRuntime, serverName = "managed") {
   const result = await value.callTool(serverName, "probe", {});
   const text = result.content.find((item) => item.type === "text");
-  if (text?.type !== "text") throw new Error("missing probe response");
+  if (text?.type !== "text") {
+    throw new Error("missing probe response");
+  }
   return JSON.parse(text.text) as {
     account: string;
     pid: number;
@@ -222,14 +226,22 @@ describe.skipIf(process.platform === "win32")("native MCP managed GitHub binding
     async (state) => {
       const dir = await profile("ghp_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "alice");
       const hosts = path.join(dir, "hosts.yml");
-      if (state === "missing") await fs.rm(dir, { recursive: true });
-      if (state === "tokenless") await fs.writeFile(hosts, "github.com:\n  user: alice\n");
-      if (state === "insecure") await fs.chmod(hosts, 0o644);
+      if (state === "missing") {
+        await fs.rm(dir, { recursive: true });
+      }
+      if (state === "tokenless") {
+        await fs.writeFile(hosts, "github.com:\n  user: alice\n");
+      }
+      if (state === "insecure") {
+        await fs.chmod(hosts, 0o644);
+      }
       if (state === "symlink") {
         await fs.rename(hosts, `${hosts}.original`);
         await fs.symlink(`${hosts}.original`, hosts);
       }
-      if (state === "malformed") await fs.writeFile(hosts, "github.com: [bad yaml\n");
+      if (state === "malformed") {
+        await fs.writeFile(hosts, "github.com: [bad yaml\n");
+      }
       const value = runtime();
       const catalog = await value.getCatalog();
       expect(catalog.tools).toEqual([]);
@@ -425,14 +437,14 @@ describe.skipIf(process.platform === "win32")("native MCP managed GitHub binding
     async (uncertain) => {
       const cfg = config();
       const dir = await profile(cfg.tools!.github!.profileId, "alice");
-      const closeEntered = createDeferred<void>();
-      const closeGate = createDeferred<void>();
-      const bothRefused = createDeferred<void>();
+      const closeEntered = createDeferred();
+      const closeGate = createDeferred();
+      const bothRefused = createDeferred();
       let refusals = 0;
       let admissions = 0;
-      const resolve = transportOwner.resolveMcpTransport;
+      const resolveTransport = transportOwner.resolveMcpTransport;
       vi.spyOn(transportOwner, "resolveMcpTransport").mockImplementation((...args) => {
-        const resolved = resolve(...args);
+        const resolved = resolveTransport(...args);
         admissions += 1;
         if (resolved?.validateIdentity && admissions === 1) {
           const validate = resolved.validateIdentity;
@@ -440,7 +452,9 @@ describe.skipIf(process.platform === "win32")("native MCP managed GitHub binding
             try {
               await validate();
             } catch (error) {
-              if (++refusals === 2) bothRefused.resolve();
+              if (++refusals === 2) {
+                bothRefused.resolve();
+              }
               throw error;
             }
           };
@@ -449,7 +463,9 @@ describe.skipIf(process.platform === "win32")("native MCP managed GitHub binding
             closeEntered.resolve();
             await closeGate.promise;
             await close();
-            if (uncertain) throw new Error("synthetic unconfirmed cleanup");
+            if (uncertain) {
+              throw new Error("synthetic unconfirmed cleanup");
+            }
           });
         }
         return resolved;
@@ -470,7 +486,9 @@ describe.skipIf(process.platform === "win32")("native MCP managed GitHub binding
           "concurrent generation refusals did not reach the held retirement",
         );
         // Both observed refusals have runnable continuations; drain that event-loop turn, not a timed poll.
-        await new Promise<void>((resolve) => setImmediate(resolve));
+        await new Promise<void>((resolve) => {
+          setImmediate(resolve);
+        });
         expect(admissions).toBe(1);
         closeGate.resolve();
         await settled;
@@ -504,10 +522,10 @@ describe.skipIf(process.platform === "win32")("native MCP managed GitHub binding
     const b = "ghp_" + "b".repeat(32);
     const dir = await profile(a, "alice");
     await profile(b, "bob");
-    const resolve = transportOwner.resolveMcpTransport;
+    const resolveTransport = transportOwner.resolveMcpTransport;
     let managedAdmissions = 0;
     vi.spyOn(transportOwner, "resolveMcpTransport").mockImplementation((...args) => {
-      const resolved = resolve(...args);
+      const resolved = resolveTransport(...args);
       if (resolved?.validateIdentity && ++managedAdmissions === 1) {
         const close = resolved.transport.close.bind(resolved.transport);
         vi.spyOn(resolved.transport, "close").mockImplementation(async () => {
@@ -542,8 +560,9 @@ describe.skipIf(process.platform === "win32")("native MCP managed GitHub binding
         nativeCallerScope: { requesterSenderId: "next-caller" },
       };
       await expect(owner.acquire(changed)).rejects.toThrow("could not confirm closure");
+      // Repeated public acquisition must preserve the same sticky refusal.
       await expect(owner.acquire(changed)).rejects.toThrow("admission refused");
-      await expect(owner.getOrCreate(changed)).rejects.toThrow("admission refused");
+      await expect(owner.acquire(changed)).rejects.toThrow("admission refused");
       await expect(probe(first.runtime)).rejects.toThrow();
       expect(managedAdmissions).toBe(1);
       // An unrelated unconfigured server at this same key must not inherit a managed-only refusal.
@@ -557,11 +576,11 @@ describe.skipIf(process.platform === "win32")("native MCP managed GitHub binding
         plain.releaseLease();
       }
       await owner.disposeSession(params.sessionId);
-      expect(owner.resolveSessionIdForSessionKey(params.sessionKey)).toBe(params.sessionId);
+      expect(owner.resolveSessionId(params.sessionKey)).toBe(params.sessionId);
       await expect(owner.acquire(changed)).rejects.toThrow("admission refused");
       await owner.sweepIdleRuntimes();
       await owner.disposeAll();
-      expect(owner.resolveSessionIdForSessionKey(params.sessionKey)).toBe(params.sessionId);
+      expect(owner.resolveSessionId(params.sessionKey)).toBe(params.sessionId);
       await expect(owner.acquire(changed)).rejects.toThrow("admission refused");
       expect(managedAdmissions).toBe(1);
       const recorded = await recordedEvents();
@@ -587,14 +606,16 @@ describe.skipIf(process.platform === "win32")("native MCP managed GitHub binding
         ? config()
         : { mcp: { servers: { healthy: server(false) } } };
       cfg.mcp!.sessionIdleTtlMs = 1_000;
-      if (managed) await profile(cfg.tools!.github!.profileId, "alice");
+      if (managed) {
+        await profile(cfg.tools!.github!.profileId, "alice");
+      }
       const serverName = managed ? "managed" : "healthy";
-      const closeEntered = createDeferred<void>();
-      const closeGate = createDeferred<void>();
-      const resolve = transportOwner.resolveMcpTransport;
+      const closeEntered = createDeferred();
+      const closeGate = createDeferred();
+      const resolveTransport = transportOwner.resolveMcpTransport;
       let admissions = 0;
       vi.spyOn(transportOwner, "resolveMcpTransport").mockImplementation((...args) => {
-        const resolved = resolve(...args);
+        const resolved = resolveTransport(...args);
         if (resolved && args[0] === serverName && ++admissions === 1) {
           const close = resolved.transport.close.bind(resolved.transport);
           vi.spyOn(resolved.transport, "close").mockImplementation(async () => {
@@ -604,7 +625,9 @@ describe.skipIf(process.platform === "win32")("native MCP managed GitHub binding
             } finally {
               await close(); // Even a failed gate closes the actual test-owned child.
             }
-            if (uncertain) throw new Error("synthetic unconfirmed idle cleanup");
+            if (uncertain) {
+              throw new Error("synthetic unconfirmed idle cleanup");
+            }
           });
         }
         return resolved;
@@ -647,7 +670,9 @@ describe.skipIf(process.platform === "win32")("native MCP managed GitHub binding
           );
           if (managed) {
             // Drain already-runnable admission continuations, not a timed polling loop.
-            await new Promise<void>((resolve) => setImmediate(resolve));
+            await new Promise<void>((resolve) => {
+              setImmediate(resolve);
+            });
             expect(acquired).toBe(false);
             expect(admissions).toBe(1);
             const unrelated = await withTestTimeout(

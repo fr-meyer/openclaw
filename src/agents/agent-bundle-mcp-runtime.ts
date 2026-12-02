@@ -589,7 +589,9 @@ function createServerMcpRuntime(
       if (session.validateIdentity) {
         await managedRetirement;
         await session.disposePromise;
-        if (cleanupFailed) throw new Error("MCP runtime cleanup could not confirm closure");
+        if (cleanupFailed) {
+          throw new Error("MCP runtime cleanup could not confirm closure");
+        }
       }
       return false;
     }
@@ -597,7 +599,9 @@ function createServerMcpRuntime(
     const retirement = disposeSession(session);
     if (session.validateIdentity) {
       managedRetirement = retirement.then(() => {
-        if (cleanupFailed) throw new Error("MCP runtime cleanup could not confirm closure");
+        if (cleanupFailed) {
+          throw new Error("MCP runtime cleanup could not confirm closure");
+        }
       });
     }
     currentSession = undefined;
@@ -754,7 +758,9 @@ function createServerMcpRuntime(
         while (managedRetirement) {
           const retirement = managedRetirement;
           await retirement;
-          if (managedRetirement === retirement) managedRetirement = undefined;
+          if (managedRetirement === retirement) {
+            managedRetirement = undefined;
+          }
         }
         if (hasMcpGitHubIdentity(rawServer) && cleanupFailed) {
           throw new Error("MCP runtime cleanup could not confirm closure");
@@ -1029,7 +1035,9 @@ function createServerMcpRuntime(
       } catch {
         return await loadCatalog();
       }
-      if (managedRetirement === retirement) managedRetirement = undefined;
+      if (managedRetirement === retirement) {
+        managedRetirement = undefined;
+      }
     }
     const session = currentSession;
     if (session?.validateIdentity && !session.connectPromise) {

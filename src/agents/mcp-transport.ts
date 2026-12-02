@@ -150,6 +150,7 @@ export function resolveMcpTransport(
     managedGitHub &&
     (resolved.kind !== "stdio" ||
       options?.cfg?.mcp?.servers?.[serverName]?.githubIdentity !== "managed" ||
+      // SAFETY: managedGitHub is true only when rawServer is a record with its own githubIdentity.
       (rawServer as Record<string, unknown>).githubIdentity !== "managed")
   ) {
     throw new Error("Managed GitHub identity requires an explicit local mcp.servers opt-in.");

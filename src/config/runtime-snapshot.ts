@@ -242,7 +242,9 @@ function publishRuntimeConfigSnapshot(config: OpenClawConfig, sourceConfig?: Ope
   clearExecutablePathCache();
   runtimeConfigSnapshot = config;
   publishedRuntimeConfigOrigins.add(config);
-  if (sourceConfig) publishedRuntimeConfigOrigins.add(sourceConfig);
+  if (sourceConfig) {
+    publishedRuntimeConfigOrigins.add(sourceConfig);
+  }
   runtimeConfigSourceSnapshot = sourceConfig ?? null;
   runtimeConfigSnapshotMetadata = createRuntimeConfigSnapshotMetadata(config, sourceConfig);
   sessionChanges.emit({ all: true, scope: "config" });

@@ -409,12 +409,16 @@ export function createSessionMcpRuntimeManagerLifecycle(store: SessionMcpRuntime
     store.runtimesBySessionId.delete(runtimeKey);
     store.connectionMetaByRuntimeKey.delete(runtimeKey);
     const owners = new Set(store.managedCleanupRefusals.get(runtimeKey));
-    if (runtime) owners.add(runtime);
+    if (runtime) {
+      owners.add(runtime);
+    }
     const outcomes = await Promise.allSettled(
       [...owners].map((owner) => disposeRuntime(runtimeKey, owner)),
     );
     const failed = outcomes.find((outcome) => outcome.status === "rejected");
-    if (failed) throw failed.reason;
+    if (failed) {
+      throw failed.reason;
+    }
   };
 
   const disposeManagedRuntimes = (

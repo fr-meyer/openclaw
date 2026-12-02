@@ -165,7 +165,9 @@ describe("OpenClawStdioClientTransport", () => {
           });
         },
         assertSelected: () => {
-          if (!active) throw new Error("published authority changed");
+          if (!active) {
+            throw new Error("published authority changed");
+          }
         },
       },
     });
