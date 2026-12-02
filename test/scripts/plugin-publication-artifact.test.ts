@@ -1646,7 +1646,7 @@ describe("plugin publication artifact", () => {
     );
 
     const consumerEntries: Array<{ path: string; size: number; type: string }> = [];
-    tar.t({
+    tar.listSync({
       file: tarballPath,
       onReadEntry: (entry) => {
         consumerEntries.push({
@@ -1656,7 +1656,6 @@ describe("plugin publication artifact", () => {
         });
       },
       onwarn: () => undefined,
-      sync: true,
     });
     expect(consumerEntries.at(-1)).toMatchObject({
       path: "package/package.json/",
@@ -1722,11 +1721,10 @@ describe("plugin publication artifact", () => {
     );
 
     const consumerPaths: string[] = [];
-    tar.t({
+    tar.listSync({
       file: tarballPath,
       onReadEntry: (entry) => consumerPaths.push(entry.path),
       onwarn: () => undefined,
-      sync: true,
     });
     expect(consumerPaths).toContain("package.json");
     expect(consumerPaths).not.toContain("package/package.json");
@@ -1814,11 +1812,10 @@ describe("plugin publication artifact", () => {
     );
 
     const consumerPaths: string[] = [];
-    tar.t({
+    tar.listSync({
       file: tarballPath,
       onReadEntry: (entry) => consumerPaths.push(entry.path),
       onwarn: () => undefined,
-      sync: true,
     });
     expect(consumerPaths.filter((entryPath) => entryPath === "package/package.json")).toHaveLength(
       2,
@@ -1857,11 +1854,10 @@ describe("plugin publication artifact", () => {
     );
 
     const consumerPaths: string[] = [];
-    tar.t({
+    tar.listSync({
       file: tarballPath,
       onReadEntry: (entry) => consumerPaths.push(entry.path),
       onwarn: () => undefined,
-      sync: true,
     });
     expect(consumerPaths.filter((entryPath) => entryPath === "package/package.json")).toHaveLength(
       1,

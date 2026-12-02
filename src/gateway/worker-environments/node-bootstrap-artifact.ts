@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { constants as fsConstants, createWriteStream } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
-import { finished, pipeline } from "node:stream/promises";
+import { pipeline } from "node:stream/promises";
 import { isDeepStrictEqual } from "node:util";
 import { readFileHandleBounded } from "@openclaw/fs-safe/advanced";
 import { valid } from "semver";
@@ -471,28 +471,11 @@ async function prepareNodeBootstrapArtifact(
   const prebuiltManifest = usePrebuilt
     ? await copyNodeBootstrapPrebuiltArchive(packageRoot, temporaryRoot)
     : undefined;
-  let entryConsumed = Promise.resolve();
-  const pack = prebuiltManifest
-    ? undefined
-    : new tar.Pack({
-        gzip: true,
-        noMtime: true,
-        portable: true,
-        strict: true,
-        onWriteEntry(entry) {
-          entryConsumed = finished(entry, { readable: true, writable: false, cleanup: true });
-          void entryConsumed.catch(() => undefined);
-        },
-      });
-  const archiveDone = pack
-    ? pipeline(pack, createWriteStream(tarballPath, { flags: "wx" }))
-    : Promise.resolve();
-  // Observe output errors immediately, but join the pipeline after in-flight reads drain.
-  void archiveDone.catch(() => undefined);
   const manifest: WorkerBundleHashEntry[] = [];
-  try {
-    // One batch holds at most 16 source buffers under the existing expanded-byte budget.
-    // Pack's jobs limit does not bound ReadEntry input, so consume each output entry below.
+  const packEntries = async function* (): AsyncGenerator<tar.WriteEntry> {
+    // One batch holds at most 16 source buffers under the existing budget.
+    // tar8 drains each yielded entry (including padding) before asking this
+    // source for another. No eager add queue or detached completion is needed.
     for (let offset = 0; offset < ordered.length; offset += READ_CONCURRENCY) {
       const batch = ordered.slice(offset, offset + READ_CONCURRENCY);
       const read = await runTasksWithConcurrency({
@@ -533,21 +516,15 @@ async function prepareNodeBootstrapArtifact(
           );
         }
         manifest.push(identity);
-        if (!pack) {
-          continue;
-        }
-        const input = new tar.ReadEntry(
-          new tar.Header({
+        yield new tar.WriteEntry(
+          {
             path: identity.path,
             size: identity.size,
             mode,
             type: "File",
-          }),
+          },
+          contents,
         );
-        pack.add(input);
-        input.end(contents);
-        // Wait for tar's output entry, not merely the input buffer, before feeding another.
-        await Promise.race([entryConsumed, archiveDone]);
       }
     }
     for (const scope of [...scopes, mainScope]) {
@@ -575,16 +552,24 @@ async function prepareNodeBootstrapArtifact(
         "Gateway build changed while preparing cloud bootstrap; restart the Gateway and retry",
       );
     }
-    pack?.end();
-    await archiveDone;
-  } catch (error) {
-    // Minipass needs an error event; argumentless destroy does not settle Node's pipeline.
-    pack?.destroy(
-      error instanceof Error ? error : new Error("Node bootstrap archive failed", { cause: error }),
+  };
+  if (prebuiltManifest) {
+    // Still verify every selected source and its import closure when the
+    // archive is prebuilt. No second archive is written in this path.
+    for await (const _entry of packEntries()) {
+      // The generator owns the source checks and bounded batch reads.
+    }
+  } else {
+    // pipeline owns output failure and cancellation. tar8's Web stream
+    // cancels its pack, closes the source iterator and settles in-flight
+    // reads before this await rejects and the caller removes temporary data.
+    await pipeline(
+      tar.create(
+        { gzip: true, noMtime: true, portable: true, strict: true },
+        [packEntries()],
+      ),
+      createWriteStream(tarballPath, { flags: "wx" }),
     );
-    pack?.zip?.destroy();
-    await archiveDone.catch(() => undefined);
-    throw error;
   }
   const tarballBytes = (await fs.stat(tarballPath)).size;
   if (tarballBytes > MAX_WORKER_BUNDLE_ARCHIVE_BYTES) {

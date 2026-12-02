@@ -543,7 +543,18 @@ describe("createBackupVolatileStatCache", () => {
             gzip: true,
             portable: true,
             preservePaths: true,
-            statCache,
+            fs: {
+              ...fs,
+              async lstat(entryPath) {
+                const cached = statCache.get(entryPath);
+                if (cached) {
+                  return cached;
+                }
+                const stat = await fs.lstat(entryPath);
+                statCache.set(entryPath, stat);
+                return stat;
+              },
+            },
             filter: (entryPath) => !isVolatile(entryPath),
           },
           [state.stateDir],
@@ -820,7 +831,7 @@ describe("createBackupArchive", () => {
 
           const extractDir = state.path("extract");
           await fs.mkdir(extractDir);
-          await tar.x({ file: archive.archivePath, gzip: true, cwd: extractDir });
+          await tar.x({ file: archive.archivePath, cwd: extractDir });
           const configEntry = expectDefined(configEntries[0], "active config archive entry");
           expect(await fs.readFile(path.join(extractDir, configEntry), "utf8")).toBe(configRaw);
           await expect(verifyBackupArchive(archive.archivePath)).resolves.toMatchObject({
@@ -1231,7 +1242,7 @@ describe("createBackupArchive", () => {
 
         const extractDir = state.path("manifest-extract");
         await fs.mkdir(extractDir, { recursive: true });
-        await tar.x({ file: archive.archivePath, gzip: true, cwd: extractDir });
+        await tar.x({ file: archive.archivePath, cwd: extractDir });
         const manifest = JSON.parse(
           await fs.readFile(path.join(extractDir, archive.archiveRoot, "manifest.json"), "utf8"),
         ) as {
@@ -1864,7 +1875,7 @@ describe("createBackupArchive", () => {
             false,
           );
 
-          await tar.x({ file: result.archivePath, gzip: true, cwd: extractDir });
+          await tar.x({ file: result.archivePath, cwd: extractDir });
           const sqlite = requireNodeSqlite();
           const archivedDb = new sqlite.DatabaseSync(path.join(extractDir, archivedDbEntry!), {
             readOnly: true,
@@ -2057,7 +2068,7 @@ describe("createBackupArchive", () => {
           ),
         ).toBe(false);
 
-        await tar.x({ file: result.archivePath, gzip: true, cwd: extractDir });
+        await tar.x({ file: result.archivePath, cwd: extractDir });
         const extractedPath = path.join(extractDir, archivedDbEntry!);
         expect((await fs.stat(extractedPath)).mode & 0o777).toBe(0o600);
         expect((await fs.readFile(extractedPath)).includes(Buffer.from(deletedSecretMarker))).toBe(
@@ -2139,7 +2150,7 @@ describe("createBackupArchive", () => {
             backupVerifyCommand(runtime, { archive: result.archivePath }),
           ).resolves.toMatchObject({ ok: true });
 
-          await tar.x({ file: result.archivePath, gzip: true, cwd: extractDir });
+          await tar.x({ file: result.archivePath, cwd: extractDir });
           const archivedDb = new sqlite.DatabaseSync(path.join(extractDir, archivedDbEntry!), {
             readOnly: true,
           });
@@ -2523,7 +2534,7 @@ describe("createBackupArchive", () => {
             ).toBe(false);
           }
 
-          await tar.x({ file: result.archivePath, gzip: true, cwd: extractDir });
+          await tar.x({ file: result.archivePath, cwd: extractDir });
           const archivedDb = new sqlite.DatabaseSync(
             path.join(
               extractDir,
@@ -2636,7 +2647,7 @@ describe("createBackupArchive", () => {
           );
           expect(archivedDbEntry).toBeDefined();
 
-          await tar.x({ file: result.archivePath, gzip: true, cwd: extractDir });
+          await tar.x({ file: result.archivePath, cwd: extractDir });
           const archivedPath = path.join(extractDir, archivedDbEntry!);
           expect((await fs.readFile(archivedPath)).includes(deletedValue)).toBe(false);
           const archivedDb = new sqlite.DatabaseSync(archivedPath, { readOnly: true });
@@ -2939,7 +2950,7 @@ describe("createBackupArchive", () => {
             backupVerifyCommand(runtime, { archive: result.archivePath }),
           ).resolves.toMatchObject({ ok: true });
 
-          await tar.x({ file: result.archivePath, gzip: true, cwd: extractDir });
+          await tar.x({ file: result.archivePath, cwd: extractDir });
           for (const [entrySuffix, value] of [
             ["/state/plugins/dedicated/durable.sqlite", "plugin-state"],
             ["/state/plugins/dedicated/gateway.12345678.lock.sqlite", "producer-shaped-state"],
@@ -3581,7 +3592,7 @@ describe("createBackupArchive", () => {
             }),
           ]);
 
-          await tar.x({ file: result.archivePath, gzip: true, cwd: extractDir });
+          await tar.x({ file: result.archivePath, cwd: extractDir });
           for (const archivedDbEntry of archivedDbEntries) {
             const archivedPath = path.join(extractDir, archivedDbEntry.path);
             expect((await fs.readFile(archivedPath)).includes(transientBlobMarker)).toBe(false);
@@ -3709,7 +3720,7 @@ describe("createBackupArchive", () => {
           expect(archivedDbEntries).toHaveLength(3);
           expect(archivedDbEntries.every((entry) => entry.type === "File")).toBe(true);
 
-          await tar.x({ file: result.archivePath, gzip: true, cwd: extractDir });
+          await tar.x({ file: result.archivePath, cwd: extractDir });
           for (const archivedDbEntry of archivedDbEntries) {
             const archivedDb = new sqlite.DatabaseSync(
               path.join(extractDir, archivedDbEntry.path),
@@ -4171,7 +4182,7 @@ describe("createBackupArchive", () => {
           expect(emptyDbEntries).toHaveLength(1);
           expect(entries.some((entry) => entry.includes("/openclaw-state-db-"))).toBe(false);
 
-          await tar.x({ file: result.archivePath, gzip: true, cwd: extractDir });
+          await tar.x({ file: result.archivePath, cwd: extractDir });
           const sqlite = requireNodeSqlite();
           const archivedDb = new sqlite.DatabaseSync(
             path.join(
