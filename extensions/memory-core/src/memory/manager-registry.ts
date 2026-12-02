@@ -440,7 +440,12 @@ export class MemoryManagerRegistry<T extends ClosableMemoryManager> {
             return;
           }
           abandoned = true;
-          reject(admission.signal.reason);
+          // Adopt a rejection so non-Error abort reasons keep their original identity.
+          resolve(
+            Promise.resolve().then(() => {
+              throw admission.signal.reason;
+            }),
+          );
         };
         admission.signal.addEventListener("abort", onQueuedAbort, { once: true });
         if (admission.signal.aborted) {
