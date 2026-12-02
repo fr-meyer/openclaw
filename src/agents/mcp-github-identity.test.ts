@@ -455,6 +455,8 @@ describe.skipIf(process.platform === "win32")("native MCP managed GitHub binding
               if (++refusals === 2) {
                 bothRefused.resolve();
               }
+              // Both real generation checks must refuse before either caller starts retirement.
+              await bothRefused.promise;
               throw error;
             }
           };
@@ -477,7 +479,17 @@ describe.skipIf(process.platform === "win32")("native MCP managed GitHub binding
         mode: 0o600,
       });
       await fs.rename(replacement, path.join(dir, "hosts.yml"));
-      const work = [value.getCatalog(), value.getCatalog()];
+      let completions = 0;
+      const invoke = async () => {
+        try {
+          // Combined catalog discovery can be cached/coalesced; retained protocol calls
+          // each enter the server owner's live identity check before sending tools/call.
+          return await probe(value);
+        } finally {
+          completions += 1;
+        }
+      };
+      const work = [invoke(), invoke()];
       const settled = Promise.allSettled(work);
       try {
         await withTestTimeout(
@@ -489,10 +501,13 @@ describe.skipIf(process.platform === "win32")("native MCP managed GitHub binding
         await new Promise<void>((resolve) => {
           setImmediate(resolve);
         });
+        expect(refusals).toBe(2);
+        expect(completions).toBe(0);
         expect(admissions).toBe(1);
         closeGate.resolve();
-        await settled;
+        const outcomes = await settled;
         if (uncertain) {
+          expect(outcomes.map((outcome) => outcome.status)).toEqual(["rejected", "rejected"]);
           await expect(probe(value)).rejects.toThrow();
           expect(admissions).toBe(1);
           await expect(value.joinCleanup!()).rejects.toThrow("could not confirm closure");
@@ -502,14 +517,22 @@ describe.skipIf(process.platform === "win32")("native MCP managed GitHub binding
           const selected = await probe(value);
           expect(selected.account).toBe("bob");
           expect(selected.pid).not.toBe(original.pid);
-          expect(admissions).toBe(2);
+          expect(outcomes).toEqual([
+            { status: "fulfilled", value: selected },
+            { status: "fulfilled", value: selected },
+          ]);
         }
+        const recorded = await recordedEvents();
+        // Catalog generations may resolve an unused transport while reusing the live child.
+        // Count actual child starts, not transport construction, as replacement admission.
+        expect(recorded.filter((event) => event.method === "spawn")).toHaveLength(
+          uncertain ? 1 : 2,
+        );
         expect(
-          (await recordedEvents()).filter(
-            (event) => event.pid === original.pid && event.method === "tools/call",
-          ),
+          recorded.filter((event) => event.pid === original.pid && event.method === "tools/call"),
         ).toHaveLength(1);
       } finally {
+        bothRefused.resolve();
         closeGate.resolve();
         await settled;
       }
