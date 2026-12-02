@@ -544,6 +544,7 @@ function runtimePnpmLock(
   packageJson: UnknownRecord,
   packageDir: string,
   localPackageArtifacts: NpmLocalPackageArtifact[],
+  workspaceOverrides: OverrideMap,
 ) {
   const packages = recordAt(lockfile, "packages") ?? {};
   const snapshots = recordAt(lockfile, "snapshots") ?? {};
@@ -581,7 +582,7 @@ function runtimePnpmLock(
       return;
     }
     visitedManifests.add(manifestDir);
-    const normalized = packageJsonForNpmLock(manifest, {});
+    const normalized = packageJsonForNpmLock(manifest, workspaceOverrides);
     for (const field of fields) {
       for (const [name, spec] of Object.entries(recordAt(normalized, field) ?? {})) {
         if (
@@ -660,15 +661,16 @@ function readNpmLockOverrides(
   localPackageArtifacts: NpmLocalPackageArtifact[] = [],
 ) {
   const lockfile = readPnpmLock();
+  const workspaceOverrides = readWorkspaceOverrides();
   // npm can merge sibling override contexts at their common ancestor. Unrelated
   // workspace versions must not turn an exact runtime pin into nested-only rules.
   const plan = resolvePnpmLockOverridePlan(
-    runtimePnpmLock(lockfile, packageJson, packageDir, localPackageArtifacts),
+    runtimePnpmLock(lockfile, packageJson, packageDir, localPackageArtifacts, workspaceOverrides),
   );
   const plannedOverrides =
     mergeOverrides(plan.versionOverrides, plan.scopedVersionOverrides, {}) ?? {};
   const mergedOverrides =
-    mergeOverrides(undefined, readWorkspaceOverrides(), plannedOverrides) ?? {};
+    mergeOverrides(undefined, workspaceOverrides, plannedOverrides) ?? {};
   return expandScopedOverrideChildren(mergedOverrides);
 }
 
@@ -685,6 +687,29 @@ function artifactMatchesOwnOverride(artifact: NpmLocalPackageArtifact, spec: unk
     spec === "*" ||
     (typeof spec === "string" && semver.satisfies(artifact.version, spec))
   );
+}
+
+function exactRuntimeDependencySpec(name: string, spec: unknown, overrides: OverrideMap) {
+  if (typeof spec !== "string" || !semver.valid(spec)) {
+    return spec;
+  }
+  for (const [selector, value] of Object.entries(overrides)) {
+    const parsed = parsePnpmPackageKey(selector);
+    if (
+      selector !== name &&
+      (!parsed ||
+        parsed.name !== name ||
+        !semver.validRange(parsed.version) ||
+        !semver.satisfies(spec, parsed.version))
+    ) {
+      continue;
+    }
+    const ownSpec = isRecord(value) ? value["."] : value;
+    // Only project an explicit exact policy into the transient npm manifest.
+    // Ranges, aliases, file/workspace references and child-only rules keep their contracts.
+    return typeof ownSpec === "string" && semver.valid(ownSpec) ? ownSpec : spec;
+  }
+  return spec;
 }
 
 function packageJsonForNpmLock(
@@ -739,6 +764,20 @@ function packageJsonForNpmLock(
     }
   }
   const overrides = mergeOverrides(packageOverrides, policyOverrides, {}) ?? {};
+  // pnpm applies workspace overrides before resolving exact direct pins. Mirror
+  // that effective pin for graph selection and npm's direct-dependency override check.
+  // Published manifests stay untouched; final lock membership/integrity checks still apply.
+  for (const field of ["dependencies", "optionalDependencies", "peerDependencies"]) {
+    const dependencies = recordAt(normalized, field);
+    if (dependencies) {
+      normalized[field] = Object.fromEntries(
+        Object.entries(dependencies).map(([name, spec]) => [
+          name,
+          exactRuntimeDependencySpec(name, spec, overrides),
+        ]),
+      );
+    }
+  }
   for (const artifact of localPackageArtifacts) {
     const selector = `${artifact.name}@${artifact.version}`;
     const current =

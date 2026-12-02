@@ -754,13 +754,13 @@ suite.define(() => {
     try {
       // Observe real menu dispatches without changing selection or sort behavior.
       await page.addInitScript(() => {
-        const state = window as Window & { __OPENCLAW_E2E_SIDEBAR_SORT_EVENTS__?: string[] };
+        const state = window as Window & { openclawE2eSidebarSortEvents?: string[] };
         const events: string[] = [];
-        state.__OPENCLAW_E2E_SIDEBAR_SORT_EVENTS__ = events;
+        state.openclawE2eSidebarSortEvents = events;
         document.addEventListener(
           "wa-select",
           (event) => {
-            const value = (event as CustomEvent<{ item?: { value?: unknown } }>).detail?.item?.value;
+            const value = event.detail.item.value;
             if (
               typeof value === "string" &&
               ["sort:created", "sort:updated", "sort:people"].includes(value) &&

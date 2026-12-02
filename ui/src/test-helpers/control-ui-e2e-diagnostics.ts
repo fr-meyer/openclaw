@@ -321,322 +321,327 @@ async function captureControlUiE2eFailureDiagnosticsUnsafe(
   const rendererDeadlineError = new Error("page.evaluate diagnostics timed out");
   let rendererRead: "completed" | "rejected" | "deadline" = "completed";
   try {
-    const readBrowserState = page.evaluate((sortKeys: string[]) => {
-      const copy = (value: unknown): unknown => {
-        try {
-          return structuredClone(value) as unknown;
-        } catch {
-          return String(value);
-        }
-      };
-      type Runtime = {
-        context?: {
-          agents?: {
-            state?: {
-              agentsError?: unknown;
-              agentsList?: unknown;
-              agentsLoading?: unknown;
-              connected?: unknown;
+    const readBrowserState = page.evaluate(
+      (sortKeys: string[]) => {
+        const copy = (value: unknown): unknown => {
+          try {
+            return structuredClone(value) as unknown;
+          } catch {
+            return String(value);
+          }
+        };
+        type Runtime = {
+          context?: {
+            agents?: {
+              state?: {
+                agentsError?: unknown;
+                agentsList?: unknown;
+                agentsLoading?: unknown;
+                connected?: unknown;
+              };
             };
-          };
-          agentSelection?: { state?: unknown };
-          gateway?: {
-            snapshot?: { assistantAgentId?: unknown; hello?: unknown; phase?: unknown };
+            agentSelection?: { state?: unknown };
+            gateway?: {
+              snapshot?: { assistantAgentId?: unknown; hello?: unknown; phase?: unknown };
+            };
+            router?: { getState?: () => unknown };
           };
           router?: { getState?: () => unknown };
         };
-        router?: { getState?: () => unknown };
-      };
-      type MockGateway = {
-        requests?: unknown[];
-        socketStates?: () => Array<{ readyState: number; state: string; url: string }>;
-        socketUrls?: () => string[];
-      };
-      const windowState = window as Window & {
-        __OPENCLAW_CONTROL_UI_E2E_UNHANDLED_REJECTIONS__?: unknown[];
-        openclawControlUiE2eGateway?: MockGateway;
-      };
-      const app = document.querySelector("openclaw-app") as
-        | (HTMLElement & { runtime?: Runtime })
-        | null;
-      const shell = document.querySelector("openclaw-app-shell") as
-        | (HTMLElement & { runtime?: Runtime })
-        | null;
-      const runtime = app?.runtime ?? shell?.runtime;
-      const context = runtime?.context;
-      const agentsState = context?.agents?.state;
-      const gatewaySnapshot = context?.gateway?.snapshot;
-      const routerState = runtime?.router?.getState?.() ?? context?.router?.getState?.();
-      const summarizeMatches = (matches: unknown): unknown =>
-        Array.isArray(matches)
-          ? matches.map((match) => {
-              if (!match || typeof match !== "object") {
-                return copy(match);
-              }
-              const record = match as Record<string, unknown>;
-              return {
-                pathname: copy(record.pathname ?? record.path ?? null),
-                routeId: copy(record.routeId ?? record.id ?? null),
-              };
-            })
-          : copy(matches ?? []);
-      const customElementCounts: Record<string, number> = {};
-      for (const element of document.querySelectorAll("*")) {
-        const name = element.localName;
-        if (!name.includes("-")) {
-          continue;
-        }
-        customElementCounts[name] = (customElementCounts[name] ?? 0) + 1;
-      }
-      const textarea = document.querySelector<HTMLTextAreaElement>(
-        ".agent-chat__composer-combobox textarea",
-      );
-      const roster =
-        agentsState?.agentsList && typeof agentsState.agentsList === "object"
-          ? (agentsState.agentsList as { agents?: unknown })
-          : null;
-      const send = document.querySelector<HTMLButtonElement>(".chat-send-btn--send");
-      const sendLabel = send?.getAttribute("aria-label");
-      // Submit-disabled labels can contain server errors. Only known static UI copy
-      // may reach CI logs; private reports retain the existing detailed state.
-      const safeValue = (value: unknown, allowed: string[]) =>
-        allowed.find((entry) => entry === value) ?? "unknown";
-      const agentPage = document.querySelector("openclaw-agents-page");
-      const selectedAgent = agentPage ? Reflect.get(agentPage, "agentsSelectedId") : undefined;
-      const fileList = agentPage ? Reflect.get(agentPage, "agentFilesList") : undefined;
-      const fileEditor = document.querySelector<HTMLTextAreaElement>(".agent-file-textarea");
-      const agentPath = window.location.pathname.match(
-        /^\/settings\/agents\/([^/]+)\/(overview|files|tools|skills|channels|cron)$/u,
-      );
-      // Use the existing renderer deadline and public artifact allowlist. Only
-      // the explicit sort scenario supplies keys, and identities become indices.
-      const sidebarSort = (() => {
-        if (sortKeys.length === 0) {
-          return null;
-        }
-        try {
-          type SortRow = { key: string; createdAt?: unknown; updatedAt?: unknown };
-          type SortResult = { sessions?: SortRow[] };
-          const sidebar = document.querySelector("openclaw-app-sidebar") as
-            | (HTMLElement & {
-                sessionSortMode?: unknown;
-                sidebarAgentsMode?: unknown;
-                effectiveSessionSortMode?: () => unknown;
-                sessionProjection?: { createdOrder?: ReadonlyMap<string, number> };
-                sessionData?: { sessionsResult?: SortResult };
-                rosterSessionSource?: { result?: SortResult };
-                projectedSessionRows?: SortRow[];
-              })
-            | null;
-          const rosterMode = sidebar?.sidebarAgentsMode === "roster";
-          const result =
-            (rosterMode ? sidebar?.rosterSessionSource?.result : undefined) ??
-            sidebar?.sessionData?.sessionsResult;
-          const rows = sidebar?.projectedSessionRows ?? result?.sessions ?? [];
-          const finite = (value: unknown) =>
-            typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null;
-          let storedSortMode: unknown;
-          try {
-            storedSortMode = localStorage.getItem("openclaw:sidebar:sessions:sort-mode");
-          } catch {
-            // Storage failures must not suppress the remaining diagnostic capture.
-          }
-          const sortEvents = (window as Window & {
-            __OPENCLAW_E2E_SIDEBAR_SORT_EVENTS__?: unknown;
-          }).__OPENCLAW_E2E_SIDEBAR_SORT_EVENTS__;
-          const fixturePositions = (rows: readonly { key: string }[]) =>
-            rows.slice(0, 32).map((row) => sortKeys.indexOf(row.key));
-          return {
-            rosterMode,
-            mode: safeValue(sidebar?.sessionSortMode, ["created", "updated", "people"]),
-            effectiveMode: safeValue(sidebar?.effectiveSessionSortMode?.(), [
-              "created", "updated", "people",
-            ]),
-            storedMode: safeValue(storedSortMode, ["created", "updated", "people"]),
-            selectedModes: Array.isArray(sortEvents)
-              ? sortEvents
-                  .filter((value) =>
-                    ["sort:created", "sort:updated", "sort:people"].includes(value),
-                  )
-                  .slice(0, 16)
-              : [],
-            rows: sortKeys.map((key, fixtureIndex) => {
-              const row = rows.find((entry) => entry.key === key);
-              return {
-                fixtureIndex,
-                present: row !== undefined,
-                createdAt: finite(row?.createdAt),
-                updatedAt: finite(row?.updatedAt),
-                observedOrder: finite(sidebar?.sessionProjection?.createdOrder?.get(key)),
-              };
-            }),
-            projected: fixturePositions(sidebar?.projectedSessionRows ?? []),
-            rendered: [
-              ...document.querySelectorAll<HTMLElement>(
-                ".sidebar-recent-session[data-session-key]",
-              ),
-            ]
-              .slice(0, 32)
-              .map((row) => sortKeys.indexOf(row.dataset.sessionKey ?? "")),
-          };
-        } catch {
-          // Private component shape drift must not hide the original failure report.
-          return { available: false };
-        }
-      })();
-      return {
-        failureSummary: {
-          sidebarSort,
-          canvasWidgets: [...document.querySelectorAll("openclaw-canvas-widget-view")]
-            .slice(0, 8)
-            .map((widget) => ({
-              loading: Boolean(widget.querySelector(".skeleton")),
-              errorPresent: Boolean(widget.querySelector('[role="alert"]')),
-              framePresent: Boolean(widget.querySelector(".chat-tool-card__preview-frame")),
-            })),
-          agentFiles: {
-            pathname: agentPath ? `/settings/agents/:agent/${agentPath[2]}` : "other",
-            pagePresent: Boolean(agentPage),
-            selectedAgentPresent: typeof selectedAgent === "string" && selectedAgent.length > 0,
-            selectionMatchesPath: agentPath ? selectedAgent === agentPath[1] : null,
-            listMatchesSelection: fileList ? fileList.agentId === selectedAgent : null,
-            panel: safeValue(agentPage ? Reflect.get(agentPage, "agentsPanel") : undefined, [
-              "overview",
-              "files",
-              "tools",
-              "skills",
-              "channels",
-              "cron",
-            ]),
-            activeFile: safeValue(
-              agentPage ? Reflect.get(agentPage, "agentFileActive") : undefined,
-              [
-                "AGENTS.md",
-                "SOUL.md",
-                "USER.md",
-                "BOOTSTRAP.md",
-                "MEMORY.md",
-                "IDENTITY.md",
-                "TOOLS.md",
-                "HEARTBEAT.md",
-              ],
-            ),
-            loading: agentPage ? Reflect.get(agentPage, "agentFilesLoading") === true : null,
-            editorPresent: Boolean(fileEditor),
-            editorLength: fileEditor?.value.length ?? null,
-            editorDisabled: fileEditor?.disabled ?? null,
-          },
-          gatewayPhase: safeValue(gatewaySnapshot?.phase, [
-            "stopped",
-            "connecting",
-            "connected",
-            "offline",
-            "reconnecting",
-            "starting",
-            "reload-required",
-          ]),
-          connected: typeof agentsState?.connected === "boolean" ? agentsState.connected : null,
-          roster: {
-            loading:
-              typeof agentsState?.agentsLoading === "boolean" ? agentsState.agentsLoading : null,
-            count: Array.isArray(roster?.agents) ? roster.agents.length : null,
-            errorPresent: Boolean(agentsState?.agentsError),
-          },
-          documentReadyState: safeValue(document.readyState, [
-            "loading",
-            "interactive",
-            "complete",
-          ]),
-          providerStatuses: [
-            ...document.querySelectorAll(".model-providers__head .settings-status"),
-          ]
-            .slice(0, 8)
-            .map((badge) => {
-              const text = badge.textContent?.trim();
-              return {
-                status: safeValue(text, ["Ready", "Signed in", "Configured", "Failed"]),
-                length: text?.length ?? 0,
-              };
-            }),
-          composer: textarea
-            ? {
-                draftLength: textarea.value.length,
-                nonempty: textarea.value.length > 0,
-                disabled: textarea.disabled,
-                send: send
-                  ? {
-                      label: safeValue(sendLabel, [
-                        "Send message",
-                        "Write a message to send.",
-                        "Sending message...",
-                        "Loading chat",
-                      ]),
-                      labelLength: sendLabel?.length ?? 0,
-                      disabled: send.disabled,
-                      busy: send.getAttribute("aria-busy") === "true",
-                    }
-                  : null,
-              }
-            : null,
-        },
-        app: {
-          agentSelection: copy(context?.agentSelection?.state ?? null),
-          gateway: {
-            assistantAgentId: copy(gatewaySnapshot?.assistantAgentId ?? null),
-            hello: copy(gatewaySnapshot?.hello ?? null),
-            phase: copy(gatewaySnapshot?.phase ?? null),
-          },
-          roster: {
-            agentsError: copy(agentsState?.agentsError ?? null),
-            agentsList: copy(agentsState?.agentsList ?? null),
-            agentsLoading: copy(agentsState?.agentsLoading ?? null),
-            connected: copy(agentsState?.connected ?? null),
-          },
-          router:
-            routerState && typeof routerState === "object"
-              ? {
-                  matches: summarizeMatches((routerState as { matches?: unknown }).matches),
-                  pendingMatches: summarizeMatches(
-                    (routerState as { pendingMatches?: unknown }).pendingMatches,
-                  ),
-                  resolvedLocation: copy(
-                    (routerState as { resolvedLocation?: unknown }).resolvedLocation ?? null,
-                  ),
-                  status: copy((routerState as { status?: unknown }).status ?? null),
+        type MockGateway = {
+          requests?: unknown[];
+          socketStates?: () => Array<{ readyState: number; state: string; url: string }>;
+          socketUrls?: () => string[];
+        };
+        const windowState = window as Window & {
+          __OPENCLAW_CONTROL_UI_E2E_UNHANDLED_REJECTIONS__?: unknown[];
+          openclawControlUiE2eGateway?: MockGateway;
+        };
+        const app = document.querySelector("openclaw-app") as
+          | (HTMLElement & { runtime?: Runtime })
+          | null;
+        const shell = document.querySelector("openclaw-app-shell") as
+          | (HTMLElement & { runtime?: Runtime })
+          | null;
+        const runtime = app?.runtime ?? shell?.runtime;
+        const context = runtime?.context;
+        const agentsState = context?.agents?.state;
+        const gatewaySnapshot = context?.gateway?.snapshot;
+        const routerState = runtime?.router?.getState?.() ?? context?.router?.getState?.();
+        const summarizeMatches = (matches: unknown): unknown =>
+          Array.isArray(matches)
+            ? matches.map((match) => {
+                if (!match || typeof match !== "object") {
+                  return copy(match);
                 }
-              : copy(routerState ?? null),
-        },
-        document: {
-          customElementCounts,
-          hasApp: Boolean(app),
-          hasShell: Boolean(shell),
-          readyState: document.readyState,
-          // A stalled or failed bundle fetch shows as a script src with no
-          // matching completed resource entry (resource timing only records
-          // finished requests).
-          completedResources: performance
-            .getEntriesByType("resource")
-            .filter((entry) => /\.(?:js|css)(?:\?|$)/u.test(entry.name))
-            .map((entry) => ({
-              duration: Math.round(entry.duration),
-              name: entry.name,
-            })),
-          scripts: [...document.scripts].map((script) => script.src || "(inline)"),
-          serviceWorkerController: navigator.serviceWorker?.controller?.state ?? null,
-          title: document.title,
-          url: window.location.href,
-        },
-        mockGateway: {
-          installed: Boolean(windowState.openclawControlUiE2eGateway),
-          requests: copy(windowState.openclawControlUiE2eGateway?.requests ?? []),
-          socketStates: copy(windowState.openclawControlUiE2eGateway?.socketStates?.() ?? []),
-          socketUrls: copy(windowState.openclawControlUiE2eGateway?.socketUrls?.() ?? []),
-        },
-        unhandledRejections: copy(
-          windowState["__OPENCLAW_CONTROL_UI_E2E_UNHANDLED_REJECTIONS__"] ?? [],
-        ),
-      };
-    }, sidebarSortSessionKeys.slice(0, 32));
+                const record = match as Record<string, unknown>;
+                return {
+                  pathname: copy(record.pathname ?? record.path ?? null),
+                  routeId: copy(record.routeId ?? record.id ?? null),
+                };
+              })
+            : copy(matches ?? []);
+        const customElementCounts: Record<string, number> = {};
+        for (const element of document.querySelectorAll("*")) {
+          const name = element.localName;
+          if (!name.includes("-")) {
+            continue;
+          }
+          customElementCounts[name] = (customElementCounts[name] ?? 0) + 1;
+        }
+        const textarea = document.querySelector<HTMLTextAreaElement>(
+          ".agent-chat__composer-combobox textarea",
+        );
+        const roster =
+          agentsState?.agentsList && typeof agentsState.agentsList === "object"
+            ? (agentsState.agentsList as { agents?: unknown })
+            : null;
+        const send = document.querySelector<HTMLButtonElement>(".chat-send-btn--send");
+        const sendLabel = send?.getAttribute("aria-label");
+        // Submit-disabled labels can contain server errors. Only known static UI copy
+        // may reach CI logs; private reports retain the existing detailed state.
+        const safeValue = (value: unknown, allowed: string[]) =>
+          allowed.find((entry) => entry === value) ?? "unknown";
+        const agentPage = document.querySelector("openclaw-agents-page");
+        const selectedAgent = agentPage ? Reflect.get(agentPage, "agentsSelectedId") : undefined;
+        const fileList = agentPage ? Reflect.get(agentPage, "agentFilesList") : undefined;
+        const fileEditor = document.querySelector<HTMLTextAreaElement>(".agent-file-textarea");
+        const agentPath = window.location.pathname.match(
+          /^\/settings\/agents\/([^/]+)\/(overview|files|tools|skills|channels|cron)$/u,
+        );
+        // Use the existing renderer deadline and public artifact allowlist. Only
+        // the explicit sort scenario supplies keys, and identities become indices.
+        const sidebarSort = (() => {
+          if (sortKeys.length === 0) {
+            return null;
+          }
+          try {
+            type SortRow = { key: string; createdAt?: unknown; updatedAt?: unknown };
+            type SortResult = { sessions?: SortRow[] };
+            const sidebar = document.querySelector("openclaw-app-sidebar") as
+              | (HTMLElement & {
+                  sessionSortMode?: unknown;
+                  sidebarAgentsMode?: unknown;
+                  effectiveSessionSortMode?: () => unknown;
+                  sessionProjection?: { createdOrder?: ReadonlyMap<string, number> };
+                  sessionData?: { sessionsResult?: SortResult };
+                  rosterSessionSource?: { result?: SortResult };
+                  projectedSessionRows?: SortRow[];
+                })
+              | null;
+            const rosterMode = sidebar?.sidebarAgentsMode === "roster";
+            const result =
+              (rosterMode ? sidebar?.rosterSessionSource?.result : undefined) ??
+              sidebar?.sessionData?.sessionsResult;
+            const rows = sidebar?.projectedSessionRows ?? result?.sessions ?? [];
+            const finite = (value: unknown) =>
+              typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null;
+            let storedSortMode: unknown;
+            try {
+              storedSortMode = localStorage.getItem("openclaw:sidebar:sessions:sort-mode");
+            } catch {
+              // Storage failures must not suppress the remaining diagnostic capture.
+            }
+            const sortEvents = (window as Window & {
+              openclawE2eSidebarSortEvents?: unknown;
+            }).openclawE2eSidebarSortEvents;
+            const fixturePositions = (projectedRows: readonly { key: string }[]) =>
+              projectedRows.slice(0, 32).map((row) => sortKeys.indexOf(row.key));
+            return {
+              rosterMode,
+              mode: safeValue(sidebar?.sessionSortMode, ["created", "updated", "people"]),
+              effectiveMode: safeValue(sidebar?.effectiveSessionSortMode?.(), [
+                "created",
+                "updated",
+                "people",
+              ]),
+              storedMode: safeValue(storedSortMode, ["created", "updated", "people"]),
+              selectedModes: Array.isArray(sortEvents)
+                ? sortEvents
+                    .filter((value) =>
+                      ["sort:created", "sort:updated", "sort:people"].includes(value),
+                    )
+                    .slice(0, 16)
+                : [],
+              rows: sortKeys.map((key, fixtureIndex) => {
+                const row = rows.find((entry) => entry.key === key);
+                return {
+                  fixtureIndex,
+                  present: row !== undefined,
+                  createdAt: finite(row?.createdAt),
+                  updatedAt: finite(row?.updatedAt),
+                  observedOrder: finite(sidebar?.sessionProjection?.createdOrder?.get(key)),
+                };
+              }),
+              projected: fixturePositions(sidebar?.projectedSessionRows ?? []),
+              rendered: [
+                ...document.querySelectorAll<HTMLElement>(
+                  ".sidebar-recent-session[data-session-key]",
+                ),
+              ]
+                .slice(0, 32)
+                .map((row) => sortKeys.indexOf(row.dataset.sessionKey ?? "")),
+            };
+          } catch {
+            // Private component shape drift must not hide the original failure report.
+            return { available: false };
+          }
+        })();
+        return {
+          failureSummary: {
+            sidebarSort,
+            canvasWidgets: [...document.querySelectorAll("openclaw-canvas-widget-view")]
+              .slice(0, 8)
+              .map((widget) => ({
+                loading: Boolean(widget.querySelector(".skeleton")),
+                errorPresent: Boolean(widget.querySelector('[role="alert"]')),
+                framePresent: Boolean(widget.querySelector(".chat-tool-card__preview-frame")),
+              })),
+            agentFiles: {
+              pathname: agentPath ? `/settings/agents/:agent/${agentPath[2]}` : "other",
+              pagePresent: Boolean(agentPage),
+              selectedAgentPresent: typeof selectedAgent === "string" && selectedAgent.length > 0,
+              selectionMatchesPath: agentPath ? selectedAgent === agentPath[1] : null,
+              listMatchesSelection: fileList ? fileList.agentId === selectedAgent : null,
+              panel: safeValue(agentPage ? Reflect.get(agentPage, "agentsPanel") : undefined, [
+                "overview",
+                "files",
+                "tools",
+                "skills",
+                "channels",
+                "cron",
+              ]),
+              activeFile: safeValue(
+                agentPage ? Reflect.get(agentPage, "agentFileActive") : undefined,
+                [
+                  "AGENTS.md",
+                  "SOUL.md",
+                  "USER.md",
+                  "BOOTSTRAP.md",
+                  "MEMORY.md",
+                  "IDENTITY.md",
+                  "TOOLS.md",
+                  "HEARTBEAT.md",
+                ],
+              ),
+              loading: agentPage ? Reflect.get(agentPage, "agentFilesLoading") === true : null,
+              editorPresent: Boolean(fileEditor),
+              editorLength: fileEditor?.value.length ?? null,
+              editorDisabled: fileEditor?.disabled ?? null,
+            },
+            gatewayPhase: safeValue(gatewaySnapshot?.phase, [
+              "stopped",
+              "connecting",
+              "connected",
+              "offline",
+              "reconnecting",
+              "starting",
+              "reload-required",
+            ]),
+            connected: typeof agentsState?.connected === "boolean" ? agentsState.connected : null,
+            roster: {
+              loading:
+                typeof agentsState?.agentsLoading === "boolean" ? agentsState.agentsLoading : null,
+              count: Array.isArray(roster?.agents) ? roster.agents.length : null,
+              errorPresent: Boolean(agentsState?.agentsError),
+            },
+            documentReadyState: safeValue(document.readyState, [
+              "loading",
+              "interactive",
+              "complete",
+            ]),
+            providerStatuses: [
+              ...document.querySelectorAll(".model-providers__head .settings-status"),
+            ]
+              .slice(0, 8)
+              .map((badge) => {
+                const text = badge.textContent?.trim();
+                return {
+                  status: safeValue(text, ["Ready", "Signed in", "Configured", "Failed"]),
+                  length: text?.length ?? 0,
+                };
+              }),
+            composer: textarea
+              ? {
+                  draftLength: textarea.value.length,
+                  nonempty: textarea.value.length > 0,
+                  disabled: textarea.disabled,
+                  send: send
+                    ? {
+                        label: safeValue(sendLabel, [
+                          "Send message",
+                          "Write a message to send.",
+                          "Sending message...",
+                          "Loading chat",
+                        ]),
+                        labelLength: sendLabel?.length ?? 0,
+                        disabled: send.disabled,
+                        busy: send.getAttribute("aria-busy") === "true",
+                      }
+                    : null,
+                }
+              : null,
+          },
+          app: {
+            agentSelection: copy(context?.agentSelection?.state ?? null),
+            gateway: {
+              assistantAgentId: copy(gatewaySnapshot?.assistantAgentId ?? null),
+              hello: copy(gatewaySnapshot?.hello ?? null),
+              phase: copy(gatewaySnapshot?.phase ?? null),
+            },
+            roster: {
+              agentsError: copy(agentsState?.agentsError ?? null),
+              agentsList: copy(agentsState?.agentsList ?? null),
+              agentsLoading: copy(agentsState?.agentsLoading ?? null),
+              connected: copy(agentsState?.connected ?? null),
+            },
+            router:
+              routerState && typeof routerState === "object"
+                ? {
+                    matches: summarizeMatches((routerState as { matches?: unknown }).matches),
+                    pendingMatches: summarizeMatches(
+                      (routerState as { pendingMatches?: unknown }).pendingMatches,
+                    ),
+                    resolvedLocation: copy(
+                      (routerState as { resolvedLocation?: unknown }).resolvedLocation ?? null,
+                    ),
+                    status: copy((routerState as { status?: unknown }).status ?? null),
+                  }
+                : copy(routerState ?? null),
+          },
+          document: {
+            customElementCounts,
+            hasApp: Boolean(app),
+            hasShell: Boolean(shell),
+            readyState: document.readyState,
+            // A stalled or failed bundle fetch shows as a script src with no
+            // matching completed resource entry (resource timing only records
+            // finished requests).
+            completedResources: performance
+              .getEntriesByType("resource")
+              .filter((entry) => /\.(?:js|css)(?:\?|$)/u.test(entry.name))
+              .map((entry) => ({
+                duration: Math.round(entry.duration),
+                name: entry.name,
+              })),
+            scripts: [...document.scripts].map((script) => script.src || "(inline)"),
+            serviceWorkerController: navigator.serviceWorker?.controller?.state ?? null,
+            title: document.title,
+            url: window.location.href,
+          },
+          mockGateway: {
+            installed: Boolean(windowState.openclawControlUiE2eGateway),
+            requests: copy(windowState.openclawControlUiE2eGateway?.requests ?? []),
+            socketStates: copy(windowState.openclawControlUiE2eGateway?.socketStates?.() ?? []),
+            socketUrls: copy(windowState.openclawControlUiE2eGateway?.socketUrls?.() ?? []),
+          },
+          unhandledRejections: copy(
+            windowState["__OPENCLAW_CONTROL_UI_E2E_UNHANDLED_REJECTIONS__"] ?? [],
+          ),
+        };
+      },
+      sidebarSortSessionKeys.slice(0, 32),
+    );
     const { failureSummary, ...state } = await withTimeout(
       readBrowserState,
       Math.max(1, deadline - performance.now()),
