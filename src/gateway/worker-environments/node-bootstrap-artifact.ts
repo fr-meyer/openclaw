@@ -556,7 +556,8 @@ async function prepareNodeBootstrapArtifact(
   if (prebuiltManifest) {
     // Still verify every selected source and its import closure when the
     // archive is prebuilt. No second archive is written in this path.
-    for await (const _entry of packEntries()) {
+    for await (const packedEntry of packEntries()) {
+      void packedEntry;
       // The generator owns the source checks and bounded batch reads.
     }
   } else {
@@ -564,10 +565,7 @@ async function prepareNodeBootstrapArtifact(
     // cancels its pack, closes the source iterator and settles in-flight
     // reads before this await rejects and the caller removes temporary data.
     await pipeline(
-      tar.create(
-        { gzip: true, noMtime: true, portable: true, strict: true },
-        [packEntries()],
-      ),
+      tar.create({ gzip: true, noMtime: true, portable: true, strict: true }, [packEntries()]),
       createWriteStream(tarballPath, { flags: "wx" }),
     );
   }

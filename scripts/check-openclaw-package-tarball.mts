@@ -214,7 +214,10 @@ function runPhase<Result>(label: string, action: () => Result): Result {
   }
 }
 
-async function runAsyncPhase<Result>(label: string, action: () => Promise<Result>): Promise<Result> {
+async function runAsyncPhase<Result>(
+  label: string,
+  action: () => Promise<Result>,
+): Promise<Result> {
   const startedAt = performance.now();
   try {
     return await action();
@@ -330,7 +333,7 @@ async function scanTarball(archivePath: string): Promise<{
   let expandedBytes = 0;
   let tail = Buffer.alloc(0);
   const drain = () => {
-    for (let event; (event = parser.next()) !== undefined; ) {
+    for (let event; (event = parser.next()) !== undefined;) {
       if (event.type === "entry") {
         // PAX may override a material header's raw size. The tar parser,
         // not this block observer, decides its actual body boundary.
@@ -394,7 +397,9 @@ async function scanTarball(archivePath: string): Promise<{
     } finally {
       fs.closeSync(fd);
     }
-    const codec = zlibCodecs().find((candidate) => candidate.detect(prefix.subarray(0, prefixBytes)));
+    const codec = zlibCodecs().find((candidate) =>
+      candidate.detect(prefix.subarray(0, prefixBytes)),
+    );
     if (!codec) {
       await consume(input, false);
     } else {

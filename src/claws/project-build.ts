@@ -155,7 +155,7 @@ export async function buildClawProject(
         cwd: stagingRoot,
         file: temporaryArtifact,
         // Stabilize supported zlib output without disabling normal match compression.
-        gzip: { level: 9, portable: true, strategy: ZLIB_FILTERED_STRATEGY },
+        gzip: { level: 9, strategy: ZLIB_FILTERED_STRATEGY },
         mtime: new Date(0),
         portable: true,
         prefix: "package",

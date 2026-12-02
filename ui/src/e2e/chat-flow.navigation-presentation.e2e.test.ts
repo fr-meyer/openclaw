@@ -760,7 +760,8 @@ suite.define(() => {
         document.addEventListener(
           "wa-select",
           (event) => {
-            const value = event.detail.item.value;
+            const item = event.detail.item;
+            const value = "value" in item ? item.value : undefined;
             if (
               typeof value === "string" &&
               ["sort:created", "sort:updated", "sort:people"].includes(value) &&

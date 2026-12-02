@@ -3,6 +3,8 @@ import fsSync, { rmSync } from "node:fs";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { pipeline } from "node:stream/promises";
+import { createGzip } from "node:zlib";
 import { expectDefined } from "@openclaw/normalization-core";
 import * as tar from "tar";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -43,8 +45,8 @@ import {
 } from "./backup-create.test-support.js";
 import { classifyBackupSqliteSource } from "./backup-sqlite-snapshot.js";
 import { writeTarArchiveWithRetry } from "./backup-tar-retry.js";
+import { walkBackupTar } from "./backup-tar-walk.js";
 import { isVolatileBackupPath } from "./backup-volatile-filter.js";
-import { createBackupVolatileStatCache } from "./backup-volatile-stat-cache.js";
 import { acquireGatewayLock } from "./gateway-lock.js";
 import { requireNodeSqlite } from "./node-sqlite.js";
 
@@ -511,59 +513,54 @@ describe("writeTarArchiveWithRetry", () => {
   });
 });
 
-describe("createBackupVolatileStatCache", () => {
-  it("lets tar filter a volatile file that disappears before lstat", async () => {
+describe("walkBackupTar volatile filtering", () => {
+  it("skips a volatile file that disappears before lstat", async () => {
     await withOpenClawTestState(
       {
         layout: "state-only",
-        prefix: "openclaw-backup-volatile-stat-cache-",
+        prefix: "openclaw-backup-volatile-skip-",
         scenario: "minimal",
       },
       async (state) => {
         const volatilePath = await state.writeText("logs/gateway.log", "live log\n");
         await state.writeText("settings.json", '{"keep":true}\n');
-        const archivePath = state.path("volatile-stat-cache.tar.gz");
+        const archivePath = state.path("volatile-skip.tar.gz");
         const volatilePlan = { stateDirs: [state.stateDir] };
         const isVolatile = (entryPath: string) => isVolatileBackupPath(entryPath, volatilePlan);
-        const statCache = createBackupVolatileStatCache(isVolatile);
-        const getCachedStat = statCache.get.bind(statCache);
+        const onVanished = vi.fn();
+        const lstat = vi.spyOn(fs, "lstat");
         let removedBeforeStat = false;
 
-        statCache.get = (key: string) => {
-          if (path.resolve(key) === path.resolve(volatilePath)) {
-            rmSync(volatilePath, { force: true });
-            removedBeforeStat = true;
-          }
-          return getCachedStat(key);
-        };
-
-        await tar.c(
-          {
-            file: archivePath,
-            gzip: true,
-            portable: true,
-            preservePaths: true,
-            fs: {
-              ...fs,
-              async lstat(entryPath) {
-                const cached = statCache.get(entryPath);
-                if (cached) {
-                  return cached;
+        try {
+          await pipeline(
+            walkBackupTar({
+              tar,
+              paths: [state.stateDir],
+              skip: (entryPath) => {
+                if (path.resolve(entryPath) === path.resolve(volatilePath)) {
+                  rmSync(volatilePath, { force: true });
+                  removedBeforeStat = true;
                 }
-                const stat = await fs.lstat(entryPath);
-                statCache.set(entryPath, stat);
-                return stat;
+                return isVolatile(entryPath);
               },
-            },
-            filter: (entryPath) => !isVolatile(entryPath),
-          },
-          [state.stateDir],
-        );
+              filter: () => true,
+              onEntry: vi.fn(),
+              onVanished,
+              onProgress: vi.fn(),
+            }),
+            createGzip(),
+            fsSync.createWriteStream(archivePath),
+          );
 
-        const entries = await listArchiveEntries(archivePath);
-        expect(removedBeforeStat).toBe(true);
-        expect(entries.some((entry) => entry.endsWith("/settings.json"))).toBe(true);
-        expect(entries.some((entry) => entry.endsWith("/logs/gateway.log"))).toBe(false);
+          const entries = await listArchiveEntries(archivePath);
+          expect(removedBeforeStat).toBe(true);
+          expect(entries.some((entry) => entry.endsWith("/settings.json"))).toBe(true);
+          expect(entries.some((entry) => entry.endsWith("/logs/gateway.log"))).toBe(false);
+          expect(lstat).not.toHaveBeenCalledWith(volatilePath);
+          expect(onVanished).not.toHaveBeenCalled();
+        } finally {
+          lstat.mockRestore();
+        }
       },
     );
   });
