@@ -220,6 +220,8 @@ type ControlUiE2eFailureDiagnosticsOptions = {
   pageErrors?: string[];
   pageEvents?: ControlUiE2eDiagnosticEvent[];
   modelResponses?: { list?: unknown; authStatus?: unknown };
+  // Call-site-known fixture keys map to numeric positions; never publish raw identities.
+  sidebarSortSessionKeys?: readonly string[];
 };
 
 function summarizeRecordedModelResponses(
@@ -302,6 +304,7 @@ async function captureControlUiE2eFailureDiagnosticsUnsafe(
     // it so ad-hoc test callers get console/navigation history for free.
     pageEvents = controlUiE2ePageDiagnostics.get(page) ?? [],
     modelResponses,
+    sidebarSortSessionKeys = [],
   }: ControlUiE2eFailureDiagnosticsOptions,
 ): Promise<void> {
   // Renderer reads have no Playwright timeout; failure capture must not hold the original error.
@@ -318,7 +321,7 @@ async function captureControlUiE2eFailureDiagnosticsUnsafe(
   const rendererDeadlineError = new Error("page.evaluate diagnostics timed out");
   let rendererRead: "completed" | "rejected" | "deadline" = "completed";
   try {
-    const readBrowserState = page.evaluate(() => {
+    const readBrowserState = page.evaluate((sortKeys: string[]) => {
       const copy = (value: unknown): unknown => {
         try {
           return structuredClone(value) as unknown;
@@ -405,8 +408,85 @@ async function captureControlUiE2eFailureDiagnosticsUnsafe(
       const agentPath = window.location.pathname.match(
         /^\/settings\/agents\/([^/]+)\/(overview|files|tools|skills|channels|cron)$/u,
       );
+      // Use the existing renderer deadline and public artifact allowlist. Only
+      // the explicit sort scenario supplies keys, and identities become indices.
+      const sidebarSort = (() => {
+        if (sortKeys.length === 0) {
+          return null;
+        }
+        try {
+          type SortRow = { key: string; createdAt?: unknown; updatedAt?: unknown };
+          type SortResult = { sessions?: SortRow[] };
+          const sidebar = document.querySelector("openclaw-app-sidebar") as
+            | (HTMLElement & {
+                sessionSortMode?: unknown;
+                sidebarAgentsMode?: unknown;
+                effectiveSessionSortMode?: () => unknown;
+                sessionProjection?: { createdOrder?: ReadonlyMap<string, number> };
+                sessionData?: { sessionsResult?: SortResult };
+                rosterSessionSource?: { result?: SortResult };
+                projectedSessionRows?: SortRow[];
+              })
+            | null;
+          const rosterMode = sidebar?.sidebarAgentsMode === "roster";
+          const result =
+            (rosterMode ? sidebar?.rosterSessionSource?.result : undefined) ??
+            sidebar?.sessionData?.sessionsResult;
+          const rows = sidebar?.projectedSessionRows ?? result?.sessions ?? [];
+          const finite = (value: unknown) =>
+            typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null;
+          let storedSortMode: unknown;
+          try {
+            storedSortMode = localStorage.getItem("openclaw:sidebar:sessions:sort-mode");
+          } catch {
+            // Storage failures must not suppress the remaining diagnostic capture.
+          }
+          const sortEvents = (window as Window & {
+            __OPENCLAW_E2E_SIDEBAR_SORT_EVENTS__?: unknown;
+          }).__OPENCLAW_E2E_SIDEBAR_SORT_EVENTS__;
+          const fixturePositions = (rows: readonly { key: string }[]) =>
+            rows.slice(0, 32).map((row) => sortKeys.indexOf(row.key));
+          return {
+            rosterMode,
+            mode: safeValue(sidebar?.sessionSortMode, ["created", "updated", "people"]),
+            effectiveMode: safeValue(sidebar?.effectiveSessionSortMode?.(), [
+              "created", "updated", "people",
+            ]),
+            storedMode: safeValue(storedSortMode, ["created", "updated", "people"]),
+            selectedModes: Array.isArray(sortEvents)
+              ? sortEvents
+                  .filter((value) =>
+                    ["sort:created", "sort:updated", "sort:people"].includes(value),
+                  )
+                  .slice(0, 16)
+              : [],
+            rows: sortKeys.map((key, fixtureIndex) => {
+              const row = rows.find((entry) => entry.key === key);
+              return {
+                fixtureIndex,
+                present: row !== undefined,
+                createdAt: finite(row?.createdAt),
+                updatedAt: finite(row?.updatedAt),
+                observedOrder: finite(sidebar?.sessionProjection?.createdOrder?.get(key)),
+              };
+            }),
+            projected: fixturePositions(sidebar?.projectedSessionRows ?? []),
+            rendered: [
+              ...document.querySelectorAll<HTMLElement>(
+                ".sidebar-recent-session[data-session-key]",
+              ),
+            ]
+              .slice(0, 32)
+              .map((row) => sortKeys.indexOf(row.dataset.sessionKey ?? "")),
+          };
+        } catch {
+          // Private component shape drift must not hide the original failure report.
+          return { available: false };
+        }
+      })();
       return {
         failureSummary: {
+          sidebarSort,
           canvasWidgets: [...document.querySelectorAll("openclaw-canvas-widget-view")]
             .slice(0, 8)
             .map((widget) => ({
@@ -556,7 +636,7 @@ async function captureControlUiE2eFailureDiagnosticsUnsafe(
           windowState["__OPENCLAW_CONTROL_UI_E2E_UNHANDLED_REJECTIONS__"] ?? [],
         ),
       };
-    });
+    }, sidebarSortSessionKeys.slice(0, 32));
     const { failureSummary, ...state } = await withTimeout(
       readBrowserState,
       Math.max(1, deadline - performance.now()),

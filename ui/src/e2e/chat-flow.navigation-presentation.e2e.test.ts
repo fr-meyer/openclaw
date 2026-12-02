@@ -752,6 +752,26 @@ suite.define(() => {
     });
 
     try {
+      // Observe real menu dispatches without changing selection or sort behavior.
+      await page.addInitScript(() => {
+        const state = window as Window & { __OPENCLAW_E2E_SIDEBAR_SORT_EVENTS__?: string[] };
+        const events: string[] = [];
+        state.__OPENCLAW_E2E_SIDEBAR_SORT_EVENTS__ = events;
+        document.addEventListener(
+          "wa-select",
+          (event) => {
+            const value = (event as CustomEvent<{ item?: { value?: unknown } }>).detail?.item?.value;
+            if (
+              typeof value === "string" &&
+              ["sort:created", "sort:updated", "sort:people"].includes(value) &&
+              events.length < 16
+            ) {
+              events.push(value);
+            }
+          },
+          { capture: true },
+        );
+      });
       await page.goto(controlUiSessionUrl(suite.server.baseUrl, "agent:main:session-a"));
       await page
         .locator('.sidebar-recent-session[data-session-key="agent:main:session-a"]')
@@ -798,6 +818,7 @@ suite.define(() => {
       await captureControlUiE2eFailureDiagnostics(page, {
         error: error instanceof Error ? error : new Error("Sidebar session sort scenario failed"),
         label: "sidebar session stability and sort modes",
+        sidebarSortSessionKeys: createdOrder,
       });
       throw error;
     } finally {
