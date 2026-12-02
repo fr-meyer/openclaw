@@ -6,14 +6,15 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+import shutil
 import unittest
 
 from test_private_oci_bundle import Fixture, WORKFLOW, BUILT
 
 
 ACTION = Path(__file__).resolve().parents[2] / ".github/actions/retain-private-oci/action.yml"
-SOURCE = "85a9bdc1285c338f10f5ca818abc259f6d483b5b"
-TREE = "3e0d6fbf5bc015063dce3e4f0f353f0eac3aed6a"
+SOURCE = "30786562e236aab6a924981c62aa61b920132c76"
+TREE = "2c7d245a5abe5b4ecfd4477f7890f00aaa3deeff"
 
 
 def block(marker):
@@ -51,7 +52,9 @@ class PrivateOciActionTests(unittest.TestCase):
         for change in ({"APPROVED_WORKFLOW_SHA": ""}, {"APPROVED_WORKFLOW_SHA": "b" * 40},
                        {"ACTUAL_WORKFLOW_SHA": "b" * 40}, {"GITHUB_SHA": "b" * 40},
                        {"GITHUB_REPOSITORY": "untrusted/fork"}, {"GITHUB_ACTOR": "someone"},
-                       {"SOURCE_SHA": "b" * 40}, {"SOURCE_TREE": "b" * 40},
+                       {"SOURCE_SHA": "b" * 40},
+                       {"SOURCE_SHA": "85a9bdc1285c338f10f5ca818abc259f6d483b5b"},
+                       {"SOURCE_TREE": "b" * 40},
                        {"GITHUB_EVENT_NAME": "pull_request_target"}, {"GITHUB_EVENT_NAME": "pull_request"},
                        {"GITHUB_RUN_ATTEMPT": "2"}, {"GITHUB_RUN_ID": "0"},
                        {"RETAIN_ENABLED": "unexpected-secret-fixture-value"}):
@@ -109,12 +112,19 @@ class PrivateOciActionTests(unittest.TestCase):
         helper = root / "scripts/fork-release/private_oci_bundle.py"
         helper.parent.mkdir(parents=True)
         helper.write_text("import json,sys\n" + body)
+        shutil.copyfile(Path(__file__).with_name("hosted_privacy.py"), helper.with_name("hosted_privacy.py"))
         return str(action)
 
     def assert_failed_preparation_is_closed(self, result, output, followup, *, code, reason):
         self.assertEqual(result.returncode, code, result.stdout + result.stderr)
-        self.assertEqual(json.loads(result.stdout), {
+        records = [json.loads(line) for line in result.stdout.splitlines()]
+        self.assertEqual(records[0]["recordType"], "export_structure")
+        self.assertNotIn("path", records[0])
+        diagnostic = records[-1]
+        self.assertEqual({key: diagnostic[key] for key in ("status", "reason", "stage")}, {
             "status": "failed", "reason": reason, "stage": "private_oci_prepare"})
+        if "refusalCode" in diagnostic:
+            self.assertIn(diagnostic["refusalCode"], __import__("private_oci_bundle").PUBLIC_REFUSAL_CODES)
         self.assertEqual(result.stderr, "")
         self.assertFalse(output.exists())
         self.assertFalse(followup.exists())
@@ -132,7 +142,9 @@ class PrivateOciActionTests(unittest.TestCase):
             self.assertTrue(Path(str(fixture.out) + "-retention.json").is_file())
             self.assertFalse((fixture.out / "retention.json").exists())
             self.assertIn("sha256=", output.read_text())
-            diagnostic = json.loads(result.stdout)
+            records = [json.loads(line) for line in result.stdout.splitlines()]
+            self.assertEqual(records[0]["recordType"], "export_structure")
+            diagnostic = records[-1]
             self.assertEqual(set(diagnostic), {"status", "stage", "archiveSha256", "archiveBytes"})
             self.assertEqual(diagnostic["status"], "prepared")
             self.assertEqual(diagnostic["stage"], "private_oci_prepare")

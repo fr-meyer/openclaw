@@ -49,6 +49,7 @@ SENSITIVE_KEY = re.compile(
     r"(?:^|[:_./-])(?:password|passwd|token|secret|api[_-]?key|private[_-]?key|"
     r"access[_-]?key|credentials)(?:$|[_-](?:id|value|secret)$)", re.I
 )
+OPENSSH_SK_ALGORITHM = b"sk-ecdsa-sha2-nistp256-cert-v01@openssh.com"
 PATTERNS = (
     # A header literal is common in public crypto parsers/documentation. Require
     # a plausible body, including the optional legacy encrypted-PEM headers.
@@ -57,7 +58,14 @@ PATTERNS = (
         rb"(?:Proc-Type: [^\r\n]{1,80}\r?\nDEK-Info: [^\r\n]{1,160}\r?\n\r?\n)?"
         rb"[A-Za-z0-9+/]{64}")),
     ("github_token", re.compile(rb"(?:gh[pousr]_[A-Za-z0-9]{30,255}|github_pat_[A-Za-z0-9_]{30,255})")),
-    ("service_token", re.compile(rb"(?:(?<![A-Za-z0-9_])sk-(?:proj-|svcacct-)?[A-Za-z0-9_-]{24,255}|xox[baprs]-[A-Za-z0-9-]{20,255})")),
+    # Exclude only the complete public OpenSSH algorithm at a string/name-list
+    # delimiter on both sides. Changed names and namespace continuations remain
+    # candidates under the ordinary service-token start boundary.
+    ("service_token", re.compile(
+        rb"(?:(?<![A-Za-z0-9_])"
+        rb"(?!(?<![^\x00\t\r\n ,\"'])" + re.escape(OPENSSH_SK_ALGORITHM) +
+        rb"(?=\Z|[\x00\t\r\n ,\"']))"
+        rb"sk-(?:proj-|svcacct-)?[A-Za-z0-9_-]{24,255}|xox[baprs]-[A-Za-z0-9-]{20,255})")),
     ("aws_access_key", re.compile(rb"(?<![A-Za-z0-9_])(?:AKIA|ASIA)[A-Z0-9]{16}")),
     ("credential_url", re.compile(rb"https?://[^\s/:@?#\"']{1,100}:[^\s/@?#\"']{1,150}@")),
 )
@@ -74,9 +82,10 @@ MAX_COMPARISON_PLAN_BYTES = 128 * 1024
 MAX_PROVENANCE_SUBJECT_DETAILS = 4
 _MISSING = object()
 PUBLIC_MEMBER_QUALIFICATION = {
-    "sourceSha": "85a9bdc1285c338f10f5ca818abc259f6d483b5b",
-    "planSha256": "ac474379f3b44a6ba04382037622927d855b0fe23ec4487c3405af5a9a631e0f",
-    "rules": ("service_token", "credential_url", "github_token"),
+    "sourceSha": "30786562e236aab6a924981c62aa61b920132c76",
+    "planSha256": "4243432f63377a19a75746f5f41d345f24db3d7176aa2e446ccee3aa3a4bff11",
+    "rules": ("service_token", "credential_url", "github_token", "aws_access_key", "private_key",
+              "private_runtime_path"),
 }
 # All six complete PEMs in this exact public binary match GnuTLS 3.7.9's
 # lib/crypto-selftests-pk.c. This qualifies only private_key after reading and
@@ -92,7 +101,7 @@ PUBLIC_GNUTLS_SELF_TEST = {
 LIMITATIONS = [
     "Heuristic detection is not proof that an image contains no secrets.",
     "Arbitrary, encoded/encrypted credentials and nested archives may evade detection.",
-    "GnuTLS qualification is exact and hash-bound. Explicit public-member qualification additionally requires the code-pinned source/manifest and complete exact member bytes for its three permitted rules; other public fixtures still cause refusals.",
+    "GnuTLS qualification is exact and hash-bound. Explicit public-member qualification additionally requires the code-pinned source/manifest and complete exact regular-member bytes for each permitted rule; unplanned rules, paths and changed fixtures still cause refusals.",
     "Match lengths and syntax flags describe the first retained scan-window match, which may be a bounded prefix.",
     "Counts are rule/scan-unit pairs, not unique credentials: each TAR member occurrence, JSON key/string occurrence, explicit metadata value or standalone byte input is a unit.",
     "Overlapping chunks and path/link checks share their member unit; repeated members or layers count separately. PAX JSON has its own key/string units.",
@@ -120,6 +129,8 @@ class Limits:
     tar_metadata_bytes: int = 64 * 1024
     json_nodes: int = 1000000
     findings: int = 64
+    export_entries: int = 2048
+    export_depth: int = 16
 
 
 class Refusal(Exception):
@@ -129,6 +140,182 @@ class Refusal(Exception):
 def require(condition, code):
     if not condition:
         raise Refusal(code)
+
+
+def _directory_fingerprint(info):
+    return tuple(getattr(info, key) for key in
+                 ("st_dev", "st_ino", "st_mode", "st_uid", "st_gid", "st_size", "st_mtime_ns", "st_ctime_ns"))
+
+
+def _entry_type(info):
+    if stat.S_ISLNK(info.st_mode):
+        return "symlink"
+    if stat.S_ISDIR(info.st_mode):
+        return "directory"
+    if stat.S_ISREG(info.st_mode):
+        return "regular"
+    return "special"
+
+
+def capture_empty_ingest(directory):
+    """Snapshot only an absent or genuinely empty, nonlink root ingest store.
+
+    This is transport metadata, not a namespace or content allowlist. The token
+    stays private in the caller; no path, entry name or inode enters diagnostics.
+    """
+    root = Path(directory)
+    descriptor = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        before = os.fstat(descriptor)
+        require(stat.S_ISDIR(before.st_mode), "unsafe_export_root")
+        try:
+            entry = os.stat("ingest", dir_fd=descriptor, follow_symlinks=False)
+        except FileNotFoundError:
+            entry = None
+        if entry is not None:
+            require(stat.S_ISDIR(entry.st_mode) and not stat.S_ISLNK(entry.st_mode), "unsafe_export_ingest")
+            child = os.open("ingest", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                            dir_fd=descriptor)
+            try:
+                current = os.fstat(child)
+                require(_directory_fingerprint(current) == _directory_fingerprint(entry), "export_transport_changed")
+                with os.scandir(child) as entries:
+                    require(next(entries, None) is None, "nonempty_export_ingest")
+                require(_directory_fingerprint(current) == _directory_fingerprint(os.fstat(child)) and
+                        _directory_fingerprint(current) == _directory_fingerprint(
+                            os.stat("ingest", dir_fd=descriptor, follow_symlinks=False)), "export_transport_changed")
+                token = _directory_fingerprint(current)
+            finally:
+                os.close(child)
+        else:
+            token = None
+        after = os.fstat(descriptor)
+        require(_directory_fingerprint(before) == _directory_fingerprint(after) and
+                _directory_fingerprint(after) == _directory_fingerprint(root.lstat()), "export_transport_changed")
+        return _directory_fingerprint(after), token
+    finally:
+        os.close(descriptor)
+
+
+def require_unchanged_empty_ingest(directory, snapshot):
+    require(capture_empty_ingest(directory) == snapshot, "export_transport_changed")
+
+
+def inspect_export_structure(directory, limits=None):
+    """Bounded metadata-only inventory; never follow links or expose names.
+
+    Complete traversal does not admit OCI graph/content semantics. Unsafe entry
+    types are counted without following them, and still refuse the structure.
+    Limits stop traversal with explicitly incomplete aggregate coverage.
+    """
+    selected = limits or Limits()
+    counts = dict.fromkeys(("entries", "directories", "regularFiles", "symlinks", "hardlinkedFiles",
+                            "specialFiles", "regularFileBytes", "allocatedFileBytes", "blobFiles", "blobBytes"), 0)
+    roots = {name: {"present": False, "type": "absent"}
+             for name in ("ociLayout", "indexJson", "blobs")}
+    roots["ingest"] = {"present": False, "type": "absent", "genuinelyEmpty": False}
+    known = {"oci-layout": "ociLayout", "index.json": "indexJson", "blobs": "blobs", "ingest": "ingest"}
+    result = {"schema": "openclaw.oci-export-structure.v1", "status": "refused", "reason": None,
+              "counts": counts,
+              "coverage": {"traversalComplete": False, "byteCountsComplete": False,
+                           "metadataOnly": True, "linksFollowed": False},
+              "limits": {"entries": 2048, "depth": 16, "blobs": Limits().blobs}, "knownRoot": roots}
+    reason, complete, root_fd = None, False, None
+
+    class StopTraversal(Exception):
+        pass
+
+    def note(code):
+        nonlocal reason
+        if reason is None:
+            reason = code
+
+    def visit(descriptor, depth, scope=None):
+        nonlocal reason
+        before = os.fstat(descriptor)
+        children = 0
+        with os.scandir(descriptor) as entries:
+            for entry in entries:
+                if counts["entries"] >= selected.export_entries:
+                    reason = "export_entry_limit"
+                    raise StopTraversal()
+                info = entry.stat(follow_symlinks=False)
+                kind = _entry_type(info)
+                counts["entries"] += 1
+                children += 1
+                if depth == 0 and entry.name in known:
+                    roots[known[entry.name]].update(present=True, type=kind)
+                if kind == "symlink":
+                    counts["symlinks"] += 1
+                    note("export_symlink")
+                    continue
+                if kind == "special":
+                    counts["specialFiles"] += 1
+                    note("export_special_type")
+                    continue
+                if kind == "regular":
+                    counts["regularFiles"] += 1
+                    counts["regularFileBytes"] += info.st_size
+                    counts["allocatedFileBytes"] += getattr(info, "st_blocks", 0) * 512
+                    if info.st_nlink != 1:
+                        counts["hardlinkedFiles"] += 1
+                        note("export_hardlink")
+                    if scope == "blobStore":
+                        counts["blobFiles"] += 1
+                        counts["blobBytes"] += info.st_size
+                    continue
+                counts["directories"] += 1
+                if depth >= selected.export_depth:
+                    reason = "export_depth_limit"
+                    raise StopTraversal()
+                child_scope = ("blobs" if depth == 0 and entry.name == "blobs" else
+                               "blobStore" if scope == "blobs" and entry.name == "sha256" else None)
+                child = os.open(entry.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                                dir_fd=descriptor)
+                try:
+                    require(_directory_fingerprint(info) == _directory_fingerprint(os.fstat(child)),
+                            "export_structure_changed")
+                    child_count = visit(child, depth + 1, child_scope)
+                    require(_directory_fingerprint(info) == _directory_fingerprint(
+                        os.stat(entry.name, dir_fd=descriptor, follow_symlinks=False)), "export_structure_changed")
+                    if depth == 0 and entry.name == "ingest":
+                        roots["ingest"]["genuinelyEmpty"] = child_count == 0
+                finally:
+                    os.close(child)
+        require(_directory_fingerprint(before) == _directory_fingerprint(os.fstat(descriptor)),
+                "export_structure_changed")
+        return children
+
+    try:
+        require(type(selected.export_entries) is int and 0 < selected.export_entries <= 2048 and
+                type(selected.export_depth) is int and 0 < selected.export_depth <= 16 and
+                type(selected.blobs) is int and 0 <= selected.blobs <= Limits().blobs,
+                "invalid_export_structure_limits")
+        result["limits"] = {"entries": selected.export_entries, "depth": selected.export_depth, "blobs": selected.blobs}
+        root = Path(directory)
+        root_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        initial = os.fstat(root_fd)
+        require(stat.S_ISDIR(initial.st_mode), "unsafe_export_root")
+        visit(root_fd, 0)
+        require(_directory_fingerprint(initial) == _directory_fingerprint(root.lstat()), "export_structure_changed")
+        complete = True
+    except StopTraversal:
+        pass
+    except Refusal as error:
+        reason = str(error)
+    except (OSError, ValueError, TypeError, AttributeError, OverflowError):
+        reason = "export_structure_unreadable"
+    finally:
+        if root_fd is not None:
+            os.close(root_fd)
+    if not complete:
+        roots["ingest"]["genuinelyEmpty"] = False
+    result["status"] = "complete" if complete and reason is None else "refused"
+    result["reason"] = reason
+    result["coverage"]["traversalComplete"] = complete
+    result["coverage"]["byteCountsComplete"] = complete and not any(
+        counts[key] for key in ("symlinks", "specialFiles", "hardlinkedFiles"))
+    return result
 
 
 def sha256(data):
@@ -278,6 +465,7 @@ class Inspector:
         self.qualified_public_members = {}
         self.provenance_subjects_observed = 0
         self.provenance_subject_diagnostics = None
+        self.export_transport_snapshot = _MISSING
 
     def enable_public_member_qualification(self):
         plan, trusted = self.public_comparisons, PUBLIC_MEMBER_QUALIFICATION
@@ -437,11 +625,12 @@ class Inspector:
         self.findings.append(finding)
 
     def scan_bytes(self, data, location, blob_digest=None, *, previous_byte=b"", pending_private_key=None,
-                   pending_public_members=None):
+                   pending_public_members=None, final_chunk=True):
         if self.unit_kind is None:
             with self.scan_unit("byte_input"):
                 self.scan_bytes(data, location, blob_digest, previous_byte=previous_byte,
-                                pending_private_key=pending_private_key, pending_public_members=pending_public_members)
+                                pending_private_key=pending_private_key, pending_public_members=pending_public_members,
+                                final_chunk=final_chunk)
             return
         # Preserve the real predecessor for both sk- and AWS lookbehind. Search
         # after that byte so the context itself never becomes a new match start.
@@ -454,6 +643,14 @@ class Inspector:
             return "ascii_delimiter" if byte[0] < 128 else "non_ascii"
         for rule, pattern in PATTERNS:
             found = pattern.search(window, len(previous_byte))
+            # Defer only an unresolved prefix of the excluded name; it fits in
+            # the retained overlap. Other credentials remain immediate findings,
+            # including when a later member read fails. EOF flags truncated names.
+            if found and rule == "service_token" and not final_chunk:
+                predecessor = window[max(0, found.start() - 1):found.start()]
+                if ((not predecessor or re.fullmatch(rb"[\x00\t\r\n ,\"']", predecessor)) and
+                        OPENSSH_SK_ALGORITHM.startswith(window[found.start():])):
+                    continue
             if found:
                 diagnostics = {"matchLength": found.end() - found.start(), "syntaxFlags": {
                     "leftContext": context(window[max(0, found.start() - 1):found.start()], "input_start"),
@@ -586,7 +783,7 @@ class Inspector:
                 parts.append(part)
         return "/".join(parts)
 
-    def scan_path(self, path, digest):
+    def scan_path(self, path, digest, *, pending_public_members=None):
         parts = path.lower().split("/")
         leaf = parts[-1]
         # Empty runtime directories are normal; this applies to files/links only.
@@ -597,7 +794,10 @@ class Inspector:
                          "openclaw.sqlite", "openclaw-agent.sqlite") or
                 any(leaf.startswith(db + "-") for db in ("openclaw.sqlite", "openclaw-agent.sqlite")) or
                 ("gcloud" in parts and "credential" in leaf)):
-            self.finding("private_runtime_path", path, digest)
+            if pending_public_members is not None and "private_runtime_path" in pending_public_members:
+                pending_public_members["private_runtime_path"] = ("private_runtime_path", path, digest)
+            else:
+                self.finding("private_runtime_path", path, digest)
 
     def scan_layer(self, descriptor):
         media_type = descriptor.get("mediaType")
@@ -649,16 +849,14 @@ class Inspector:
                         comparisons = self.begin_public_comparisons(name, member)
                         if member.isdir():
                             continue
-                        self.scan_path(name, digest)
                         if member.issym() or member.islnk():
+                            self.scan_path(name, digest)
                             target = self.safe_name(member.linkname, link=True,
                                                     parent=name.rpartition("/")[0] if member.issym() else "")
                             self.scan_path(target, digest)
                             self.scan_bytes(member.linkname.encode("utf-8", "surrogatepass"), name, digest)
                             continue
                         self.counts["files"] += 1
-                        file = archive.extractfile(member)  # A stream only: never extract to disk.
-                        require(file is not None, "missing_member_stream")
                         total, tail, previous_byte = 0, b"", b""
                         public = PUBLIC_GNUTLS_SELF_TEST
                         candidate = (public["rule"] == "private_key" and public["blobDigest"] == digest and
@@ -669,6 +867,12 @@ class Inspector:
                         public_pending = dict.fromkeys(public_candidates) if self.qualify_public_members else {}
                         pending = []
                         try:
+                            # Only an exact planned regular member can defer a path
+                            # finding. The full hash below qualifies it; every failed
+                            # or incomplete read flushes the finding in finally.
+                            self.scan_path(name, digest, pending_public_members=public_pending)
+                            file = archive.extractfile(member)  # A stream only: never extract to disk.
+                            require(file is not None, "missing_member_stream")
                             while True:
                                 chunk = file.read(CHUNK)
                                 if not chunk:
@@ -682,7 +886,8 @@ class Inspector:
                                 window = tail + chunk
                                 self.scan_bytes(window, name, digest, previous_byte=previous_byte,
                                                 pending_private_key=pending if candidate else None,
-                                                pending_public_members=public_pending)
+                                                pending_public_members=public_pending,
+                                                final_chunk=total == member.size)
                                 # Preserve lookbehind at a clipped overlap boundary;
                                 # short reads retain file-start semantics until clipping.
                                 previous_byte = window[-OVERLAP - 1:-OVERLAP]
@@ -722,8 +927,14 @@ class Inspector:
     def verify_export_closure(self):
         # The workflow exports the entire layout. Reject extras instead of
         # silently approving uninspected files or orphaned blobs in that folder.
+        if self.export_transport_snapshot is _MISSING:
+            self.export_transport_snapshot = capture_empty_ingest(self.directory)
+        require_unchanged_empty_ingest(self.directory, self.export_transport_snapshot)
+        expected_root = {"oci-layout", "index.json", "blobs"}
+        if self.export_transport_snapshot[1] is not None:
+            expected_root.add("ingest")
         for directory, expected in (
-                (self.directory, {"oci-layout", "index.json", "blobs"}),
+                (self.directory, expected_root),
                 (self.directory / "blobs", {"sha256"}),
                 (self.directory / "blobs" / "sha256", {digest[7:] for digest in self.blobs})):
             seen = set()
@@ -733,6 +944,7 @@ class Inspector:
                     seen.add(entry.name)
                     require(len(seen) <= self.limits.blobs + 3, "export_entry_limit")
             require(seen == expected, "missing_export_entry")
+        require_unchanged_empty_ingest(self.directory, self.export_transport_snapshot)
 
     def attestation_config(self, manifest, image):
         config = manifest.get("config")
@@ -759,6 +971,7 @@ class Inspector:
         return value
 
     def run(self):
+        self.export_transport_snapshot = capture_empty_ingest(self.directory)
         require(type(self.limits.findings) is int and 0 <= self.limits.findings <= MAX_REPRESENTATIVES,
                 "invalid_representative_limit")
         require(isinstance(self.index_digest, str) and DIGEST.fullmatch(self.index_digest), "invalid_index_digest")
@@ -839,8 +1052,10 @@ def inspect_layout(oci_dir, expected_index_digest, source_sha, tooling_sha, limi
                    qualify_public_members=False):
     """Return sanitized receipt; callers must require passed AND inspectionComplete."""
     inspector = Inspector(oci_dir, expected_index_digest, source_sha, tooling_sha, limits or Limits())
+    structure = inspect_export_structure(oci_dir, inspector.limits)
     complete, error = False, None
     try:
+        require(structure["status"] == "complete", structure["reason"] or "export_structure_refused")
         require(type(qualify_public_members) is bool, "invalid_public_member_qualification_mode")
         if public_comparisons is not None:
             inspector.load_public_comparisons(public_comparisons)
@@ -862,6 +1077,7 @@ def inspect_layout(oci_dir, expected_index_digest, source_sha, tooling_sha, limi
         "schema": "openclaw.hosted-privacy.v2",
         "status": "passed" if complete and inspector.finding_total == 0 and qualification_satisfied else "failed",
         "inspectionComplete": complete,
+        "exportStructure": structure,
         "indexDigest": expected_index_digest if isinstance(expected_index_digest, str) and DIGEST.fullmatch(expected_index_digest) else None,
         "sourceSha": source_sha if isinstance(source_sha, str) and SHA.fullmatch(source_sha) else None,
         "toolingSha": tooling_sha if isinstance(tooling_sha, str) and SHA.fullmatch(tooling_sha) else None,
@@ -904,8 +1120,12 @@ def main():
     parser.add_argument("--output", required=True)
     parser.add_argument("--public-comparisons", help="Optional reviewed public-member comparison manifest; diagnostic only")
     parser.add_argument("--qualify-public-members", action="store_true",
-                        help="Qualify only the code-pinned public manifest/source and permitted member-body rules")
+                        help="Qualify only the code-pinned public manifest/source and exact regular-member rules")
     args = parser.parse_args()
+    # Persist a bounded safe namespace observation before any expensive parsing
+    # or decompression. The data-only owner independently binds a fresh view.
+    print(json.dumps({"recordType": "export_structure",
+                      **inspect_export_structure(args.oci_dir)}), flush=True)
     result = inspect_layout(args.oci_dir, args.expected_index_digest, args.source_sha, args.tooling_sha,
                             public_comparisons=args.public_comparisons, qualify_public_members=args.qualify_public_members)
     encoded = json.dumps(result, sort_keys=True, separators=(",", ":")) + "\n"
