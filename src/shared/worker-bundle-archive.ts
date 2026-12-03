@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { createReadStream } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
-import { pipeline } from "node:stream/promises";
+import { finished } from "node:stream/promises";
 import * as tar from "tar";
 import { sha256File } from "../infra/directory-durability.js";
 import { root as fsSafeRoot } from "../infra/fs-safe.js";
@@ -44,24 +44,24 @@ export async function readWorkerBundleArchiveManifest(
   tarballPath: string,
   limits: WorkerBundleArchiveLimits,
 ): Promise<WorkerBundleHashEntry[]> {
-  const pending: Array<{
-    path: string;
-    mode: number | undefined;
-    headerSize: number;
-    actualSize: number;
-    type: string;
-    sha256?: string;
-    error?: Error;
-  }> = [];
+  const entries: WorkerBundleHashEntry[] = [];
   const paths = new Set<string>();
   let expandedBytes = 0;
-  const parser = tar.list({
-    strict: true,
-    maxDepth: MAX_ARCHIVE_DEPTH,
-    maxDecompressionRatio: MAX_DECOMPRESSION_RATIO,
-    onReadEntry(entry) {
-      try {
+  // Preserve the compressed read grouping used for ratio admission. tar's
+  // file reader starts with smaller chunks, which changes prefix ratios.
+  const input = createReadStream(tarballPath, { highWaterMark: 16 * 1024 * 1024 });
+  try {
+    await tar.list({
+      input,
+      strict: true,
+      // Validate literal archive names on every platform, before extraction.
+      platform: "posix",
+      maxDecompressionRatio: MAX_DECOMPRESSION_RATIO,
+      async onEntry(entry) {
         const entryPath = requireArchivePath(entry.path);
+        if (entryPath.split("/").length > MAX_ARCHIVE_DEPTH) {
+          throw new Error(`Worker bundle archive path exceeds its depth limit: ${entryPath}`);
+        }
         if (paths.has(entryPath)) {
           throw new Error(`Duplicate worker bundle archive path: ${entryPath}`);
         }
@@ -76,60 +76,50 @@ export async function readWorkerBundleArchiveManifest(
         if (!Number.isSafeInteger(expandedBytes) || expandedBytes > limits.maxExpandedBytes) {
           throw new Error("Worker bundle archive exceeds its expanded byte limit");
         }
+        if (entry.type !== "File" || entry.mode === undefined) {
+          throw new Error(`Invalid worker bundle tar entry: ${entryPath}`);
+        }
         const hash = createHash("sha256");
-        const item = {
+        let actualSize = 0;
+        const body = entry.body.getReader();
+        try {
+          for (;;) {
+            const { done, value } = await body.read();
+            if (done) {
+              break;
+            }
+            actualSize += value.byteLength;
+            if (!Number.isSafeInteger(actualSize) || actualSize > entry.size) {
+              throw new Error(`Invalid worker bundle tar entry: ${entryPath}`);
+            }
+            hash.update(value);
+          }
+        } catch (error) {
+          // Cancel this body without hiding its error. tar.list's finally
+          // closes the archive reader and its decompressor/input iterator.
+          await body.cancel(error).catch(() => {});
+          throw error;
+        } finally {
+          body.releaseLock();
+        }
+        if (actualSize !== entry.size) {
+          throw new Error(`Invalid worker bundle tar entry: ${entryPath}`);
+        }
+        entries.push({
           path: entryPath,
-          mode: entry.mode,
-          headerSize: entry.size,
-          actualSize: 0,
-          type: entry.type,
-        } as (typeof pending)[number];
-        pending.push(item);
-        entry.on("data", (chunk: Buffer) => {
-          item.actualSize += chunk.byteLength;
-          hash.update(chunk);
+          mode: process.platform === "win32" ? WORKER_BUNDLE_ARTIFACT_MODE : entry.mode,
+          size: actualSize,
+          sha256: hash.digest("hex"),
         });
-        entry.on("end", () => {
-          item.sha256 = hash.digest("hex");
-        });
-        entry.on("error", (error) => {
-          item.error = error instanceof Error ? error : new Error(String(error));
-        });
-      } catch (error) {
-        // Entry callbacks run outside the awaited promise. Abort through tar's error owner.
-        parser.abort(error instanceof Error ? error : new Error(String(error)));
-      }
-    },
-  });
-  try {
-    // Match tar.list(file): compressed read grouping affects its prefix ratio check.
-    await pipeline(createReadStream(tarballPath, { highWaterMark: 16 * 1024 * 1024 }), parser);
-  } catch (error) {
-    // Parser has no destroy method; release its decompressor on parser and input failures too.
-    parser.abort(error instanceof Error ? error : new Error(String(error)));
-    throw error;
+      },
+    });
+  } finally {
+    // Also close on a failure before tar acquires its input iterator. Observe
+    // stream completion so no late input error is left without an owner.
+    input.destroy();
+    await finished(input, { cleanup: true }).catch(() => {});
   }
-  return pending
-    .map((entry): WorkerBundleHashEntry => {
-      if (entry.error) {
-        throw entry.error;
-      }
-      if (
-        entry.type !== "File" ||
-        entry.mode === undefined ||
-        entry.actualSize !== entry.headerSize ||
-        entry.sha256 === undefined
-      ) {
-        throw new Error(`Invalid worker bundle tar entry: ${entry.path}`);
-      }
-      return {
-        path: entry.path,
-        mode: process.platform === "win32" ? WORKER_BUNDLE_ARTIFACT_MODE : entry.mode,
-        size: entry.actualSize,
-        sha256: entry.sha256,
-      };
-    })
-    .toSorted((left, right) => compareWorkerBundlePaths(left.path, right.path));
+  return entries.toSorted((left, right) => compareWorkerBundlePaths(left.path, right.path));
 }
 
 export async function readWorkerBundleDirectoryManifest(params: {

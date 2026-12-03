@@ -47,10 +47,8 @@ describe.skipIf(process.platform === "win32")("backup SQLite symbolic link loops
         const entries: string[] = [];
         await tar.t({
           file: archive.archivePath,
-          gzip: true,
           onentry: (entry) => {
             entries.push(entry.path);
-            entry.resume();
           },
         });
         expect(entries).not.toContain(`${archivedDirectory}/cycle.sqlite`);
