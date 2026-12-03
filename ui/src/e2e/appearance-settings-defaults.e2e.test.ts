@@ -2,6 +2,7 @@
 import path from "node:path";
 import type { Locator, Page } from "playwright";
 import { beforeEach, expect, it } from "vitest";
+import type { ApplicationContext } from "../app/context.ts";
 import { importCustomThemeFromUrl } from "../pages/config/custom-theme-import.ts";
 import { createControlUiE2eArtifactDir } from "../test-helpers/control-ui-e2e-artifacts.ts";
 import {
@@ -634,6 +635,7 @@ suite.define(() => {
       },
     });
 
+    let provenanceAssertionFailed = false;
     try {
       const response = await page.goto(`${suite.server.baseUrl}settings/appearance`);
       expect(response?.status()).toBe(200);
@@ -727,9 +729,127 @@ suite.define(() => {
         .locator("wa-dropdown.sidebar-more-menu")
         .getByRole("menuitem", { name: "Edit pinned items" })
         .click();
-      await expect
-        .poll(() => customizeMenu.locator(".sidebar-customize-menu__provenance").textContent())
-        .toContain("Stored in this browser only");
+      try {
+        await expect
+          .poll(() => customizeMenu.locator(".sidebar-customize-menu__provenance").textContent())
+          .toContain("Stored in this browser only");
+      } catch (error) {
+        provenanceAssertionFailed = true;
+        let diagnosticTimer: ReturnType<typeof setTimeout> | undefined;
+        try {
+          try {
+            const diagnostic = await Promise.race([
+              page.evaluate(() => {
+                const app = document.querySelector("openclaw-app") as
+                  | (HTMLElement & { runtime?: { context?: ApplicationContext } })
+                  | null;
+                const shell = document.querySelector("openclaw-app-shell") as
+                  | (HTMLElement & {
+                      runtime?: { context?: ApplicationContext };
+                      navigationSidebar?: HTMLElement;
+                    })
+                  | null;
+                const context = (app?.runtime ?? shell?.runtime)?.context;
+                const sidebars = document.querySelectorAll("openclaw-app-sidebar");
+                const sidebar = sidebars[0] as
+                  | (HTMLElement & {
+                      preferencesBrowserOnly?: unknown;
+                      sidebarMenus?: {
+                        customizeMenuPosition?: unknown;
+                        moreMenuPosition?: unknown;
+                      };
+                    })
+                  | undefined;
+                const menus = sidebar?.querySelectorAll(
+                  "wa-dropdown.sidebar-customize-menu:not(.sidebar-more-menu):not(.sidebar-agent-menu)",
+                );
+                const menu = menus?.[0];
+                const notes = Array.from(menus ?? []).flatMap((entry) =>
+                  Array.from(entry.querySelectorAll(".sidebar-customize-menu__provenance")),
+                );
+                const note = notes[0];
+                const noteText = note?.textContent?.trim();
+                const popup = menu?.shadowRoot?.querySelector("wa-popup");
+                const panel = menu?.shadowRoot?.querySelector('[part="menu"]');
+                const more = sidebar?.querySelector("wa-dropdown.sidebar-more-menu");
+                const chat = document.querySelector("wa-dropdown.chat-header-session-menu");
+                const boolean = (value: unknown) => (typeof value === "boolean" ? value : null);
+                const open = (element: Element | null | undefined) =>
+                  boolean(element && Reflect.get(element, "open"));
+                const visible = (element: Element | null | undefined) =>
+                  element
+                    ? element.getClientRects().length > 0 &&
+                      getComputedStyle(element).display !== "none" &&
+                      getComputedStyle(element).visibility !== "hidden"
+                    : null;
+                const snapshot = context?.gateway.snapshot;
+                const scopes = snapshot?.hello?.auth?.scopes;
+                const phase = snapshot?.phase;
+                const owners = sidebar?.sidebarMenus;
+                return {
+                  capture: "completed",
+                  sidebarCount: sidebars.length,
+                  sidebarConnected: sidebar?.isConnected ?? false,
+                  sidebarMatchesRetained: shell?.navigationSidebar
+                    ? shell.navigationSidebar === sidebar
+                    : null,
+                  preferencesBrowserOnly: boolean(sidebar?.preferencesBrowserOnly),
+                  customizeMenuCount: menus?.length ?? 0,
+                  pinEditorCount: sidebar?.querySelectorAll(".sidebar-pin-editor-menu").length ?? 0,
+                  noteCount: notes.length,
+                  noteContainsBrowserOnly:
+                    noteText?.includes("Stored in this browser only") ?? null,
+                  noteHasText: noteText === undefined ? null : noteText.length > 0,
+                  customizeConnected: menu?.isConnected ?? false,
+                  customizeOpen: open(menu),
+                  popupActive: boolean(popup && Reflect.get(popup, "active")),
+                  panelHasVisibleBox: visible(panel),
+                  noteHasVisibleBox: visible(note),
+                  moreOpen: open(more),
+                  chatOpen: open(chat),
+                  gatewayPhase:
+                    [
+                      "stopped",
+                      "connecting",
+                      "starting",
+                      "connected",
+                      "reconnecting",
+                      "reload-required",
+                      "offline",
+                    ].find((known) => known === phase) ?? "unknown",
+                  runtimeCanPatch: boolean(context?.runtimeConfig.canPatch),
+                  runtimeConnected: boolean(context?.runtimeConfig.state.connected),
+                  operatorReadPresent: Array.isArray(scopes)
+                    ? scopes.includes("operator.read")
+                    : null,
+                  operatorAdminPresent: Array.isArray(scopes)
+                    ? scopes.includes("operator.admin")
+                    : null,
+                  customizeOwnerPresent: owners ? owners.customizeMenuPosition != null : null,
+                  moreOwnerPresent: owners ? owners.moreMenuPosition != null : null,
+                  menuOwnersEqual:
+                    owners?.customizeMenuPosition && owners.moreMenuPosition
+                      ? owners.customizeMenuPosition === owners.moreMenuPosition
+                      : null,
+                };
+              }),
+              new Promise((resolve) => {
+                diagnosticTimer = setTimeout(() => resolve({ capture: "deadline" }), 1_000);
+              }),
+            ]);
+            console.error("[appearance-read-only-reload-diagnostic]", JSON.stringify(diagnostic));
+          } finally {
+            clearTimeout(diagnosticTimer);
+          }
+        } catch {
+          try {
+            console.error("[appearance-read-only-reload-diagnostic]", '{"capture":"unavailable"}');
+          } catch {
+            // Diagnostic logging must not replace the original assertion error.
+          }
+        }
+        throw error;
+      }
       await expect
         .poll(() =>
           customizeMenu
@@ -739,7 +859,13 @@ suite.define(() => {
         .toBe("true");
       expect(await gateway.getRequests("config.patch")).toHaveLength(0);
     } finally {
-      await context.close();
+      try {
+        await context.close();
+      } catch (closeError) {
+        if (!provenanceAssertionFailed) {
+          throw closeError;
+        }
+      }
     }
   });
 
