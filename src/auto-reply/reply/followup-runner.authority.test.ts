@@ -34,6 +34,7 @@ import { createTestReplyOperation } from "./reply-run-registry.test-helpers.js";
 // Native queue, original-source issuer/assertions, bootstrap comparator and both
 // ALS implementations stay real. Only database admission, model execution and
 // delivery use the same isolated seams as followup-runner.turn-callbacks.test.ts.
+// mock-isolation: Keep database/compaction admission outside this original-source queue-to-execution proof.
 vi.mock("./followup-turn-admission.js", () => ({
   admitFollowupTurn: async ({ queued }: Parameters<typeof admitFollowupTurn>[0]) => {
     const turn = createFollowupTurnTestTurn({ runId: `unit-${queued.prompt}`, queued });
@@ -41,9 +42,11 @@ vi.mock("./followup-turn-admission.js", () => ({
     return { kind: "admitted", turn };
   },
 }));
+// mock-isolation: Aborted test turns have no usage to persist; keep accounting's session writers unloaded.
 vi.mock("./agent-runner-result-accounting.js", () => ({
   accountFollowupTurn: async () => undefined,
 }));
+// mock-isolation: Suppress test-turn delivery without loading outbound transport/plugin runtimes.
 vi.mock("./followup-delivery.js", () => ({
   resolveFollowupDeliveryDecision: async () => ({ kind: "suppress", reason: "aborted" }),
   deliverFollowupDecision: async () => ({ kind: "completed", payloads: [] }),
@@ -99,7 +102,9 @@ function observeExecution(params: AgentTurnParams, expected: FollowupRun) {
   // Record the real guard's result, including any denial. Assertions run outside
   // the model seam so product failure handling cannot swallow a test assertion.
   try {
-    bootstrapAllowed = captureSessionControlAuthority(params.opts?.operatorAuthority)?.allows("operator.write");
+    bootstrapAllowed = captureSessionControlAuthority(params.opts?.operatorAuthority)?.allows(
+      "operator.write",
+    );
   } catch (error) {
     bootstrapError = error;
   }
@@ -140,10 +145,10 @@ describe("actual queued-turn original-source boundary", () => {
   it.for(["before drain", "enqueue during drain", "deferred restart"] as const)(
     "clears an expired unrelated caller/operator on every item and preserves its source through %s",
     async (scenario, { signal }) => {
-      const entryGate = createDeferred<void>();
-      const firstStarted = createDeferred<void>();
-      const releaseFirst = createDeferred<void>();
-      const completed = [createDeferred<void>(), createDeferred<void>()];
+      const entryGate = createDeferred();
+      const firstStarted = createDeferred();
+      const releaseFirst = createDeferred();
+      const completed = [createDeferred(), createDeferred()];
       const items = new Map<string, FollowupRun>();
       const nativeRunner = runner();
       const incoming: Array<{
@@ -189,16 +194,30 @@ describe("actual queued-turn original-source boundary", () => {
           onSettled: () => completed[index]!.resolve(),
         };
         items.set(item, queued);
-        expect(enqueueFollowupRun(key, queued, createQueueSettings({ mode: "followup" }), "none", callback, false)).toBe(true);
+        expect(
+          enqueueFollowupRun(
+            key,
+            queued,
+            createQueueSettings({ mode: "followup" }),
+            "none",
+            callback,
+            false,
+          ),
+        ).toBe(true);
       };
       enqueue("B", 0);
-      if (scenario !== "enqueue during drain") enqueue("C", 1);
+      if (scenario !== "enqueue during drain") {
+        enqueue("C", 1);
+      }
       try {
         await withUnrelatedInvocation(async () => scheduleFollowupDrain(key, callback));
         entryGate.resolve();
         await withinTest(firstStarted.promise, signal);
-        if (scenario === "enqueue during drain") enqueue("C", 1);
-        else if (scenario === "deferred restart") scheduleFollowupDrain(key, callback);
+        if (scenario === "enqueue during drain") {
+          enqueue("C", 1);
+        } else if (scenario === "deferred restart") {
+          scheduleFollowupDrain(key, callback);
+        }
         releaseFirst.resolve();
         await withinTest(Promise.all(completed.map((item) => item.promise)), signal);
         await vi.runAllTimersAsync();
@@ -212,7 +231,9 @@ describe("actual queued-turn original-source boundary", () => {
           expect(entry.invocation?.signal.aborted).toBe(true);
         }
         expect(snapshots).toHaveLength(incoming.length);
-        for (const snapshot of snapshots) assertOriginalAtExecution(snapshot);
+        for (const snapshot of snapshots) {
+          assertOriginalAtExecution(snapshot);
+        }
       } finally {
         entryGate.resolve();
         releaseFirst.resolve();
@@ -220,17 +241,19 @@ describe("actual queued-turn original-source boundary", () => {
     },
   );
 
-  it("defers the actual after-clear callback then clears the unrelated clearing owner at execution", async ({ signal }) => {
+  it("defers the actual after-clear callback then clears the unrelated clearing owner at execution", async ({
+    signal,
+  }) => {
     const queued = createQueueTestRun({ prompt: "after-clear", messageId: "after-clear" });
     queued.operatorAuthority = originalSource("original-after-clear");
-    const settled = createDeferred<void>();
+    const settled = createDeferred();
     queued.turnAdoptionLifecycle = {
       admission: "cancel-only",
       onAdopted() {},
       onSettled: () => settled.resolve(),
     };
     const canonicalRunner = runner();
-    const gate = createDeferred<void>();
+    const gate = createDeferred();
     let inheritedCaller: ReturnType<typeof getGatewayToolCallerIdentity>;
     let inheritedInvocation: ReturnType<typeof readOperatorToolGatewayAuthority>;
     let snapshot: ReturnType<typeof observeExecution> | undefined;
@@ -246,10 +269,15 @@ describe("actual queued-turn original-source boundary", () => {
       snapshot = observeExecution(params, queued);
       return { runId: "after-clear", outcome: { kind: "aborted", reason: "user" } };
     });
-    expect(enqueueFollowupRun(key, queued, createQueueSettings({ mode: "followup" }), "none", callback, false)).toBe(true);
+    expect(
+      enqueueFollowupRun(key, queued, createQueueSettings({ mode: "followup" }), "none", callback, false),
+    ).toBe(true);
     // The native fixture registers a real active ReplyOperation. The real callback
     // must stay parked until a different invocation actually completes that owner.
-    const replyOperation = createTestReplyOperation({ sessionKey: key, sessionId: queued.run.sessionId });
+    const replyOperation = createTestReplyOperation({
+      sessionKey: key,
+      sessionId: queued.run.sessionId,
+    });
     scheduleFollowupDrainAfterReplyOperationClear({
       operation: replyOperation,
       queueKey: key,

@@ -97,9 +97,11 @@ export function createFollowupRunner(
   const runFollowup = (queued: FollowupRun): Promise<void> =>
     withoutGatewayToolCallerIdentity(() =>
       runOutsideOperatorToolGatewayAuthority(() =>
-        withPluginRuntimeGatewayContextResolver(resolveGatewayContext, () => executeFollowup(queued), {
-          inheritRequestScope: false,
-        }),
+        withPluginRuntimeGatewayContextResolver(
+          resolveGatewayContext,
+          () => executeFollowup(queued),
+          { inheritRequestScope: false },
+        ),
       ),
     );
   const deliverProgress = async (

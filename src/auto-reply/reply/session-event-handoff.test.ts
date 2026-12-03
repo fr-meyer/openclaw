@@ -718,7 +718,6 @@ describe("session event target custody", () => {
   });
 });
 
-
 it("rejects an aborted original operator source before occurrence creation or reply dispatch", async () => {
   await withTargetFixture(async ({ env }) => {
     const target = await captureSessionEventTargetForHost("main", sessionKey, { env });

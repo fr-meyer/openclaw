@@ -17,12 +17,13 @@ import {
   withPluginRuntimeGatewayRequestScope,
 } from "../plugins/runtime/gateway-request-scope.js";
 import type { SpawnInput } from "../process/supervisor/types.js";
+import { roleScopesAllow } from "../shared/operator-scope-compat.js";
 import { withOpenClawTestState } from "../test-utils/openclaw-test-state.js";
 import {
   createOperationalRunInstanceRef,
   type AdmittedRunOperatorAuthority,
 } from "./admitted-run-context.js";
-import { deleteSession, markBackgrounded } from "./bash-process-registry.js";
+import { deleteSession, markBackgrounded, removeNotifyOnExit } from "./bash-process-registry.js";
 import { resetProcessRegistryForTests } from "./bash-process-registry.test-support.js";
 import { runExecProcess } from "./bash-tools.exec-runtime.js";
 import { createRunExit, runtimeManagedRun } from "./bash-tools.exec-runtime.test-support.js";
@@ -43,11 +44,13 @@ const seam = vi.hoisted(() => ({
 }));
 // Unit seams: no process/model/session admission runs here. All source, continuation,
 // refcount, invocation lifetime and caller ALS code remains real and unmocked.
-vi.mock("../auto-reply/reply/session-event-handoff.js", () => ({
+vi.mock("../auto-reply/reply/session-event-handoff.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../auto-reply/reply/session-event-handoff.js")>()),
   captureSessionEventTargetForHost: seam.target,
   enqueueSessionEventForHost: seam.enqueue,
 }));
-vi.mock("../process/supervisor/index.js", () => ({
+vi.mock("../process/supervisor/index.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../process/supervisor/index.js")>()),
   getProcessSupervisor: () => ({ spawn: seam.spawn, cancel: vi.fn(), cancelScope: vi.fn() }),
 }));
 
@@ -79,7 +82,8 @@ async function withLateExec(
     context.resolveGatewayContext = () => context;
     const client = createOperatorClient({
       profileName: "exec-custody",
-      scopes: ["operator.read", "operator.write"],
+      // Write implies read; approvals is not implied and must be removed by the ceiling.
+      scopes: ["operator.write", "operator.approvals"],
     });
     const abort = new AbortController();
     const captured = await captureGatewayOperatorRunAuthority({
@@ -115,7 +119,7 @@ async function withLateExec(
     let run: Awaited<ReturnType<typeof runExecProcess>> | undefined;
     try {
       run = await withPluginRuntimeGatewayRequestScope(
-        { client, context, resolveGatewayContext: () => context },
+        { client, context, resolveGatewayContext: () => context, isWebchatConnect: () => false },
         () =>
           withOperatorToolGatewayAuthority(
             { scopes: ["operator.write"], operatorRunAuthority: source },
@@ -134,7 +138,7 @@ async function withLateExec(
                   return runExecProcess({
                     command: "unit-controlled-exit",
                     workdir: process.cwd(),
-                    env: process.env,
+                    env: process.env as Record<string, string>,
                     usePty: false,
                     maxOutput: 2_000,
                     pendingMaxOutput: 2_000,
@@ -167,66 +171,97 @@ async function withLateExec(
 }
 
 describe("late exec completion source custody", () => {
-  it.for([true, false])("retains the original narrowed source through receipt settlement (delivered=%s)", async (delivered, { signal }) => {
-    await withLateExec("late output", async ({ run, exit, settled, source }) => {
-      let submission: {
-        caller: ReturnType<typeof getGatewayToolCallerIdentity>;
-        invocation: ReturnType<typeof readOperatorToolGatewayAuthority>;
-        ambient: AdmittedRunOperatorAuthority | undefined;
-        options: ExitEventOptions;
-      } | undefined;
-      seam.enqueue.mockImplementationOnce((_text, options) => {
-        // Capture observations only. Product notification catches must not swallow
-        // test assertions, so every assertion below runs outside the seam.
-        submission = {
-          caller: getGatewayToolCallerIdentity(),
-          invocation: readOperatorToolGatewayAuthority(),
-          ambient: getPluginRuntimeGatewayRequestScope()?.client?.internal?.operatorRunAuthority,
-          options,
-        };
-        return {
-          id: "unit-exec-occurrence",
-          cancel: () => false,
-          accepted: Promise.resolve({ ok: true }),
-          settled: settled.promise,
-        };
+  it.for([true, false])(
+    "retains the original narrowed source through receipt settlement (delivered=%s)",
+    async (delivered, { signal }) => {
+      await withLateExec("late output", async ({ run, exit, settled, source }) => {
+        let submission:
+          | {
+              caller: ReturnType<typeof getGatewayToolCallerIdentity>;
+              invocation: ReturnType<typeof readOperatorToolGatewayAuthority>;
+              ambient: AdmittedRunOperatorAuthority | undefined;
+              options: ExitEventOptions;
+            }
+          | undefined;
+        seam.enqueue.mockImplementationOnce((_text, options) => {
+          // Capture observations only. Product notification catches must not swallow
+          // test assertions, so every assertion below runs outside the seam.
+          submission = {
+            caller: getGatewayToolCallerIdentity(),
+            invocation: readOperatorToolGatewayAuthority(),
+            ambient: getPluginRuntimeGatewayRequestScope()?.client?.internal?.operatorRunAuthority,
+            options,
+          };
+          return {
+            id: "unit-exec-occurrence",
+            cancel: () => false,
+            accepted: Promise.resolve({ ok: true }),
+            settled: settled.promise,
+          };
+        });
+        exit.resolve(createRunExit());
+        await withinTest(run.promise, signal);
+        expect(seam.enqueue).toHaveBeenCalledOnce();
+        expect(submission).toBeDefined();
+        expect(submission?.caller).toBeUndefined();
+        expect(submission?.invocation).toBeUndefined();
+        const admitted = submission?.options.operatorAuthority;
+        expect(admitted?.source).toBe(source.source);
+        expect(admitted?.scopes).toEqual(["operator.write"]);
+        expect(
+          roleScopesAllow({
+            role: "operator",
+            requestedScopes: ["operator.approvals"],
+            allowedScopes: source.scopes,
+          }),
+        ).toBe(true);
+        expect(
+          roleScopesAllow({
+            role: "operator",
+            requestedScopes: ["operator.approvals"],
+            allowedScopes: admitted?.scopes ?? [],
+          }),
+        ).toBe(false);
+        expect(submission?.ambient?.source).toBe(source.source);
+        expect(submission?.ambient?.scopes).toEqual(["operator.write"]);
+        expect(
+          roleScopesAllow({
+            role: "operator",
+            requestedScopes: ["operator.approvals"],
+            allowedScopes: submission?.ambient?.scopes ?? [],
+          }),
+        ).toBe(false);
+        // Process cleanup is already done, but notification custody is still live.
+        expect(() => source.assertCurrent()).not.toThrow();
+        expect(() => submission?.options.assertCurrent?.()).not.toThrow();
+        expect(() => admitted?.assertCurrent()).not.toThrow();
+        settled.resolve({ status: "completed", executionStarted: true, delivered });
+        await settled.promise;
+        expect(() => source.assertCurrent()).toThrow(/no longer active/);
       });
-      exit.resolve(createRunExit());
-      await withinTest(run.promise, signal);
-      expect(seam.enqueue).toHaveBeenCalledOnce();
-      expect(submission).toBeDefined();
-      expect(submission?.caller).toBeUndefined();
-      expect(submission?.invocation).toBeUndefined();
-      const admitted = submission?.options.operatorAuthority;
-      expect(admitted?.source).toBe(source.source);
-      expect(admitted?.scopes).toEqual(["operator.write"]);
-      expect(submission?.ambient?.source).toBe(source.source);
-      expect(submission?.ambient?.scopes).toEqual(["operator.write"]);
-      // Process cleanup is already done, but notification custody is still live.
-      expect(() => source.assertCurrent()).not.toThrow();
-      expect(() => submission?.options.assertCurrent?.()).not.toThrow();
-      expect(() => admitted?.assertCurrent()).not.toThrow();
-      settled.resolve({ status: "completed", executionStarted: true, delivered });
-      await settled.promise;
-      expect(() => source.assertCurrent()).toThrow(/no longer active/);
-    });
-  });
+    },
+  );
 
   it.for(["empty-suppression", "no-target", "enqueue-throw"] as const)(
     "releases untransferred custody on %s",
     async (path, { signal }) => {
-      if (path === "no-target") seam.target.mockRejectedValueOnce(new Error("unit target absent"));
-      await withLateExec(path === "empty-suppression" ? "" : "late output", async ({ run, exit, source }) => {
-        if (path === "enqueue-throw") {
-          seam.enqueue.mockImplementationOnce(() => {
-            throw new Error("unit enqueue refused");
-          });
-        }
-        exit.resolve(createRunExit());
-        await withinTest(run.promise, signal);
-        expect(seam.enqueue).toHaveBeenCalledTimes(path === "enqueue-throw" ? 1 : 0);
-        expect(() => source.assertCurrent()).toThrow(/no longer active/);
-      });
+      if (path === "no-target") {
+        seam.target.mockRejectedValueOnce(new Error("unit target absent"));
+      }
+      await withLateExec(
+        path === "empty-suppression" ? "" : "late output",
+        async ({ run, exit, source }) => {
+          if (path === "enqueue-throw") {
+            seam.enqueue.mockImplementationOnce(() => {
+              throw new Error("unit enqueue refused");
+            });
+          }
+          exit.resolve(createRunExit());
+          await withinTest(run.promise, signal);
+          expect(seam.enqueue).toHaveBeenCalledTimes(path === "enqueue-throw" ? 1 : 0);
+          expect(() => source.assertCurrent()).toThrow(/no longer active/);
+        },
+      );
     },
   );
 
@@ -254,7 +289,13 @@ describe("late exec completion source custody", () => {
         } else if (path === "rejected-settlement") {
           settled.reject(new Error("unit receipt rejected"));
         } else {
-          deleteSession(run.session.id);
+          // Use the same notification-removal primitive as request cancellation.
+          // Visible registry eviction deliberately does not cancel live custody.
+          expect(run.session.notifyOnExitRemoval).toBe(receipt.cancel);
+          removeNotifyOnExit(run.session);
+          expect(receipt.cancel).toHaveBeenCalledOnce();
+          expect(run.session.notifyOnExitRemoval).toBeUndefined();
+          removeNotifyOnExit(run.session);
           expect(receipt.cancel).toHaveBeenCalledOnce();
         }
         await settled.promise.catch(() => undefined);
@@ -263,7 +304,9 @@ describe("late exec completion source custody", () => {
     },
   );
 
-  it("does not admit a completion after the original source is genuinely aborted", async ({ signal }) => {
+  it("does not admit a completion after the original source is genuinely aborted", async ({
+    signal,
+  }) => {
     await withLateExec("late output", async ({ run, exit, source, abort }) => {
       const reason = new Error("unit original source revoked");
       abort.abort(reason);
