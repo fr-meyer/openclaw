@@ -270,7 +270,14 @@ describe("actual queued-turn original-source boundary", () => {
       return { runId: "after-clear", outcome: { kind: "aborted", reason: "user" } };
     });
     expect(
-      enqueueFollowupRun(key, queued, createQueueSettings({ mode: "followup" }), "none", callback, false),
+      enqueueFollowupRun(
+        key,
+        queued,
+        createQueueSettings({ mode: "followup" }),
+        "none",
+        callback,
+        false,
+      ),
     ).toBe(true);
     // The native fixture registers a real active ReplyOperation. The real callback
     // must stay parked until a different invocation actually completes that owner.
@@ -308,7 +315,11 @@ describe("actual queued-turn original-source boundary", () => {
     queued.operatorAuthority = originalSource("original-aborted", controller);
     const adopted = vi.fn();
     const settled = vi.fn();
-    queued.turnAdoptionLifecycle = { admission: "cancel-only", onAdopted: adopted, onSettled: settled };
+    queued.turnAdoptionLifecycle = {
+      admission: "cancel-only",
+      onAdopted: adopted,
+      onSettled: settled,
+    };
     controller.abort(new Error("unit original source revoked"));
     expect(() => queued.operatorAuthority?.assertCurrent()).toThrow("unit original source revoked");
     await withUnrelatedInvocation(async () => runner()(queued));

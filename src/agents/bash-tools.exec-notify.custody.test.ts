@@ -23,7 +23,7 @@ import {
   createOperationalRunInstanceRef,
   type AdmittedRunOperatorAuthority,
 } from "./admitted-run-context.js";
-import { deleteSession, markBackgrounded, removeNotifyOnExit } from "./bash-process-registry.js";
+import { markBackgrounded, removeNotifyOnExit } from "./bash-process-registry.js";
 import { resetProcessRegistryForTests } from "./bash-process-registry.test-support.js";
 import { runExecProcess } from "./bash-tools.exec-runtime.js";
 import { createRunExit, runtimeManagedRun } from "./bash-tools.exec-runtime.test-support.js";
@@ -140,6 +140,8 @@ async function withLateExec(
                     workdir: process.cwd(),
                     env: process.env as Record<string, string>,
                     usePty: false,
+                    warnings: [],
+                    timeoutSec: null,
                     maxOutput: 2_000,
                     pendingMaxOutput: 2_000,
                     agentId: "main",
