@@ -1,4 +1,8 @@
 import { truncateUtf16Safe } from "@openclaw/normalization-core/utf16-slice";
+import {
+  assertAdmittedRunOperatorAuthority,
+  type AdmittedRunOperatorAuthority,
+} from "../../agents/admitted-run-context.js";
 import { isAgentDeletionBlocked } from "../../agents/agent-lifecycle-registry.js";
 import { resolveConfiguredAgentId } from "../../agents/agent-scope-config.js";
 import {
@@ -81,6 +85,8 @@ export function enqueueSessionEventForHost(
     contextKey?: string;
     deliveryContext?: DeliveryContext;
     abortSignal?: AbortSignal;
+    /** Original host-issued source; the producer retains custody through receipt.settled. */
+    operatorAuthority?: AdmittedRunOperatorAuthority;
     expectedTarget?: SessionEventTarget;
     /** Authorized fresh work may create an absent session; captured completions may not. */
     createIfMissing?: true;
@@ -98,6 +104,11 @@ export function enqueueSessionEventForHost(
     assertCurrent?: () => void;
   },
 ): SessionEventReceipt {
+  const operatorAuthority = options.operatorAuthority;
+  if (operatorAuthority !== undefined) {
+    assertAdmittedRunOperatorAuthority(operatorAuthority);
+    operatorAuthority.assertCurrent();
+  }
   let acceptanceAssertion = assertAcceptanceCurrent;
   acceptanceAssertion?.();
   options.assertCurrent?.();
@@ -145,6 +156,7 @@ export function enqueueSessionEventForHost(
   const requestSignal = execRequestAbortSignal(execRequestOwners, options.abortSignal);
   const signal = AbortSignal.any([
     ...(requestSignal ? [requestSignal] : []),
+    ...(operatorAuthority?.signal ? [operatorAuthority.signal] : []),
     controller.signal,
     invalidationController.signal,
   ]);
@@ -241,6 +253,7 @@ export function enqueueSessionEventForHost(
     if (!accepted) {
       acceptanceAssertion?.();
     }
+    operatorAuthority?.assertCurrent();
     options.assertCurrent?.();
     options.expectedTarget?.assertCurrent?.();
     assertAgentRunLifecycleGenerationCurrent(generation);
@@ -319,6 +332,7 @@ export function enqueueSessionEventForHost(
         invalidationController.signal.aborted &&
         !controller.signal.aborted &&
         !requestSignal?.aborted &&
+        !operatorAuthority?.signal?.aborted &&
         !adopted &&
         !started;
       if (sourceInvalidated) {
@@ -513,6 +527,8 @@ export function enqueueSessionEventForHost(
           },
         },
         replyOptions: {
+          // Normal admission and queued followups retain this exact original ceiling.
+          ...(operatorAuthority ? { operatorAuthority } : {}),
           admittedSessionSettings: settings,
           toolsAllow,
           onDeliberateSilentTerminalReply: () => {
