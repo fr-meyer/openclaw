@@ -636,6 +636,15 @@ suite.define(() => {
     });
 
     let provenanceAssertionFailed = false;
+    const closeContext = async () => {
+      try {
+        await context.close();
+      } catch (closeError) {
+        if (!provenanceAssertionFailed) {
+          throw closeError;
+        }
+      }
+    };
     try {
       const response = await page.goto(`${suite.server.baseUrl}settings/appearance`);
       expect(response?.status()).toBe(200);
@@ -749,9 +758,9 @@ suite.define(() => {
                       navigationSidebar?: HTMLElement;
                     })
                   | null;
-                const context = (app?.runtime ?? shell?.runtime)?.context;
+                const runtimeContext = (app?.runtime ?? shell?.runtime)?.context;
                 const sidebars = document.querySelectorAll("openclaw-app-sidebar");
-                const sidebar = sidebars[0] as
+                const sidebarElement = sidebars[0] as
                   | (HTMLElement & {
                       preferencesBrowserOnly?: unknown;
                       sidebarMenus?: {
@@ -760,7 +769,7 @@ suite.define(() => {
                       };
                     })
                   | undefined;
-                const menus = sidebar?.querySelectorAll(
+                const menus = sidebarElement?.querySelectorAll(
                   "wa-dropdown.sidebar-customize-menu:not(.sidebar-more-menu):not(.sidebar-agent-menu)",
                 );
                 const menu = menus?.[0];
@@ -771,7 +780,7 @@ suite.define(() => {
                 const noteText = note?.textContent?.trim();
                 const popup = menu?.shadowRoot?.querySelector("wa-popup");
                 const panel = menu?.shadowRoot?.querySelector('[part="menu"]');
-                const more = sidebar?.querySelector("wa-dropdown.sidebar-more-menu");
+                const more = sidebarElement?.querySelector("wa-dropdown.sidebar-more-menu");
                 const chat = document.querySelector("wa-dropdown.chat-header-session-menu");
                 const boolean = (value: unknown) => (typeof value === "boolean" ? value : null);
                 const open = (element: Element | null | undefined) =>
@@ -782,20 +791,21 @@ suite.define(() => {
                       getComputedStyle(element).display !== "none" &&
                       getComputedStyle(element).visibility !== "hidden"
                     : null;
-                const snapshot = context?.gateway.snapshot;
+                const snapshot = runtimeContext?.gateway.snapshot;
                 const scopes = snapshot?.hello?.auth?.scopes;
                 const phase = snapshot?.phase;
-                const owners = sidebar?.sidebarMenus;
+                const owners = sidebarElement?.sidebarMenus;
                 return {
                   capture: "completed",
                   sidebarCount: sidebars.length,
-                  sidebarConnected: sidebar?.isConnected ?? false,
+                  sidebarConnected: sidebarElement?.isConnected ?? false,
                   sidebarMatchesRetained: shell?.navigationSidebar
-                    ? shell.navigationSidebar === sidebar
+                    ? shell.navigationSidebar === sidebarElement
                     : null,
-                  preferencesBrowserOnly: boolean(sidebar?.preferencesBrowserOnly),
+                  preferencesBrowserOnly: boolean(sidebarElement?.preferencesBrowserOnly),
                   customizeMenuCount: menus?.length ?? 0,
-                  pinEditorCount: sidebar?.querySelectorAll(".sidebar-pin-editor-menu").length ?? 0,
+                  pinEditorCount:
+                    sidebarElement?.querySelectorAll(".sidebar-pin-editor-menu").length ?? 0,
                   noteCount: notes.length,
                   noteContainsBrowserOnly:
                     noteText?.includes("Stored in this browser only") ?? null,
@@ -817,8 +827,8 @@ suite.define(() => {
                       "reload-required",
                       "offline",
                     ].find((known) => known === phase) ?? "unknown",
-                  runtimeCanPatch: boolean(context?.runtimeConfig.canPatch),
-                  runtimeConnected: boolean(context?.runtimeConfig.state.connected),
+                  runtimeCanPatch: boolean(runtimeContext?.runtimeConfig.canPatch),
+                  runtimeConnected: boolean(runtimeContext?.runtimeConfig.state.connected),
                   operatorReadPresent: Array.isArray(scopes)
                     ? scopes.includes("operator.read")
                     : null,
@@ -859,13 +869,7 @@ suite.define(() => {
         .toBe("true");
       expect(await gateway.getRequests("config.patch")).toHaveLength(0);
     } finally {
-      try {
-        await context.close();
-      } catch (closeError) {
-        if (!provenanceAssertionFailed) {
-          throw closeError;
-        }
-      }
+      await closeContext();
     }
   });
 
