@@ -1,7 +1,12 @@
 // Stateful Vitest project inventory helpers run in the isolated unit-fast lane.
-import { globSync } from "node:fs";
+import { existsSync, globSync } from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
+import {
+  NATIVE_SECURITY_ADAPTER,
+  NATIVE_SECURITY_TEST_FILES,
+  OPTIONAL_NATIVE_SECURITY_TEST_FILES,
+} from "../scripts/fork-release/native_tests.mjs";
 import { fullSuiteVitestShards } from "./vitest/vitest.test-shards.mjs";
 
 type VitestTestConfig = {
@@ -93,11 +98,30 @@ export async function listVitestConfigTestFiles(
   return listConfigTestFiles(await loadRawVitestConfig(configPath, includeFile), includeFile);
 }
 
+/** Native files are owned only when their actual Vitest adapter is discovered. */
+export function expandNativeSecurityTestOwnership(files: string[]): string[] {
+  if (!files.includes(NATIVE_SECURITY_ADAPTER)) {
+    return files;
+  }
+  const legacyOwner = existsSync(
+    path.join(process.cwd(), "src/agents/mcp-http-tool-schema-compatibility.ts"),
+  );
+  const members = NATIVE_SECURITY_TEST_FILES.filter(
+    (file) =>
+      !OPTIONAL_NATIVE_SECURITY_TEST_FILES.includes(file) ||
+      legacyOwner ||
+      existsSync(path.join(process.cwd(), file)),
+  );
+  return [...files, ...members];
+}
+
 async function listFullSuiteTestFileMatches(): Promise<Map<string, string[]>> {
   const matches = new Map<string, string[]>();
   const configPaths = [...new Set(fullSuiteVitestShards.flatMap((shard) => shard.projects))];
   for (const configPath of configPaths) {
-    for (const repoPath of await listVitestConfigTestFiles(configPath)) {
+    for (const repoPath of expandNativeSecurityTestOwnership(
+      await listVitestConfigTestFiles(configPath),
+    )) {
       matches.set(repoPath, [...(matches.get(repoPath) ?? []), configPath]);
     }
   }

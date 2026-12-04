@@ -149,6 +149,8 @@ const repositoryScriptEntries = [
   "scripts/embedded-run-abort-leak.ts!",
   "scripts/embedded-run-liveness-leak.ts!",
   "scripts/fixtures/packed-plugin-sdk-type-smoke.ts!",
+  // gcp_image_reinspection.py launches this image CLI; its static imports own the context/verifier.
+  "scripts/fork-release/image.mjs!",
   // Generates the native browser page scripts from their UI source modules.
   "scripts/generate-browser-inspect-script-swift.mts!",
   // CI executes screenshot evidence from the workflow-owned harness copy.
