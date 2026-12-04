@@ -47,9 +47,11 @@ include the unapplied plugin settings stay pending; they cannot publish those
 settings through an unrelated hot update, and they apply together with the
 retry or recovery. While edits are pending, `config.get` reports an
 `appliedConfigHash` that differs from the saved revision, which the Control UI
-shows as unapplied config. `openclaw plugins reload <id> --wait` also lets you
-watch a timed-out replacement finish. A Gateway restart applies the saved config
-in full.
+shows as unapplied config. `openclaw plugins reload <id> --wait` requests a
+cancellable retry within the same 60-second drain budget, not an indefinite
+wait. If the budget expires, the previous generation keeps serving and admitted
+work is preserved. Retry after that work finishes. A Gateway restart applies
+the saved config in full.
 
 Direct file edits are treated as untrusted until they validate. The source's file adapter waits
 for editor temp-write/rename churn to settle, reads the final file, and rejects

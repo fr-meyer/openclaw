@@ -248,7 +248,13 @@ export function notApplicableScheduledHostedWorkflows(changedPaths: string[]) {
         throw new Error(`${workflowPath} must declare a pull_request trigger.`);
       }
       const pullRequest = workflow.on.pull_request ?? {};
-      if (Object.hasOwn(pullRequest, "branches") || Object.hasOwn(pullRequest, "branches-ignore")) {
+      if (
+        Object.hasOwn(pullRequest, "branches-ignore") ||
+        (Object.hasOwn(pullRequest, "branches") &&
+          (!Array.isArray(pullRequest.branches) ||
+            pullRequest.branches.length !== 1 ||
+            pullRequest.branches[0] !== "main"))
+      ) {
         throw new Error(`${workflowPath} pull_request branch filters are not supported.`);
       }
       return !pullRequestPathFilterApplies(pullRequest, changedPaths);

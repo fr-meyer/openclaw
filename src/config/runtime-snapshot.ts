@@ -144,6 +144,7 @@ const managedRuntimeConfigWriteOwners = new Map<
   }>
 >();
 const runtimeConfigWriteListeners = new Set<(event: RuntimeConfigWriteNotification) => void>();
+const runtimeConfigPublicationListeners = new Set<() => void>();
 const runtimeConfigSnapshotPreparers = new Map<
   Parameters<typeof registerRuntimeConfigSnapshotPreparer>[0],
   Parameters<typeof registerRuntimeConfigSnapshotPreparer>[1]
@@ -233,9 +234,16 @@ function publishRuntimeConfigSnapshot(
   runtimeConfigSourceSnapshot = sourceConfig ?? null;
   runtimeConfigSnapshotMetadata = metadata;
   runtimeConfigPublishedFacts = facts;
+  // Admission captures publication identity, even when row projections see equal values.
+  notifyListeners(runtimeConfigPublicationListeners, undefined);
   if (!valuesUnchanged && !matchesPublished) {
     sessionChanges.emit({ all: true, scope });
   }
+}
+
+/** Wake identity-bound admission only after the runtime publication has committed. */
+export function subscribeRuntimeConfigPublication(listener: () => void): () => void {
+  return registerListener(runtimeConfigPublicationListeners, listener);
 }
 
 export function registerRuntimeConfigSnapshotPreparer(
@@ -349,6 +357,7 @@ export function setRuntimeConfigSourceSnapshotIfCurrent(params: {
 }
 
 export function resetConfigRuntimeState(options: { preserveConfigEnv?: boolean } = {}): void {
+  const hadPublication = runtimeConfigSnapshot !== null || runtimeConfigSnapshotMetadata !== null;
   runtimeConfigSnapshotGeneration += 1;
   clearExecutablePathCache();
   prepareRuntimePluginsConfig(null);
@@ -360,6 +369,9 @@ export function resetConfigRuntimeState(options: { preserveConfigEnv?: boolean }
   runtimeConfigAppliedHash = null;
   runtimeConfigSnapshotRevision = 0;
   resetPublishedConfigRuntimeEnv({ preserveOwnership: options.preserveConfigEnv });
+  if (hadPublication) {
+    notifyListeners(runtimeConfigPublicationListeners, undefined);
+  }
 }
 
 export function clearRuntimeConfigSnapshot(): void {

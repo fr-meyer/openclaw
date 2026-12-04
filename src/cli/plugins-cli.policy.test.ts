@@ -200,7 +200,7 @@ describe("plugins cli policy mutations", () => {
       ids: ["alpha", "beta"],
     },
     { mode: undefined, json: true, acceptCapabilities: false, ids: ["alpha", "beta"] },
-    { mode: undefined, json: true, acceptCapabilities: true, ids: ["alpha", "beta"] },
+    { mode: undefined, json: true, acceptCapabilities: true, ids: ["alpha", "beta"], wait: true },
   ])(
     "reloads CLI-selected $ids in one generation (mode=$mode, json=$json, accept=$acceptCapabilities)",
     async ({ mode, json, acceptCapabilities, ids, restartRequired = false, wait = false }) => {
@@ -263,6 +263,13 @@ describe("plugins cli policy mutations", () => {
         acceptCapabilities ? expect.any(Function) : undefined,
       );
       expect(promptYesNoMock).not.toHaveBeenCalled();
+      expect(runtimeErrors).toEqual(
+        wait
+          ? [
+              "Warning: --wait uses the same 60-second drain budget; unfinished work is preserved if reload times out.",
+            ]
+          : [],
+      );
       if (json) {
         if (acceptCapabilities) {
           expect(JSON.parse(pluginsCliRuntimeLogs.join("\n"))).toEqual(receipt);

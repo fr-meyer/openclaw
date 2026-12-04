@@ -89,6 +89,10 @@ import {
   detectChangedLanes,
   listChangedPathsFromGit as listChangedPathsFromGitSource,
 } from "./changed-lanes.mts";
+import {
+  nativeSecurityAdapterForPath,
+  nativeSecurityTargetsForPath,
+} from "./fork-release/native_tests.mjs";
 import { parsePermissiveBooleanToken } from "./lib/arg-utils.mts";
 import {
   getChangedPathFacts,
@@ -3034,6 +3038,10 @@ const EXACT_TOOLING_TARGETS = new Map<string, string[]>([
     ["full-release-validation-at-sha", "release-candidate-checklist", packageAcceptance],
   ],
   [
+    "scripts/lib/release-candidate-changelog.mts",
+    ["full-release-validation-at-sha", "release-candidate-checklist"],
+  ],
+  [
     "scripts/lib/clawhub-bootstrap-artifact.mjs",
     ["clawhub-bootstrap-artifact", "verify-clawhub-published-artifact"],
   ],
@@ -3458,7 +3466,10 @@ const SEMANTIC_TOOLING_TARGET_PATTERNS: Array<[RegExp, string[]]> = [
     ["check-composite-action-input-interpolation", "check-no-conflict-markers", workflowGuards],
   ],
   [/^apps\/android\/fastlane\/Fastfile$/u, ["android-release-fastlane-gates"]],
-  [/^apps\/ios\/fastlane\/Fastfile$/u, ["ios-release-fastlane-gates"]],
+  [
+    /^apps\/ios\/fastlane\/Fastfile$/u,
+    ["ios-release-fastlane-gates", "ios-release-screenshot-upload"],
+  ],
   [/^scripts\/ios-release-cut\.(?:sh|ts)$/u, ["ios-release-plan"]],
   [/^scripts\/ios-release-prepare\.sh$/u, ["ios-release-prepare", "ios-release-wrapper-args"]],
   [
@@ -4017,6 +4028,10 @@ function resolveToolingTestTargets(
   cwd = process.cwd(),
   options: ChangedTestTargetOptions = {},
 ) {
+  const nativeOwners = nativeSecurityTargetsForPath(changedPath);
+  if (nativeOwners) {
+    return nativeOwners;
+  }
   if (
     /^test\/scripts\/(?:ci-(?:checkout|git-owner|linux-git|platform-checkout|windows-process-census)\.test(?:-support)?\.ts|generated-publisher\.test-support\.ts|openclaw-performance-(?:workflow\.test(?:-support)?|git-lifecycle\.test)\.ts|plugin-release-git-lifecycle\.test\.ts|release-workflow-git-lifecycle\.test\.ts|fixtures\/(?:ci-platform-checkout\.mjs|ci-checkout-auth\.py|ci-windows-process-census\.(?:mjs|py)))$/u.test(
       changedPath,
@@ -4631,7 +4646,9 @@ export function resolveChangedTestTargetPlan(
     return resolveBoundedChangedTestTargetPlan(changedPaths, options);
   }
   const executableChangedPaths = changedPaths.filter(
-    (changedPath) => !isDeletedChangedTestTarget(changedPath, cwd),
+    (changedPath) =>
+      nativeSecurityAdapterForPath(changedPath) !== null ||
+      !isDeletedChangedTestTarget(changedPath, cwd),
   );
   const toolingTargets = resolveToolingChangedTestTargets(executableChangedPaths, cwd, options);
   if (toolingTargets) {

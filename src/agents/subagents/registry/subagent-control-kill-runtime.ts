@@ -8,6 +8,7 @@ import {
   startSessionWorkAdmissionInterruption,
 } from "../../../sessions/session-lifecycle-admission.js";
 import type { OpenClawStateWorkerContext } from "../../../state/openclaw-state-worker-context.types.js";
+import type { ManagedFlowNativeKillClaim } from "../../../tasks/managed-task-flow-kill-claim.worker.js";
 import { createAgentRunDirectAbortError } from "../../run-termination.js";
 import { captureSubagentCommands } from "./subagent-control-commands.js";
 import { createSubagentKillAcceptance } from "./subagent-control-kill-acceptance.js";
@@ -48,6 +49,7 @@ export async function mutateSubagentRunForKill(
     session: SubagentKillSession;
     stateContext: OpenClawStateWorkerContext;
     cancellationControl: SubagentCancellationControl;
+    managedFlowKillClaim?: ManagedFlowNativeKillClaim;
     suppressTaskDelivery?: boolean;
     commands?: ReturnType<typeof captureSubagentCommands>;
     beforeSessionKill?: () => boolean;
@@ -59,6 +61,7 @@ export async function mutateSubagentRunForKill(
   stopAcceptance: { accepted: boolean },
 ): Promise<{
   killed: boolean;
+  continuationRetired?: true;
   superseded?: boolean;
   declined?: true;
   targetState?: SubagentKillTargetState;
@@ -130,7 +133,11 @@ export async function mutateSubagentRunForKill(
   if (!initial || !isCurrent()) {
     return { killed: false, superseded: true };
   }
+  if (params.managedFlowKillClaim && resolveSubagentKillTargetState(initial)) {
+    return { killed: false, declined: true };
+  }
   if (resolveSubagentKillTargetState(initial)) {
+    let continuationRetired = false;
     if (params.suppressTaskDelivery && initial.requesterSettleWake) {
       await cancelSubagentRequesterSettleWake(initial, () => {
         params.cancellationControl.assertCurrent();
@@ -138,6 +145,10 @@ export async function mutateSubagentRunForKill(
           throw new Error("Subagent ownership changed during cancellation; retry.");
         }
       });
+      // Only a terminal, non-yielded wake enters the durable cancellation path.
+      // A completed successful execution remains successful after that commit.
+      continuationRetired =
+        initial.execution.status === "terminal" && initial.pauseReason !== "sessions_yield";
     }
     if (
       currentEntry()?.endedReason === SUBAGENT_ENDED_REASON_KILLED &&
@@ -148,7 +159,11 @@ export async function mutateSubagentRunForKill(
     if (!isCurrent()) {
       return { killed: false, superseded: true };
     }
-    return { killed: false, targetState: targetState() };
+    return {
+      killed: false,
+      targetState: targetState(),
+      ...(continuationRetired ? { continuationRetired: true as const } : {}),
+    };
   }
   if (initial.execution.endedAt && initial.pauseReason !== "sessions_yield") {
     return { killed: false };
@@ -171,6 +186,7 @@ export async function mutateSubagentRunForKill(
           sessionLifecycleRevision,
           suppressTaskDelivery: params.suppressTaskDelivery,
           context: stateContext,
+          managedFlowKillClaim: params.managedFlowKillClaim,
           assertCurrent: () => {
             assertState();
             params.cancellationControl.assertCurrent();
@@ -384,6 +400,14 @@ export async function mutateSubagentRunForKill(
             return;
           }
         }
+      }
+      if (params.managedFlowKillClaim && !killClaim) {
+        preparationResult = {
+          killed: false,
+          declined: true,
+          error: "Managed flow cancellation requires a committed exact root kill claim",
+        };
+        return;
       }
       declined = declineRevokedCancellation();
       if (declined) {

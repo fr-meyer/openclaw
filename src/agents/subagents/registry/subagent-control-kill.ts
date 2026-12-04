@@ -6,6 +6,7 @@ import type { ChatAbortControllerEntry } from "../../../gateway/chat-abort.types
 import { formatErrorMessage } from "../../../infra/errors.js";
 import { hasSqliteWorkerOutcomeUnknown } from "../../../infra/sqlite-worker-contract.js";
 import { getGatewayContextResolver } from "../../../plugins/runtime/gateway-request-scope.js";
+import type { ManagedFlowNativeKillClaim } from "../../../tasks/managed-task-flow-kill-claim.worker.js";
 import { resolveSubagentRequesterAgentId } from "../../subagent-requester-owner.js";
 import { captureSubagentCommands } from "./subagent-control-commands.js";
 import { mutateSubagentRunForKill } from "./subagent-control-kill-runtime.js";
@@ -151,8 +152,10 @@ async function killLatestSubagentRun(params: {
   beforeSessionKill?: () => boolean;
   expectedGeneration?: number;
   expectedOwnerKey?: string;
+  managedFlowKillClaim?: ManagedFlowNativeKillClaim;
   commands?: ReturnType<typeof captureSubagentCommands>;
   onKilled?: (entry: SubagentRunRecord) => void;
+  onContinuationRetired?: () => void;
 }): Promise<{
   entry: SubagentRunRecord;
   session?: SubagentKillSession;
@@ -196,6 +199,7 @@ async function killLatestSubagentRun(params: {
         session,
         stateContext: scope.stateContext,
         cancellationControl,
+        managedFlowKillClaim: params.managedFlowKillClaim,
         isCurrent: (candidate, requirePreparedSession) =>
           tree.isCurrent(candidate, requirePreparedSession) && matchesExpected(candidate),
         withdrawQueuedReservation: () => tree.dispatchHold?.withdraw(),
@@ -214,6 +218,9 @@ async function killLatestSubagentRun(params: {
         ? { completedCleanupError: result.completedCleanupError }
         : {}),
     };
+  }
+  if (result.continuationRetired) {
+    params.onContinuationRetired?.();
   }
   if (result.killed) {
     // Later command or ownership failures cannot erase the committed native outcome.
@@ -286,7 +293,8 @@ async function visitAll(work: Promise<void>[]): Promise<void> {
 
 async function killSubagentRunTree(
   params: KillTraversal & { trees: KillTree[]; suppressCompletedWakes?: boolean },
-): Promise<{ killed: number; labels: string[]; execAborted: boolean }> {
+): Promise<{ killed: number; labels: string[]; execAborted: boolean; continuationRetired?: true }> {
+  let continuationRetired = false;
   const visits = new Map<
     KillTree,
     { label?: string; descendants: boolean; suppressCompletedWakes: boolean; execAborted: boolean }
@@ -320,6 +328,9 @@ async function killSubagentRunTree(
               ...params,
               tree,
               commands,
+              onContinuationRetired: () => {
+                continuationRetired = true;
+              },
               onKilled: (entry) => {
                 visitResult.label = resolveSubagentLabel(entry);
               },
@@ -406,6 +417,7 @@ async function killSubagentRunTree(
     killed: labels.length,
     labels,
     execAborted: [...visits.values()].some((result) => result.execAborted),
+    ...(continuationRetired ? { continuationRetired: true as const } : {}),
   };
 }
 
@@ -428,7 +440,12 @@ async function killSubagentRoot(params: Parameters<typeof killLatestSubagentRun>
     for (let pending = params.tree.prepareRead(); pending; pending = params.tree.prepareRead()) {
       await pending;
     }
-    if (!stopped.result.superseded && !stopped.result.declined && params.tree.canTraverse()) {
+    if (
+      !params.managedFlowKillClaim &&
+      !stopped.result.superseded &&
+      !stopped.result.declined &&
+      params.tree.canTraverse()
+    ) {
       // Exact admin constraints belong only to its selected root, not each descendant.
       cascade = await killSubagentRunTree({
         suppressTaskDelivery: params.suppressTaskDelivery,
@@ -458,7 +475,14 @@ export async function killAllControlledSubagentRuns(params: {
   beforeKill?: (sealRootSelection: () => void) => boolean | Promise<boolean>;
 }): Promise<
   | Awaited<ReturnType<typeof killSelectedSubagentRuns>>
-  | { status: "forbidden"; error: string; killed: 0; labels: string[]; execAborted?: boolean }
+  | {
+      status: "forbidden";
+      error: string;
+      killed: 0;
+      labels: string[];
+      execAborted?: boolean;
+      continuationRetired?: true;
+    }
 > {
   if (params.controller.controlScope !== "children") {
     await params.beforeKill?.(() => {});
@@ -560,6 +584,7 @@ async function killSelectedSubagentRuns(
       killed: result.killed,
       labels: result.labels,
       ...(result.execAborted ? { execAborted: true } : {}),
+      ...(result.continuationRetired ? { continuationRetired: true as const } : {}),
     };
   }
   return {
@@ -567,6 +592,7 @@ async function killSelectedSubagentRuns(
     killed: result.killed,
     labels: result.labels,
     ...(result.execAborted ? { execAborted: true } : {}),
+    ...(result.continuationRetired ? { continuationRetired: true as const } : {}),
   };
 }
 
@@ -578,6 +604,7 @@ export async function killSubagentRunAdmin(
     prepareRead?: () => Promise<void> | undefined;
     beforeSessionKill?: () => boolean;
     preparePublication?: KillPublicationPreparation<SubagentAdminKillResult>;
+    managedFlowKillClaim?: ManagedFlowNativeKillClaim;
   },
 ): Promise<SubagentAdminKillResult> {
   const publish = (result: SubagentAdminKillResult): SubagentAdminKillResult => {
@@ -605,6 +632,19 @@ export async function killSubagentRunAdmin(
   ) {
     return publish({ found: false as const, killed: false as const });
   }
+  const flowClaim = control?.managedFlowKillClaim;
+  if (
+    flowClaim &&
+    (flowClaim.childSessionKey !== entry.childSessionKey ||
+      flowClaim.runId !== entry.runId ||
+      flowClaim.taskId !== (entry.taskRunId ?? entry.runId) ||
+      flowClaim.generation !== entry.generation ||
+      expectedRunId !== entry.runId ||
+      expectedTaskRunId !== (entry.taskRunId ?? entry.runId) ||
+      params.expectedGeneration !== entry.generation)
+  ) {
+    return publish({ found: false as const, killed: false as const });
+  }
 
   let rootStopSuperseded = false;
   return withSubagentKillScope<SubagentAdminKillResult>(
@@ -624,6 +664,7 @@ export async function killSubagentRunAdmin(
         beforeSessionKill: control?.beforeSessionKill,
         expectedGeneration: params.expectedGeneration,
         expectedOwnerKey: params.expectedOwnerKey?.trim() || undefined,
+        managedFlowKillClaim: control?.managedFlowKillClaim,
       });
       const { result: stopResult, cascade } = stopped;
       rootStopSuperseded = stopResult.superseded === true;

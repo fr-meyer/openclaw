@@ -102,13 +102,16 @@ describe("version resolution", () => {
 
   it("captures the runtime commit from startup provenance once", async () => {
     let startupCommit = "aaaaaaa";
-    vi.doMock("./infra/git-commit.js", () => ({
+    vi.doMock("./infra/git-commit.js", async (importOriginal) => ({
+      ...(await importOriginal<typeof import("./infra/git-commit.js")>()),
       resolveLoadedCommitHash: () => startupCommit,
+      resolveLoadedFullCommitHash: () => "a".repeat(40),
     }));
     vi.resetModules();
     try {
       const runtimeVersion = await import("./version.js");
       expect(runtimeVersion.resolveRuntimeServiceCommit()).toBe("aaaaaaa");
+      expect(runtimeVersion.resolveRuntimeServiceFullCommit()).toBe("a".repeat(40));
       startupCommit = "bbbbbbb";
       expect(runtimeVersion.resolveRuntimeServiceCommit()).toBe("aaaaaaa");
     } finally {
