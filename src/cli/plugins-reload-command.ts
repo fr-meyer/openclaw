@@ -12,6 +12,11 @@ export async function runPluginsReloadCommand(
   opts: PluginsReloadOptions = {},
 ): Promise<void> {
   const pluginIds = [...new Set(ids)];
+  if (opts.wait) {
+    defaultRuntime.error(
+      "Warning: --wait uses the same 60-second drain budget; unfinished work is preserved if reload times out.",
+    );
+  }
   const gateway = await resolvePluginLifecycleGateway();
   if (!gateway) {
     throw new Error("The Gateway is not running. Start it before reloading a plugin.");

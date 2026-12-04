@@ -137,6 +137,7 @@ export function createHookWakeDispatcher(reportFailure: (outcome: SessionEventOu
       occurrence = coalesced;
     }
     let ownsReceipt = false;
+    let occurrenceRetained = false;
     try {
       if (!receipt) {
         const submitted = enqueueSessionEventForHost(value.text, {
@@ -163,15 +164,18 @@ export function createHookWakeDispatcher(reportFailure: (outcome: SessionEventOu
       }
       const accepted = await receipt.accepted;
       if (!accepted.ok) {
+        occurrenceRetained = Boolean(
+          occurrence.id && accepted.retainedOccurrenceIds?.includes(occurrence.id),
+        );
         assertAcceptanceCurrent();
         throw new HookWakeUnavailableError(accepted.error);
       }
       assertAcceptanceCurrent();
     } catch (error) {
-      if (ownsReceipt) {
+      if (ownsReceipt && !occurrenceRetained) {
         receipt?.cancel();
       }
-      if (eventOutcome === "queued") {
+      if (eventOutcome === "queued" && !occurrenceRetained) {
         consumeSelectedSystemEventEntries(eventOptions.sessionKey, [occurrence]);
       }
       if (error === changedConfig) {

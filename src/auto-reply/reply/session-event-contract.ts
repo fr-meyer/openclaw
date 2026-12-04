@@ -25,12 +25,16 @@ export type SessionEventOutcome = {
   deliveryAmbiguous?: boolean;
   deliverySuppressionReason?: NormalizeReplySkipReason;
   admissionDeferred?: boolean;
+  /** Exact unadopted originals held for their producer, not ordinary prompt consumption. */
+  retainedOccurrenceIds?: readonly string[];
 };
 export type SessionEventReceipt = {
   id: string;
   cancel: () => boolean;
   /** Resolves after ordinary turn adoption or committed follow-up queue admission. */
-  accepted: Promise<{ ok: true } | { ok: false; error: string }>;
+  accepted: Promise<
+    { ok: true } | { ok: false; error: string; retainedOccurrenceIds?: readonly string[] }
+  >;
   settled: Promise<SessionEventOutcome>;
 };
 

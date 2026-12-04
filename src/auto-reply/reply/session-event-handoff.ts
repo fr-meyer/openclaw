@@ -1,7 +1,11 @@
 import { truncateUtf16Safe } from "@openclaw/normalization-core/utf16-slice";
 import { isAgentDeletionBlocked } from "../../agents/agent-lifecycle-registry.js";
 import { resolveConfiguredAgentId } from "../../agents/agent-scope-config.js";
-import { getRuntimeConfigSnapshotMetadata } from "../../config/runtime-snapshot.js";
+import {
+  getRuntimeConfigSnapshot,
+  getRuntimeConfigSnapshotMetadata,
+  subscribeRuntimeConfigPublication,
+} from "../../config/runtime-snapshot.js";
 import { resolveSessionStorePathCore } from "../../config/sessions/paths.js";
 import type { SessionEntryCreationOperation } from "../../config/sessions/session-accessor.sqlite-entry-cache.types.js";
 import { runWithoutOwnedSessionTranscriptWrites } from "../../config/sessions/transcript-write-context.js";
@@ -21,6 +25,7 @@ import {
 import {
   claimSystemEventTurn,
   enqueueRequiredSystemEventEntry,
+  holdSystemEventDelivery,
   type SystemEvent,
 } from "../../infra/system-events.js";
 import { createSubsystemLogger } from "../../logging/subsystem.js";
@@ -133,6 +138,7 @@ export function enqueueSessionEventForHost(
   assertAgentRunLifecycleGenerationCurrent(generation);
   let route = structuredClone(options.deliveryContext ?? options.expectedTarget?.deliveryContext);
   const controller = new AbortController();
+  const invalidationController = new AbortController();
   const execRequestOwners = options.occurrences
     ? [
         ...new Set(
@@ -144,9 +150,11 @@ export function enqueueSessionEventForHost(
       ]
     : readExecRequestOwners(options);
   const requestSignal = execRequestAbortSignal(execRequestOwners, options.abortSignal);
-  const signal = requestSignal
-    ? AbortSignal.any([requestSignal, controller.signal])
-    : controller.signal;
+  const signal = AbortSignal.any([
+    ...(requestSignal ? [requestSignal] : []),
+    controller.signal,
+    invalidationController.signal,
+  ]);
   signal.throwIfAborted();
   if (options.preserveOccurrenceOnRejection && !options.occurrences?.length) {
     throw new Error("Preserving a rejected event requires its original queued occurrence");
@@ -220,6 +228,29 @@ export function enqueueSessionEventForHost(
   let summary: string | undefined;
   let failure: string | undefined;
   let settlement: "settling" | "finished" | undefined;
+  let stopObservingPublication: (() => void) | undefined;
+  const stopPublicationSubscription = () => {
+    stopObservingPublication?.();
+    stopObservingPublication = undefined;
+  };
+  const invalidatePublication = () => {
+    // Deferred work belongs to its queue until adoption or abandonment. Adoption
+    // rechecks the publication; pre-admission work is invalidated immediately.
+    if (
+      deferred ||
+      adopted ||
+      started ||
+      settlement === "finished" ||
+      signal.aborted ||
+      (getRuntimeConfigSnapshot() === cfg &&
+        getRuntimeConfigSnapshotMetadata() === configPublication)
+    ) {
+      return;
+    }
+    invalidationController.abort(
+      new Error("Session event configuration changed; retry under the current policy"),
+    );
+  };
   let settings = options.expectedTarget?.settings;
   let settingsAdmitted = false;
   const toolsAllow = options.expectedTarget?.toolsAllow;
@@ -295,6 +326,7 @@ export function enqueueSessionEventForHost(
     }
     for (let read = generationLease?.prepareRead(); read; read = generationLease?.prepareRead()) {
       await read;
+      assertOwnerCurrent();
     }
     assertCurrent();
   };
@@ -303,6 +335,7 @@ export function enqueueSessionEventForHost(
       return;
     }
     settlement = "settling";
+    stopPublicationSubscription();
     const complete = () => {
       settlement = "finished";
       // Submitting custody ends at the first acceptance; a pre-acceptance re-admission
@@ -310,16 +343,37 @@ export function enqueueSessionEventForHost(
       // attempt prepares a session or admits a turn.
       const pendingAcceptanceAssertion = accepted ? undefined : acceptanceAssertion;
       acceptanceAssertion = undefined;
+      // A publication abort retires only this attempt. Explicit cancellation,
+      // request revocation, and queue abandonment remain terminal.
+      const sourceInvalidated =
+        invalidationController.signal.aborted &&
+        !controller.signal.aborted &&
+        !requestSignal?.aborted &&
+        !adopted &&
+        !started &&
+        !abandoned;
+      if (sourceInvalidated) {
+        failure = String(invalidationController.signal.reason);
+      }
       // Only a policy publication retains an unstarted occurrence: it is re-admitted
       // under the current policy instead of being destroyed. The rejection may land
       // before acceptance (a publication racing admission) or at adoption (a
       // publication while deferred); producers never retry either way. Stop, abort,
       // and abandonment still settle terminally and consume the occurrence.
       const configChangeRetention =
-        configPublicationChanged && !started && !deliveryAttempted && !signal.aborted && !abandoned;
+        (sourceInvalidated || (configPublicationChanged && !signal.aborted)) &&
+        !started &&
+        !deliveryAttempted &&
+        !abandoned;
       const attempt = options.readmissionAttempt ?? 0;
       const canReadmit = configChangeRetention && attempt < MAX_CONFIG_READMISSION_ATTEMPTS;
-      const status = signal.aborted ? "cancelled" : failure ? "failed" : "completed";
+      const status = sourceInvalidated
+        ? "failed"
+        : signal.aborted
+          ? "cancelled"
+          : failure
+            ? "failed"
+            : "completed";
       if (status === "failed" && !configChangeRetention) {
         log.error("session event execution failed", {
           source: options.source,
@@ -340,6 +394,9 @@ export function enqueueSessionEventForHost(
         ? canReadmit
         : Boolean(options.preserveOccurrenceOnRejection && !adopted && !started);
       if (retainCustody) {
+        if (configChangeRetention) {
+          holdSystemEventDelivery(resolveSystemEventQueueKey(sessionKey, agentId), occurrences);
+        }
         ownership.release();
       } else {
         ownership.cancel();
@@ -499,6 +556,9 @@ export function enqueueSessionEventForHost(
     }
   };
   signal.addEventListener("abort", onAbort, { once: true });
+  stopObservingPublication = subscribeRuntimeConfigPublication(invalidatePublication);
+  // Close check/subscribe races before entering any asynchronous preparation.
+  invalidatePublication();
   // Completion outlives the producer's request scope and transcript writer.
   // Keep detached work through settlement; explicit request/Stop signals above
   // still cancel the occurrence and join its native execution owner.
@@ -617,6 +677,7 @@ export function enqueueSessionEventForHost(
               assertCurrent();
               ownership.start();
               started = true;
+              stopPublicationSubscription();
               accept();
             },
             onTerminal: (_runId, outcome) => {
@@ -651,7 +712,9 @@ export function enqueueSessionEventForHost(
             },
             onAdopted: async () => {
               adoptionAttempted = true;
+              signal.throwIfAborted();
               adopted = true;
+              stopPublicationSubscription();
               operation = replyRunRegistry.get(sessionKey);
               if (!operation) {
                 throw new Error("Session event has no admitted reply owner");
@@ -717,7 +780,10 @@ export function enqueueSessionEventForHost(
       finish();
       return settled.then(() => undefined);
     })
-    .finally(() => generationLease?.release());
+    .finally(() => {
+      stopPublicationSubscription();
+      generationLease?.release();
+    });
   return {
     id: occurrence.id,
     cancel: () => {

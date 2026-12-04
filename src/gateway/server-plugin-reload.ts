@@ -166,7 +166,6 @@ export async function reloadGatewayPlugins(
   } = createPluginReloadCleanup({
     previousRegistry,
     changedPluginIds,
-    waitForDrain: params.pluginLifecycle?.waitForDrain,
     port,
     pluginWorkspaceDir,
     abortSignal: AbortSignal.any([runtime.requestEntryLifetime.signal, restartDrainSignal]),

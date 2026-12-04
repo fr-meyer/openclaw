@@ -96,11 +96,17 @@ export async function drainFormattedSystemEvents(params: {
 }): Promise<string | undefined> {
   const systemLines: string[] = [];
   const queueKey = resolveSystemEventQueueKey(params.sessionKey, params.agentId);
+  const pending = peekSystemEventEntries(queueKey);
+  const heldIds = new Set(pending.filter((event) => event.deliveryHeld).map((event) => event.id));
   // Claimed turns and legacy exec wakes retain their own execution and delivery owner.
   const queued = consumeSelectedSystemEventEntries(
     queueKey,
-    (params.events ?? peekSystemEventEntries(queueKey)).filter(
-      (event) => !isSystemEventTurnOwned(queueKey, event) && !isExecCompletionSystemEvent(event),
+    (params.events ?? pending).filter(
+      (event) =>
+        !event.deliveryHeld &&
+        !heldIds.has(event.id) &&
+        !isSystemEventTurnOwned(queueKey, event) &&
+        !isExecCompletionSystemEvent(event),
     ),
     { deferredEventIds: params.deferredEventIds },
   );
