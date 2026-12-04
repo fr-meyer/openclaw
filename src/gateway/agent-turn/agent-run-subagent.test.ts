@@ -5,13 +5,14 @@ import {
   withFollowupSuccessor,
 } from "../../agents/subagents/completion/session-followup-completion.js";
 import type { FollowupRequest } from "../../agents/subagents/completion/session-followup-completion.types.js";
+import type { registerSubagentRun } from "../../agents/subagents/registry/subagent-registry.js";
 import type { SubagentRunRecord } from "../../agents/subagents/registry/subagent-registry.types.js";
 import { bindInProcessSubagentResume } from "../in-process-subagent-resume.js";
 import { prepareGatewaySubagentRun } from "./agent-run-subagent.js";
 import type { AgentTurnPrincipal } from "./types.js";
 
 const mocks = vi.hoisted(() => ({
-  registerSubagentRun: vi.fn(),
+  registerSubagentRun: vi.fn<typeof registerSubagentRun>(),
   adoptPausedSubagentRunForFollowUp: vi.fn(),
   adoptPausedSubagentRunIntoSuccessor: vi.fn(),
   getLatestLiveSubagentRunByChildSessionKey: vi.fn(),
@@ -83,6 +84,7 @@ function followupRequest(): FollowupRequest {
 describe("Gateway native subagent admission", () => {
   beforeEach(() => {
     vi.resetAllMocks();
+    mocks.registerSubagentRun.mockResolvedValue(undefined);
     mocks.adoptPausedSubagentRunForFollowUp.mockResolvedValue(false);
     mocks.adoptPausedSubagentRunIntoSuccessor.mockResolvedValue(false);
   });
@@ -112,6 +114,11 @@ describe("Gateway native subagent admission", () => {
           pluginSubagent: true,
           reactivateSubagent: false,
         });
+        const assertRegistrationCurrent =
+          mocks.registerSubagentRun.mock.calls[0]?.[1]?.assertCurrent;
+        if (!assertRegistrationCurrent) {
+          throw new Error("Expected the registered admission guard");
+        }
         expect(mocks.registerSubagentRun).toHaveBeenCalledExactlyOnceWith(
           expect.objectContaining({
             runId,
@@ -120,8 +127,11 @@ describe("Gateway native subagent admission", () => {
             task: "Continue the child",
             requesterSessionKey: "agent:main:main",
           }),
-          { assertCurrent: params.assertResumeAdmissionCurrent },
+          { assertCurrent: assertRegistrationCurrent },
         );
+        expect(() => assertRegistrationCurrent()).not.toThrow();
+        admitted = false;
+        expect(() => assertRegistrationCurrent()).toThrow("admission retired");
       } else {
         await expect(preparation).rejects.toThrow("admission retired");
         expect(mocks.registerSubagentRun).not.toHaveBeenCalled();

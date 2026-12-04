@@ -3,12 +3,15 @@ import {
   captureSessionEventTargetForHost as captureSessionEventTarget,
   enqueueSessionEventForHost as enqueueSessionEvent,
 } from "../auto-reply/reply/session-event-handoff.js";
+import { readOperatorToolGatewayAuthority } from "../gateway/operator-tool-gateway-authority.js";
+import type { captureOperatorToolGatewayContinuationContext } from "../gateway/server-plugin-in-process-dispatch.js";
 import { formatErrorMessage } from "../infra/errors.js";
 import { resolveEventSessionKeyForPolicy } from "../infra/event-session-routing.js";
 import { readExecRequestOwners, withExecRequestOwners } from "../infra/exec-request-context.js";
 import { withSystemEventOwner } from "../infra/system-event-ownership.js";
 import { enqueueSystemEventWithReceipt } from "../infra/system-events.js";
 import { logWarn } from "../logger.js";
+import { getPluginRuntimeGatewayRequestScope } from "../plugins/runtime/gateway-request-scope.js";
 import { parseAgentSessionKey } from "../routing/session-key.js";
 import { isSubagentSessionKey } from "../sessions/session-key-utils.js";
 import { recordNotifyOnExitRemoval, tail, type ProcessSession } from "./bash-process-registry.js";
@@ -17,8 +20,22 @@ import {
   compactNotifyOutput,
   renderExecExitLabel,
 } from "./bash-tools.exec-output.js";
+import { getGatewayToolCallerIdentity } from "./tools/gateway-caller-context.js";
 
 const DEFAULT_NOTIFY_TAIL_CHARS = 400;
+
+type ExecExitContinuation = NonNullable<
+  Awaited<ReturnType<typeof captureOperatorToolGatewayContinuationContext>>
+>;
+// Process output retention must neither own nor retire a completion's source.
+const exitContinuations = new WeakMap<ProcessSession, ExecExitContinuation>();
+
+/** Release only untransferred notification custody, independently of process cleanup. */
+export function releaseExecExitNotification(session: ProcessSession): void {
+  const continuation = exitContinuations.get(session);
+  exitContinuations.delete(session);
+  continuation?.release();
+}
 
 /** Capture the original session before spawning work that may outlive its turn. */
 export function prepareExecExitNotification(
@@ -38,16 +55,36 @@ export function prepareExecExitNotification(
   if (!owner) {
     return undefined;
   }
-  return captureSessionEventTarget(owner, targetKey).then(
-    (target) => {
+  const originalOperatorAuthority =
+    getGatewayToolCallerIdentity()?.operatorAuthority ??
+    readOperatorToolGatewayAuthority()?.operatorRunAuthority ??
+    getPluginRuntimeGatewayRequestScope()?.client?.internal?.operatorRunAuthority;
+  return (async () => {
+    let continuation: ExecExitContinuation | undefined;
+    try {
+      // Capture under the live launch caller, never under a later completion caller.
+      const { captureOperatorToolGatewayContinuationContext: captureContinuation } =
+        await import("../gateway/server-plugin-in-process-dispatch.js");
+      continuation = await captureContinuation({ agentId: owner, sessionKey: targetKey });
+      if (originalOperatorAuthority && !continuation?.operatorAuthority) {
+        throw new Error("Exec completion lost its original operator source");
+      }
+      const target = await captureSessionEventTarget(owner, targetKey);
+      continuation?.assertCurrent();
       session.notifySessionTarget = target;
-    },
-    (error: unknown) => {
+      if (continuation) {
+        exitContinuations.set(session, continuation);
+        continuation = undefined;
+      }
+    } catch (error) {
+      // Failure closes only automatic notification, not process execution or inspection.
       logWarn(
-        `exec: automatic completion has no destination (${formatErrorMessage(error)}); use process poll.`,
+        `exec: automatic completion has no admitted source or destination (${formatErrorMessage(error)}); use process poll.`,
       );
-    },
-  );
+    } finally {
+      continuation?.release();
+    }
+  })();
 }
 
 export function maybeNotifyOnExit(
@@ -109,21 +146,49 @@ export function maybeNotifyOnExit(
       );
       return;
     }
+    const continuation = exitContinuations.get(session);
     try {
-      const receipt = enqueueSessionEvent(eventText, {
-        ...eventOptions,
-        agentId,
-        source: "exec",
-        expectedTarget: session.notifySessionTarget,
-      });
+      const enqueue = () =>
+        enqueueSessionEvent(eventText, {
+          ...eventOptions,
+          agentId,
+          source: "exec",
+          expectedTarget: session.notifySessionTarget,
+          ...(continuation
+            ? {
+                operatorAuthority: continuation.operatorAuthority,
+                assertCurrent: continuation.assertCurrent,
+                abortSignal: continuation.signal,
+              }
+            : {}),
+        });
+      // The explicit admission source and ambient bootstrap context are the same capture.
+      const receipt = continuation ? continuation.run(enqueue) : enqueue();
+      exitContinuations.delete(session);
+      // Receipt settlement, not process exit or acceptance, now owns release.
+      void receipt.settled.then(
+        (outcome) => {
+          try {
+            if (outcome.status === "failed") {
+              logWarn(
+                `exec: completion delivery failed (${outcome.error}); inspect the process result.`,
+              );
+            }
+          } finally {
+            continuation?.release();
+          }
+        },
+        (error: unknown) => {
+          try {
+            logWarn(
+              `exec: completion settlement failed (${formatErrorMessage(error)}); inspect the process result.`,
+            );
+          } finally {
+            continuation?.release();
+          }
+        },
+      );
       recordNotifyOnExitRemoval(session, receipt.cancel);
-      void receipt.settled.then((outcome) => {
-        if (outcome.status === "failed") {
-          logWarn(
-            `exec: completion delivery failed (${outcome.error}); inspect the process result.`,
-          );
-        }
-      });
     } catch (error) {
       logWarn(
         `exec: completion was not admitted (${formatErrorMessage(error)}); inspect the process result.`,

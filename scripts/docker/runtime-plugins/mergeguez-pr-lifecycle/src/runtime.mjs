@@ -427,7 +427,7 @@ function identityPathViaExistingAncestor(path) {
   let cursor = fallback;
   while (true) {
     try {
-      return join(realpathSync(cursor), ...missing.reverse());
+      return join(realpathSync(cursor), ...missing.toReversed());
     } catch {
       const parent = dirname(cursor);
       if (parent === cursor) {
@@ -1409,15 +1409,10 @@ async function ensureFlowWorkspace(api, policy, state) {
     if (typeof api.testProvisionFlowWorktree === "function") {
       return api.testProvisionFlowWorktree(policy, state, { existingPath: recorded });
     }
-    const { stdout: branch } = await execFile(
-      "git",
-      ["-C", recorded, "symbolic-ref", "--quiet", "--short", "HEAD"],
-      { encoding: "utf8", timeout: 30_000, windowsHide: true },
-    ).catch((error) => {
-      if (error.code === 1) {
-        return { stdout: "" }; // detached HEAD
-      }
-      throw error;
+    const { stdout: branch } = await execFile("git", ["-C", recorded, "branch", "--show-current"], {
+      encoding: "utf8",
+      timeout: 30_000,
+      windowsHide: true,
     });
     if (branch.trim()) {
       throw new Error("flow_workspace_not_detached");

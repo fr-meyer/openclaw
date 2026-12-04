@@ -83,9 +83,14 @@ export async function withOperatorToolGatewayAuthority<T>(
           ? withPluginRuntimeGatewayRequestScope(
               {
                 ...scope,
-                client: mergePluginRuntimeClientInternal(scope.client, {
-                  operatorRunAuthority: captured.authority,
-                }),
+                client: mergePluginRuntimeClientInternal(
+                  scope.client,
+                  { operatorRunAuthority: captured.authority },
+                  intersectOperatorScopes(
+                    scope.client.connect.scopes ?? [],
+                    captured.authority.scopes,
+                  ),
+                ),
               },
               run,
             )

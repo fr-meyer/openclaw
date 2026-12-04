@@ -18,7 +18,7 @@ import { bindSubagentRunRecord } from "../agents/subagents/registry/subagent-reg
 import type { OpenClawConfig } from "../config/types.openclaw.js";
 import { PluginInstance } from "../plugins/plugin-instance.js";
 import { createEmptyPluginRegistry } from "../plugins/registry-empty.js";
-import { projectPackagedMergeguezTaskFlowRuntime } from "../plugins/registry-runtime-task-flow.js";
+import { createPackagedMergeguezTaskFlowProjector } from "../plugins/registry-runtime-task-flow.js";
 import { createTestPluginRegistry } from "../plugins/registry-runtime.test-helpers.js";
 import {
   withPluginRuntimeGatewayRequestScope,
@@ -133,12 +133,12 @@ function registeredApi(
   const unschedules: unknown[] = [];
   const launches: unknown[] = [];
   const source = options.pluginSource ?? packagedEntry;
-  const projectedTasks = projectPackagedMergeguezTaskFlowRuntime(tasks, {
+  const projectedTasks = createPackagedMergeguezTaskFlowProjector({
     id: pluginId,
     origin: "config",
     rootDir: source.slice(0, source.lastIndexOf("/")),
     source,
-  });
+  })(tasks);
   const api = {
     config: { plugins: { entries: { [pluginId]: { config } } } },
     pluginConfig: config,
@@ -199,7 +199,7 @@ it("projects controller parity through the loaded plugin record, without changin
   const packaged = availability(pluginId, packagedEntry, "config", packagedRoot);
   expect(tasks.availability.controllerParity).toBe(false);
   expect(packaged?.availability.controllerParity).toBe(true);
-  expect(packaged?.managedFlows.bindSession).toBe(tasks.managedFlows.bindSession);
+  expect(packaged?.managedFlows).toBe(tasks.managedFlows);
   expect(
     availability(pluginId, oldEntry, "config", oldEntry.slice(0, oldEntry.lastIndexOf("/")))
       ?.availability.controllerParity,
@@ -226,7 +226,7 @@ it("activates the packaged controller only for the real Gateway owner and exact 
         origin: "config" | "global",
         rootDir: string,
         id = pluginId,
-      ) => projectPackagedMergeguezTaskFlowRuntime(tasks, { id, origin, rootDir, source });
+      ) => createPackagedMergeguezTaskFlowProjector({ id, origin, rootDir, source })(tasks);
       expect(projected(packagedEntry, "config", packagedRoot)?.availability.controllerParity).toBe(
         true,
       );

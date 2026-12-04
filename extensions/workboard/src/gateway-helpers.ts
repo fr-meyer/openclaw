@@ -218,7 +218,15 @@ export function createWorkboardDispatchHandler(params: {
     return {
       ...redactDispatchResult(result),
       started: result.started.map((started) =>
-        started.card ? { ...started, card: redactClaimToken(started.card) } : started,
+        started.card
+          ? {
+              cardId: started.cardId,
+              title: started.title,
+              sessionKey: started.sessionKey,
+              runId: started.runId,
+              card: redactClaimToken(started.card),
+            }
+          : started,
       ),
     };
   };

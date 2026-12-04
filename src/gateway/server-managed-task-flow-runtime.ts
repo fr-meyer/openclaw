@@ -38,10 +38,6 @@ import {
 } from "./server-managed-task-flow-runtime-helpers.js";
 import type { GatewayContextResolver } from "./server-methods/types.js";
 import { prepareGatewaySessionAccessAuthority } from "./session-access-authority.js";
-export {
-  configuredManagedFlowOwners,
-  isClaimedManagedFlowNativeRun,
-} from "./server-managed-task-flow-runtime-helpers.js";
 
 const nativeLaunchClaims = new WeakMap<object, RetainedNativeLaunch>();
 

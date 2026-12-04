@@ -8,7 +8,10 @@ import {
   createDeferred,
   withinTest,
 } from "../../../test/helpers/promise.js";
-import { createOperationalRunInstanceRef } from "../../agents/admitted-run-context.js";
+import {
+  createAdmittedRunOperatorAuthority,
+  createOperationalRunInstanceRef,
+} from "../../agents/admitted-run-context.js";
 import { withGatewayToolCallerIdentity } from "../../agents/tools/gateway-caller-context.js";
 import {
   getRuntimeConfigSnapshot,
@@ -28,6 +31,7 @@ import { clearAgentRunContext, registerAgentRunContext } from "../../infra/agent
 import {
   enqueueRequiredSystemEventEntry,
   isSystemEventTurnOwned,
+  peekDeliverableSystemEventEntries,
   peekSystemEventEntries,
   resetSystemEventsForTest,
 } from "../../infra/system-events.js";
@@ -596,6 +600,8 @@ describe("session event target custody", () => {
             status: "failed",
             executionStarted: false,
             delivered: false,
+            admissionDeferred: true,
+            retainedOccurrenceIds: [receipt.id],
             error: expect.stringContaining("configuration changed"),
           });
         }
@@ -606,6 +612,16 @@ describe("session event target custody", () => {
           ),
         );
         expect(receipt.cancel()).toBe(false);
+        const retained = peekSystemEventEntries(sessionKey);
+        expect(
+          retained.map((event) => ({
+            id: event.id,
+            text: event.text,
+            deliveryHeld: event.deliveryHeld,
+          })),
+        ).toEqual([{ id: receipt.id, text: "Process completed", deliveryHeld: true }]);
+        expect(retained.every((event) => !isSystemEventTurnOwned(sessionKey, event))).toBe(true);
+        expect(peekDeliverableSystemEventEntries(sessionKey)).toEqual([]);
         resetSystemEventsForTest();
         expect(eventLogError).toHaveBeenCalledExactlyOnceWith("session event execution failed", {
           source: "exec",
@@ -613,6 +629,8 @@ describe("session event target custody", () => {
           sessionKey,
           eventId: receipt.id,
           error: expect.stringContaining("configuration changed"),
+          admissionDeferred: true,
+          retainedOccurrenceIds: [receipt.id],
         });
         expect(dispatch).not.toHaveBeenCalled();
         expect(peekSystemEventEntries(sessionKey)).toEqual([]);
@@ -712,5 +730,35 @@ describe("session event target custody", () => {
       expect(peekSystemEventEntries(sessionKey)).toEqual([]);
       expect(dispatch).not.toHaveBeenCalled();
     });
+  });
+});
+
+it("rejects an aborted original operator source before occurrence creation or reply dispatch", async () => {
+  await withTargetFixture(async ({ env }) => {
+    const target = await captureSessionEventTargetForHost("main", sessionKey, { env });
+    const controller = new AbortController();
+    // Native unit issuer/assertion and AbortSignal, not authenticated Stop/revoke.
+    const authority = createAdmittedRunOperatorAuthority({
+      profileId: "unit-original-event-source",
+      scopes: ["operator.write"],
+      signal: controller.signal,
+      assertCurrent: () => controller.signal.throwIfAborted(),
+    });
+    const options = {
+      agentId: "main",
+      sessionKey,
+      source: "exec" as const,
+      expectedTarget: target,
+      operatorAuthority: authority,
+    };
+    const before = peekSystemEventEntries(sessionKey);
+    const continuationCalls = continuation.mock.calls.length;
+    controller.abort(new Error("unit original event source revoked"));
+    expect(() => enqueueSessionEventForHost("must not be admitted", options)).toThrow(
+      "unit original event source revoked",
+    );
+    expect(peekSystemEventEntries(sessionKey)).toEqual(before);
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(continuation).toHaveBeenCalledTimes(continuationCalls);
   });
 });

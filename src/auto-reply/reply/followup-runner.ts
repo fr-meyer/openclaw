@@ -3,7 +3,9 @@ import {
   classifyAgentRunTerminalOutcome,
 } from "../../agents/agent-run-terminal-outcome.js";
 import { hasCompletedSourceReplyDeliveryEvidence } from "../../agents/embedded-agent-runner/delivery-evidence.js";
+import { withoutGatewayToolCallerIdentity } from "../../agents/tools/gateway-caller-context.js";
 import type { ProgressContinuationCapability } from "../../channels/progress-continuation.js";
+import { runOutsideOperatorToolGatewayAuthority } from "../../gateway/operator-tool-gateway-authority.js";
 import { clearAgentRunContext } from "../../infra/agent-run-registry.js";
 import { formatErrorMessage } from "../../infra/errors.js";
 import {
@@ -90,12 +92,18 @@ export function createFollowupRunner(
     ? initialDefaults.resolveGatewayContext
     : getPluginRuntimeGatewayRequestScope()?.resolveGatewayContext;
   const defaults = { ...initialDefaults, resolveGatewayContext };
-  // Every queue handoff, including delivery retries, retains this host owner
-  // without borrowing the invoking turn's request-local authority.
+  // Clear invocation-only authority at every actual queued-turn entry, including
+  // reused drain callbacks and delivery retries. The queued item owns its source.
   const runFollowup = (queued: FollowupRun): Promise<void> =>
-    withPluginRuntimeGatewayContextResolver(resolveGatewayContext, () => executeFollowup(queued), {
-      inheritRequestScope: false,
-    });
+    withoutGatewayToolCallerIdentity(() =>
+      runOutsideOperatorToolGatewayAuthority(() =>
+        withPluginRuntimeGatewayContextResolver(
+          resolveGatewayContext,
+          () => executeFollowup(queued),
+          { inheritRequestScope: false },
+        ),
+      ),
+    );
   const deliverProgress = async (
     turn: AdmittedFollowupTurn,
     payloads: ReplyPayload[],

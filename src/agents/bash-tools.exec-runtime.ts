@@ -51,7 +51,11 @@ import {
 import { emitExecProcessCompleted } from "./bash-tools.exec-diagnostics.js";
 import { prepareHostExecSpawn } from "./bash-tools.exec-host-spawn.js";
 import { createExecLaunchLifecycle } from "./bash-tools.exec-launch.js";
-import { maybeNotifyOnExit, prepareExecExitNotification } from "./bash-tools.exec-notify.js";
+import {
+  maybeNotifyOnExit,
+  prepareExecExitNotification,
+  releaseExecExitNotification,
+} from "./bash-tools.exec-notify.js";
 import {
   appendExecTimeoutRetryGuidance,
   renderExecOutputText,
@@ -517,11 +521,6 @@ export async function runExecProcess({
     retainExecRequestProcess(opts.requestOwners, waitForExecSession(session));
   }
 
-  const notificationTarget = prepareExecExitNotification(session, opts.subagentSession === true);
-  if (notificationTarget) {
-    await notificationTarget;
-  }
-
   // Foreground delivery keeps its caller context only until yield, abort, or exit.
   // Clearing the callback also releases the completed turn's captured authority.
   let onUpdate = initialOnUpdate && AsyncLocalStorage.bind(initialOnUpdate);
@@ -720,6 +719,8 @@ export async function runExecProcess({
   const launchLifecycle = createExecLaunchLifecycle(initialInitiateSpawn, initialReleaseSpawn);
   const onOperatorRevoked = () => managedRun?.cancel("manual-cancel");
   const releaseExecutionContext = () => {
+    // All no-event and startup-failure paths retire only untransferred completion custody.
+    releaseExecExitNotification(session);
     onSettledBeforeNotify = undefined;
     operatorSignal?.removeEventListener("abort", onOperatorRevoked);
     releaseOperatorAuthority?.();
@@ -769,6 +770,10 @@ export async function runExecProcess({
     assertSourceActive?.();
     operatorAuthority?.assertCurrent();
     releaseOperatorAuthority = operatorAuthority?.retain?.();
+    const notificationTarget = prepareExecExitNotification(session, opts.subagentSession === true);
+    if (notificationTarget) {
+      await notificationTarget;
+    }
     const spawnSpec = await prepareSpawnSpec();
     usingPty = spawnSpec.mode === "pty";
     const spawnBase = {
