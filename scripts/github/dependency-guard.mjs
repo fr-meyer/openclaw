@@ -187,12 +187,12 @@ function renderApprovedDependencyComment(approval, changes) {
       : "### ✅ Dependency graph changes approved",
     "",
     approval.kind === "author"
-      ? "This maintainer PR changes the dependency graph. This comment is informational because the PR author has repository Maintain or Admin access."
+      ? "This maintainer PR changes the dependency graph. This comment is informational because the PR author is recognized as a maintainer by this workflow."
       : "A maintainer approved this revision with an explicit dependency approval comment.",
     "",
     `- Current SHA: ${markdownCode(approval.sha)}`,
     `- Maintainer: @${sanitizeGuardDisplayValue(approval.login)}`,
-    `- Repository role: ${markdownCode(approval.role)}`,
+    `- Workflow authority: ${markdownCode(approval.role)}`,
     ...(approval.kind === "comment" ? [`- Approval comment: ${approval.url}`] : []),
     "",
     ...(approval.kind === "author"
