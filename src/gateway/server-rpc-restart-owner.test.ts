@@ -40,6 +40,8 @@ it(
     const finalReached = createDeferred();
     let firstReceived = false;
     let followupReceived = false;
+    let queuedReplyStatus: string | undefined;
+    const queuedChatStates: string[] = [];
     const tasks = new Set<Promise<void>>();
     const providerServer = createServer((request, response) => {
       const task = (async () => {
@@ -134,7 +136,25 @@ it(
         gateway: { auth: { mode: "token", token } },
         plugins: { slots: { memory: "none" } },
       } satisfies OpenClawConfig;
-      gateway = await startGatewayWithClient({ cfg, configPath: state.configPath, token });
+      gateway = await startGatewayWithClient({
+        cfg,
+        configPath: state.configPath,
+        token,
+        onEvent: (event) => {
+          if (event.event !== "chat" || !event.payload || typeof event.payload !== "object") {
+            return;
+          }
+          const payload = event.payload as { runId?: unknown; state?: unknown };
+          if (
+            payload.runId === "rpc-queued" &&
+            typeof payload.state === "string" &&
+            ["delta", "final", "aborted", "error"].includes(payload.state) &&
+            queuedChatStates.length < 16
+          ) {
+            queuedChatStates.push(payload.state);
+          }
+        },
+      });
       startupSpy.mockRestore();
       await gateway.server.startupSettled;
       await gateway.client.request("chat.send", {
@@ -144,12 +164,13 @@ it(
         queueMode: "followup",
       });
       await vi.waitFor(() => expect(firstReceived).toBe(true), { timeout: 60_000 });
-      await gateway.client.request("chat.send", {
+      const queuedReply = await gateway.client.request<{ status?: string }>("chat.send", {
         sessionKey,
         message: "SYNTHETIC_QUEUED_REPLY",
         idempotencyKey: "rpc-queued",
         queueMode: "followup",
       });
+      queuedReplyStatus = queuedReply?.status;
       await vi.waitFor(() => expect(context?.chatQueuedTurns.has("rpc-queued")).toBe(true));
       firstGate.resolve();
       await finalReached.promise;
@@ -199,6 +220,29 @@ it(
       expect(after?.abortedLastRun).toBe(true);
       expect(after?.restartRecoveryForceSafeTools).toBe(true);
       expect(context.resolveGatewayContext()).toBeUndefined();
+    } catch (error) {
+      // Sample while the original gates and Gateway still own the failed state.
+      // Retain only fixed run-presence facts and allowlisted protocol states.
+      console.error(
+        "RPC_OWNER_FAILURE",
+        JSON.stringify({
+          firstReceived,
+          followupReceived,
+          contextCaptured: context !== undefined,
+          queuedReplyStatus:
+            ["started", "accepted", "queued", "ok", "error"].find(
+              (status) => status === queuedReplyStatus,
+            ) ?? null,
+          firstActive: context?.chatAbortControllers.has("rpc-first") ?? null,
+          queuedActive: context?.chatAbortControllers.has("rpc-queued") ?? null,
+          queuedTurnPresent: context?.chatQueuedTurns.has("rpc-queued") ?? null,
+          queuedControllerAborted:
+            context?.chatAbortControllers.get("rpc-queued")?.controller.signal.aborted ?? null,
+          replyOperationPresent: Boolean(replyRunRegistry.get(sessionKey)),
+          queuedChatStates,
+        }),
+      );
+      throw error;
     } finally {
       startupSpy.mockRestore();
       deliverySpy.mockRestore();

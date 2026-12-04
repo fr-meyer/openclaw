@@ -107,12 +107,10 @@ async function readArchivedRecords(state: OpenClawTestState, archive: BackupCrea
     [];
   await tar.t({
     file: archive.archivePath,
-    gzip: true,
     onentry: (entry) => {
       if (entry.path.includes("/state/plugins/hardlinks/") && entry.type !== "Directory") {
         entries.push({ path: entry.path, type: entry.type, linkpath: entry.linkpath });
       }
-      entry.resume();
     },
   });
   entries.sort((left, right) => left.path.localeCompare(right.path));
@@ -128,7 +126,7 @@ async function readArchivedRecords(state: OpenClawTestState, archive: BackupCrea
   ]);
   const extractDir = state.path("extract");
   await fs.mkdir(extractDir);
-  await tar.x({ file: archive.archivePath, gzip: true, cwd: extractDir });
+  await tar.x({ file: archive.archivePath, cwd: extractDir });
   const sqlite = requireNodeSqlite();
   return entries.map((entry) => {
     const database = new sqlite.DatabaseSync(path.join(extractDir, entry.path), { readOnly: true });

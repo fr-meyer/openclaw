@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { createWriteStream, type Stats } from "node:fs";
+import { createWriteStream } from "node:fs";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -12,7 +12,6 @@ import {
   ArchiveSecurityError,
   extractArchive,
 } from "../infra/archive.js";
-import { createBackupVolatileStatCache } from "../infra/backup-volatile-stat-cache.js";
 import {
   getPublishFileExclusiveFailureDetails,
   publishFileNoClobber,
@@ -228,7 +227,7 @@ export async function backupFleetCell(params: {
   const maxEntries = params.maxEntries ?? FLEET_BACKUP_MAX_ENTRIES;
   try {
     await fs.writeFile(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`, { mode: 0o600 });
-    const filter = (entryPath: string, stat: Stats | tar.ReadEntry): boolean => {
+    const filter = (entryPath: string, stat: tar.CreateStats | tar.ReadEntry): boolean => {
       if (archiveSettled || exceeded || tooManyEntries || leaseLost) {
         return false;
       }
@@ -288,7 +287,16 @@ export async function backupFleetCell(params: {
           gzip: true,
           portable: true,
           preservePaths: true,
-          statCache: createBackupVolatileStatCache(() => false),
+          fs: {
+            ...fs,
+            async lstat(entryPath) {
+              const stat = await fs.lstat(entryPath);
+              if (stat.isFile()) {
+                stat.nlink = 1;
+              }
+              return stat;
+            },
+          },
           filter,
           onWriteEntry: (entry) => {
             entry.path = remapArchivePath(entry.path, manifestPath, dataTarget, authTarget);

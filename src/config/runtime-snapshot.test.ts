@@ -173,6 +173,21 @@ describe("runtime snapshot state", () => {
     );
   });
 
+  it("binds a retained published capture after a later publication without claiming foreign scopes", () => {
+    const original: OpenClawConfig = { tools: { github: { profileId: "ghp_" + "a".repeat(32) } } };
+    setRuntimeConfigSnapshot(original);
+    const captured = captureRuntimeConfig(original);
+    const next: OpenClawConfig = { tools: { github: { profileId: "ghp_" + "b".repeat(32) } } };
+    setRuntimeConfigSnapshot(next);
+    expect(createRuntimeConfigReader(original)()).toBe(next);
+    expect(createRuntimeConfigReader(captured)()).toBe(next);
+    const foreign: OpenClawConfig = { tools: { github: { profileId: "ghp_" + "c".repeat(32) } } };
+    expect(createRuntimeConfigReader(foreign)()).toBe(foreign);
+    resetConfigRuntimeState();
+    setRuntimeConfigSnapshot(next);
+    expect(createRuntimeConfigReader(original)()).toBe(original);
+  });
+
   it.each([false, true])(
     "selects and retains only matching runtime sources (resolution facts: %s)",
     (withFacts) => {
