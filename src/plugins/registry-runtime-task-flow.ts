@@ -7,7 +7,7 @@ const BUNDLED_LIFECYCLE_ENTRY = BUNDLED_LIFECYCLE_ROOT + "/index.mjs";
 const PACKAGED_MERGEGUEZ_ENTRY = `${PACKAGED_MERGEGUEZ_ROOT}/index.mjs`;
 
 /** The shared Gateway facet stays conservative; only the exact packaged record advertises parity. */
-export function projectPackagedMergeguezTaskFlowRuntime(
+function projectPackagedMergeguezTaskFlowRuntime(
   tasks: NonNullable<PluginRuntime["tasks"]>,
   record: Pick<PluginRecord, "id" | "source" | "origin" | "rootDir">,
 ): NonNullable<PluginRuntime["tasks"]> {

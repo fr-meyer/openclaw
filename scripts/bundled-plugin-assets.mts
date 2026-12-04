@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -212,6 +213,79 @@ export function listStaleGeneratedPluginAssets(options: Pick<AssetOptions, "root
     .toSorted((left, right) => left.localeCompare(right));
 }
 
+async function logGeneratedPluginManifestDiff() {
+  const sources = listGeneratedExtensionAssetSources({ rootDir }).filter((source) =>
+    source.endsWith("/openclaw.plugin.json"),
+  );
+  if (sources.length === 0) {
+    return;
+  }
+  const result = spawnSync(
+    "git",
+    [
+      "--literal-pathspecs",
+      "diff",
+      "--no-ext-diff",
+      "--no-textconv",
+      "--no-color",
+      "--no-renames",
+      "--no-relative",
+      "--binary",
+      "--full-index",
+      "--src-prefix=a/",
+      "--dst-prefix=b/",
+      "HEAD",
+      "--",
+      ...sources,
+    ],
+    {
+      cwd: rootDir,
+      stdio: ["ignore", "pipe", "pipe"],
+      maxBuffer: 256 * 1024,
+      timeout: 10_000,
+    },
+  );
+  let lines: string[];
+  if (result.error || result.status !== 0) {
+    lines = ["Generated manifest diff unavailable (failed or exceeded 256 KiB / 10s)."];
+  } else if (result.stdout.length === 0) {
+    lines = ["No tracked generated manifest diff; untracked outputs are not included."];
+  } else {
+    // Encode repository-controlled bytes so Actions cannot interpret workflow commands.
+    const encoded = result.stdout.toString("base64");
+    const digest = createHash("sha256").update(result.stdout).digest("hex");
+    lines = [
+      "Generated plugin manifest diff against HEAD (tracked files only, base64):",
+      `generated-manifest-diff-begin bytes=${result.stdout.length} sha256=${digest}`,
+    ];
+    for (let offset = 0; offset < encoded.length; offset += 128) {
+      lines.push(`generated-manifest-diff-data ${encoded.slice(offset, offset + 128)}`);
+    }
+    lines.push("generated-manifest-diff-end");
+  }
+  await new Promise<void>((resolve) => {
+    const stderr = process.stderr;
+    const settle = () => {
+      stderr.off("error", onError);
+      resolve();
+    };
+    const onError = () => {
+      setImmediate(settle);
+    };
+    stderr.on("error", onError);
+    try {
+      // The callback settles this frame and earlier queued writes, even under backpressure.
+      stderr.write(`${lines.join("\n")}\n`, () => {
+        // Write errors can emit after the callback; retain the listener through that turn.
+        setImmediate(settle);
+      });
+    } catch {
+      // A broken diagnostic stream must not replace the original stale-asset failure.
+      setImmediate(settle);
+    }
+  });
+}
+
 /**
  * Parses `--phase`, repeated `--plugin`, and `--check` flags for asset hook scripts.
  */
@@ -284,6 +358,7 @@ if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {
           console.error(`  - ${source}`);
         }
         console.error("Rebuild with `pnpm plugins:assets:build` and commit the regenerated files.");
+        await logGeneratedPluginManifestDiff();
         process.exit(1);
       }
       console.log("Generated bundled plugin assets match the committed bytes.");

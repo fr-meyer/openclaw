@@ -17,7 +17,7 @@ import { bindSubagentRunRecord } from "../agents/subagents/registry/subagent-reg
 import type { OpenClawConfig } from "../config/types.openclaw.js";
 import { PluginInstance } from "../plugins/plugin-instance.js";
 import { createEmptyPluginRegistry } from "../plugins/registry-empty.js";
-import { projectPackagedMergeguezTaskFlowRuntime } from "../plugins/registry-runtime-task-flow.js";
+import { createPackagedMergeguezTaskFlowProjector } from "../plugins/registry-runtime-task-flow.js";
 import {
   withPluginRuntimeGatewayRequestScope,
   withPluginRuntimePluginScope,
@@ -124,12 +124,12 @@ function registeredApi(
   const unschedules: unknown[] = [];
   const launches: unknown[] = [];
   const source = options.pluginSource ?? packagedEntry;
-  const projectedTasks = projectPackagedMergeguezTaskFlowRuntime(tasks, {
+  const projectedTasks = createPackagedMergeguezTaskFlowProjector({
     id: pluginId,
     origin: "config",
     rootDir: source.slice(0, source.lastIndexOf("/")),
     source,
-  });
+  })(tasks);
   const api = {
     config: { plugins: { entries: { [pluginId]: { config } } } },
     pluginConfig: config,

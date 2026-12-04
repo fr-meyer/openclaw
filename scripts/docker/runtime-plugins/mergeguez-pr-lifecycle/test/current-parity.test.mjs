@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHmac } from "node:crypto";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Readable } from "node:stream";
@@ -542,6 +542,7 @@ void test("ingress transitions retain every unsettled exact worker identity", ()
     coverageComplete: true,
     findings,
   });
+  /** @type {[string, () => ReturnType<typeof applyPullRequestEvent | typeof applyReviewResult>][]} */
   const cases = [
     [
       "new head",
@@ -869,7 +870,7 @@ void test("automatic merge pins the reviewed base at the protected broker bounda
   );
 });
 
-void test("new head rebinds a clean dedicated worktree and holds a dirty one", async () => {
+void test("new head rebinds only a clean detached worktree and preserves Git failures", async () => {
   const root = mkdtempSync(join(tmpdir(), "mergeguez-v99-worktree-"));
   const seed = join(root, "seed");
   const dest = join(root, "speculoos-pr319");
@@ -894,6 +895,34 @@ void test("new head rebinds a clean dedicated worktree and holds a dirty one", a
       flowWorkspace: { path: dest, headSha: oldHead },
     };
     delete f.api.testProvisionFlowWorktree;
+    git("-C", dest, "checkout", "-qb", "fixture-attached");
+    assert.equal(git("-C", dest, "branch", "--show-current"), "fixture-attached");
+    await assert.rejects(
+      __testing.ensureFlowWorkspace(f.api, policy, state),
+      /flow_workspace_not_detached/,
+    );
+    assert.equal(git("-C", dest, "rev-parse", "HEAD"), oldHead);
+    git("-C", dest, "symbolic-ref", "HEAD", "refs/heads/fixture-unborn");
+    assert.equal(git("-C", dest, "branch", "--show-current"), "fixture-unborn");
+    await assert.rejects(
+      __testing.ensureFlowWorkspace(f.api, policy, state),
+      /flow_workspace_not_detached/,
+    );
+    assert.equal(git("-C", dest, "symbolic-ref", "HEAD"), "refs/heads/fixture-unborn");
+    git("-C", dest, "symbolic-ref", "HEAD", "refs/heads/fixture-attached");
+    git("-C", dest, "checkout", "--detach", oldHead);
+    const gitFile = join(dest, ".git");
+    const gitFileBytes = readFileSync(gitFile);
+    const invalidGitFile = `gitdir: ${join(root, "missing-git-dir")}\n`;
+    try {
+      writeFileSync(gitFile, invalidGitFile);
+      await assert.rejects(__testing.ensureFlowWorkspace(f.api, policy, state), { code: 128 });
+      assert.equal(readFileSync(gitFile, "utf8"), invalidGitFile);
+    } finally {
+      writeFileSync(gitFile, gitFileBytes);
+    }
+    assert.equal(git("-C", dest, "branch", "--show-current"), "");
+    assert.equal(git("-C", dest, "rev-parse", "HEAD"), oldHead);
     assert.equal(await __testing.ensureFlowWorkspace(f.api, policy, state), dest);
     assert.equal(git("-C", dest, "rev-parse", "HEAD"), newHead);
     writeFileSync(join(dest, "untracked.txt"), "retain\n");

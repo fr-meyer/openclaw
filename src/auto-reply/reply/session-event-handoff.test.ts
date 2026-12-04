@@ -31,6 +31,7 @@ import { clearAgentRunContext, registerAgentRunContext } from "../../infra/agent
 import {
   enqueueRequiredSystemEventEntry,
   isSystemEventTurnOwned,
+  peekDeliverableSystemEventEntries,
   peekSystemEventEntries,
   resetSystemEventsForTest,
 } from "../../infra/system-events.js";
@@ -599,6 +600,8 @@ describe("session event target custody", () => {
             status: "failed",
             executionStarted: false,
             delivered: false,
+            admissionDeferred: true,
+            retainedOccurrenceIds: [receipt.id],
             error: expect.stringContaining("configuration changed"),
           });
         }
@@ -609,6 +612,16 @@ describe("session event target custody", () => {
           ),
         );
         expect(receipt.cancel()).toBe(false);
+        const retained = peekSystemEventEntries(sessionKey);
+        expect(
+          retained.map((event) => ({
+            id: event.id,
+            text: event.text,
+            deliveryHeld: event.deliveryHeld,
+          })),
+        ).toEqual([{ id: receipt.id, text: "Process completed", deliveryHeld: true }]);
+        expect(retained.every((event) => !isSystemEventTurnOwned(sessionKey, event))).toBe(true);
+        expect(peekDeliverableSystemEventEntries(sessionKey)).toEqual([]);
         resetSystemEventsForTest();
         expect(eventLogError).toHaveBeenCalledExactlyOnceWith("session event execution failed", {
           source: "exec",
@@ -616,6 +629,8 @@ describe("session event target custody", () => {
           sessionKey,
           eventId: receipt.id,
           error: expect.stringContaining("configuration changed"),
+          admissionDeferred: true,
+          retainedOccurrenceIds: [receipt.id],
         });
         expect(dispatch).not.toHaveBeenCalled();
         expect(peekSystemEventEntries(sessionKey)).toEqual([]);

@@ -10,9 +10,11 @@ import { withOpenClawTestState } from "../test-utils/openclaw-test-state.js";
 import { createDirectChatContext } from "./server-chat.agent-events.test-helpers.js";
 import {
   configuredManagedFlowOwners,
+  isClaimedManagedFlowNativeRun,
+} from "./server-managed-task-flow-runtime-helpers.js";
+import {
   consumeGatewayManagedFlowNativeLaunch,
   createGatewayManagedTaskFlowRuntime,
-  isClaimedManagedFlowNativeRun,
 } from "./server-managed-task-flow-runtime.js";
 
 const ownerKey = "agent:main:publisher";

@@ -68,7 +68,7 @@ function compatRecord(
 // doctor fixes, and replacement notes should be revalidated against the current
 // architecture because ownership and config footprint can shift during rollout.
 const DOCTOR_DEPRECATION_COMPAT_RECORDS = [
-  compatRecord("doctor-context-budget-one-knob", "deprecated", {
+  compatRecord("doctor-context-budget-one-knob", "removal-pending", {
     previousRemoveAfter: "2026-11-16",
     owner: "config",
     introduced: "2026-08-16",
@@ -83,8 +83,13 @@ const DOCTOR_DEPRECATION_COMPAT_RECORDS = [
       "src/config/io.compat.test.ts",
       "src/commands/doctor-config-flow.test.ts",
     ],
+    notes:
+      "Removal blocked: Provider budgets are copied to explicit models without replacing existing " +
+      "model values; unrepresentable agent caps are reported. Keep warning and include-aware " +
+      "backed-up write behavior. The config owner must document the supported publication and " +
+      "preservation-writer window before deleting this repair or its tests.",
   }),
-  compatRecord("doctor-cli-backends-plugin-registration", "deprecated", {
+  compatRecord("doctor-cli-backends-plugin-registration", "removal-pending", {
     previousRemoveAfter: "2026-09-22",
     owner: "agent-runtime",
     introduced: "2026-07-21",
@@ -96,8 +101,13 @@ const DOCTOR_DEPRECATION_COMPAT_RECORDS = [
       "src/commands/doctor/shared/legacy-config-migrations.runtime.cli-backends.test.ts",
       "src/config/dead-config-keys.test.ts",
     ],
+    notes:
+      "Removal blocked: Deletes retired adapter DSL with plugin-registration guidance; never " +
+      "synthesizes executable adapters. Removing this cleanup still needs supported-writer proof, " +
+      "not a date alone. The agent-runtime owner must document the supported publication and " +
+      "preservation-writer window before deleting this repair or its tests.",
   }),
-  compatRecord("doctor-model-compat-catalog-ownership", "deprecated", {
+  compatRecord("doctor-model-compat-catalog-ownership", "removal-pending", {
     previousRemoveAfter: "2026-09-22",
     owner: "provider",
     introduced: "2026-07-21",
@@ -109,8 +119,13 @@ const DOCTOR_DEPRECATION_COMPAT_RECORDS = [
       "src/commands/doctor/shared/legacy-config-migrations.runtime.models.test.ts",
       "src/config/dead-config-keys.test.ts",
     ],
+    notes:
+      "Removal blocked: Removes dead/matching shipped-catalog overrides only; divergent " +
+      "custom-route compat is preserved for review. No remote catalog influences migration. The " +
+      "provider owner must document the supported publication and preservation-writer window " +
+      "before deleting this repair or its tests.",
   }),
-  compatRecord("doctor-tier-eval-tranche", "deprecated", {
+  compatRecord("doctor-tier-eval-tranche", "removal-pending", {
     previousRemoveAfter: "2026-09-18",
     owner: "config",
     introduced: "2026-07-20",
@@ -123,8 +138,13 @@ const DOCTOR_DEPRECATION_COMPAT_RECORDS = [
       "src/commands/doctor/shared/legacy-config-migrations.runtime.retired.test.ts",
       "src/config/dead-config-keys.test.ts",
     ],
+    notes:
+      "Removal blocked: Preserves session idle/reset values, exec policy, channel aliases and " +
+      "response-prefix fallback; also strips deliberately retired fields. Do not delete the " +
+      "entire tranche as a no-op. The config owner must document the supported publication and " +
+      "preservation-writer window before deleting this repair or its tests.",
   }),
-  compatRecord("doctor-final-layout-polish", "deprecated", {
+  compatRecord("doctor-final-layout-polish", "removal-pending", {
     previousRemoveAfter: "2026-09-18",
     owner: "config",
     introduced: "2026-07-19",
@@ -136,8 +156,13 @@ const DOCTOR_DEPRECATION_COMPAT_RECORDS = [
       "src/commands/doctor/shared/legacy-config-migrate.e2e.test.ts",
       "src/config/dead-config-keys.test.ts",
     ],
+    notes:
+      "Removal blocked: Moves model/media/exec/browser/env/audit/node/channel settings while " +
+      "keeping canonical values. The inventory label includes older agents.list wording, not a " +
+      "license to remove current transforms. The config owner must document the supported " +
+      "publication and preservation-writer window before deleting this repair or its tests.",
   }),
-  compatRecord("doctor-phase4-product-config-retirements", "deprecated", {
+  compatRecord("doctor-phase4-product-config-retirements", "removal-pending", {
     previousRemoveAfter: "2026-09-18",
     owner: "config",
     introduced: "2026-07-19",
@@ -149,8 +174,15 @@ const DOCTOR_DEPRECATION_COMPAT_RECORDS = [
       "src/commands/doctor/shared/legacy-config-migrations.runtime.retired.test.ts",
       "src/config/dead-config-keys.test.ts",
     ],
+    notes:
+      "Removal blocked: Root systemAgent/marketplaces/banner/commitments cleanup lives in " +
+      "retired-media; crestodian cleanup is in system-agent. Keep canonical " +
+      "agents.defaults.systemAgent.agentId distinct from the retired root field. Inventory " +
+      "migration path is an aggregator, not sole implementation. The config owner must document " +
+      "the supported publication and preservation-writer window before deleting this repair or " +
+      "its tests.",
   }),
-  compatRecord("doctor-media-models-consolidation", "deprecated", {
+  compatRecord("doctor-media-models-consolidation", "removal-pending", {
     previousRemoveAfter: "2026-09-18",
     owner: "tools",
     introduced: "2026-07-19",
@@ -162,8 +194,13 @@ const DOCTOR_DEPRECATION_COMPAT_RECORDS = [
       "src/commands/doctor/shared/legacy-config-migrations.runtime.retired.test.ts",
       "src/config/dead-config-keys.test.ts",
     ],
+    notes:
+      "Removal blocked: Consolidates image/audio/video model lists by stable config signature and " +
+      "capability tags, and relocates Deepgram options. Preserve existing generic models and " +
+      "per-capability settings. The tools owner must document the supported publication and " +
+      "preservation-writer window before deleting this repair or its tests.",
   }),
-  compatRecord("doctor-runtime-tuning-knobs-purge", "deprecated", {
+  compatRecord("doctor-runtime-tuning-knobs-purge", "removal-pending", {
     previousRemoveAfter: "2026-09-18",
     owner: "config",
     introduced: "2026-07-19",
@@ -175,8 +212,13 @@ const DOCTOR_DEPRECATION_COMPAT_RECORDS = [
       "src/commands/doctor/shared/legacy-config-migrations.runtime.retired.test.ts",
       "src/config/dead-config-keys.test.ts",
     ],
+    notes:
+      "Removal blocked: Deletes exact retired tuning paths so strict canonical validation can " +
+      "admit upgraded configs; keep unknown/canonical settings untouched. Deadline expiry does " +
+      "not prove supported inputs vanished. The config owner must document the supported " +
+      "publication and preservation-writer window before deleting this repair or its tests.",
   }),
-  compatRecord("doctor-phase2-channel-dm-aliases", "deprecated", {
+  compatRecord("doctor-phase2-channel-dm-aliases", "removal-pending", {
     previousRemoveAfter: "2026-09-18",
     owner: "channel",
     introduced: "2026-07-18",
@@ -185,8 +227,14 @@ const DOCTOR_DEPRECATION_COMPAT_RECORDS = [
     replacement: "dmPolicy and allowFrom at the same channel or account level",
     docsPath: "/cli/doctor",
     tests: ["src/config/channel-alias-migration.test.ts", "src/config/dead-config-keys.test.ts"],
+    notes:
+      "Removal blocked: Plugin contracts compose shared root/account normalization. Preserve " +
+      "canonical dmPolicy/allowFrom and per-channel account/default inheritance. The shared " +
+      "helper is still called by Discord/Slack/Google Chat. The channel owner must document the " +
+      "supported publication and preservation-writer window before deleting this repair or its " +
+      "tests.",
   }),
-  compatRecord("doctor-phase1-retired-runtime-config", "deprecated", {
+  compatRecord("doctor-phase1-retired-runtime-config", "removal-pending", {
     previousRemoveAfter: "2026-09-18",
     owner: "config",
     introduced: "2026-07-18",
@@ -197,8 +245,14 @@ const DOCTOR_DEPRECATION_COMPAT_RECORDS = [
       "canonical channel, media providerOptions, crossContext, and speakerVoice settings",
     docsPath: "/cli/doctor",
     tests: ["src/commands/doctor/shared/legacy-config-migrations.runtime.retired.test.ts"],
+    notes:
+      "Removal blocked: Cross-context conversion preserves inherited true/agent false policy, " +
+      "plus WhatsApp prefix, updatePlan, voice and Deepgram aliases; also deletes retired no-ops. " +
+      "Removing all changes could alter permissions/delivery. The config owner must document the " +
+      "supported publication and preservation-writer window before deleting this repair or its " +
+      "tests.",
   }),
-  compatRecord("doctor-root-default-model", "deprecated", {
+  compatRecord("doctor-root-default-model", "removal-pending", {
     previousRemoveAfter: "2026-09-18",
     owner: "config",
     introduced: "2026-07-18",
@@ -207,8 +261,13 @@ const DOCTOR_DEPRECATION_COMPAT_RECORDS = [
     replacement: "agents.defaults.model",
     docsPath: "/gateway/doctor",
     tests: ["src/commands/doctor/shared/legacy-config-migrations.runtime.retired.test.ts"],
+    notes:
+      "Removal blocked: Moves a valid string defaultModel only when agents.defaults.model is " +
+      "absent, otherwise removes only the obsolete key. Preserve explicit canonical model. The " +
+      "config owner must document the supported publication and preservation-writer window before " +
+      "deleting this repair or its tests.",
   }),
-  compatRecord("doctor-session-prune-reset-aliases", "deprecated", {
+  compatRecord("doctor-session-prune-reset-aliases", "removal-pending", {
     previousRemoveAfter: "2026-09-18",
     owner: "config",
     introduced: "2026-07-18",
@@ -217,8 +276,13 @@ const DOCTOR_DEPRECATION_COMPAT_RECORDS = [
     replacement: "session.maintenance.pruneAfter; session.resetByType.direct",
     docsPath: "/gateway/configuration-reference",
     tests: ["src/commands/doctor/shared/legacy-config-migrations.runtime.retired.test.ts"],
+    notes:
+      "Removal blocked: Moves pruneDays to pruneAfter and resetByType.dm to direct through " +
+      "canonical-key-preserving helper. Do not change retention values or conflate unrelated " +
+      "zero-duration repair. The config owner must document the supported publication and " +
+      "preservation-writer window before deleting this repair or its tests.",
   }),
-  compatRecord("doctor-mcp-timeout-aliases", "deprecated", {
+  compatRecord("doctor-mcp-timeout-aliases", "removal-pending", {
     previousRemoveAfter: "2026-09-18",
     owner: "config",
     introduced: "2026-07-18",
@@ -227,8 +291,13 @@ const DOCTOR_DEPRECATION_COMPAT_RECORDS = [
     replacement: "connectionTimeoutMs; requestTimeoutMs",
     docsPath: "/cli/mcp",
     tests: ["src/commands/doctor/shared/legacy-config-migrations.runtime.retired.test.ts"],
+    notes:
+      "Removal blocked: Converts only finite positive legacy seconds to milliseconds when " +
+      "canonical field is absent, for both mcp and nodeHost.mcp. Preserve canonical timeout and " +
+      "invalid-input handling. The config owner must document the supported publication and " +
+      "preservation-writer window before deleting this repair or its tests.",
   }),
-  compatRecord("doctor-cron-webhook-fallback", "deprecated", {
+  compatRecord("doctor-cron-webhook-fallback", "removal-pending", {
     previousRemoveAfter: "2026-09-18",
     owner: "config",
     introduced: "2026-07-18",
@@ -237,8 +306,13 @@ const DOCTOR_DEPRECATION_COMPAT_RECORDS = [
     replacement: "per-job delivery.to or delivery.completionDestination",
     docsPath: "/automation/cron-jobs",
     tests: ["src/commands/doctor/shared/legacy-config-migrations.runtime.retired.test.ts"],
+    notes:
+      "Removal blocked: Removes obsolete root cron.webhook after stored-job delivery migration. " +
+      "This function does not itself migrate job destinations; job migration success is a " +
+      "prerequisite to any further retirement claim. The config owner must document the supported " +
+      "publication and preservation-writer window before deleting this repair or its tests.",
   }),
-  compatRecord("doctor-canvas-host-root", "deprecated", {
+  compatRecord("doctor-canvas-host-root", "removal-pending", {
     previousRemoveAfter: "2026-09-18",
     owner: "plugin",
     introduced: "2026-07-18",
@@ -247,8 +321,14 @@ const DOCTOR_DEPRECATION_COMPAT_RECORDS = [
     replacement: "plugins.entries.canvas.config.host",
     docsPath: "/plugins",
     tests: ["src/plugins/setup-registry.migrations.test.ts"],
+    notes:
+      "Removal blocked: Preserves host.enabled and retains custom root on " +
+      "unresolved/unreadable/nonempty document source, with backed-up publish-before-delete " +
+      "document migration. Existing setup-api is only registration. Do not discard retry locator " +
+      "or documents. The plugin owner must document the supported publication and " +
+      "preservation-writer window before deleting this repair or its tests.",
   }),
-  compatRecord("doctor-phase1-channel-noops-aliases", "deprecated", {
+  compatRecord("doctor-phase1-channel-noops-aliases", "removal-pending", {
     previousRemoveAfter: "2026-09-18",
     owner: "channel",
     introduced: "2026-07-18",
@@ -258,6 +338,12 @@ const DOCTOR_DEPRECATION_COMPAT_RECORDS = [
     replacement: "canonical channel settings or removal",
     docsPath: "/channels/channel-routing",
     tests: ["src/config/dead-config-keys.test.ts"],
+    notes:
+      "Removal blocked: Shared core now owns spawn split collapse (conflict uses AND; canonical " +
+      "wins); Slack reply-mode and Google Chat no-op cleanup are plugin-owned. Registry path " +
+      "alone is not all current ownership; individual original aliases need owner review before " +
+      "removal. The channel owner must document the supported publication and preservation-writer " +
+      "window before deleting this repair or its tests.",
   }),
   compatRecord("doctor-agent-llm-timeout", "removed", {
     owner: "agent-runtime",
@@ -269,7 +355,7 @@ const DOCTOR_DEPRECATION_COMPAT_RECORDS = [
     notes:
       "Pre-June configs must pass through OpenClaw 2026.9.5 Doctor before upgrading; current Doctor no longer migrates this key.",
   }),
-  compatRecord("doctor-memory-search-owner-consolidation", "deprecated", {
+  compatRecord("doctor-memory-search-owner-consolidation", "removal-pending", {
     previousRemoveAfter: "2026-09-18",
     owner: "config",
     introduced: "2026-07-19",
@@ -277,8 +363,13 @@ const DOCTOR_DEPRECATION_COMPAT_RECORDS = [
     migration: "src/commands/doctor/shared/legacy-config-migrations.runtime.agents.ts",
     replacement: "memory.search; agents.list[].memory.search",
     docsPath: "/reference/memory-config",
+    notes:
+      "Removal blocked: Merges root/default/agent legacy search into canonical memory.search with " +
+      "mergeMissing, then deletes legacy keys. Keep explicit canonical fields and agent " +
+      "isolation. The config owner must document the supported publication and " +
+      "preservation-writer window before deleting this repair or its tests.",
   }),
-  compatRecord("doctor-session-typing-mode-owner", "deprecated", {
+  compatRecord("doctor-session-typing-mode-owner", "removal-pending", {
     previousRemoveAfter: "2026-09-18",
     owner: "agent-runtime",
     introduced: "2026-07-19",
@@ -286,6 +377,11 @@ const DOCTOR_DEPRECATION_COMPAT_RECORDS = [
     migration: "src/commands/doctor/shared/legacy-config-migrations.runtime.agents.ts",
     replacement: "agents.defaults.typingMode or agents.list[].typingMode",
     docsPath: "/concepts/typing-indicators",
+    notes:
+      "Removal blocked: Moves session.typingMode into agent defaults and intentionally replaces " +
+      "the previously shadowed default, preserving old effective policy. Blind canonical-wins " +
+      "rewrite would change behavior. The agent-runtime owner must document the supported " +
+      "publication and preservation-writer window before deleting this repair or its tests.",
   }),
   compatRecord("doctor-top-level-heartbeat", "removed", {
     owner: "config",
@@ -364,7 +460,7 @@ const DOCTOR_DEPRECATION_COMPAT_RECORDS = [
     notes:
       "WebChat is an internal control surface, not a configurable outbound channel. Doctor refuses this retired key with an intermediate-upgrade path.",
   }),
-  compatRecord("doctor-tts-top-level-owner", "deprecated", {
+  compatRecord("doctor-tts-top-level-owner", "removal-pending", {
     previousRemoveAfter: "2026-09-18",
     owner: "tts",
     introduced: "2026-07-19",
@@ -373,6 +469,11 @@ const DOCTOR_DEPRECATION_COMPAT_RECORDS = [
     replacement: "top-level tts",
     docsPath: "/tools/tts",
     tests: ["src/commands/doctor/shared/legacy-config-migrate.provider-shapes.test.ts"],
+    notes:
+      "Removal blocked: Routes realtime voice to talk.realtime.speakerVoice before merging " +
+      "messages.tts into top-level tts. Runs before retired cleanup. Preserve canonical values " +
+      "and separate realtime owner. The tts owner must document the supported publication and " +
+      "preservation-writer window before deleting this repair or its tests.",
   }),
   compatRecord("doctor-tts-provider-aliases", "removal-pending", {
     owner: "tts",
@@ -425,7 +526,7 @@ const DOCTOR_DEPRECATION_COMPAT_RECORDS = [
     notes:
       "Doctor preserves the shipped upgrade path only; runtime compatibility should stay behind explicit bundledDiscovery config.",
   }),
-  compatRecord("doctor-codex-supervisor-plugin-config", "deprecated", {
+  compatRecord("doctor-codex-supervisor-plugin-config", "removal-pending", {
     owner: "plugin",
     introduced: "2026-05-29",
     deprecated: "2026-07-09",
@@ -436,7 +537,12 @@ const DOCTOR_DEPRECATION_COMPAT_RECORDS = [
     replacement: "plugins.entries.codex.config.supervision",
     docsPath: "/plugins/codex-supervision",
     notes:
-      "The core bootstrap migration must remain available when the external Codex plugin is not installed yet.",
+      "The core bootstrap migration must remain available when the external Codex plugin is not " +
+      "installed yet. Removal blocked: Core bootstrap must work without external Codex plugin " +
+      "installed. Denied/inactive supervision must not disable Codex harness; preserve existing " +
+      "nested config and endpoint/raw-transcript/write-control values. The plugin owner must " +
+      "document the supported publication and preservation-writer window before deleting this " +
+      "repair or its tests.",
   }),
   compatRecord("doctor-web-search-plugin-config", "removal-pending", {
     owner: "provider",
