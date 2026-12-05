@@ -52,6 +52,7 @@ bounding, and do not expose raw command exception chains.
    Add `archiver: {repository, revision, path, sha256}` using the canonical
    toolkit commit's actual file bytes. Never pin dirty/new bytes to an older
    commit. Hash the serialized release record; retain it outside public Git.
+
 3. Stage the reviewed candidate for native Windows validation through the
    already authorized local repair chat, without switching desktop connections:
 
@@ -63,6 +64,7 @@ bounding, and do not expose raw command exception chains.
    compiles the worker, runs native staging/lock tests and mocked worker regressions, and executes only offline
    wrapper preflight. Retain its exact component/runtime/account receipt. No
    extraction, credential change, permission change or restart is required.
+
 4. Stage rollback copies and the reviewed Windows files without activating them.
    During activation below, wait for GCP's `boundary_locked` receipt before the
    local Windows owner installs
@@ -110,6 +112,7 @@ bounding, and do not expose raw command exception chains.
    external Windows configuration/provenance and worker/adapter cutover hashes.
    It preserves existing scheduler, safety and notification fields. Cron checks
    the complete managed source/config inventory before admitting a new batch.
+
 7. Validate the actual node/account/assets through the supported coordinator
    `preflight`, then observe one normally scheduled batch. Completion requires
    matching staged worker/adapter/assets, archive validation, matching bundle and
