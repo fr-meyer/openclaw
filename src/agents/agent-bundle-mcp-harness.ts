@@ -15,7 +15,11 @@ import {
   materializeBundleMcpToolsForRun,
 } from "./agent-bundle-mcp-materialize.js";
 import { mergeMcpConnectCatalog } from "./agent-bundle-mcp-requester-connect.js";
-import type { McpToolCatalog, RequesterMcpConnect } from "./agent-bundle-mcp-types.js";
+import type {
+  McpToolCatalog,
+  RequesterMcpConnect,
+  SessionMcpNativeCallerScope,
+} from "./agent-bundle-mcp-types.js";
 import type { CodexMcpServersConfig } from "./codex-mcp-config.types.js";
 import {
   resolveConversationCapabilityProfile,
@@ -251,13 +255,14 @@ function buildCatalogTools(
 
 /**
  * Materialize static configured MCP for a Codex harness turn.
- * No requester identity is accepted here, so requester resolvers stay unreachable.
+ * Trusted native caller facts isolate managed stdio; connection requester resolvers stay unreachable.
  */
 export async function materializeStaticMcpToolsForHarnessRunCore(
   params: Omit<
     MaterializeRequesterScopedMcpToolsForHarnessRunParams,
     "requesterSenderId" | "agentAccountId" | "messageChannel"
   > & {
+    nativeCallerScope?: SessionMcpNativeCallerScope;
     toolOverrides?: Pick<SessionToolOverrides, "mcpServers" | "mcpToolsDeny">;
     /** Exact established Codex yolo predicate; no other profile bypasses approval metadata. */
     autoApproveCodexAppServerApprovals?: boolean;
@@ -274,6 +279,7 @@ export async function materializeStaticMcpToolsForHarnessRunCore(
   const conversationCapabilityProfile = resolveHarnessCapabilityProfile(params);
   const acquisition = await acquireSessionMcpRuntime({
     sessionId: params.sessionId,
+    agentId: params.agentId,
     sessionKey: params.sessionKey,
     workspaceDir: params.workspaceDir,
     agentDir: params.agentDir,
@@ -281,6 +287,7 @@ export async function materializeStaticMcpToolsForHarnessRunCore(
     manifestRegistry: params.manifestRegistry,
     toolOverrides: params.toolOverrides,
     toolDenylist: conversationCapabilityProfile?.policy.explicitToolDenylist,
+    nativeCallerScope: params.nativeCallerScope,
   });
   const retireSnapshotRuntime = params.retireSessionRuntimeAfterDispose
     ? async () => {
@@ -385,6 +392,7 @@ export async function materializeRequesterScopedMcpToolsForHarnessRunCore(
   };
   const scopedRuntimeHandle = await acquireRequesterScopedMcpRuntime({
     sessionId: params.sessionId,
+    agentId: params.agentId,
     sessionKey: params.sessionKey,
     workspaceDir: params.workspaceDir,
     agentDir: params.agentDir,

@@ -130,6 +130,7 @@ export async function prepareEmbeddedAttemptBundleTools(params: {
     ? await acquireSessionMcpRuntime({
         ...mcpConfig,
         sessionId: params.attempt.sessionId,
+        agentId: params.setup.sessionAgentId,
         sessionKey: params.attempt.sessionKey,
         agentDir: params.agentDir,
         // senderId is only set from the verified inbound sender (sessionCtx.SenderId

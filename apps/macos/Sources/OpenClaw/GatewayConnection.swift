@@ -1060,7 +1060,13 @@ extension GatewayConnection {
                     reason: reason)
             },
             extraHeadersProvider: browserSession.map { session in
-                { @Sendable in (try? session.headers(for: config.url)) ?? [:] }
+                { @Sendable in
+                    do {
+                        return try session.headers(for: config.url)
+                    } catch is GatewayBrowserSessionError {
+                        throw GatewayExternalAuthorizationError()
+                    }
+                }
             })
         self.configuredConnection = ConfiguredConnection(
             client: client,
