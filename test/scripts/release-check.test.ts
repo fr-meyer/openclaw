@@ -13,7 +13,7 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { create } from "tar";
+import { createSync as create } from "tar";
 import { describe, expect, vi } from "vitest";
 import { parse } from "yaml";
 import {
@@ -252,7 +252,7 @@ require("node:module").syncBuiltinESMExports();
       writeFileSync(join(root, "src/shared/worker-bundle-hash.ts"), launcherWorkerContract);
       writeWorkerArtifacts(packedRoot, legacyArtifacts);
       const tarball = join(root, "target.tgz");
-      create({ cwd: root, file: tarball, gzip: true, sync: true }, ["package"]);
+      create({ cwd: root, file: tarball, gzip: true }, ["package"]);
       if (!process.versions.bun) {
         runtimeArgs.unshift("--require", npmInventoryGuard);
       }

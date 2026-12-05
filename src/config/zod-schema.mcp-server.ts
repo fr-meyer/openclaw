@@ -24,6 +24,8 @@ export const McpServerSchema = z
       )
       .optional(),
     cwd: z.string().optional(),
+    /** Explicitly grant this local server the selected agent's managed GitHub identity. */
+    githubIdentity: z.literal("managed").optional(),
     url: HttpUrlSchema.optional(),
     transport: z
       .union([z.literal("stdio"), z.literal("sse"), z.literal("streamable-http")])
@@ -72,6 +74,18 @@ export const McpServerSchema = z
       .optional(),
   })
   .superRefine((data, ctx) => {
+    if (
+      data.githubIdentity &&
+      (!data.command?.trim() ||
+        (data.transport !== undefined && data.transport !== "stdio") ||
+        data.url)
+    ) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["githubIdentity"],
+        message: 'githubIdentity "managed" requires a local stdio command without a URL',
+      });
+    }
     // This schema is .catchall(z.unknown()) (open-world server options), so
     // unknown keys survive into this refine; retired aliases are rejected here.
     for (const key of [
