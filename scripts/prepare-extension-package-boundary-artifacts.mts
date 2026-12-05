@@ -241,6 +241,26 @@ export async function runNodeSteps(steps: NodeStep[], env: NodeJS.ProcessEnv = p
   }
 }
 
+/** Best-effort monotonic spans stay useful when the parent prints buffered output later. */
+function beginPreparationObservation(phase: string) {
+  let startedAt: bigint | undefined;
+  const write = (state: "start" | "finish" | "error") => {
+    try {
+      const now = process.hrtime.bigint();
+      startedAt ??= now;
+      // Keep coarse phases in stdout, separate from per-project stderr tail volume.
+      fs.writeSync(
+        1,
+        `[boundary prep] phase=${phase} state=${state} at_ms=${now / 1_000_000n} elapsed_ms=${(now - startedAt) / 1_000_000n}\n`,
+      );
+    } catch {
+      // Diagnostics must not replace the command's result or original failure.
+    }
+  };
+  write("start");
+  return (state: "finish" | "error") => write(state);
+}
+
 async function prepareExtensionPackageBoundaryArtifacts(argv: string[] = process.argv.slice(2)) {
   const mode = parseMode(argv);
   await ensureKyselyTypes(repoRoot);
@@ -259,9 +279,16 @@ async function prepareExtensionPackageBoundaryArtifacts(argv: string[] = process
       throw new Error("Invalid selected extension preparation request");
     }
     selected = requested;
-    ({ resolveExtensionBoundaryPreparation: discoverPreparation } =
-      await import("./lib/extension-boundary-projects.mts"));
-    preparation = await discoverPreparation(repoRoot, selected);
+    const finishDiscovery = beginPreparationObservation("initial-discovery");
+    try {
+      ({ resolveExtensionBoundaryPreparation: discoverPreparation } =
+        await import("./lib/extension-boundary-projects.mts"));
+      preparation = await discoverPreparation(repoRoot, selected);
+      finishDiscovery("finish");
+    } catch (error) {
+      finishDiscovery("error");
+      throw error;
+    }
     process.stdout.write(
       `selected preparation: ${preparation.sdkRoots.length} SDK roots; plugin producers: ${preparation.pluginIds.join(", ") || "none"}\n`,
     );
@@ -310,104 +337,116 @@ async function prepareExtensionPackageBoundaryArtifacts(argv: string[] = process
     if (!batch.length) {
       return;
     }
-    // Upstream pruning changes consumer topology; snapshot after the preceding batch's cleanup.
-    const before = new BoundaryInputSnapshot(repoRoot);
-    const pending = batch
-      .map((unit) => {
-        const recordPath = resolve(repoRoot, BOUNDARY_CACHE_ROOT, `${unit.id}.json`);
-        const inputReceipt = `${unit.outDir}/.inputs.json`;
-        const args = boundaryPreparationArgs(repoRoot, unit);
-        const previous = readArtifactRecord(recordPath);
-        // Prime config/toolchain/topology before starting even an uncached owner.
-        before.signature(unit.config, args, [], unit.outputRoot);
-        if (
-          // A valid full receipt can cover a narrower request; the reverse never applies.
-          [
-            args,
-            ...(unit.roots
-              ? [boundaryPreparationArgs(repoRoot, { ...unit, roots: undefined })]
-              : []),
-          ].some((receiptArgs) =>
-            before.matchesReceipt(
-              previous,
-              unit.config,
-              receiptArgs,
-              [...unit.required, inputReceipt],
-              inputReceipt,
-              unit.outputRoot,
+    const batchUnit = batch.length === 1 ? batch[0]!.id : "producers";
+    let finishPhase = beginPreparationObservation(`${batchUnit}:inputs`);
+    try {
+      // Upstream pruning changes consumer topology; snapshot after the preceding batch's cleanup.
+      const before = new BoundaryInputSnapshot(repoRoot);
+      const pending = batch
+        .map((unit) => {
+          const recordPath = resolve(repoRoot, BOUNDARY_CACHE_ROOT, `${unit.id}.json`);
+          const inputReceipt = `${unit.outDir}/.inputs.json`;
+          const args = boundaryPreparationArgs(repoRoot, unit);
+          const previous = readArtifactRecord(recordPath);
+          // Prime config/toolchain/topology before starting even an uncached owner.
+          before.signature(unit.config, args, [], unit.outputRoot);
+          if (
+            // A valid full receipt can cover a narrower request; the reverse never applies.
+            [
+              args,
+              ...(unit.roots
+                ? [boundaryPreparationArgs(repoRoot, { ...unit, roots: undefined })]
+                : []),
+            ].some((receiptArgs) =>
+              before.matchesReceipt(
+                previous,
+                unit.config,
+                receiptArgs,
+                [...unit.required, inputReceipt],
+                inputReceipt,
+                unit.outputRoot,
+              ),
+            )
+          ) {
+            process.stdout.write(`[${unit.id} boundary dts] fresh; skipping\n`);
+            return null;
+          }
+          fs.rmSync(recordPath, { force: true });
+          // Every stale owner emits its complete requested graph, never surviving cache files.
+          // Output directories stay intact until a successful complete inventory exists.
+          fs.rmSync(resolve(repoRoot, inputReceipt), { force: true });
+          const outputs = new Set<string>();
+          return Object.assign(unit, { recordPath, inputReceipt, args, outputs, startedAt: 0 });
+        })
+        .filter((unit) => unit !== null);
+      finishPhase("finish");
+      finishPhase = beginPreparationObservation(`${batchUnit}:emit-join`);
+      await runNodeSteps(
+        pending.map((unit) => {
+          unit.startedAt = Date.now();
+          return {
+            label: `${unit.id} boundary dts`,
+            args: unit.args,
+            env: compilerEnv,
+            timeoutMs: Math.min(
+              unit.id === "plugin-sdk" ? resolveBoundaryRootShimsTimeoutMs() : 300_000,
+              compilerTimeoutMs ?? Number.POSITIVE_INFINITY,
             ),
-          )
-        ) {
-          process.stdout.write(`[${unit.id} boundary dts] fresh; skipping\n`);
-          return null;
-        }
-        fs.rmSync(recordPath, { force: true });
-        // Every stale owner emits its complete requested graph, never surviving cache files.
-        // Output directories stay intact until a successful complete inventory exists.
-        fs.rmSync(resolve(repoRoot, inputReceipt), { force: true });
-        const outputs = new Set<string>();
-        return Object.assign(unit, { recordPath, inputReceipt, args, outputs, startedAt: 0 });
-      })
-      .filter((unit) => unit !== null);
-    await runNodeSteps(
-      pending.map((unit) => {
-        unit.startedAt = Date.now();
-        return {
-          label: `${unit.id} boundary dts`,
-          args: unit.args,
-          env: compilerEnv,
-          timeoutMs: Math.min(
-            unit.id === "plugin-sdk" ? resolveBoundaryRootShimsTimeoutMs() : 300_000,
-            compilerTimeoutMs ?? Number.POSITIVE_INFINITY,
-          ),
-          onStdoutLine(line: string) {
-            if (!line.startsWith("TSFILE: ")) {
-              return true;
-            }
-            unit.outputs.add(portableRelativePath(repoRoot, line.slice(8).trim()));
-            return false;
-          },
-        };
-      }),
-    );
-    if (!pending.length) {
-      return;
-    }
-    const after = new BoundaryInputSnapshot(repoRoot);
-    // Join and validate every owner before publishing any success in this batch.
-    const completed = pending.map((unit) => {
-      const outputs = [...unit.outputs].toSorted();
-      if (
-        [...unit.required, unit.inputReceipt].some((file) => !unit.outputs.has(file)) ||
-        outputs.some((file) => !file.startsWith(`${unit.outDir}/`))
-      ) {
-        throw new Error(`Incomplete ${unit.id} native declaration inventory`);
-      }
-      const record = after.record(
-        unit.config,
-        unit.args,
-        unit.inputReceipt,
-        outputs,
-        before,
-        unit.startedAt,
-        unit.outputRoot,
+            onStdoutLine(line: string) {
+              if (!line.startsWith("TSFILE: ")) {
+                return true;
+              }
+              unit.outputs.add(portableRelativePath(repoRoot, line.slice(8).trim()));
+              return false;
+            },
+          };
+        }),
       );
-      return Object.assign(unit, { record });
-    });
-    for (const unit of completed) {
-      // Surviving files are cleanup candidates, never evidence of successful emit.
-      for (const file of listCacheFiles(
-        repoRoot,
-        [{ path: unit.outDir, extensions: [".d.ts", ".d.mts", ".d.cts"] }],
-        fs,
-      )) {
-        if (!unit.outputs.has(portableRelativePath(repoRoot, file))) {
-          fs.rmSync(file);
-        }
+      finishPhase("finish");
+      if (!pending.length) {
+        return;
       }
-      fs.rmSync(resolve(repoRoot, unit.outDir, ".tsbuildinfo"), { force: true });
-      writeArtifactRecord(unit.recordPath, unit.record);
-      process.stdout.write(`[${unit.id} boundary dts] emitted ${unit.outputs.size} files\n`);
+      finishPhase = beginPreparationObservation(`${batchUnit}:receipt`);
+      const after = new BoundaryInputSnapshot(repoRoot);
+      // Join and validate every owner before publishing any success in this batch.
+      const completed = pending.map((unit) => {
+        const outputs = [...unit.outputs].toSorted();
+        if (
+          [...unit.required, unit.inputReceipt].some((file) => !unit.outputs.has(file)) ||
+          outputs.some((file) => !file.startsWith(`${unit.outDir}/`))
+        ) {
+          throw new Error(`Incomplete ${unit.id} native declaration inventory`);
+        }
+        const record = after.record(
+          unit.config,
+          unit.args,
+          unit.inputReceipt,
+          outputs,
+          before,
+          unit.startedAt,
+          unit.outputRoot,
+        );
+        return Object.assign(unit, { record });
+      });
+      for (const unit of completed) {
+        // Surviving files are cleanup candidates, never evidence of successful emit.
+        for (const file of listCacheFiles(
+          repoRoot,
+          [{ path: unit.outDir, extensions: [".d.ts", ".d.mts", ".d.cts"] }],
+          fs,
+        )) {
+          if (!unit.outputs.has(portableRelativePath(repoRoot, file))) {
+            fs.rmSync(file);
+          }
+        }
+        fs.rmSync(resolve(repoRoot, unit.outDir, ".tsbuildinfo"), { force: true });
+        writeArtifactRecord(unit.recordPath, unit.record);
+        process.stdout.write(`[${unit.id} boundary dts] emitted ${unit.outputs.size} files\n`);
+      }
+      finishPhase("finish");
+    } catch (error) {
+      finishPhase("error");
+      throw error;
     }
   };
   if (!preparation) {
@@ -421,9 +460,17 @@ async function prepareExtensionPackageBoundaryArtifacts(argv: string[] = process
     await prepareBatch([sdkUnit]);
     // Only admitted SDK output may reveal declaration-only producer edges. Expand
     // their SDK inputs before compiling any producer or selected package.
-    const discovered = await discoverPreparation!(repoRoot, selected!, {
-      preparedSdk: true,
-    });
+    const finishDiscovery = beginPreparationObservation("post-emit-discovery");
+    let discovered: Awaited<ReturnType<typeof resolveExtensionBoundaryPreparation>>;
+    try {
+      discovered = await discoverPreparation!(repoRoot, selected!, {
+        preparedSdk: true,
+      });
+      finishDiscovery("finish");
+    } catch (error) {
+      finishDiscovery("error");
+      throw error;
+    }
     if (sharedSdk) {
       if (discovered.sdkRoots.length) {
         throw new Error(
@@ -435,13 +482,21 @@ async function prepareExtensionPackageBoundaryArtifacts(argv: string[] = process
       }
       break;
     }
-    const roots = [...new Set([...sdkUnit.roots!, ...discovered.sdkRoots])].toSorted();
-    if (roots.length !== sdkUnit.roots!.length) {
-      sdkUnit.roots = roots;
-      sdkUnit.required = roots.map(
-        (source) => `${LOCAL_SDK_ROOT}/${source.replace(/\.([cm]?)tsx?$/u, ".d.$1ts")}`,
-      );
-      continue;
+    const finishExpansion = beginPreparationObservation("sdk-expansion");
+    try {
+      const roots = [...new Set([...sdkUnit.roots!, ...discovered.sdkRoots])].toSorted();
+      if (roots.length !== sdkUnit.roots!.length) {
+        sdkUnit.roots = roots;
+        sdkUnit.required = roots.map(
+          (source) => `${LOCAL_SDK_ROOT}/${source.replace(/\.([cm]?)tsx?$/u, ".d.$1ts")}`,
+        );
+        finishExpansion("finish");
+        continue;
+      }
+      finishExpansion("finish");
+    } catch (error) {
+      finishExpansion("error");
+      throw error;
     }
     for (const id of discovered.pluginIds) {
       await prepareBatch(batches[1]!.filter((unit) => unit.id === id));

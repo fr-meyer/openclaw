@@ -1,3 +1,4 @@
+import { channel } from "node:diagnostics_channel";
 import { addAbortListener } from "node:events";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
@@ -69,8 +70,20 @@ import {
   registerOpenClawStateDatabaseLifecycleListener,
   retainOpenClawStateDatabaseForIdle,
 } from "./openclaw-state-db-cache.js";
-import { OPENCLAW_SQLITE_BUSY_TIMEOUT_MS } from "./openclaw-state-db.js";
+import { OPENCLAW_SQLITE_BUSY_TIMEOUT_MS } from "./openclaw-state-db-contract.js";
 import { resolveOpenClawStateSqlitePath } from "./openclaw-state-db.paths.js";
+
+const coldHostPhase = channel("openclaw.internal.cold-host.phase");
+
+function publishColdHostPhase(phase: string, count?: number): void {
+  try {
+    if (coldHostPhase.hasSubscribers) {
+      coldHostPhase.publish({ phase, count });
+    }
+  } catch {
+    // Observation must not replace an operation or cleanup failure.
+  }
+}
 
 const agentDbLog = createSubsystemLogger("state/agent-db");
 const OPENCLAW_AGENT_DB_SLOW_OPEN_MS = 1_000;
@@ -682,12 +695,27 @@ export async function closeOpenClawAgentDatabaseByPathAsync(
   const selection = { path: path.resolve(pathname), agentId: expectedAgentId };
   revokePendingAgentDatabaseOpen(selection.path, expectedAgentId);
   return drainAgentDatabaseResources(selection, async () => {
-    await drainPendingAgentDatabaseOpens(selection);
+    publishColdHostPhase("pending-opens:start");
+    try {
+      await drainPendingAgentDatabaseOpens(selection);
+    } finally {
+      publishColdHostPhase("pending-opens:settled");
+    }
     const database = cache.databases.get(selection.path);
     if (database && (expectedAgentId === undefined || database.agentId === expectedAgentId)) {
-      await database.walMaintenance.stop();
+      publishColdHostPhase("wal-stop:start");
+      try {
+        await database.walMaintenance.stop();
+      } finally {
+        publishColdHostPhase("wal-stop:settled");
+      }
     }
-    return closeOpenClawAgentDatabaseByPath(selection.path, expectedAgentId);
+    publishColdHostPhase("native-close:start");
+    try {
+      return closeOpenClawAgentDatabaseByPath(selection.path, expectedAgentId);
+    } finally {
+      publishColdHostPhase("native-close:settled");
+    }
   });
 }
 

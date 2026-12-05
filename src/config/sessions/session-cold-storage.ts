@@ -1,3 +1,4 @@
+import { channel } from "node:diagnostics_channel";
 import { statSync } from "node:fs";
 import path from "node:path";
 import { iterateProjectedAgentRunSessionKeys } from "../../infra/agent-run-projection.js";
@@ -79,6 +80,18 @@ import { normalizeStoreSessionKey } from "./store-entry.js";
 import { listConfiguredSessionStoreAgentIds } from "./targets.js";
 import { captureSessionTranscriptStorageEnvironment } from "./transcript-target-binding.js";
 
+const coldHostPhase = channel("openclaw.internal.cold-host.phase");
+
+function publishColdHostPhase(phase: string, count?: number): void {
+  try {
+    if (coldHostPhase.hasSubscribers) {
+      coldHostPhase.publish({ phase, count });
+    }
+  } catch {
+    // Observation must not replace an operation or cleanup failure.
+  }
+}
+
 const operations = new Map<string, StoreWriterQueue>();
 const log = createSubsystemLogger("session-cold-storage");
 const oversizedUntil = new Map<string, number>();
@@ -107,6 +120,7 @@ async function runColdMutation(
   callerSignal?: AbortSignal,
   acceptSourceValidation?: SessionColdReadPreparation["acceptSourceValidation"],
 ): Promise<SessionColdMutationResult> {
+  publishColdHostPhase("mutation:start");
   const sourceMatches =
     plan.kind === "cold-restore"
       ? plan.guard?.sources?.flatMap((source, index) =>
@@ -124,167 +138,185 @@ async function runColdMutation(
             : [],
         )
       : undefined;
-  return await withSqliteMutationWorkerLifetime(
-    plan.databaseOptions,
-    async ({ assertCurrent: assertRequestCurrent, commitGate, signal }) => {
-      const execution =
-        plan.kind !== "cold-restore" && supportsOpenClawAgentDatabaseExecution(plan.databaseOptions)
-          ? captureOpenClawAgentDatabaseExecution(plan.databaseOptions)
-          : undefined;
-      let retained: ReturnType<typeof retainOpenClawAgentDatabaseReadOnly> | undefined;
-      try {
-        const assertOpeningCurrent = () => {
-          assertRequestCurrent();
-          assertCurrent?.();
-        };
-        if (!execution) {
-          retained = await runExclusiveSqliteSessionWrite(
-            plan.databaseOptions,
-            async () => {
-              assertOpeningCurrent();
-              return retainOpenClawAgentDatabaseReadOnly(plan.databaseOptions);
-            },
-            "session.reclamation.retain",
-            undefined,
-            "foreground",
-            signal,
-          );
-        }
-        const executionClaim = execution
-          ? await withSessionEntryWorker(
+  try {
+    return await withSqliteMutationWorkerLifetime(
+      plan.databaseOptions,
+      async ({ assertCurrent: assertRequestCurrent, commitGate, signal }) => {
+        const execution =
+          plan.kind !== "cold-restore" &&
+          supportsOpenClawAgentDatabaseExecution(plan.databaseOptions)
+            ? captureOpenClawAgentDatabaseExecution(plan.databaseOptions)
+            : undefined;
+        let retained: ReturnType<typeof retainOpenClawAgentDatabaseReadOnly> | undefined;
+        try {
+          const assertOpeningCurrent = () => {
+            assertRequestCurrent();
+            assertCurrent?.();
+          };
+          if (!execution) {
+            retained = await runExclusiveSqliteSessionWrite(
               plan.databaseOptions,
+              async () => {
+                assertOpeningCurrent();
+                return retainOpenClawAgentDatabaseReadOnly(plan.databaseOptions);
+              },
+              "session.reclamation.retain",
               undefined,
-              assertOpeningCurrent,
-              (owner, source) =>
-                owner.runExisting(source, async () => owner.captureGenerationClaim()),
-              undefined,
-              execution,
+              "foreground",
               signal,
-            )
-          : undefined;
-        const claim = executionClaim ?? (retained?.found ? retained.claim : undefined);
-        if (!claim) {
-          throw new Error("Cold transcript operation lost its owning database");
-        }
-        const assertAllowed = () => {
-          claim.assertCurrent();
-          assertRequestCurrent();
-          assertCurrent?.();
-        };
-        const diagnostics: SqliteSessionReclamationDiagnostics = { kind: plan.kind };
-        const [completed] = await withSqliteReclamationAuthorization(
-          commitGate,
-          retained?.found ? retained.database.db : plan.databaseOptions.path,
-          () => {
-            if (sourceMatches?.length) {
-              if (!acceptSourceValidation) {
-                throw new Error("Cold restoration requires source validation acceptance");
-              }
-              const validation: SessionSourceValidation = {
-                conversationMatches: sourceMatches.map(({ index, matches }) => {
-                  if (Atomics.load(matches, 0) !== 1) {
-                    throw new Error("Cold restoration source alternatives are not ready");
-                  }
-                  return {
-                    index,
-                    alternatives: Array.from(
-                      { length: matches.length - 1 },
-                      (_, alternative) => alternative,
-                    ).filter((alternative) => Atomics.load(matches, alternative + 1) === 1),
-                  };
-                }),
-              };
-              acceptSourceValidation(validation);
-              assertAllowed();
-              for (const match of validation.conversationMatches) {
-                const matches = sourceMatches.find(({ index }) => index === match.index)!.matches;
-                const accepted = match.acceptedAlternatives ?? match.alternatives;
-                for (let alternative = 0; alternative < matches.length - 1; alternative++) {
-                  Atomics.store(matches, alternative + 1, accepted.includes(alternative) ? 1 : 0);
+            );
+          }
+          const executionClaim = execution
+            ? await withSessionEntryWorker(
+                plan.databaseOptions,
+                undefined,
+                assertOpeningCurrent,
+                (owner, source) =>
+                  owner.runExisting(source, async () => owner.captureGenerationClaim()),
+                undefined,
+                execution,
+                signal,
+              )
+            : undefined;
+          const claim = executionClaim ?? (retained?.found ? retained.claim : undefined);
+          if (!claim) {
+            throw new Error("Cold transcript operation lost its owning database");
+          }
+          const assertAllowed = () => {
+            claim.assertCurrent();
+            assertRequestCurrent();
+            assertCurrent?.();
+          };
+          const diagnostics: SqliteSessionReclamationDiagnostics = { kind: plan.kind };
+          const [completed] = await withSqliteReclamationAuthorization(
+            commitGate,
+            retained?.found ? retained.database.db : plan.databaseOptions.path,
+            () => {
+              if (sourceMatches?.length) {
+                if (!acceptSourceValidation) {
+                  throw new Error("Cold restoration requires source validation acceptance");
                 }
-              }
-              return;
-            }
-            assertAllowed();
-          },
-          (authorize) =>
-            runSqliteTranscriptArchiveWorkerOperation<{
-              result: SessionColdMutationResult;
-              cleanupIncomplete?: boolean;
-            }>({
-              diagnostics,
-              signal,
-              expectedMessageType: "reclaimed",
-              validationOwner: executionClaim
-                ? { source: plan.databaseOptions, claim: executionClaim }
-                : retained?.found
-                  ? { database: retained.database, isCurrent: retained.claim.isCurrent }
-                  : undefined,
-              onCommitRequest: authorize,
-              withWriteAdmission: async (run, reclamationAdmission) =>
-                runExclusiveSqliteSessionWrite(
-                  plan.databaseOptions,
-                  async () => {
-                    let refusal: { error: unknown } | undefined;
-                    try {
-                      assertAllowed();
-                    } catch (error) {
-                      refusal = { error };
+                const validation: SessionSourceValidation = {
+                  conversationMatches: sourceMatches.map(({ index, matches }) => {
+                    if (Atomics.load(matches, 0) !== 1) {
+                      throw new Error("Cold restoration source alternatives are not ready");
                     }
-                    await run(refusal);
-                  },
-                  "session.reclamation.worker-commit",
-                  { ...diagnostics, reclamationAdmission },
-                  "worker",
-                  signal,
-                ),
-              workerData: {
-                type: "sqlite-transcript-archive-v2",
-                operation: "cold-mutate",
-                plan,
-                commitGate,
-                sourceMatches,
-              } satisfies SessionColdWorkerData,
-            }),
-        );
-        if (!completed || completed.cleanupIncomplete) {
-          throw new Error(
-            "Cold transcript worker cleanup is incomplete; restart OpenClaw before another maintenance operation",
+                    return {
+                      index,
+                      alternatives: Array.from(
+                        { length: matches.length - 1 },
+                        (_, alternative) => alternative,
+                      ).filter((alternative) => Atomics.load(matches, alternative + 1) === 1),
+                    };
+                  }),
+                };
+                acceptSourceValidation(validation);
+                assertAllowed();
+                for (const match of validation.conversationMatches) {
+                  const matches = sourceMatches.find(({ index }) => index === match.index)!.matches;
+                  const accepted = match.acceptedAlternatives ?? match.alternatives;
+                  for (let alternative = 0; alternative < matches.length - 1; alternative++) {
+                    Atomics.store(matches, alternative + 1, accepted.includes(alternative) ? 1 : 0);
+                  }
+                }
+                return;
+              }
+              assertAllowed();
+            },
+            (authorize) =>
+              runSqliteTranscriptArchiveWorkerOperation<{
+                result: SessionColdMutationResult;
+                cleanupIncomplete?: boolean;
+              }>({
+                diagnostics,
+                signal,
+                expectedMessageType: "reclaimed",
+                validationOwner: executionClaim
+                  ? { source: plan.databaseOptions, claim: executionClaim }
+                  : retained?.found
+                    ? { database: retained.database, isCurrent: retained.claim.isCurrent }
+                    : undefined,
+                onCommitRequest: authorize,
+                withWriteAdmission: async (run, reclamationAdmission) => {
+                  publishColdHostPhase("mutation-write:request");
+                  return runExclusiveSqliteSessionWrite(
+                    plan.databaseOptions,
+                    async () => {
+                      publishColdHostPhase("mutation-write:admitted");
+                      let refusal: { error: unknown } | undefined;
+                      try {
+                        assertAllowed();
+                      } catch (error) {
+                        refusal = { error };
+                      }
+                      await run(refusal);
+                    },
+                    "session.reclamation.worker-commit",
+                    { ...diagnostics, reclamationAdmission },
+                    "worker",
+                    signal,
+                  );
+                },
+                workerData: {
+                  type: "sqlite-transcript-archive-v2",
+                  operation: "cold-mutate",
+                  plan,
+                  commitGate,
+                  sourceMatches,
+                } satisfies SessionColdWorkerData,
+              }),
           );
+          if (!completed || completed.cleanupIncomplete) {
+            throw new Error(
+              "Cold transcript worker cleanup is incomplete; restart OpenClaw before another maintenance operation",
+            );
+          }
+          publishUnchangedSessionTranscriptReceipts(completed.result.transcriptPublication);
+          if (plan.kind !== "cold-restore") {
+            publishColdHostPhase("mutation-pages:start");
+            try {
+              await withSqliteSessionPageReclamation(plan.databaseOptions, (reclaimPages) =>
+                reclaimSqliteFreePages(plan.databaseOptions, undefined, {
+                  reclaimPages,
+                  maxPages: 64 * 512,
+                  assertCurrent: assertAllowed,
+                }),
+              );
+            } finally {
+              publishColdHostPhase("mutation-pages:settled");
+            }
+          } else if (
+            completed.result.restored &&
+            completed.result.sessionKey !== undefined &&
+            retained?.found &&
+            retained.claim.isCurrent()
+          ) {
+            assertAllowed();
+            sessionChanges.emit({
+              storePath: retained.database.path,
+              sessionKey: completed.result.sessionKey,
+              scope: "transcript",
+              facts: { kind: "unchanged" },
+            });
+          }
+          return completed.result;
+        } finally {
+          publishColdHostPhase("mutation-release:start");
+          try {
+            await execution?.release();
+            if (retained?.found) {
+              retained.claim.release();
+            }
+          } finally {
+            publishColdHostPhase("mutation-release:settled");
+          }
         }
-        publishUnchangedSessionTranscriptReceipts(completed.result.transcriptPublication);
-        if (plan.kind !== "cold-restore") {
-          await withSqliteSessionPageReclamation(plan.databaseOptions, (reclaimPages) =>
-            reclaimSqliteFreePages(plan.databaseOptions, undefined, {
-              reclaimPages,
-              maxPages: 64 * 512,
-              assertCurrent: assertAllowed,
-            }),
-          );
-        } else if (
-          completed.result.restored &&
-          completed.result.sessionKey !== undefined &&
-          retained?.found &&
-          retained.claim.isCurrent()
-        ) {
-          assertAllowed();
-          sessionChanges.emit({
-            storePath: retained.database.path,
-            sessionKey: completed.result.sessionKey,
-            scope: "transcript",
-            facts: { kind: "unchanged" },
-          });
-        }
-        return completed.result;
-      } finally {
-        await execution?.release();
-        if (retained?.found) {
-          retained.claim.release();
-        }
-      }
-    },
-    callerSignal,
-  );
+      },
+      callerSignal,
+    );
+  } finally {
+    publishColdHostPhase("mutation:settled");
+  }
 }
 
 async function archiveSessionColdBatch(
@@ -299,11 +331,13 @@ async function archiveSessionColdBatch(
       throw new Error("Cold transcript database changed during maintenance");
     }
   };
+  publishColdHostPhase("archive-fifo:request");
   return runQueuedStoreWrite({
     queues: operations,
     storePath,
     label: "session.cold.archive",
     fn: async () => {
+      publishColdHostPhase("archive-fifo:admitted");
       assertCurrent();
       const cooled = new Set<string>();
       const now = Date.now();
@@ -327,28 +361,35 @@ async function archiveSessionColdBatch(
         maxTranscripts: options.maxTranscripts,
         maxBytes: options.maxBytes,
       };
-      const [batch] = await withSqliteMutationWorkerLifetime(
-        input.databaseOptions,
-        async ({ assertCurrent: assertRequestCurrent, signal }) => {
-          const prepared =
-            await runSqliteTranscriptArchiveWorkerOperation<SessionColdBatchPrepared>({
-              expectedMessageType: "done",
-              signal,
-              assertCurrent: () => {
-                assertRequestCurrent();
-                assertCurrent();
-              },
-              workerData: {
-                type: "sqlite-transcript-archive-v2",
-                operation: "cold-prepare",
-                input,
-              } satisfies SessionColdPreparationWorkerData,
-            });
-          assertRequestCurrent();
-          assertCurrent();
-          return prepared;
-        },
-      );
+      publishColdHostPhase("prepare-life:request");
+      let batches: SessionColdBatchPrepared[];
+      try {
+        batches = await withSqliteMutationWorkerLifetime(
+          input.databaseOptions,
+          async ({ assertCurrent: assertRequestCurrent, signal }) => {
+            const prepared =
+              await runSqliteTranscriptArchiveWorkerOperation<SessionColdBatchPrepared>({
+                expectedMessageType: "done",
+                signal,
+                assertCurrent: () => {
+                  assertRequestCurrent();
+                  assertCurrent();
+                },
+                workerData: {
+                  type: "sqlite-transcript-archive-v2",
+                  operation: "cold-prepare",
+                  input,
+                } satisfies SessionColdPreparationWorkerData,
+              });
+            assertRequestCurrent();
+            assertCurrent();
+            return prepared;
+          },
+        );
+      } finally {
+        publishColdHostPhase("prepare-life:settled");
+      }
+      const [batch] = batches;
       assertCurrent();
       if (!batch) {
         throw new Error("Cold archive worker returned no prepared batch");
@@ -672,7 +713,14 @@ export async function runSessionColdStorageMaintenance(params: {
     return result;
   }
   const beforeMs = Date.now() - (config.afterDays ?? 30) * 24 * 60 * 60 * 1000;
-  const { stores, assertCurrent } = await configuredStores(params.config, params.assertCurrent);
+  let configured: Awaited<ReturnType<typeof configuredStores>>;
+  publishColdHostPhase("configured-stores:start");
+  try {
+    configured = await configuredStores(params.config, params.assertCurrent);
+  } finally {
+    publishColdHostPhase("configured-stores:settled");
+  }
+  const { stores, assertCurrent } = configured;
   assertCurrent();
   const start = stores.length ? nextStore % stores.length : 0;
   nextStore = start + 1;
@@ -686,14 +734,20 @@ export async function runSessionColdStorageMaintenance(params: {
       break;
     }
     assertCurrent();
-    const batch = await archiveSessionColdBatch({
-      databaseOptions,
-      ownerStorePath,
-      beforeMs,
-      maxTranscripts: remainingTranscripts,
-      maxBytes: remainingBytes,
-      assertCurrent,
-    });
+    let batch: SessionColdBatchResult;
+    publishColdHostPhase("archive-batch:start");
+    try {
+      batch = await archiveSessionColdBatch({
+        databaseOptions,
+        ownerStorePath,
+        beforeMs,
+        maxTranscripts: remainingTranscripts,
+        maxBytes: remainingBytes,
+        assertCurrent,
+      });
+    } finally {
+      publishColdHostPhase("archive-batch:settled");
+    }
     assertCurrent();
     result.archivedTranscripts += batch.archivedTranscripts;
     result.externalizedTranscripts += batch.externalizedTranscripts;

@@ -12,10 +12,12 @@ import type {
   AgentDeletionSessionStoreSafetyInput,
   AgentDeletionSessionStoreTargets,
 } from "./agent-delete-session-store-safety.worker-contract.js";
-import { listAgentIds } from "./agent-scope-config.js";
+import { listAgentIds } from "./agent-roster.js";
 
 function captureCandidates(stores: readonly string[]) {
-  return [...new Set(stores.flatMap(listSqliteTargetCandidatePathsForSessionStorePath))]
+  return [
+    ...new Set(stores.flatMap((store) => listSqliteTargetCandidatePathsForSessionStorePath(store))),
+  ]
     .toSorted()
     .map((pathname) => ({ path: pathname, identity: readDatabasePathIdentitySync(pathname) }));
 }

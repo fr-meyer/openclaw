@@ -15,8 +15,27 @@ import {
 } from "./extension-boundary-inputs.mts";
 import { createDeclarationInputBoundary } from "./local-check-runtime.mts";
 import { readNativeTypeScriptConfig } from "./native-typescript-config.mts";
-import { createNativeTypeScriptProjectAsync } from "./native-typescript.mts";
+import { createNativeTypeScriptProjectSessionAsync } from "./native-typescript.mts";
 import { isRecord } from "./record-shared.mjs";
+
+/** Best-effort monotonic spans stay useful when the parent prints buffered output later. */
+function beginDiscoveryObservation(label: string) {
+  let startedAt: bigint | undefined;
+  const write = (state: "start" | "finish" | "error") => {
+    try {
+      const now = process.hrtime.bigint();
+      startedAt ??= now;
+      fs.writeSync(
+        2,
+        `[boundary discovery] ${label} state=${state} at_ms=${now / 1_000_000n} elapsed_ms=${(now - startedAt) / 1_000_000n}\n`,
+      );
+    } catch {
+      // Diagnostics must not replace the command's result or original failure.
+    }
+  };
+  write("start");
+  return (state: "finish" | "error") => write(state);
+}
 
 function exportTargets(value: unknown): string[] {
   if (typeof value === "string") {
@@ -193,104 +212,130 @@ export async function resolveExtensionBoundaryPreparation(
     boundary.root,
     extensionIds,
   ).map(({ config }) => ({ config }));
+  await using nativeSession = await createNativeTypeScriptProjectSessionAsync({
+    cwd: boundary.root,
+    fs: {
+      fileExists(file) {
+        return owned(file) ? currentSdkDeclaration(file) || declaration(file) !== null : undefined;
+      },
+      readFile(file) {
+        // The first pass never consumes cache contents. A later pass follows only
+        // the SDK tree just validated by its owner, discovering further producers.
+        return owned(file) && !currentSdkDeclaration(file)
+          ? declaration(file)
+            ? ""
+            : null
+          : undefined;
+      },
+      directoryExists(directory) {
+        if (!owned(directory)) {
+          return undefined;
+        }
+        if (boundary.resolve(directory) === pluginOutput) {
+          return true;
+        }
+        const location = sourceLocation(directory);
+        return Boolean(
+          location && fs.statSync(location.source, { throwIfNoEntry: false })?.isDirectory(),
+        );
+      },
+      getAccessibleEntries(directory) {
+        if (!owned(directory)) {
+          return undefined;
+        }
+        if (boundary.resolve(directory) === pluginOutput) {
+          return { files: [], directories: [...producerIds] };
+        }
+        const location = sourceLocation(directory);
+        if (!location || !fs.statSync(location.source, { throwIfNoEntry: false })?.isDirectory()) {
+          return { files: [], directories: [] };
+        }
+        const entries = fs.readdirSync(location.source, { withFileTypes: true });
+        return {
+          files: [
+            ...new Set(
+              entries
+                .filter((entry) => entry.isFile() && !/\.d\.[cm]?ts$/u.test(entry.name))
+                .flatMap((entry) =>
+                  /\.tsx?$/u.test(entry.name)
+                    ? [entry.name.replace(/\.tsx?$/u, ".d.ts")]
+                    : /\.[cm]ts$/u.test(entry.name)
+                      ? [entry.name.replace(/\.([cm]ts)$/u, ".d.$1")]
+                      : [],
+                ),
+            ),
+          ],
+          directories: entries.filter((entry) => entry.isDirectory()).map((entry) => entry.name),
+        };
+      },
+      realpath(file) {
+        return owned(file) ? boundary.assert(file) : undefined;
+      },
+    },
+  });
   const visited = new Set<string>();
+  let projectIndex = 0;
   for (const { config: candidate, producerId } of queue) {
     const config = boundary.assert(candidate);
     if (visited.has(config)) {
       continue;
     }
     visited.add(config);
-    await using project = await createNativeTypeScriptProjectAsync({
-      cwd: boundary.root,
-      configFileName: config,
-      fs: {
-        fileExists(file) {
-          return owned(file)
-            ? currentSdkDeclaration(file) || declaration(file) !== null
-            : undefined;
-        },
-        readFile(file) {
-          // The first pass never consumes cache contents. A later pass follows only
-          // the SDK tree just validated by its owner, discovering further producers.
-          return owned(file) && !currentSdkDeclaration(file)
-            ? declaration(file)
-              ? ""
-              : null
-            : undefined;
-        },
-        directoryExists(directory) {
-          if (!owned(directory)) {
-            return undefined;
-          }
-          if (boundary.resolve(directory) === pluginOutput) {
-            return true;
-          }
-          const location = sourceLocation(directory);
-          return Boolean(
-            location && fs.statSync(location.source, { throwIfNoEntry: false })?.isDirectory(),
-          );
-        },
-        getAccessibleEntries(directory) {
-          if (!owned(directory)) {
-            return undefined;
-          }
-          if (boundary.resolve(directory) === pluginOutput) {
-            return { files: [], directories: [...producerIds] };
-          }
-          const location = sourceLocation(directory);
-          if (
-            !location ||
-            !fs.statSync(location.source, { throwIfNoEntry: false })?.isDirectory()
-          ) {
-            return { files: [], directories: [] };
-          }
-          const entries = fs.readdirSync(location.source, { withFileTypes: true });
-          return {
-            files: [
-              ...new Set(
-                entries
-                  .filter((entry) => entry.isFile() && !/\.d\.[cm]?ts$/u.test(entry.name))
-                  .flatMap((entry) =>
-                    /\.tsx?$/u.test(entry.name)
-                      ? [entry.name.replace(/\.tsx?$/u, ".d.ts")]
-                      : /\.[cm]ts$/u.test(entry.name)
-                        ? [entry.name.replace(/\.([cm]ts)$/u, ".d.$1")]
-                        : [],
-                  ),
-              ),
-            ],
-            directories: entries.filter((entry) => entry.isDirectory()).map((entry) => entry.name),
-          };
-        },
-        realpath(file) {
-          return owned(file) ? boundary.assert(file) : undefined;
-        },
+    const observation = `phase=${preparedSdk ? "post-emit" : "initial"} project=${++projectIndex} role=${producerId ? "producer" : "selected"} producer=${producerId ?? "none"}`;
+    const finishAcquire = beginDiscoveryObservation(`${observation} stage=acquire`);
+    await using project = await nativeSession.openProject(config).then(
+      (resource) => {
+        finishAcquire("finish");
+        return {
+          ...resource,
+          async [Symbol.asyncDispose]() {
+            const finishDispose = beginDiscoveryObservation(`${observation} stage=dispose`);
+            try {
+              await resource[Symbol.asyncDispose]();
+              finishDispose("finish");
+            } catch (error) {
+              finishDispose("error");
+              throw error;
+            }
+          },
+        };
       },
-    });
-    for (const file of await project.project.program.getSourceFileNames()) {
-      if (!owned(file) || currentSdkDeclaration(file)) {
-        continue;
-      }
-      const input = declaration(file);
-      if (!input) {
-        throw new Error(`Unmapped generated extension boundary input: ${file}`);
-      }
-      if (input.pluginId) {
-        if (producerId) {
-          const inputs = dependencies.get(producerId) ?? new Set<string>();
-          inputs.add(input.pluginId);
-          dependencies.set(producerId, inputs);
+      (error: unknown) => {
+        finishAcquire("error");
+        throw error;
+      },
+    );
+    const finishSources = beginDiscoveryObservation(`${observation} stage=sources`);
+    try {
+      for (const file of await project.project.program.getSourceFileNames()) {
+        if (!owned(file) || currentSdkDeclaration(file)) {
+          continue;
         }
-        if (!pluginIds.has(input.pluginId)) {
-          pluginIds.add(input.pluginId);
-          queue.push({
-            config: `extensions/${input.pluginId}/tsconfig.json`,
-            producerId: input.pluginId,
-          });
+        const input = declaration(file);
+        if (!input) {
+          throw new Error(`Unmapped generated extension boundary input: ${file}`);
         }
-      } else {
-        sdkRoots.add(portableRelativePath(boundary.root, input.source));
+        if (input.pluginId) {
+          if (producerId) {
+            const inputs = dependencies.get(producerId) ?? new Set<string>();
+            inputs.add(input.pluginId);
+            dependencies.set(producerId, inputs);
+          }
+          if (!pluginIds.has(input.pluginId)) {
+            pluginIds.add(input.pluginId);
+            queue.push({
+              config: `extensions/${input.pluginId}/tsconfig.json`,
+              producerId: input.pluginId,
+            });
+          }
+        } else {
+          sdkRoots.add(portableRelativePath(boundary.root, input.source));
+        }
       }
+      finishSources("finish");
+    } catch (error) {
+      finishSources("error");
+      throw error;
     }
   }
   const ordered: string[] = [];
