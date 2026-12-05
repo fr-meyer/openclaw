@@ -220,9 +220,9 @@ describe("fleet backup runtime", () => {
     const contents: string[] = [];
     await tar.t({
       file: result.archivePath,
-      onentry: (entry) => {
+      async onEntry(entry) {
         entries.push(entry.path);
-        entry.on("data", (chunk) => contents.push(String(chunk)));
+        contents.push(Buffer.from(await entry.bytes()).toString("utf8"));
       },
     });
     expect(entries).toEqual(

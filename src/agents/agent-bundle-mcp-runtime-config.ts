@@ -1,5 +1,6 @@
 /** Session MCP config loading, filtering, and catalog fingerprints. */
 import crypto from "node:crypto";
+import { hasMcpGitHubIdentity } from "../config/mcp-config-normalize.js";
 import type { SessionToolOverrides } from "../config/sessions/types.js";
 import type { OpenClawConfig } from "../config/types.openclaw.js";
 import { logWarn } from "../logger.js";
@@ -10,6 +11,10 @@ import {
   partitionMcpServersByConnectionScope,
   redactMcpServersForFingerprint,
 } from "./mcp-connection-resolver.js";
+import {
+  mcpGitHubIdentityFingerprint,
+  type McpGitHubIdentityScope,
+} from "./mcp-github-identity.js";
 import { createMcpServerToolDenyMatcher } from "./tool-policy-match.js";
 
 type LoadedMcpConfig = ReturnType<typeof loadEmbeddedAgentMcpConfig>;
@@ -43,6 +48,7 @@ function digestMcpToolDenials(
 
 function createCatalogFingerprint(params: {
   servers: Record<string, unknown>;
+  githubIdentity?: string;
   mcpAppsEnabled: boolean;
   /** Full-set server→safeName map; assignment changes must invalidate all partitions. */
   safeServerNames?: Record<string, string>;
@@ -83,23 +89,26 @@ function filterMcpServers<T>(
   return filtered;
 }
 
-export function loadSessionMcpConfig(params: {
-  workspaceDir: string;
-  cfg?: OpenClawConfig;
-  loaded?: LoadedMcpConfig;
-  logDiagnostics?: boolean;
-  manifestRegistry?: Pick<PluginManifestRegistry, "plugins">;
-  includeServerNames?: ReadonlySet<string>;
-  excludeServerNames?: ReadonlySet<string>;
-  /** Server names whose url/headers must not affect the fingerprint. */
-  redactConnectionServerNames?: ReadonlySet<string>;
-  /** Full-set safe-name assignments; folded into fingerprint for all partitions. */
-  safeServerNamesByServer?: ReadonlyMap<string, string>;
-  toolOverrides?: Pick<SessionToolOverrides, "mcpServers" | "mcpToolsDeny">;
-  toolDenylist?: string[];
-}): {
+export function loadSessionMcpConfig(
+  params: McpGitHubIdentityScope & {
+    workspaceDir: string;
+    cfg?: OpenClawConfig;
+    loaded?: LoadedMcpConfig;
+    logDiagnostics?: boolean;
+    manifestRegistry?: Pick<PluginManifestRegistry, "plugins">;
+    includeServerNames?: ReadonlySet<string>;
+    excludeServerNames?: ReadonlySet<string>;
+    /** Server names whose url/headers must not affect the fingerprint. */
+    redactConnectionServerNames?: ReadonlySet<string>;
+    /** Full-set safe-name assignments; folded into fingerprint for all partitions. */
+    safeServerNamesByServer?: ReadonlyMap<string, string>;
+    toolOverrides?: Pick<SessionToolOverrides, "mcpServers" | "mcpToolsDeny">;
+    toolDenylist?: string[];
+  },
+): {
   loaded: LoadedMcpConfig;
   fingerprint: string;
+  managedGitHubScopeKey?: string;
   safeServerNamesByServer: ReadonlyMap<string, string>;
 } {
   const loaded =
@@ -134,7 +143,16 @@ export function loadSessionMcpConfig(params: {
   const fingerprintServers = params.redactConnectionServerNames?.size
     ? redactMcpServersForFingerprint(mcpServers, params.redactConnectionServerNames)
     : mcpServers;
+  const hasManagedGitHub = Object.values(mcpServers).some(hasMcpGitHubIdentity);
   const result = {
+    ...(hasManagedGitHub
+      ? {
+          managedGitHubScopeKey: crypto
+            .createHash("sha256")
+            .update(mcpGitHubIdentityFingerprint(params.cfg, params))
+            .digest("hex"),
+        }
+      : {}),
     safeServerNamesByServer,
     loaded: {
       ...loaded,
@@ -145,6 +163,14 @@ export function loadSessionMcpConfig(params: {
     },
     fingerprint: createCatalogFingerprint({
       servers: fingerprintServers,
+      ...(hasManagedGitHub
+        ? {
+            githubIdentity: mcpGitHubIdentityFingerprint(params.cfg, {
+              agentId: params.agentId,
+              sessionKey: params.sessionKey,
+            }),
+          }
+        : {}),
       mcpAppsEnabled,
       ...(safeServerNames ? { safeServerNames } : {}),
       mcpToolsDeny,
@@ -158,13 +184,15 @@ export function loadSessionMcpConfig(params: {
  * Loads enabled MCP config metadata for a session without creating runtimes,
  * connecting transports, or issuing MCP tools/list requests.
  */
-export function resolveSessionMcpConfigSummary(params: {
-  workspaceDir: string;
-  cfg?: OpenClawConfig;
-  manifestRegistry?: Pick<PluginManifestRegistry, "plugins">;
-  toolOverrides?: Pick<SessionToolOverrides, "mcpServers" | "mcpToolsDeny">;
-  toolDenylist?: string[];
-}): { fingerprint: string; serverNames: string[] } {
+export function resolveSessionMcpConfigSummary(
+  params: McpGitHubIdentityScope & {
+    workspaceDir: string;
+    cfg?: OpenClawConfig;
+    manifestRegistry?: Pick<PluginManifestRegistry, "plugins">;
+    toolOverrides?: Pick<SessionToolOverrides, "mcpServers" | "mcpToolsDeny">;
+    toolDenylist?: string[];
+  },
+): { fingerprint: string; serverNames: string[] } {
   const { loaded, safeServerNamesByServer } = loadSessionMcpConfig({
     ...params,
     logDiagnostics: false,

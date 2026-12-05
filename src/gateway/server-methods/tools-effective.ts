@@ -166,6 +166,8 @@ function buildMcpConfigSummaryCacheKey(params: {
     v: 1,
     config: params.context.runtimeConfigCacheKey,
     pluginRegistry: params.context.pluginRegistryVersion,
+    agentId: params.context.agentId,
+    sessionKey: params.context.sessionKey,
     workspaceDir: params.workspaceDir,
     toolOverrides: params.context.toolOverrides,
     toolDenylist: params.context.capabilityProfile.policy.explicitToolDenylist,
@@ -183,6 +185,8 @@ function resolveCachedSessionMcpConfigSummary(params: {
     return cached;
   }
   const summary = params.dependencies.resolveSessionMcpConfigSummary({
+    agentId: params.context.agentId,
+    sessionKey: params.context.sessionKey,
     workspaceDir: params.workspaceDir,
     cfg: params.context.cfg,
     ...(params.context.toolOverrides ? { toolOverrides: params.context.toolOverrides } : {}),
