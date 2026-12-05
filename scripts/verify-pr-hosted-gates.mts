@@ -255,7 +255,9 @@ export function notApplicableScheduledHostedWorkflows(changedPaths: string[]) {
             pullRequest.branches.length !== 1 ||
             pullRequest.branches[0] !== "main"))
       ) {
-        throw new Error(`${workflowPath} pull_request branch filters are not supported.`);
+        throw new Error(
+          `${workflowPath} only supports an unfiltered or branches: [main] pull_request trigger.`,
+        );
       }
       return !pullRequestPathFilterApplies(pullRequest, changedPaths);
     })

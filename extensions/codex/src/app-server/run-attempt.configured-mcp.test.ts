@@ -500,6 +500,9 @@ describe("runCodexAppServerAttempt configured MCP ownership", () => {
     const sessionFile = path.join(tempDir, "session-native-mcp-restricted.jsonl");
     const params = createParams(sessionFile, path.join(tempDir, "workspace-native-mcp-restricted"));
     configureFakeMcp(params);
+    params.senderId = "native-static-caller";
+    params.agentAccountId = "native-static-account";
+    params.messageChannel = "webchat";
     params.config!.mcp!.servers!.fake!.codex = { defaultToolsApprovalMode: "auto" };
     params.toolsAllow = ["cron", "fake__show"];
     mcpMocks.requesterCollisionTool = true;
@@ -526,6 +529,11 @@ describe("runCodexAppServerAttempt configured MCP ownership", () => {
     expect(mcpMocks.staticCalls).toHaveLength(1);
     expect(mcpMocks.staticCalls[0]).toMatchObject({
       agentId: "main",
+      nativeCallerScope: {
+        requesterSenderId: "native-static-caller",
+        agentAccountId: "native-static-account",
+        messageChannel: "webchat",
+      },
       projectedMcpServers: expect.objectContaining({ fake: expect.any(Object) }),
       requestInteractiveCodexApproval: expect.any(Function),
     });
