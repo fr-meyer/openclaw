@@ -48,13 +48,16 @@ async function resolvePullRequests(api, event, eventName, repository) {
       throw new Error("Security re-evaluation must use the trusted default branch.");
     }
     const input = event.inputs?.["pull-request"];
-    const number = typeof input === "string" && /^[1-9][0-9]*$/u.test(input) ? Number(input) : NaN;
+    const number =
+      typeof input === "string" && /^[1-9][0-9]*$/u.test(input) ? Number(input) : Number.NaN;
     if (!positiveInteger(number)) {
       throw new Error("Security re-evaluation requires a valid pull request number.");
     }
     const pullRequest = await api.request(`${prefix}/pulls/${number}`);
     if (!reviewable(pullRequest, repository, defaultBranch)) {
-      throw new Error("Security re-evaluation requires an open non-draft PR to the default branch.");
+      throw new Error(
+        "Security re-evaluation requires an open non-draft PR to the default branch.",
+      );
     }
     return [{ pr: number, head: pullRequest.head.sha }];
   }
