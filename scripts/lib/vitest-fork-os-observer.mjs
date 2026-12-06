@@ -98,11 +98,15 @@ function emitLifecycleReceipts(directory, identity) {
     if (
       !value ||
       typeof value !== "object" ||
-      !Number.isSafeInteger(value.sequence) || value.sequence < 0 ||
-      !hooks.test(value.hook) || typeof value.owner !== "string" ||
+      !Number.isSafeInteger(value.sequence) ||
+      value.sequence < 0 ||
+      !hooks.test(value.hook) ||
+      typeof value.owner !== "string" ||
       !/^[a-z][a-z0-9 .:-]{0,63}$/u.test(value.owner) ||
       !["begin", "complete", "failed"].includes(value.event)
-    ) return undefined;
+    ) {
+      return undefined;
+    }
     return {
       sequence: value.sequence,
       hook: value.hook,
@@ -115,12 +119,18 @@ function emitLifecycleReceipts(directory, identity) {
     root = openSync(directory, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
     const info = fstatSync(root);
     if (
-      `${info.dev}:${info.ino}` !== identity || !info.isDirectory() ||
-      info.uid !== process.getuid() || (info.mode & 0o777) !== 0o700
-    ) return;
+      `${info.dev}:${info.ino}` !== identity ||
+      !info.isDirectory() ||
+      info.uid !== process.getuid() ||
+      (info.mode & 0o777) !== 0o700
+    ) {
+      return;
+    }
     entries = opendirSync(`/proc/self/fd/${root}`);
     for (let entry; visited < 64 && captured < 8 && (entry = entries.readSync()); visited++) {
-      if (!/^[1-9][0-9]{0,9}\.json$/u.test(entry.name)) continue;
+      if (!/^[1-9][0-9]{0,9}\.json$/u.test(entry.name)) {
+        continue;
+      }
       let fd;
       try {
         fd = openSync(
@@ -129,24 +139,33 @@ function emitLifecycleReceipts(directory, identity) {
         );
         const file = fstatSync(fd);
         if (
-          !file.isFile() || file.nlink !== 1 || file.uid !== info.uid ||
-          (file.mode & 0o777) !== 0o600 || file.size > 6_144
-        ) continue;
+          !file.isFile() ||
+          file.nlink !== 1 ||
+          file.uid !== info.uid ||
+          (file.mode & 0o777) !== 0o600 ||
+          file.size > 6_144
+        ) {
+          continue;
+        }
         const buffer = Buffer.alloc(6_145);
         const bytes = readSync(fd, buffer, 0, buffer.length, 0);
-        if (bytes > 6_144) continue;
+        if (bytes > 6_144) {
+          continue;
+        }
         const value = JSON.parse(buffer.toString("utf8", 0, bytes));
-        if (
-          value.version !== 1 || !Number.isSafeInteger(value.workerPid) || value.workerPid <= 0
-        ) continue;
+        if (value.version !== 1 || !Number.isSafeInteger(value.workerPid) || value.workerPid <= 0) {
+          continue;
+        }
         const projected = {
           enteredWithoutCompletion: Array.isArray(value.enteredWithoutCompletion)
-            ? value.enteredWithoutCompletion.slice(0, 8).map(phase).filter(Boolean) : [],
+            ? value.enteredWithoutCompletion.slice(0, 8).map(phase).filter(Boolean)
+            : [],
           lastCompletedPhase: phase(value.lastCompletedPhase),
           lastFailedPhase: phase(value.lastFailedPhase),
           phasesTruncated: value.phasesTruncated === true,
           events: Array.isArray(value.events)
-            ? value.events.slice(-16).map(phase).filter(Boolean) : [],
+            ? value.events.slice(-16).map(phase).filter(Boolean)
+            : [],
         };
         captured++;
         emit(
@@ -156,7 +175,9 @@ function emitLifecycleReceipts(directory, identity) {
       } catch {
         // A racing rename, partial/corrupt receipt or removed file is unavailable evidence.
       } finally {
-        if (fd !== undefined) closeSync(fd);
+        if (fd !== undefined) {
+          closeSync(fd);
+        }
       }
     }
     emit(`[vitest] lifecycle receipts captured=${captured} visited=${visited} limit=8/64 slots=32`);
@@ -164,7 +185,9 @@ function emitLifecycleReceipts(directory, identity) {
     emit("[vitest] lifecycle receipts unavailable");
   } finally {
     entries?.closeSync();
-    if (root !== undefined) closeSync(root);
+    if (root !== undefined) {
+      closeSync(root);
+    }
   }
 }
 

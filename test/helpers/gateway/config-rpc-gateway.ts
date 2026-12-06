@@ -70,10 +70,10 @@ export function requireConfigObject(value: unknown, label: string): Record<strin
   return value as Record<string, unknown>;
 }
 
-async function startConfigRpcGateway({
-  configRelativePath,
-  watchConfigFiles = true,
-}: ConfigRpcGatewayOptions = {}, hook = "beforeEach") {
+async function startConfigRpcGateway(
+  { configRelativePath, watchConfigFiles = true }: ConfigRpcGatewayOptions = {},
+  hook = "beforeEach",
+) {
   recordQaGatewayPhase(hook, "config-rpc.start", "begin");
   recordQaGatewayPhase(hook, "config-rpc.state", "begin");
   state = await createOpenClawTestState({

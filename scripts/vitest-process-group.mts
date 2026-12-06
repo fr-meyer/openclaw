@@ -231,7 +231,9 @@ export async function writeVitestProcessDiagnostics(params: DiagnosticsParams) {
           ],
           probeParams,
         ).then((output) => {
-          if (output && !params.signal.aborted) log(output);
+          if (output && !params.signal.aborted) {
+            log(output);
+          }
         })
       : Promise.resolve(null),
   ]);

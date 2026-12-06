@@ -16,7 +16,9 @@ if (isMainThread && process.send && lifecycleDirectory && !process[lifecycleInst
     try {
       const fd = fs.openSync(
         candidate,
-        fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL |
+        fs.constants.O_WRONLY |
+          fs.constants.O_CREAT |
+          fs.constants.O_EXCL |
           fs.constants.O_NOFOLLOW,
         0o600,
       );
@@ -95,7 +97,9 @@ if (isMainThread && process.send && lifecycleDirectory && !process[lifecycleInst
         if (Buffer.byteLength(receipt) <= 6_144) {
           const fd = fs.openSync(
             `${lifecyclePath}.tmp`,
-            fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_TRUNC |
+            fs.constants.O_WRONLY |
+              fs.constants.O_CREAT |
+              fs.constants.O_TRUNC |
               fs.constants.O_NOFOLLOW,
             0o600,
           );

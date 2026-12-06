@@ -38,7 +38,6 @@ import {
   retireSqliteTestSingleton,
   sqliteTestSingletonPublications,
 } from "./sqlite-test-lifecycle.ts";
-
 // Plain forks use this runner too; do not depend on the optional diagnostic pool.
 import "./vitest/vitest.fork-diagnostics.mjs";
 
