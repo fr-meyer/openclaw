@@ -1,10 +1,18 @@
 // Never read the target's argv, environment, executable names, or fd paths.
-import { closeSync, openSync, readSync, readdirSync } from "node:fs";
+import {
+  closeSync,
+  constants,
+  fstatSync,
+  openSync,
+  opendirSync,
+  readSync,
+  readdirSync,
+} from "node:fs";
 
 const rootPid = Number(process.argv[2]);
 const maxProcesses = 12;
 const maxThreads = 32;
-const maxBytes = 15 * 1024;
+const maxBytes = (process.argv[2] === "--lifecycle" ? 60 : 15) * 1024;
 let outputBytes = 0;
 let threadCount = 0;
 
@@ -78,7 +86,91 @@ function waitState(taskRoot) {
   return `wchan=${wchan} stack=${stack || "unavailable"}`;
 }
 
-if (!Number.isSafeInteger(rootPid) || rootPid <= 0) {
+// Only the parent-provided private directory is traversed, through held Linux FDs.
+// Raw receipt bytes never reach logs: project only bounded static phase fields.
+function emitLifecycleReceipts(directory, identity) {
+  let root;
+  let entries;
+  let captured = 0;
+  let visited = 0;
+  const hooks = /^(?:task|beforeEach|beforeAll|afterEach|afterAll|qa-cleanup|file-teardown)$/u;
+  function phase(value) {
+    if (
+      !value ||
+      typeof value !== "object" ||
+      !Number.isSafeInteger(value.sequence) || value.sequence < 0 ||
+      !hooks.test(value.hook) || typeof value.owner !== "string" ||
+      !/^[a-z][a-z0-9 .:-]{0,63}$/u.test(value.owner) ||
+      !["begin", "complete", "failed"].includes(value.event)
+    ) return undefined;
+    return {
+      sequence: value.sequence,
+      hook: value.hook,
+      owner: value.owner,
+      event: value.event,
+      ...(value.ambiguous === true ? { ambiguous: true } : {}),
+    };
+  }
+  try {
+    root = openSync(directory, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
+    const info = fstatSync(root);
+    if (
+      `${info.dev}:${info.ino}` !== identity || !info.isDirectory() ||
+      info.uid !== process.getuid() || (info.mode & 0o777) !== 0o700
+    ) return;
+    entries = opendirSync(`/proc/self/fd/${root}`);
+    for (let entry; visited < 64 && captured < 8 && (entry = entries.readSync()); visited++) {
+      if (!/^[1-9][0-9]{0,9}\.json$/u.test(entry.name)) continue;
+      let fd;
+      try {
+        fd = openSync(
+          `/proc/self/fd/${root}/${entry.name}`,
+          constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+        );
+        const file = fstatSync(fd);
+        if (
+          !file.isFile() || file.nlink !== 1 || file.uid !== info.uid ||
+          (file.mode & 0o777) !== 0o600 || file.size > 6_144
+        ) continue;
+        const buffer = Buffer.alloc(6_145);
+        const bytes = readSync(fd, buffer, 0, buffer.length, 0);
+        if (bytes > 6_144) continue;
+        const value = JSON.parse(buffer.toString("utf8", 0, bytes));
+        if (
+          value.version !== 1 || !Number.isSafeInteger(value.workerPid) || value.workerPid <= 0
+        ) continue;
+        const projected = {
+          enteredWithoutCompletion: Array.isArray(value.enteredWithoutCompletion)
+            ? value.enteredWithoutCompletion.slice(0, 8).map(phase).filter(Boolean) : [],
+          lastCompletedPhase: phase(value.lastCompletedPhase),
+          lastFailedPhase: phase(value.lastFailedPhase),
+          phasesTruncated: value.phasesTruncated === true,
+          events: Array.isArray(value.events)
+            ? value.events.slice(-16).map(phase).filter(Boolean) : [],
+        };
+        captured++;
+        emit(
+          `[vitest] lifecycle receipt slot=${entry.name.slice(0, -5)} pid=${value.workerPid} ` +
+            JSON.stringify(projected),
+        );
+      } catch {
+        // A racing rename, partial/corrupt receipt or removed file is unavailable evidence.
+      } finally {
+        if (fd !== undefined) closeSync(fd);
+      }
+    }
+    emit(`[vitest] lifecycle receipts captured=${captured} visited=${visited} limit=8/64 slots=32`);
+  } catch {
+    emit("[vitest] lifecycle receipts unavailable");
+  } finally {
+    entries?.closeSync();
+    if (root !== undefined) closeSync(root);
+  }
+}
+
+if (process.argv[2] === "--lifecycle") {
+  emitLifecycleReceipts(process.argv[3], process.argv[4]);
+} else if (!Number.isSafeInteger(rootPid) || rootPid <= 0) {
   process.exitCode = 1;
 } else {
   emit(`[vitest] fork OS diagnostics: pid=${rootPid}`);

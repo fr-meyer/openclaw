@@ -22,6 +22,7 @@ import {
   resetGatewayWorkAdmission,
 } from "../src/process/gateway-work-admission.js";
 import { hasOpenClawAgentDatabaseAsyncResources } from "../src/state/openclaw-agent-db-resources.js";
+import { recordQaGatewayPhase } from "./helpers/qa-gateway-cleanup.ts";
 import {
   type CustomElementTracking,
   dropRepoOwnedCustomElements,
@@ -37,6 +38,9 @@ import {
   retireSqliteTestSingleton,
   sqliteTestSingletonPublications,
 } from "./sqlite-test-lifecycle.ts";
+
+// Plain forks use this runner too; do not depend on the optional diagnostic pool.
+import "./vitest/vitest.fork-diagnostics.mjs";
 
 type EvaluatedModuleNode = ViteEvaluatedModuleNode & {
   mockedExports?: unknown;
@@ -448,6 +452,7 @@ export default class OpenClawNonIsolatedRunner extends TestRunner {
   }
 
   override async onBeforeRunTask(test: RunnerTask) {
+    recordQaGatewayPhase("task", "start", "begin");
     restoreRealTimers();
     restoreNativeTimerGlobals();
     await super.onBeforeRunTask(test);
@@ -456,6 +461,7 @@ export default class OpenClawNonIsolatedRunner extends TestRunner {
 
   onTaskFinished() {
     this.rememberSqliteAgentOwner();
+    recordQaGatewayPhase("task", "start", "complete");
   }
 
   private rememberSqliteAgentOwner() {
@@ -504,17 +510,23 @@ export default class OpenClawNonIsolatedRunner extends TestRunner {
       }
     };
     const clean = (phase: string, run: () => void) => {
+      recordQaGatewayPhase("file-teardown", phase.toLowerCase(), "begin");
       try {
         run();
+        recordQaGatewayPhase("file-teardown", phase.toLowerCase(), "complete");
       } catch (error) {
+        recordQaGatewayPhase("file-teardown", phase.toLowerCase(), "failed");
         recordFailure(phase, error);
       }
     };
     const drain = async (phase: string, run: () => Promise<void>) => {
+      recordQaGatewayPhase("file-teardown", phase.toLowerCase(), "begin");
       try {
         await run();
+        recordQaGatewayPhase("file-teardown", phase.toLowerCase(), "complete");
         return true;
       } catch (error) {
+        recordQaGatewayPhase("file-teardown", phase.toLowerCase(), "failed");
         recordFailure(phase, error);
         return false;
       }
