@@ -141,9 +141,7 @@ function listenerIsLoopback(
   if (producerEndianness === "LE") {
     decoded.swap32();
   }
-  return (family === "ipv4" ? IPV4_LOOPBACK_HEX : IPV6_LOOPBACK_HEX).test(
-    decoded.toString("hex"),
-  );
+  return (family === "ipv4" ? IPV4_LOOPBACK_HEX : IPV6_LOOPBACK_HEX).test(decoded.toString("hex"));
 }
 
 export function parseProcNetTcp(

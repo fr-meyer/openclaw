@@ -100,7 +100,12 @@ describe("local MCP service supervisor", () => {
       }),
     ).toThrow(/non-loopback/);
     expect(
-      assertOnlyLoopbackListeners({ port: 7332, tcp4: "", tcp6: snapshot(good), producerEndianness }),
+      assertOnlyLoopbackListeners({
+        port: 7332,
+        tcp4: "",
+        tcp6: snapshot(good),
+        producerEndianness,
+      }),
     ).toHaveLength(1);
     for (const tcp6 of [snapshot(good, "01"), snapshot(good, "0A", 7333)]) {
       expect(() =>
@@ -108,7 +113,9 @@ describe("local MCP service supervisor", () => {
       ).toThrow(/no listening socket/);
     }
     for (const address of ["0".repeat(32), "f".repeat(32), "1", "g".repeat(32)]) {
-      expect(parseProcNetTcp(snapshot(address), "ipv6", producerEndianness)[0]?.loopback).toBe(false);
+      expect(parseProcNetTcp(snapshot(address), "ipv6", producerEndianness)[0]?.loopback).toBe(
+        false,
+      );
     }
   });
 

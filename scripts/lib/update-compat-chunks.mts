@@ -436,6 +436,489 @@ function currentOrigin(
   return origin;
 }
 
+type CompatibilityDiagnosticRow = {
+  rank: number;
+  name: string;
+  detail: Record<string, string | boolean | undefined>;
+};
+type CompatibilityDiagnosticCounts = {
+  declarations: number;
+  imports: number;
+  exports: number;
+  resolvedBindings: number;
+};
+type CompatibilityDiagnosticFile = {
+  file: string;
+  rank: number;
+  ownerRegion: boolean;
+  rawCounts: { declarations: number; imports: number; exports: number; stars: number };
+  exact: CompatibilityDiagnosticCounts;
+  requestedExport: Record<string, string | boolean | undefined>;
+  eligibleRows: number;
+  fieldsMayBeTruncated: boolean;
+  rows: CompatibilityDiagnosticRow[];
+};
+type CompatibilityDiagnosticTarget = {
+  origin: UpdateCompatibilityOrigin;
+  inspectedFiles: number;
+  candidateFilesExamined: number;
+  collectionFailures: number;
+  exact: CompatibilityDiagnosticCounts;
+  eligibleRows: number;
+  rawCounts: { declarations: number; imports: number; exports: number; stars: number };
+  resolutions: { found: number; ambiguous: number; unresolved: number; notInspected: number };
+  files: CompatibilityDiagnosticFile[];
+};
+type CompatibilityDiagnosticIndex = Map<string, CompatibilityDiagnosticTarget>;
+type CompatibilityDiagnosticRawBinding =
+  ReturnType<ModuleGraph["info"]>["exports"] extends Map<string, infer Binding> ? Binding : never;
+
+const diagnosticOriginKey = (origin: UpdateCompatibilityOrigin) =>
+  `${origin.module}\0${origin.symbol}`;
+const diagnosticText = (value: string) =>
+  value.length <= 128 ? value : `${value.slice(0, 125)}...`;
+const diagnosticModule = (value: string) =>
+  /^(?:[A-Za-z][A-Za-z\d+.-]*:|[\\/]|\.\.[\\/])/.test(value)
+    ? "[outside source]"
+    : diagnosticText(value);
+const diagnosticCompare = (left: string, right: string) =>
+  left < right ? -1 : left > right ? 1 : 0;
+// Textual prefix is context priority only, never evidence of equivalent bindings.
+const diagnosticNameContext = (name: string, requested: string) =>
+  name.length > requested.length && name.startsWith(requested);
+const diagnosticCounts = (): CompatibilityDiagnosticCounts => ({
+  declarations: 0,
+  imports: 0,
+  exports: 0,
+  resolvedBindings: 0,
+});
+
+function createCompatibilityDiagnosticIndex(
+  origins: Iterable<UpdateCompatibilityOrigin>,
+): CompatibilityDiagnosticIndex {
+  const index: CompatibilityDiagnosticIndex = new Map();
+  try {
+    for (const origin of origins) {
+      const key = diagnosticOriginKey(origin);
+      if (!index.has(key)) {
+        index.set(key, {
+          origin,
+          inspectedFiles: 0,
+          candidateFilesExamined: 0,
+          collectionFailures: 0,
+          exact: diagnosticCounts(),
+          eligibleRows: 0,
+          rawCounts: { declarations: 0, imports: 0, exports: 0, stars: 0 },
+          resolutions: { found: 0, ambiguous: 0, unresolved: 0, notInspected: 0 },
+          files: [],
+        });
+      }
+    }
+  } catch {
+    index.clear();
+  }
+  return index;
+}
+
+/** Retain the most relevant files/rows for every requested origin, not lexical prefixes. */
+function recordCompatibilityDiagnosticFile(params: {
+  index: CompatibilityDiagnosticIndex;
+  distDir: string;
+  file: string;
+  source: string;
+  graph: ModuleGraph;
+}): void {
+  try {
+    for (const target of params.index.values()) target.candidateFilesExamined++;
+    const relative = (file: string) => {
+      const value = portable(path.relative(params.distDir, file));
+      return diagnosticText(
+        value === ".." || value.startsWith("../") || path.isAbsolute(value)
+          ? "[outside dist]"
+          : value,
+      );
+    };
+    const raw = (
+      binding: CompatibilityDiagnosticRawBinding,
+    ): Record<string, string | undefined> => {
+      if ("local" in binding) {
+        return { rawKind: "local", rawSymbol: diagnosticText(binding.local) };
+      }
+      if ("file" in binding) {
+        return {
+          rawKind: "file",
+          rawFile: relative(binding.file),
+          rawSymbol: diagnosticText(binding.symbol),
+        };
+      }
+      // External specifiers can be URLs; deliberately do not print their values.
+      return {
+        rawKind: "namespace" in binding ? "namespace" : "external",
+        rawSymbol: "symbol" in binding ? diagnosticText(binding.symbol) : "*",
+      };
+    };
+    const resolved = (binding: NonNullable<ReturnType<ModuleGraph["binding"]>>) => ({
+      bindingKind: binding.kind,
+      bindingFile: binding.kind === "file" ? relative(binding.file) : undefined,
+      bindingSymbol: diagnosticText(binding.symbol),
+      originModule: binding.origin ? diagnosticModule(binding.origin.module) : undefined,
+      originSymbol: binding.origin ? diagnosticText(binding.origin.symbol) : undefined,
+    });
+    const info = params.graph.info(params.file);
+    const byModule = new Map<string, CompatibilityDiagnosticTarget[]>();
+    for (const target of params.index.values()) {
+      const targets = byModule.get(target.origin.module) ?? [];
+      targets.push(target);
+      byModule.set(target.origin.module, targets);
+    }
+    const owners = new Set<string>();
+    for (const [, owner] of params.source.matchAll(/^\/\/#region (.+)$/gm)) {
+      if (owner !== undefined && byModule.has(owner)) owners.add(owner);
+    }
+    for (const origin of info.declarations.values()) {
+      if (origin && byModule.has(origin.module)) owners.add(origin.module);
+    }
+    const summaries = new Map<CompatibilityDiagnosticTarget, CompatibilityDiagnosticFile>();
+    const summary = (target: CompatibilityDiagnosticTarget) => {
+      let value = summaries.get(target);
+      if (!value) {
+        value = {
+          file: relative(params.file),
+          rank: 1,
+          ownerRegion: owners.has(target.origin.module),
+          rawCounts: {
+            declarations: info.declarations.size,
+            imports: info.imports.size,
+            exports: info.exports.size,
+            stars: info.stars.length,
+          },
+          exact: diagnosticCounts(),
+          requestedExport: { state: "not-inspected" },
+          eligibleRows: 0,
+          fieldsMayBeTruncated: relative(params.file).endsWith("..."),
+          rows: [],
+        };
+        summaries.set(target, value);
+      }
+      return value;
+    };
+    const add = (value: CompatibilityDiagnosticFile, row: CompatibilityDiagnosticRow) => {
+      value.eligibleRows++;
+      value.rank = Math.max(value.rank, row.rank);
+      value.fieldsMayBeTruncated ||= Object.values(row.detail).some(
+        (field) => typeof field === "string" && field.endsWith("..."),
+      );
+      value.rows.push(row);
+      value.rows.sort(
+        (left, right) => right.rank - left.rank || diagnosticCompare(left.name, right.name),
+      );
+      if (value.rows.length > 6) value.rows.pop();
+    };
+    for (const target of params.index.values()) {
+      if (owners.has(target.origin.module)) summary(target);
+    }
+    // names() supplies uniquely resolved bindings ONLY; raw maps below supply negative evidence.
+    for (const exported of params.graph.names(params.file)) {
+      const binding = params.graph.binding(params.file, exported);
+      if (!binding?.origin) continue;
+      for (const target of byModule.get(binding.origin.module) ?? []) {
+        const value = summary(target);
+        const exact = binding.origin.symbol === target.origin.symbol;
+        if (exact) value.exact.resolvedBindings++;
+        const alias = info.exports.get(exported);
+        add(value, {
+          rank: exact
+            ? 10
+            : diagnosticNameContext(binding.origin.symbol, target.origin.symbol)
+              ? 7
+              : 3,
+          name: `resolved:${exported}`,
+          detail: {
+            kind: "resolved-export",
+            exported: diagnosticText(exported),
+            ...resolved(binding),
+            textualPrefixContext: diagnosticNameContext(
+              binding.origin.symbol,
+              target.origin.symbol,
+            ),
+            ...(alias ? raw(alias) : { rawKind: "inherited-or-star" }),
+          },
+        });
+      }
+    }
+    for (const [target, value] of summaries) {
+      const symbol = target.origin.symbol;
+      for (const [name, origin] of info.declarations) {
+        const exact = name === symbol && origin?.module === target.origin.module;
+        if (exact) value.exact.declarations++;
+        if (exact || origin?.module === target.origin.module || name === symbol) {
+          add(value, {
+            rank: exact
+              ? 9
+              : origin?.module === target.origin.module && diagnosticNameContext(name, symbol)
+                ? 7
+                : name === symbol
+                  ? 6
+                  : 3,
+            name: `declaration:${name}`,
+            detail: {
+              kind: "declaration",
+              symbol: diagnosticText(name),
+              textualPrefixContext: diagnosticNameContext(name, symbol),
+              originModule: origin ? diagnosticModule(origin.module) : undefined,
+              originSymbol: origin ? diagnosticText(origin.symbol) : undefined,
+            },
+          });
+        }
+      }
+      for (const [name, binding] of info.imports) {
+        const exact = name === symbol || ("symbol" in binding && binding.symbol === symbol);
+        const context =
+          diagnosticNameContext(name, symbol) ||
+          ("symbol" in binding && diagnosticNameContext(binding.symbol, symbol));
+        if (exact || context) {
+          if (exact) value.exact.imports++;
+          add(value, {
+            rank: exact ? 6 : 4,
+            name: `import:${name}`,
+            detail: {
+              kind: "import-alias",
+              local: diagnosticText(name),
+              textualPrefixContext: context,
+              ...raw(binding),
+            },
+          });
+        }
+      }
+      for (const [name, binding] of info.exports) {
+        const exact =
+          name === symbol ||
+          ("local" in binding && binding.local === symbol) ||
+          ("symbol" in binding && binding.symbol === symbol);
+        if (exact) value.exact.exports++;
+        const origin = "local" in binding ? info.declarations.get(binding.local) : undefined;
+        const context =
+          diagnosticNameContext(name, symbol) ||
+          ("local" in binding && diagnosticNameContext(binding.local, symbol)) ||
+          ("symbol" in binding && diagnosticNameContext(binding.symbol, symbol));
+        add(value, {
+          rank:
+            exact && origin?.module === target.origin.module
+              ? 8
+              : context && origin?.module === target.origin.module
+                ? 7
+                : exact
+                  ? 6
+                  : context
+                    ? 4
+                    : origin?.module === target.origin.module
+                      ? 3
+                      : 1,
+          name: `export:${name}`,
+          detail: {
+            kind: "raw-export-alias",
+            exported: diagnosticText(name),
+            textualPrefixContext: context,
+            ...raw(binding),
+            originModule: origin ? diagnosticModule(origin.module) : undefined,
+            originSymbol: origin ? diagnosticText(origin.symbol) : undefined,
+          },
+        });
+      }
+      for (const star of info.stars) {
+        add(value, {
+          rank: 1,
+          name: `star:${star}`,
+          detail: { kind: "star-reexport", file: relative(star) },
+        });
+      }
+      // Resolve the actual requested name even when names() filtered it out.
+      try {
+        const binding = params.graph.binding(params.file, symbol);
+        value.requestedExport = binding
+          ? {
+              state: "found",
+              ...resolved(binding),
+              originMatches:
+                binding.origin?.module === target.origin.module && binding.origin.symbol === symbol,
+            }
+          : { state: "unresolved" };
+      } catch (error) {
+        value.requestedExport = {
+          state:
+            error instanceof Error && error.message.startsWith("Ambiguous export ")
+              ? "ambiguous"
+              : "not-inspected",
+        };
+      }
+      value.rank = Math.max(
+        value.rank,
+        value.exact.resolvedBindings
+          ? 10
+          : value.exact.declarations
+            ? 9
+            : value.exact.imports || value.exact.exports
+              ? 6
+              : value.requestedExport.state === "ambiguous"
+                ? 6
+                : 1,
+      );
+      value.fieldsMayBeTruncated ||= Object.values(value.requestedExport).some(
+        (field) => typeof field === "string" && field.endsWith("..."),
+      );
+      target.inspectedFiles++;
+      target.eligibleRows += value.eligibleRows;
+      for (const key of ["declarations", "imports", "exports", "stars"] as const) {
+        target.rawCounts[key] += value.rawCounts[key];
+      }
+      for (const key of ["declarations", "imports", "exports", "resolvedBindings"] as const) {
+        target.exact[key] += value.exact[key];
+      }
+      const state = value.requestedExport.state;
+      if (state === "found" || state === "ambiguous" || state === "unresolved")
+        target.resolutions[state]++;
+      else target.resolutions.notInspected++;
+      target.files.push(value);
+      target.files.sort(
+        (left, right) => right.rank - left.rank || diagnosticCompare(left.file, right.file),
+      );
+      if (target.files.length > 3) target.files.pop();
+    }
+  } catch {
+    // Never replace successful matching or its primary fail-closed exception with collection errors.
+    for (const target of params.index.values()) target.collectionFailures++;
+  }
+}
+
+/** Render genuine requested-target evidence, preserving summary/negative evidence before context. */
+function compatibilityOriginDiagnostics(params: {
+  legacyChunk: string;
+  legacyExport: string;
+  recordedOrigin: UpdateCompatibilityOrigin;
+  currentOrigin: UpdateCompatibilityOrigin;
+  index: CompatibilityDiagnosticIndex;
+}): string {
+  try {
+    const origins = [params.currentOrigin, params.recordedOrigin];
+    const targets = origins
+      .filter(
+        (origin, position) =>
+          origins.findIndex(
+            (other) => diagnosticOriginKey(other) === diagnosticOriginKey(origin),
+          ) === position,
+      )
+      .map((origin) => {
+        const target = params.index.get(diagnosticOriginKey(origin));
+        return {
+          origin: {
+            module: diagnosticModule(origin.module),
+            symbol: diagnosticText(origin.symbol),
+          },
+          roles: [
+            diagnosticOriginKey(origin) === diagnosticOriginKey(params.currentOrigin)
+              ? "current"
+              : undefined,
+            diagnosticOriginKey(origin) === diagnosticOriginKey(params.recordedOrigin)
+              ? "recorded"
+              : undefined,
+          ].filter((role) => role !== undefined),
+          inspectedFiles: target?.inspectedFiles ?? 0,
+          candidateFilesExamined: target?.candidateFilesExamined ?? 0,
+          ownerScopeOutcome: target?.inspectedFiles
+            ? "inspected"
+            : target?.candidateFilesExamined && target.collectionFailures === 0
+              ? "no owner-or-positive-binding in examined candidate metadata"
+              : "not-inspected",
+          collectionFailures: target?.collectionFailures ?? 0,
+          exact: target?.exact,
+          rawCounts: target?.rawCounts,
+          eligibleRows: target?.eligibleRows ?? 0,
+          rawInspectionComplete: target !== undefined && target.collectionFailures === 0,
+          resolutions: target?.resolutions,
+          requestedNameMetadataOutcome: !target?.inspectedFiles
+            ? "not-inspected"
+            : Object.values(target.exact).some((count) => count > 0)
+              ? "found"
+              : target.collectionFailures > 0
+                ? "not-inspected-fully"
+                : "absent-in-inspected-metadata",
+          files: (target?.files ?? []).map((file) => ({ ...file, rows: [...file.rows] })),
+        };
+      });
+    const encode = (truncated: boolean) =>
+      JSON.stringify({
+        legacyChunk: diagnosticText(params.legacyChunk),
+        legacyExport: diagnosticText(params.legacyExport),
+        limits: { filesPerTarget: 3, rowsPerFile: 6, fieldCodeUnits: 128, utf8Bytes: 8192 },
+        truncated,
+        absenceScope:
+          "Exact requested name/origin in inspected raw metadata, not semantic export absence",
+        targets: targets.map((target) => ({
+          ...target,
+          retainedFiles: target.files.length,
+          omittedFiles: target.inspectedFiles - target.files.length,
+          retainedRows: target.files.reduce((sum, file) => sum + file.rows.length, 0),
+          omittedRows:
+            target.eligibleRows - target.files.reduce((sum, file) => sum + file.rows.length, 0),
+          files: target.files.map((file) => ({
+            ...file,
+            retainedRows: file.rows.length,
+            omittedRows: file.eligibleRows - file.rows.length,
+            rows: file.rows.map((row) => row.detail),
+          })),
+        })),
+      });
+    let truncated =
+      origins.some((origin) => origin.module.length > 128 || origin.symbol.length > 128) ||
+      targets.some(
+        (target) =>
+          target.inspectedFiles > target.files.length ||
+          target.collectionFailures > 0 ||
+          target.files.some(
+            (file) => file.eligibleRows > file.rows.length || file.fieldsMayBeTruncated,
+          ),
+      );
+    let encoded = encode(truncated);
+    // At most 2 targets * 3 files * 6 rows: deterministic bounded reductions, never summary deletion.
+    for (
+      let reductions = 0;
+      Buffer.byteLength(encoded, "utf8") > 8192 && reductions < 48;
+      reductions++
+    ) {
+      truncated = true;
+      const rowFile = targets
+        .flatMap((target) => target.files)
+        .filter((file) => file.rows.length > 1)
+        .toSorted(
+          (left, right) => left.rank - right.rank || diagnosticCompare(right.file, left.file),
+        )[0];
+      if (rowFile) rowFile.rows.pop();
+      else {
+        const target = [...targets].reverse().find((entry) => entry.files.length > 1);
+        if (target) target.files.pop();
+        else {
+          const remainingRow = targets
+            .flatMap((entry) => entry.files)
+            .find((file) => file.rows.length > 0);
+          if (remainingRow) remainingRow.rows.pop();
+          else {
+            const remainingFile = [...targets].reverse().find((entry) => entry.files.length > 0);
+            if (!remainingFile)
+              return JSON.stringify({ unavailable: true, reason: "diagnostic size limit" });
+            remainingFile.files.pop();
+          }
+        }
+      }
+      encoded = encode(truncated);
+    }
+    return Buffer.byteLength(encoded, "utf8") <= 8192
+      ? encoded
+      : JSON.stringify({ unavailable: true, reason: "diagnostic size limit" });
+  } catch {
+    return JSON.stringify({ unavailable: true });
+  }
+}
+
 /** Generate only recorded hashed paths; existing public entrypoints remain build-owned. */
 export function writeUpdateCompatibilityChunks(params: {
   distDir: string;
@@ -456,6 +939,10 @@ export function writeUpdateCompatibilityChunks(params: {
   }
   const ownerModules = new Set([...origins.values()].map((origin) => origin.module));
   const candidates = new Map<string, Map<string, { file: string; exported: string }>>();
+  const diagnosticIndex = createCompatibilityDiagnosticIndex([
+    ...origins.values(),
+    ...required.flatMap((chunk) => chunk.exports.map((entry) => entry.origin)),
+  ]);
   for (const file of moduleFiles(distDir)) {
     const relative = portable(path.relative(distDir, file));
     // Retained config repairs and the one-shot native hook relay are built
@@ -494,6 +981,7 @@ export function writeUpdateCompatibilityChunks(params: {
       }
       candidates.set(key, matches);
     }
+    recordCompatibilityDiagnosticFile({ index: diagnosticIndex, distDir, file, source, graph });
   }
   const outputs = new Map<string, string>();
   for (const chunk of required) {
@@ -533,7 +1021,14 @@ export function writeUpdateCompatibilityChunks(params: {
       const match = matches[0];
       if (matches.length !== 1 || !match) {
         throw new Error(
-          `Cannot bridge ${chunk.path} export ${entry.exported} (${entry.origin.module}:${entry.origin.symbol}): ${matches.length ? `ambiguous current exports ${matches.map((candidate) => `${candidate.file}:${candidate.exported}`).join(", ")}` : "no equivalent current export"}`,
+          `Cannot bridge ${chunk.path} export ${entry.exported} (${entry.origin.module}:${entry.origin.symbol}): ${matches.length ? `ambiguous current exports ${matches.map((candidate) => `${candidate.file}:${candidate.exported}`).join(", ")}` : "no equivalent current export"}` +
+            `\nCompatibility origin diagnostics: ${compatibilityOriginDiagnostics({
+              legacyChunk: chunk.path,
+              legacyExport: entry.exported,
+              recordedOrigin: entry.origin,
+              currentOrigin: origin,
+              index: diagnosticIndex,
+            })}`,
         );
       }
       let specifier = portable(
