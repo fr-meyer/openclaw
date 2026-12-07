@@ -53,9 +53,22 @@ Managed identity selects the `gh` CLI/API account and optional Git author/commit
 
 For OpenClaw-owned `exec` with `host=gateway`, including Pi `exec` and Codex `gateway_exec`, the local launch owner reads and validates the selected profile immediately before each process launch. It places that access token in `GH_TOKEN` only in the private child environment and clears `GITHUB_TOKEN`; approval payloads and shared run environments remain non-secret. A missing, tokenless, or insecure profile refuses the local execution before the command starts instead of permitting native-keyring fallback. This also applies to commands that might invoke `gh` indirectly. Reconnect or change the GitHub Identity selection before retrying. A launched command retains its selected credential even if the profile later disappears; the next exec launch reads the profile again.
 
+Local MCP servers can opt in with `mcp.servers.<name>.githubIdentity: "managed"`.
+This uses the native stdio runtime and the same private credential resolver, not a
+static `GH_CONFIG_DIR` workaround. The server requires a valid managed selection;
+native/keyring fallback is forbidden. Persistent MCP children are isolated by
+agent and trusted requester scope, and local credential generation and selection
+follow the current published runtime owner and are revalidated before protocol
+I/O. System selection changes and agent override removal/inheritance apply to
+retained MCP tools and reconnects. Concurrent rotation/reconnect callers join old
+child retirement, and unconfirmed cleanup refuses rebinding. Already-sent
+operations are not replayed. Unconfigured
+servers are unchanged. See [managed GitHub stdio binding](/tools/mcp#managed-github-identity-for-local-stdio)
+for its trust model, diagnostic restrictions, and unsupported transports.
+
 **Codex-native shell is a separate boundary.** Native `exec_command` and shell execution still receive the non-secret profile overlay, not the private launch-time credential binding. `GH_CONFIG_DIR` does not isolate the OS keyring: if the selected profile disappears or loses its token, GitHub CLI can fall back to native keyring credentials. Use `gateway_exec` when the launch-bound managed identity guarantee is required. GitHub status and Gateway-owned publication guarantees do not extend to native shell execution.
 
-Choosing a different identity or inheritance target selects another profile for new runs. An admitted run keeps its prior profile selection, and already-launched local exec processes keep their launch token until they exit. Retired profile files are cleaned on the next Gateway restart, so changing this setting is not immediate credential revocation.
+For managed local exec, choosing a different identity or inheritance target selects another profile for new runs. An admitted exec run keeps its prior profile selection, and already-launched local exec processes keep their launch token until they exit. Opted-in native MCP instead follows published selection before its next protocol operation. Retired profile files are cleaned on the next Gateway restart, so changing this setting is not immediate credential revocation.
 
 Managed profiles provide execution and coordination identity; they are not an OS-user security sandbox. A process with unrestricted host execution under the same OS account can access account-owned files, including managed `gh` profiles. Use an OpenClaw sandbox, a dedicated host, or a dedicated OS user when adversarial isolation is required.
 

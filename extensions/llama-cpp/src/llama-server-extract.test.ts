@@ -35,7 +35,7 @@ async function createTarArchive(
   await build(buildDir);
   const archivePath = path.join(root, "asset.tar.gz");
   // Keep tiny fixtures synchronous: node-tar's async hard-link queue can close gzip twice.
-  tar.c({ file: archivePath, cwd: stageDir, gzip: true, sync: true }, [...entries]);
+  tar.createSync({ file: archivePath, cwd: stageDir, gzip: true }, [...entries]);
   const destDir = path.join(root, "dest");
   await fs.mkdir(destDir, { recursive: true });
   return { archivePath, destDir };

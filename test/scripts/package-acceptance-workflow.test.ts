@@ -2543,7 +2543,8 @@ describe("frozen admission workflow barriers", () => {
       if (result.status !== 0) {
         try {
           const diagnostic = JSON.stringify({
-            test: "runs the actual " + layout + " workflow request and shared parser before producers",
+            test:
+              "runs the actual " + layout + " workflow request and shared parser before producers",
             root: f.root,
             tooling: f.tooling,
             selectedSha: f.sha,
@@ -10866,7 +10867,7 @@ printf '%s\\n' "$DEEPSEEK_API_KEY" "$DEEPINFRA_API_KEY"`,
     expect(checkTestboxSteps.indexOf(closeTestboxSshStep)).toBe(
       checkTestboxSteps.indexOf(runTestboxStep) + 1,
     );
-    expect(runArmTestboxStep.if).toBe("always()");
+    expect(runArmTestboxStep.if).toBe("always() && github.repository == 'openclaw/openclaw'");
     expect(runBuildArtifactsTestboxStep.if).toBe(
       "github.event_name == 'workflow_dispatch' && always()",
     );

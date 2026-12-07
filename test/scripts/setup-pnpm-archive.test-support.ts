@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { create } from "tar";
+import { createSync as create } from "tar";
 import type { CommandFixture } from "../helpers/command-fixture.js";
 
 const owner = ".github/actions/setup-pnpm-store-cache/seed-pnpm-from-image.mjs";
@@ -30,7 +30,7 @@ export function createPnpmArchiveFixture(
     fs.writeFileSync(path.join(stage, "package.json"), JSON.stringify({ version: "12.4.2" }));
     fs.writeFileSync(path.join(stage, "pnpm"), native ? "native-fixture\n" : "wrapper-fixture\n");
     const dest = path.join(registry, name);
-    create({ cwd: root, file: dest, gzip: true, sync: true }, [path.basename(stage)]);
+    create({ cwd: root, file: dest, gzip: true }, [path.basename(stage)]);
     return createHash("sha512").update(fs.readFileSync(dest)).digest("hex");
   }
   const wrapperHash = archive("pnpm-12.4.2.tgz", false);

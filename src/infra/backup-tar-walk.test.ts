@@ -58,26 +58,23 @@ it.each([
   } finally {
     platform.mockRestore();
   }
-  // Tar captures its platform at import time; a fresh reader exercises its Windows mode.
+  // Exercise the real Windows-mode reader in an independent process.
   const readback = execFileSync(
     process.execPath,
     [
       "--input-type=module",
       "-e",
       `
-    import { Parser } from "tar";
+    import { list } from "tar";
     const links = [];
-    const parser = new Parser({ onReadEntry(entry) {
+    await list({ input: process.stdin, platform: "win32", onEntry(entry) {
       links.push({ entryPath: entry.path, linkpath: entry.linkpath });
-      entry.resume();
     }});
-    parser.on("end", () => process.stdout.write(JSON.stringify(links)));
-    process.stdin.pipe(parser);
+    process.stdout.write(JSON.stringify(links));
   `,
     ],
     {
       input: Buffer.concat(chunks),
-      env: { ...process.env, TESTING_TAR_FAKE_PLATFORM: "win32" },
       encoding: "utf8",
     },
   );

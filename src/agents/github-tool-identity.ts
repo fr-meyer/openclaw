@@ -105,7 +105,7 @@ function resolveSystemGitHubToolIdentity(
     : { source: "system-detected" as const };
 }
 
-function resolveGitHubToolIdentity(params: GitHubIdentityPreparation) {
+export function resolveGitHubToolIdentity(params: GitHubIdentityPreparation) {
   return (
     resolveScopedGitHubToolIdentity({ ...params, scope: "agent" }) ??
     resolveSystemGitHubToolIdentity(params)

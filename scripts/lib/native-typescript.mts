@@ -204,8 +204,8 @@ export function createNativeTypeScriptParser({
             try {
               const buffer = Buffer.alloc(16_384);
               const length = fs.readSync(descriptor, buffer, 0, buffer.length, 0);
-              pin = JSON.parse(buffer.subarray(0, length).toString("utf8"))
-                .devDependencies?.typescript;
+              pin = JSON.parse(buffer.subarray(0, length).toString("utf8")).devDependencies
+                ?.typescript;
             } finally {
               fs.closeSync(descriptor);
             }
