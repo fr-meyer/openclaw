@@ -1,3 +1,4 @@
+import { endianness } from "node:os";
 import path from "node:path";
 
 export type LocalMcpServiceSpec = {
@@ -29,9 +30,8 @@ export type ProcNetListener = {
 };
 
 const SERVICE_ID_RE = /^[a-z0-9][a-z0-9._-]{0,79}$/;
-const IPV4_LOOPBACK_HEX = /^0100007f$/i;
-const IPV6_LOOPBACK_HEX =
-  /^(?:00000000000000000000000001000000|00000000000000000000000000000001)$/i;
+const IPV4_LOOPBACK_HEX = /^7f000001$/i;
+const IPV6_LOOPBACK_HEX = /^00000000000000000000000000000001$/i;
 const DOTENV_ARGUMENT_RE = /^(?:--env-file(?:=|$)|--dotenv(?:=|$))/i;
 
 function assertAbsolutePath(label: string, value: string): void {
@@ -128,13 +128,32 @@ export function assertProcessIdentity(
   }
 }
 
-function listenerIsLoopback(addressHex: string, family: "ipv4" | "ipv6"): boolean {
-  return family === "ipv4"
-    ? IPV4_LOOPBACK_HEX.test(addressHex)
-    : IPV6_LOOPBACK_HEX.test(addressHex);
+function listenerIsLoopback(
+  addressHex: string,
+  family: "ipv4" | "ipv6",
+  producerEndianness: "LE" | "BE",
+): boolean {
+  const addressPattern = family === "ipv4" ? /^[0-9a-f]{8}$/iu : /^[0-9a-f]{32}$/iu;
+  if (!addressPattern.test(addressHex)) {
+    return false;
+  }
+  const decoded = Buffer.from(addressHex, "hex");
+  if (producerEndianness === "LE") {
+    decoded.swap32();
+  }
+  return (family === "ipv4" ? IPV4_LOOPBACK_HEX : IPV6_LOOPBACK_HEX).test(
+    decoded.toString("hex"),
+  );
 }
 
-export function parseProcNetTcp(raw: string, family: "ipv4" | "ipv6"): ProcNetListener[] {
+export function parseProcNetTcp(
+  raw: string,
+  family: "ipv4" | "ipv6",
+  producerEndianness: "LE" | "BE" = endianness(),
+): ProcNetListener[] {
+  if (producerEndianness !== "LE" && producerEndianness !== "BE") {
+    throw new Error("proc snapshot producer endianness must be LE or BE");
+  }
   const listeners: ProcNetListener[] = [];
   for (const line of raw.split(/\r?\n/u).slice(1)) {
     const fields = line.trim().split(/\s+/u);
@@ -152,7 +171,7 @@ export function parseProcNetTcp(raw: string, family: "ipv4" | "ipv6"): ProcNetLi
       port,
       state,
       family,
-      loopback: listenerIsLoopback(addressHex, family),
+      loopback: listenerIsLoopback(addressHex, family, producerEndianness),
     });
   }
   return listeners;
@@ -162,13 +181,14 @@ export function assertOnlyLoopbackListeners(options: {
   port: number;
   tcp4: string;
   tcp6: string;
+  producerEndianness?: "LE" | "BE";
 }): ProcNetListener[] {
   if (!Number.isInteger(options.port) || options.port < 1 || options.port > 65535) {
     throw new Error("port must be an integer between 1 and 65535");
   }
   const listeners = [
-    ...parseProcNetTcp(options.tcp4, "ipv4"),
-    ...parseProcNetTcp(options.tcp6, "ipv6"),
+    ...parseProcNetTcp(options.tcp4, "ipv4", options.producerEndianness),
+    ...parseProcNetTcp(options.tcp6, "ipv6", options.producerEndianness),
   ].filter((entry) => entry.port === options.port && entry.state === "0A");
   if (listeners.length === 0) {
     throw new Error("no listening socket was found for the service port");

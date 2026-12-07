@@ -4,6 +4,7 @@ import {
   assertProcessIdentity,
   buildLocalMcpServiceStartPlan,
   parsePidFile,
+  parseProcNetTcp,
   probeLocalMcpHealth,
   redactServiceLogLine,
   validateLocalMcpServiceSpec,
@@ -79,6 +80,36 @@ describe("local MCP service supervisor", () => {
     });
     expect(listeners).toHaveLength(1);
     expect(listeners[0]?.loopback).toBe(true);
+  });
+
+  // Synthetic unit inputs, not real-host proc/socket qualification evidence.
+  it.each([
+    ["LE", "00000000000000000000000001000000", "00000000000000000000000000000001"],
+    ["BE", "00000000000000000000000000000001", "00000000000000000000000001000000"],
+  ] as const)("uses only the %s producer layout", (producerEndianness, good, bad) => {
+    const snapshot = (address: string, state = "0A", port = 7332) =>
+      "sl local_address rem_address st\n" + procLine(address, port, state);
+    expect(parseProcNetTcp(snapshot(good), "ipv6", producerEndianness)[0]?.loopback).toBe(true);
+    expect(parseProcNetTcp(snapshot(bad), "ipv6", producerEndianness)[0]?.loopback).toBe(false);
+    expect(() =>
+      assertOnlyLoopbackListeners({
+        port: 7332,
+        tcp4: "",
+        tcp6: snapshot(good) + "\n" + procLine(bad, 7332),
+        producerEndianness,
+      }),
+    ).toThrow(/non-loopback/);
+    expect(
+      assertOnlyLoopbackListeners({ port: 7332, tcp4: "", tcp6: snapshot(good), producerEndianness }),
+    ).toHaveLength(1);
+    for (const tcp6 of [snapshot(good, "01"), snapshot(good, "0A", 7333)]) {
+      expect(() =>
+        assertOnlyLoopbackListeners({ port: 7332, tcp4: "", tcp6, producerEndianness }),
+      ).toThrow(/no listening socket/);
+    }
+    for (const address of ["0".repeat(32), "f".repeat(32), "1", "g".repeat(32)]) {
+      expect(parseProcNetTcp(snapshot(address), "ipv6", producerEndianness)[0]?.loopback).toBe(false);
+    }
   });
 
   it("fails closed when the same port is exposed publicly", () => {

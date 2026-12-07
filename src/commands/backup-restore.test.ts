@@ -20,7 +20,6 @@ async function listArchiveLeafEntries(archivePath: string): Promise<string[]> {
   const entries: string[] = [];
   await tar.t({
     file: archivePath,
-    gzip: true,
     onReadEntry: (entry) => {
       if (entry.type !== "Directory") {
         entries.push(entry.path.replace(/\/+$/u, ""));

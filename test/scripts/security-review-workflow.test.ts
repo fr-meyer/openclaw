@@ -355,11 +355,12 @@ describe("security review workflow trust boundaries", () => {
     },
   );
 
-  it("uses automatic PR, command, revocation, and CI completion events only", () => {
+  it("uses automatic review events and guarded manual re-evaluation only", () => {
     const workflow = readWorkflow("security-review");
     expect(Object.keys(workflow.on).toSorted()).toEqual([
       "issue_comment",
       "pull_request_target",
+      "workflow_dispatch",
       "workflow_run",
     ]);
     expect(workflow.on.pull_request_target?.types).toEqual(
