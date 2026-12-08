@@ -70,7 +70,7 @@ describe("legacy audit portable backups", () => {
           );
           expect(entries.some((entry) => entry.endsWith(".doctor-scrub-restore"))).toBe(false);
 
-          await tar.x({ file: result.archivePath, gzip: true, cwd: extractDir });
+          await tar.x({ file: result.archivePath, cwd: extractDir });
           const archivedRaw = await fs.readFile(path.join(extractDir, rawEntry), "utf8");
           expect(archivedRaw).not.toContain(marker);
           expect(JSON.parse(archivedRaw.trim())).toMatchObject({
@@ -202,7 +202,7 @@ describe("legacy audit portable backups", () => {
               entries.find((entry) => entry.endsWith("/state/state/openclaw.sqlite")),
               "global state database entry",
             );
-            await tar.x({ file: result.archivePath, gzip: true, cwd: extractDir });
+            await tar.x({ file: result.archivePath, cwd: extractDir });
             await expect(fs.readFile(path.join(extractDir, sanitizedEntry))).resolves.toEqual(
               sanitizedBytes,
             );
@@ -279,7 +279,7 @@ describe("legacy audit portable backups", () => {
           entries.find((entry) => entry.endsWith("/state/state/openclaw.sqlite")),
           "global state database entry",
         );
-        await tar.x({ file: result.archivePath, gzip: true, cwd: extractDir });
+        await tar.x({ file: result.archivePath, cwd: extractDir });
         closeOpenClawStateDatabase();
 
         const restoredDatabasePath = path.join(extractDir, databaseEntry);
