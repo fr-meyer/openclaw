@@ -8,12 +8,16 @@ import {
   UPDATE_COMPATIBILITY_CHUNK_HEADER,
 } from "./update-compat-contract.mjs";
 import { ModuleGraph, type UpdateCompatibilityOrigin } from "./update-compat-module-graph.mts";
+import { emittedOwnerAt, type EmittedOwnerSection } from "./update-compat-owner-sections.mts";
 import { isUpdatePackageAssetImport } from "./update-compat-source-imports.mts";
 
 export { isUpdateCompatibilityChunk } from "./update-compat-contract.mjs";
 export const UPDATE_COMPATIBILITY_INVENTORY_FILE = "update-compat-inventory.json";
 const HASHED_CHUNK = /-[A-Za-z0-9_-]{8}\.m?js$/;
 const POST_SWAP_OWNER = /^src\/(?:cli\/update-cli\/|daemon\/|cli\/runtime-cleanup\.ts$)/;
+// A nonauthoritative sieve only; native leading-comment sections must still qualify every owner.
+const POST_SWAP_OWNER_TEXT =
+  /^(?:\ufeff)?\/\/(?:#region | )src\/(?:cli\/update-cli\/|daemon\/|cli\/runtime-cleanup\.ts(?:\r?$))/m;
 
 // These verified releases coalesced lifecycle declarations under the cache module's region.
 // Keep this provenance correction only while those releases remain in the supported upgrade window.
@@ -79,7 +83,9 @@ function moduleFiles(
 ): string[] {
   const files: string[] = [];
   const visit = (directory: string) => {
-    if (enumeration) enumeration.directoriesVisited++;
+    if (enumeration) {
+      enumeration.directoriesVisited++;
+    }
     for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
       recordCompatibilityEnumeration(enumeration, root, directory, entry);
       const file = path.join(directory, entry.name);
@@ -95,17 +101,6 @@ function moduleFiles(
   };
   visit(root);
   return files.toSorted();
-}
-
-function ownerAt(source: string, offset: number): string | undefined {
-  let owner: string | undefined;
-  for (const match of source.matchAll(/^\/\/#region (.+)$/gm)) {
-    if (match.index > offset) {
-      break;
-    }
-    owner = match[1];
-  }
-  return owner;
 }
 
 function consumedExports(node: ts.CallExpression): string[] | undefined {
@@ -183,17 +178,21 @@ export function recordUpdateCompatibilityRelease(params: {
   const chunks = new Map<string, UpdateCompatibilityChunk>();
   for (const file of moduleFiles(distDir)) {
     const source = fs.readFileSync(file, "utf8");
+    // Text is only a cheap sieve. Cached native AST sections alone establish ownership.
+    if (!source.includes("import(") || !POST_SWAP_OWNER_TEXT.test(source)) {
+      continue;
+    }
+    const syntax = graph.syntax(file, source);
     if (
-      !source.includes("import(") ||
-      ![...source.matchAll(/^\/\/#region (.+)$/gm)].some(
-        ([, owner]) => owner !== undefined && POST_SWAP_OWNER.test(owner),
+      !syntax.ownerSections.some(
+        (section) => section.module !== undefined && POST_SWAP_OWNER.test(section.module),
       )
     ) {
       continue;
     }
     const visit = (node: ts.Node) => {
       if (ts.isCallExpression(node) && node.expression.kind === ts.SyntaxKind.ImportKeyword) {
-        const owner = ownerAt(source, node.getStart());
+        const owner = emittedOwnerAt(syntax.ownerSections, node.getStart(syntax.sourceFile));
         // The wizard's only lazy command import starts the update, before replacement.
         if (owner && POST_SWAP_OWNER.test(owner) && owner !== "src/cli/update-cli/wizard.ts") {
           const specifier = node.arguments[0];
@@ -242,7 +241,7 @@ export function recordUpdateCompatibilityRelease(params: {
       }
       node.forEachChild(visit);
     };
-    visit(parser.parseSourceFile(file, source));
+    visit(syntax.sourceFile);
   }
   return {
     version: packageJson.version,
@@ -534,7 +533,9 @@ function recordCompatibilityDiagnosticFile(params: {
   graph: ModuleGraph;
 }): void {
   try {
-    for (const target of params.index.values()) target.candidateFilesExamined++;
+    for (const target of params.index.values()) {
+      target.candidateFilesExamined++;
+    }
     const relative = (file: string) => {
       const value = portable(path.relative(params.distDir, file));
       return diagnosticText(
@@ -577,11 +578,15 @@ function recordCompatibilityDiagnosticFile(params: {
       byModule.set(target.origin.module, targets);
     }
     const owners = new Set<string>();
-    for (const [, owner] of params.source.matchAll(/^\/\/#region (.+)$/gm)) {
-      if (owner !== undefined && byModule.has(owner)) owners.add(owner);
+    for (const section of info.ownerSections) {
+      if (section.module !== undefined && byModule.has(section.module)) {
+        owners.add(section.module);
+      }
     }
     for (const origin of info.declarations.values()) {
-      if (origin && byModule.has(origin.module)) owners.add(origin.module);
+      if (origin && byModule.has(origin.module)) {
+        owners.add(origin.module);
+      }
     }
     const summaries = new Map<CompatibilityDiagnosticTarget, CompatibilityDiagnosticFile>();
     const summary = (target: CompatibilityDiagnosticTarget) => {
@@ -617,19 +622,27 @@ function recordCompatibilityDiagnosticFile(params: {
       value.rows.sort(
         (left, right) => right.rank - left.rank || diagnosticCompare(left.name, right.name),
       );
-      if (value.rows.length > 6) value.rows.pop();
+      if (value.rows.length > 6) {
+        value.rows.pop();
+      }
     };
     for (const target of params.index.values()) {
-      if (owners.has(target.origin.module)) summary(target);
+      if (owners.has(target.origin.module)) {
+        summary(target);
+      }
     }
     // names() supplies uniquely resolved bindings ONLY; raw maps below supply negative evidence.
     for (const exported of params.graph.names(params.file)) {
       const binding = params.graph.binding(params.file, exported);
-      if (!binding?.origin) continue;
+      if (!binding?.origin) {
+        continue;
+      }
       for (const target of byModule.get(binding.origin.module) ?? []) {
         const value = summary(target);
         const exact = binding.origin.symbol === target.origin.symbol;
-        if (exact) value.exact.resolvedBindings++;
+        if (exact) {
+          value.exact.resolvedBindings++;
+        }
         const alias = info.exports.get(exported);
         add(value, {
           rank: exact
@@ -655,7 +668,9 @@ function recordCompatibilityDiagnosticFile(params: {
       const symbol = target.origin.symbol;
       for (const [name, origin] of info.declarations) {
         const exact = name === symbol && origin?.module === target.origin.module;
-        if (exact) value.exact.declarations++;
+        if (exact) {
+          value.exact.declarations++;
+        }
         if (exact || origin?.module === target.origin.module || name === symbol) {
           add(value, {
             rank: exact
@@ -682,7 +697,9 @@ function recordCompatibilityDiagnosticFile(params: {
           diagnosticNameContext(name, symbol) ||
           ("symbol" in binding && diagnosticNameContext(binding.symbol, symbol));
         if (exact || context) {
-          if (exact) value.exact.imports++;
+          if (exact) {
+            value.exact.imports++;
+          }
           add(value, {
             rank: exact ? 6 : 4,
             name: `import:${name}`,
@@ -700,7 +717,9 @@ function recordCompatibilityDiagnosticFile(params: {
           name === symbol ||
           ("local" in binding && binding.local === symbol) ||
           ("symbol" in binding && binding.symbol === symbol);
-        if (exact) value.exact.exports++;
+        if (exact) {
+          value.exact.exports++;
+        }
         const origin = "local" in binding ? info.declarations.get(binding.local) : undefined;
         const context =
           diagnosticNameContext(name, symbol) ||
@@ -780,18 +799,24 @@ function recordCompatibilityDiagnosticFile(params: {
         target.exact[key] += value.exact[key];
       }
       const state = value.requestedExport.state;
-      if (state === "found" || state === "ambiguous" || state === "unresolved")
+      if (state === "found" || state === "ambiguous" || state === "unresolved") {
         target.resolutions[state]++;
-      else target.resolutions.notInspected++;
+      } else {
+        target.resolutions.notInspected++;
+      }
       target.files.push(value);
       target.files.sort(
         (left, right) => right.rank - left.rank || diagnosticCompare(left.file, right.file),
       );
-      if (target.files.length > 3) target.files.pop();
+      if (target.files.length > 3) {
+        target.files.pop();
+      }
     }
   } catch {
     // Never replace successful matching or its primary fail-closed exception with collection errors.
-    for (const target of params.index.values()) target.collectionFailures++;
+    for (const target of params.index.values()) {
+      target.collectionFailures++;
+    }
   }
 }
 
@@ -895,14 +920,18 @@ function recordCompatibilityEnumeration(
   directory: string,
   entry: fs.Dirent,
 ): void {
-  if (!counts) return;
+  if (!counts) {
+    return;
+  }
   try {
     counts.entries++;
     const relative = portable(path.relative(root, path.join(directory, entry.name)));
     const retain = (values: string[]) => {
       values.push(diagnosticText(relative));
       values.sort(diagnosticCompare);
-      if (values.length > 3) values.pop();
+      if (values.length > 3) {
+        values.pop();
+      }
     };
     if (entry.isDirectory()) {
       counts.directories++;
@@ -913,22 +942,30 @@ function recordCompatibilityEnumeration(
       }
     } else if (entry.isFile()) {
       counts.files++;
-      if (entry.name.endsWith(".mjs")) counts.mjs++;
-      else if (entry.name.endsWith(".js")) counts.js++;
-      if (/\.m?js$/.test(entry.name) && directory !== root) counts.nestedModules++;
-    } else counts.otherEntries++;
+      if (entry.name.endsWith(".mjs")) {
+        counts.mjs++;
+      } else if (entry.name.endsWith(".js")) {
+        counts.js++;
+      }
+      if (/\.m?js$/.test(entry.name) && directory !== root) {
+        counts.nestedModules++;
+      }
+    } else {
+      counts.otherEntries++;
+    }
   } catch {
     counts.failures++;
   }
 }
 
-/** Observe already-read source before the original owner gate; no parser or extra file read. */
+/** Observe already-read source and already-qualified sections; text never establishes admission. */
 function recordCompatibilityPreAdmission(
   state: CompatibilityPreAdmission,
   relative: string,
   source: string | undefined,
   ownerModules: Set<string>,
   compatibilityShim?: boolean,
+  ownerSections: readonly EmittedOwnerSection[] = [],
 ): void {
   try {
     if (source === undefined) {
@@ -936,38 +973,42 @@ function recordCompatibilityPreAdmission(
       state.independentSourcesNotRead++;
       return;
     }
-    const owners = [...source.matchAll(/^\/\/#region (.+)$/gm)].map((match) => match[1]);
+    const owners = ownerSections.flatMap((section) =>
+      section.module === undefined ? [] : [section.module],
+    );
     const disposition =
       (compatibilityShim ?? isUpdateCompatibilityChunk(source))
         ? "compatibilityShim"
-        : owners.some((owner) => owner !== undefined && ownerModules.has(owner))
+        : owners.some((owner) => ownerModules.has(owner))
           ? "admitted"
           : "noOwnerMarker";
     state.dispositions[disposition]++;
     state.strictMarkerLines += owners.length;
-    state.requiredOwnerMarkerLines += owners.filter(
-      (owner) => owner !== undefined && ownerModules.has(owner),
-    ).length;
+    state.requiredOwnerMarkerLines += owners.filter((owner) => ownerModules.has(owner)).length;
     // Preserve literal spacing/CR via JSON escaping. This is text, not parsed provenance.
-    for (const match of source.matchAll(/^[^\n]*#\s*region[^\n]*$/gm)) {
+    for (const match of source.matchAll(/^[^\n]*(?:#\s*region|\/\/ src\/)[^\n]*$/gm)) {
       state.markerLikeLines++;
       state.markerSamples.push({ file: diagnosticText(relative), line: diagnosticText(match[0]) });
       state.markerSamples.sort(
         (left, right) =>
           diagnosticCompare(left.file, right.file) || diagnosticCompare(left.line, right.line),
       );
-      if (state.markerSamples.length > 3) state.markerSamples.pop();
+      if (state.markerSamples.length > 3) {
+        state.markerSamples.pop();
+      }
     }
     const lineAt = (needle: string) => {
       const offset = source.indexOf(needle);
-      if (offset < 0) return undefined;
+      if (offset < 0) {
+        return undefined;
+      }
       const start = Math.max(source.lastIndexOf("\n", offset) + 1, offset - 16);
       // Bound before slicing, including single-line/minified output.
       return diagnosticText(
         source.slice(
           start,
           Math.min(
-            source.indexOf("\n", offset) < 0 ? source.length : source.indexOf("\n", offset),
+            !source.includes("\n", offset) ? source.length : source.indexOf("\n", offset),
             start + 129,
           ),
         ),
@@ -977,10 +1018,18 @@ function recordCompatibilityPreAdmission(
       const moduleMention = source.includes(target.origin.module);
       const symbolMention = source.includes(target.origin.symbol);
       const strictOwner = owners.includes(target.origin.module);
-      if (moduleMention) target.moduleMentionFiles++;
-      if (symbolMention) target.symbolMentionFiles++;
-      if (strictOwner) target.strictOwnerFiles++;
-      if (!moduleMention && !symbolMention && !strictOwner) continue;
+      if (moduleMention) {
+        target.moduleMentionFiles++;
+      }
+      if (symbolMention) {
+        target.symbolMentionFiles++;
+      }
+      if (strictOwner) {
+        target.strictOwnerFiles++;
+      }
+      if (!moduleMention && !symbolMention && !strictOwner) {
+        continue;
+      }
       target.relevantFiles++;
       target.samples.push({
         file: diagnosticText(relative),
@@ -995,7 +1044,9 @@ function recordCompatibilityPreAdmission(
       target.samples.sort(
         (left, right) => right.rank - left.rank || diagnosticCompare(left.file, right.file),
       );
-      if (target.samples.length > 3) target.samples.pop();
+      if (target.samples.length > 3) {
+        target.samples.pop();
+      }
     }
   } catch {
     state.collectionFailures++;
@@ -1029,8 +1080,7 @@ function compatibilityPreAdmissionDiagnostics(
           strictOwnerFiles: target?.strictOwnerFiles ?? 0,
           relevantFiles: target?.relevantFiles ?? 0,
           samples: (target?.samples ?? []).map((sample) => {
-            const value = {
-              ...sample,
+            const value = Object.assign({}, sample, {
               rawMetadata: {
                 state: "not-inspected",
                 matchingRows: 0,
@@ -1039,31 +1089,40 @@ function compatibilityPreAdmissionDiagnostics(
                   | undefined,
                 rows: [] as Array<Record<string, string>>,
               },
-            };
+            });
             // Never dereference a truncated path or resolve bindings from rejected graphs.
-            if (sample.disposition === "admitted" || sample.file.endsWith("...")) return value;
+            if (sample.disposition === "admitted" || sample.file.endsWith("...")) {
+              return value;
+            }
             try {
               const info = graph.info(path.join(distDir, sample.file));
               const rows: Array<Record<string, string>> = [];
               let matchingRows = 0;
               const add = (row: Record<string, string>) => {
                 matchingRows++;
-                if (rows.length < 2) rows.push(row);
+                if (rows.length < 2) {
+                  rows.push(row);
+                }
               };
-              for (const [name, origin] of info.declarations) {
+              for (const [name, declarationOrigin] of info.declarations) {
                 if (
                   name === target!.origin.symbol ||
                   diagnosticNameContext(name, target!.origin.symbol)
-                )
+                ) {
                   add({
                     kind: "declaration",
                     name: diagnosticText(name),
                     textualPrefixContext: String(
                       diagnosticNameContext(name, target!.origin.symbol),
                     ),
-                    originModule: origin ? diagnosticModule(origin.module) : "[no owner]",
-                    originSymbol: origin ? diagnosticText(origin.symbol) : "[no owner]",
+                    originModule: declarationOrigin
+                      ? diagnosticModule(declarationOrigin.module)
+                      : "[no owner]",
+                    originSymbol: declarationOrigin
+                      ? diagnosticText(declarationOrigin.symbol)
+                      : "[no owner]",
                   });
+                }
               }
               for (const [kind, bindings] of [
                 ["import", info.imports],
@@ -1146,7 +1205,7 @@ function compatibilityPreAdmissionDiagnostics(
       markerSamples: [...state.markerSamples],
       collectionFailures: state.collectionFailures,
       scope:
-        "Visited entries only; pruned directories not traversed; mentions are text, not binding equivalence",
+        "Visited entries only; pruned directories not traversed; owner counts cover AST-qualified preselected files; mentions are text, not binding equivalence",
       limits: {
         filesPerTarget: 3,
         rawRowsPerFile: 2,
@@ -1174,25 +1233,36 @@ function compatibilityPreAdmissionDiagnostics(
     // Reserve room for existing origin diagnostics within their unchanged 8 KiB total.
     for (let n = 0; Buffer.byteLength(JSON.stringify(value), "utf8") > 4096 && n < 32; n++) {
       value.truncated = true;
-      const target = [...targets].reverse().find((target) => target.samples.length > 1);
+      const targetWithExtraSamples = targets
+        .toReversed()
+        .find((target) => target.samples.length > 1);
       const extraRow = targets
         .flatMap((target) => target.samples)
         .find((sample) => sample.rawMetadata.rows.length > 1);
       const anyRow = targets
         .flatMap((target) => target.samples)
         .find((sample) => sample.rawMetadata.rows.length);
-      if (value.enumeration.directorySamples.length) value.enumeration.directorySamples.pop();
-      else if (value.enumeration.prunedDirectorySamples.length)
+      if (value.enumeration.directorySamples.length) {
+        value.enumeration.directorySamples.pop();
+      } else if (value.enumeration.prunedDirectorySamples.length) {
         value.enumeration.prunedDirectorySamples.pop();
-      else if (value.markerSamples.length > 1) value.markerSamples.pop();
-      else if (target) target.samples.pop();
-      else if (extraRow) extraRow.rawMetadata.rows.pop();
-      else if (value.markerSamples.length) value.markerSamples.pop();
-      else if (anyRow) anyRow.rawMetadata.rows.pop();
-      else {
-        const remaining = [...targets].reverse().find((target) => target.samples.length);
-        if (remaining) remaining.samples.pop();
-        else break;
+      } else if (value.markerSamples.length > 1) {
+        value.markerSamples.pop();
+      } else if (targetWithExtraSamples) {
+        targetWithExtraSamples.samples.pop();
+      } else if (extraRow) {
+        extraRow.rawMetadata.rows.pop();
+      } else if (value.markerSamples.length) {
+        value.markerSamples.pop();
+      } else if (anyRow) {
+        anyRow.rawMetadata.rows.pop();
+      } else {
+        const remaining = targets.toReversed().find((target) => target.samples.length);
+        if (remaining) {
+          remaining.samples.pop();
+        } else {
+          break;
+        }
       }
     }
     if (Buffer.byteLength(JSON.stringify(value), "utf8") > 4096) {
@@ -1200,8 +1270,9 @@ function compatibilityPreAdmissionDiagnostics(
       // Outer origin diagnostics still identify both targets; shorten only this duplicate display.
       for (const target of targets) {
         for (const field of ["module", "symbol"] as const) {
-          if (target.origin[field].length > 48)
+          if (target.origin[field].length > 48) {
             target.origin[field] = `${target.origin[field].slice(0, 45)}...`;
+          }
         }
       }
     }
@@ -1268,7 +1339,9 @@ function compatibilityOriginDiagnostics(params: {
               : target.collectionFailures > 0
                 ? "not-inspected-fully"
                 : "absent-in-inspected-metadata",
-          files: (target?.files ?? []).map((file) => ({ ...file, rows: [...file.rows] })),
+          files: (target?.files ?? []).map((file) =>
+            Object.assign({}, file, { rows: [...file.rows] }),
+          ),
         };
       });
     const preAdmission = compatibilityPreAdmissionDiagnostics(
@@ -1326,19 +1399,23 @@ function compatibilityOriginDiagnostics(params: {
         .toSorted(
           (left, right) => left.rank - right.rank || diagnosticCompare(right.file, left.file),
         )[0];
-      if (rowFile) rowFile.rows.pop();
-      else {
-        const target = [...targets].reverse().find((entry) => entry.files.length > 1);
-        if (target) target.files.pop();
-        else {
+      if (rowFile) {
+        rowFile.rows.pop();
+      } else {
+        const target = targets.toReversed().find((entry) => entry.files.length > 1);
+        if (target) {
+          target.files.pop();
+        } else {
           const remainingRow = targets
             .flatMap((entry) => entry.files)
             .find((file) => file.rows.length > 0);
-          if (remainingRow) remainingRow.rows.pop();
-          else {
-            const remainingFile = [...targets].reverse().find((entry) => entry.files.length > 0);
-            if (!remainingFile)
+          if (remainingRow) {
+            remainingRow.rows.pop();
+          } else {
+            const remainingFile = targets.toReversed().find((entry) => entry.files.length > 0);
+            if (!remainingFile) {
               return JSON.stringify({ unavailable: true, reason: "diagnostic size limit" });
+            }
             remainingFile.files.pop();
           }
         }
@@ -1393,11 +1470,24 @@ export function writeUpdateCompatibilityChunks(params: {
       continue;
     }
     const source = fs.readFileSync(file, "utf8");
-    recordCompatibilityPreAdmission(preAdmission, relative, source, ownerModules);
+    const compatibilityShim = isUpdateCompatibilityChunk(source);
+    // Independent graphs were excluded above. Literal owner text only preselects a bounded parse.
+    const ownerSections =
+      !compatibilityShim && [...ownerModules].some((owner) => source.includes(owner))
+        ? graph.syntax(file, source).ownerSections
+        : [];
+    recordCompatibilityPreAdmission(
+      preAdmission,
+      relative,
+      source,
+      ownerModules,
+      compatibilityShim,
+      ownerSections,
+    );
     if (
-      isUpdateCompatibilityChunk(source) ||
-      ![...source.matchAll(/^\/\/#region (.+)$/gm)].some(
-        ([, owner]) => owner !== undefined && ownerModules.has(owner),
+      compatibilityShim ||
+      !ownerSections.some(
+        (section) => section.module !== undefined && ownerModules.has(section.module),
       )
     ) {
       continue;
