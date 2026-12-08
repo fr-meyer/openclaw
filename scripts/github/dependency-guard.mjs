@@ -4,6 +4,10 @@
 // lockfile-only PR changes without executing contributor code.
 import { appendFile } from "node:fs/promises";
 import {
+  NativeDependencyDataError,
+  compareDependencyLockfiles,
+} from "./dependency-lock-compare.mjs";
+import {
   SupersededReviewError,
   assertGuardUnchanged,
   findMaintainerApproval,
@@ -629,21 +633,38 @@ export async function reviewDependencyChanges(
   const approval = dependencyGraphFiles.length > 0 ? await findMaintainerApproval(guard) : null;
   let dependencyGraphChanges = [];
   // A package removal does not waive review of patches or workspace policy.
-  if (dependencyGraphFiles.length > 0 && !approval && dependencyFiles.every(isPackageLockfile)) {
+  if (
+    lockfileChanges.length > 0 &&
+    !approval &&
+    dependencyManifestChanges.length === 0 &&
+    dependencyFiles.every(isPackageLockfile) &&
+    !files.some(
+      (file) =>
+        file.previous_filename && [file.filename, file.previous_filename].some(isPackageLockfile),
+    )
+  ) {
     try {
-      dependencyGraphChanges = await api.paginate(
-        `/repos/${owner}/${repo}/dependency-graph/compare/${pullRequest.base?.sha}...${pullRequest.head?.sha}`,
-      );
+      const baseSha = await readDependencyMergeBase(api, { owner, repo, pullRequest });
+      dependencyGraphChanges = await compareDependencyLockfiles(api, {
+        owner,
+        repo,
+        baseSha,
+        headSha: pullRequest.head.sha,
+        lockfileChanges,
+        files,
+      });
     } catch (error) {
-      // Only a completed HTTP refusal may publish a blocked review request.
+      // A completed refusal or unsupported lockfile may publish a blocked request.
       // Quota backoff, timeouts, aborts and superseded evaluations keep their
       // existing recovery paths without attempting secondary writes here.
       if (
         !(error instanceof GitHubRateLimitError) &&
-        Number.isInteger(error?.status) &&
-        error.status >= 400 &&
-        error.status <= 599 &&
-        error.status !== 429
+        (error instanceof GitHubDiffDataError ||
+          error instanceof NativeDependencyDataError ||
+          (Number.isInteger(error?.status) &&
+            error.status >= 400 &&
+            error.status <= 599 &&
+            error.status !== 429))
       ) {
         try {
           // Refresh the native request timestamp and do not overwrite a review
@@ -679,9 +700,12 @@ export async function reviewDependencyChanges(
               }),
             );
             await assertGuardUnchanged(guard);
+            const reason = Number.isInteger(error?.status)
+              ? `HTTP ${error.status}`
+              : "unsupported or incomplete lockfile data";
             await upsertComment(
               existingGuardComment,
-              `${body}\n\nGitHub dependency comparison is unavailable (HTTP ${error.status}). This evaluation remains failed; an eligible maintainer may review the current dependency changes using the native approval request above.`,
+              `${body}\n\nNative dependency comparison is unavailable (${reason}). This evaluation remains failed; an eligible maintainer may review the current dependency changes using the native approval request above.`,
             );
           }
         } catch {
@@ -695,8 +719,8 @@ export async function reviewDependencyChanges(
       throw error;
     }
   }
-  // Moving dependency files can change package resolution even when GitHub's
-  // graph reports only removals. A renamed lockfile can also become an artifact
+  // Moving dependency files can change package resolution even when the
+  // comparison reports only removals. A renamed lockfile can also become an artifact
   // that automatic cleanup must preserve for maintainer review.
   const renamedDependencyFile = files.some(
     (file) =>
@@ -706,7 +730,10 @@ export async function reviewDependencyChanges(
       ),
   );
   const removalOnly =
-    !renamedDependencyFile && isRemovalOnlyDependencyGraphChange(dependencyGraphChanges);
+    !renamedDependencyFile &&
+    dependencyManifestChanges.length === 0 &&
+    dependencyFiles.every(isPackageLockfile) &&
+    isRemovalOnlyDependencyGraphChange(dependencyGraphChanges);
   const autoscrubCandidate =
     !renamedDependencyFile &&
     shouldAutoscrubDependencyLockfiles({
