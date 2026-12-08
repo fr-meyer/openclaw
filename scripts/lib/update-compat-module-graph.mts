@@ -197,6 +197,11 @@ export class ModuleGraph {
       ) {
         const targetFile = path.join(path.dirname(file), delegatedTarget);
         const targetSource = fs.readFileSync(targetFile, "utf8");
+        // A delegator's own declarations are not release-source bindings. In particular,
+        // its leading prose can look like a simple emitted module header.
+        for (const symbol of info.declarations.keys()) {
+          info.declarations.set(symbol, undefined);
+        }
         // Only the complete generated read contract proves delegation. Unknown wrappers
         // must still fail provenance tracing; never execute a release to discover exports.
         if (
