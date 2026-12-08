@@ -73,10 +73,15 @@ function portable(value: string): string {
   return value.split(path.sep).join("/");
 }
 
-function moduleFiles(root: string): string[] {
+function moduleFiles(
+  root: string,
+  enumeration?: CompatibilityPreAdmission["enumeration"],
+): string[] {
   const files: string[] = [];
   const visit = (directory: string) => {
+    if (enumeration) enumeration.directoriesVisited++;
     for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
+      recordCompatibilityEnumeration(enumeration, root, directory, entry);
       const file = path.join(directory, entry.name);
       if (entry.isDirectory()) {
         // Plugin outputs and installed dependencies are independent runtime graphs.
@@ -790,6 +795,424 @@ function recordCompatibilityDiagnosticFile(params: {
   }
 }
 
+// Observational only: these counters/samples never supply bridge candidates or origins.
+type CompatibilityPreAdmission = {
+  enumeration: {
+    directoriesVisited: number;
+    entries: number;
+    directories: number;
+    files: number;
+    otherEntries: number;
+    js: number;
+    mjs: number;
+    nestedModules: number;
+    prunedDirectories: number;
+    directorySamples: string[];
+    prunedDirectorySamples: string[];
+    failures: number;
+  };
+  requiredOwners: number;
+  dispositions: {
+    independentGraph: number;
+    compatibilityShim: number;
+    noOwnerMarker: number;
+    admitted: number;
+  };
+  independentSourcesNotRead: number;
+  strictMarkerLines: number;
+  requiredOwnerMarkerLines: number;
+  markerLikeLines: number;
+  markerSamples: Array<{ file: string; line: string }>;
+  collectionFailures: number;
+  targets: Map<
+    string,
+    {
+      origin: UpdateCompatibilityOrigin;
+      moduleMentionFiles: number;
+      symbolMentionFiles: number;
+      strictOwnerFiles: number;
+      relevantFiles: number;
+      samples: Array<{
+        file: string;
+        rank: number;
+        disposition: string;
+        moduleMention: boolean;
+        symbolMention: boolean;
+        strictOwner: boolean;
+        moduleLine?: string;
+        symbolLine?: string;
+      }>;
+    }
+  >;
+};
+
+function createCompatibilityPreAdmission(
+  index: CompatibilityDiagnosticIndex,
+  requiredOwners: number,
+): CompatibilityPreAdmission {
+  return {
+    enumeration: {
+      directoriesVisited: 0,
+      entries: 0,
+      directories: 0,
+      files: 0,
+      otherEntries: 0,
+      js: 0,
+      mjs: 0,
+      nestedModules: 0,
+      prunedDirectories: 0,
+      directorySamples: [],
+      prunedDirectorySamples: [],
+      failures: 0,
+    },
+    requiredOwners,
+    dispositions: { independentGraph: 0, compatibilityShim: 0, noOwnerMarker: 0, admitted: 0 },
+    independentSourcesNotRead: 0,
+    strictMarkerLines: 0,
+    requiredOwnerMarkerLines: 0,
+    markerLikeLines: 0,
+    markerSamples: [],
+    collectionFailures: 0,
+    targets: new Map(
+      [...index].map(([key, { origin }]) => [
+        key,
+        {
+          origin,
+          moduleMentionFiles: 0,
+          symbolMentionFiles: 0,
+          strictOwnerFiles: 0,
+          relevantFiles: 0,
+          samples: [],
+        },
+      ]),
+    ),
+  };
+}
+
+function recordCompatibilityEnumeration(
+  counts: CompatibilityPreAdmission["enumeration"] | undefined,
+  root: string,
+  directory: string,
+  entry: fs.Dirent,
+): void {
+  if (!counts) return;
+  try {
+    counts.entries++;
+    const relative = portable(path.relative(root, path.join(directory, entry.name)));
+    const retain = (values: string[]) => {
+      values.push(diagnosticText(relative));
+      values.sort(diagnosticCompare);
+      if (values.length > 3) values.pop();
+    };
+    if (entry.isDirectory()) {
+      counts.directories++;
+      retain(counts.directorySamples);
+      if (["node_modules", "extensions", "plugin-sdk"].includes(entry.name)) {
+        counts.prunedDirectories++;
+        retain(counts.prunedDirectorySamples);
+      }
+    } else if (entry.isFile()) {
+      counts.files++;
+      if (entry.name.endsWith(".mjs")) counts.mjs++;
+      else if (entry.name.endsWith(".js")) counts.js++;
+      if (/\.m?js$/.test(entry.name) && directory !== root) counts.nestedModules++;
+    } else counts.otherEntries++;
+  } catch {
+    counts.failures++;
+  }
+}
+
+/** Observe already-read source before the original owner gate; no parser or extra file read. */
+function recordCompatibilityPreAdmission(
+  state: CompatibilityPreAdmission,
+  relative: string,
+  source: string | undefined,
+  ownerModules: Set<string>,
+  compatibilityShim?: boolean,
+): void {
+  try {
+    if (source === undefined) {
+      state.dispositions.independentGraph++;
+      state.independentSourcesNotRead++;
+      return;
+    }
+    const owners = [...source.matchAll(/^\/\/#region (.+)$/gm)].map((match) => match[1]);
+    const disposition =
+      (compatibilityShim ?? isUpdateCompatibilityChunk(source))
+        ? "compatibilityShim"
+        : owners.some((owner) => owner !== undefined && ownerModules.has(owner))
+          ? "admitted"
+          : "noOwnerMarker";
+    state.dispositions[disposition]++;
+    state.strictMarkerLines += owners.length;
+    state.requiredOwnerMarkerLines += owners.filter(
+      (owner) => owner !== undefined && ownerModules.has(owner),
+    ).length;
+    // Preserve literal spacing/CR via JSON escaping. This is text, not parsed provenance.
+    for (const match of source.matchAll(/^[^\n]*#\s*region[^\n]*$/gm)) {
+      state.markerLikeLines++;
+      state.markerSamples.push({ file: diagnosticText(relative), line: diagnosticText(match[0]) });
+      state.markerSamples.sort(
+        (left, right) =>
+          diagnosticCompare(left.file, right.file) || diagnosticCompare(left.line, right.line),
+      );
+      if (state.markerSamples.length > 3) state.markerSamples.pop();
+    }
+    const lineAt = (needle: string) => {
+      const offset = source.indexOf(needle);
+      if (offset < 0) return undefined;
+      const start = Math.max(source.lastIndexOf("\n", offset) + 1, offset - 16);
+      // Bound before slicing, including single-line/minified output.
+      return diagnosticText(
+        source.slice(
+          start,
+          Math.min(
+            source.indexOf("\n", offset) < 0 ? source.length : source.indexOf("\n", offset),
+            start + 129,
+          ),
+        ),
+      );
+    };
+    for (const target of state.targets.values()) {
+      const moduleMention = source.includes(target.origin.module);
+      const symbolMention = source.includes(target.origin.symbol);
+      const strictOwner = owners.includes(target.origin.module);
+      if (moduleMention) target.moduleMentionFiles++;
+      if (symbolMention) target.symbolMentionFiles++;
+      if (strictOwner) target.strictOwnerFiles++;
+      if (!moduleMention && !symbolMention && !strictOwner) continue;
+      target.relevantFiles++;
+      target.samples.push({
+        file: diagnosticText(relative),
+        rank: (symbolMention ? 4 : 0) + (moduleMention ? 2 : 0) + (strictOwner ? 1 : 0),
+        disposition,
+        moduleMention,
+        symbolMention,
+        strictOwner,
+        moduleLine: lineAt(target.origin.module),
+        symbolLine: lineAt(target.origin.symbol),
+      });
+      target.samples.sort(
+        (left, right) => right.rank - left.rank || diagnosticCompare(left.file, right.file),
+      );
+      if (target.samples.length > 3) target.samples.pop();
+    }
+  } catch {
+    state.collectionFailures++;
+  }
+}
+
+/** Failure-only raw metadata for at most 2 targets * 3 relevant rejected files. */
+function compatibilityPreAdmissionDiagnostics(
+  state: CompatibilityPreAdmission,
+  origins: UpdateCompatibilityOrigin[],
+  distDir: string,
+  graph: ModuleGraph,
+) {
+  try {
+    const targets = origins
+      .filter(
+        (origin, index) =>
+          origins.findIndex(
+            (other) => diagnosticOriginKey(other) === diagnosticOriginKey(origin),
+          ) === index,
+      )
+      .map((origin) => {
+        const target = state.targets.get(diagnosticOriginKey(origin));
+        return {
+          origin: {
+            module: diagnosticModule(origin.module),
+            symbol: diagnosticText(origin.symbol),
+          },
+          moduleMentionFiles: target?.moduleMentionFiles ?? 0,
+          symbolMentionFiles: target?.symbolMentionFiles ?? 0,
+          strictOwnerFiles: target?.strictOwnerFiles ?? 0,
+          relevantFiles: target?.relevantFiles ?? 0,
+          samples: (target?.samples ?? []).map((sample) => {
+            const value = {
+              ...sample,
+              rawMetadata: {
+                state: "not-inspected",
+                matchingRows: 0,
+                rawCounts: undefined as
+                  | { declarations: number; imports: number; exports: number; stars: number }
+                  | undefined,
+                rows: [] as Array<Record<string, string>>,
+              },
+            };
+            // Never dereference a truncated path or resolve bindings from rejected graphs.
+            if (sample.disposition === "admitted" || sample.file.endsWith("...")) return value;
+            try {
+              const info = graph.info(path.join(distDir, sample.file));
+              const rows: Array<Record<string, string>> = [];
+              let matchingRows = 0;
+              const add = (row: Record<string, string>) => {
+                matchingRows++;
+                if (rows.length < 2) rows.push(row);
+              };
+              for (const [name, origin] of info.declarations) {
+                if (
+                  name === target!.origin.symbol ||
+                  diagnosticNameContext(name, target!.origin.symbol)
+                )
+                  add({
+                    kind: "declaration",
+                    name: diagnosticText(name),
+                    textualPrefixContext: String(
+                      diagnosticNameContext(name, target!.origin.symbol),
+                    ),
+                    originModule: origin ? diagnosticModule(origin.module) : "[no owner]",
+                    originSymbol: origin ? diagnosticText(origin.symbol) : "[no owner]",
+                  });
+              }
+              for (const [kind, bindings] of [
+                ["import", info.imports],
+                ["export", info.exports],
+              ] as const) {
+                for (const [name, binding] of bindings) {
+                  const symbol =
+                    "local" in binding
+                      ? binding.local
+                      : "symbol" in binding
+                        ? binding.symbol
+                        : undefined;
+                  const context =
+                    diagnosticNameContext(name, target!.origin.symbol) ||
+                    (symbol !== undefined && diagnosticNameContext(symbol, target!.origin.symbol));
+                  if (
+                    name === target!.origin.symbol ||
+                    symbol === target!.origin.symbol ||
+                    context
+                  ) {
+                    add({
+                      kind,
+                      name: diagnosticText(name),
+                      rawSymbol: symbol ? diagnosticText(symbol) : "*",
+                      textualPrefixContext: String(context),
+                      rawKind:
+                        "local" in binding
+                          ? "local"
+                          : "file" in binding
+                            ? "file"
+                            : "namespace" in binding
+                              ? "namespace"
+                              : "external",
+                      ...("file" in binding
+                        ? {
+                            rawFile: diagnosticModule(
+                              portable(path.relative(distDir, binding.file)),
+                            ),
+                          }
+                        : {}),
+                    });
+                  }
+                }
+              }
+              value.rawMetadata = {
+                state: "inspected-raw-only",
+                matchingRows,
+                rows,
+                rawCounts: {
+                  declarations: info.declarations.size,
+                  imports: info.imports.size,
+                  exports: info.exports.size,
+                  stars: info.stars.length,
+                },
+              };
+            } catch {
+              value.rawMetadata.state = "collection-failed";
+            }
+            return value;
+          }),
+        };
+      });
+    const value = {
+      enumeration: {
+        ...state.enumeration,
+        directorySamples: [...state.enumeration.directorySamples],
+        prunedDirectorySamples: [...state.enumeration.prunedDirectorySamples],
+        moduleFiles: state.enumeration.js + state.enumeration.mjs,
+      },
+      requiredOwners: state.requiredOwners,
+      dispositions: { ...state.dispositions },
+      sourceFilesObserved:
+        state.dispositions.compatibilityShim +
+        state.dispositions.noOwnerMarker +
+        state.dispositions.admitted,
+      independentSourcesNotRead: state.independentSourcesNotRead,
+      strictMarkerLines: state.strictMarkerLines,
+      requiredOwnerMarkerLines: state.requiredOwnerMarkerLines,
+      markerLikeLines: state.markerLikeLines,
+      markerSamples: [...state.markerSamples],
+      collectionFailures: state.collectionFailures,
+      scope:
+        "Visited entries only; pruned directories not traversed; mentions are text, not binding equivalence",
+      limits: {
+        filesPerTarget: 3,
+        rawRowsPerFile: 2,
+        markerSamples: 3,
+        directorySamples: 3,
+        utf8Bytes: 4096,
+      },
+      truncated:
+        state.markerLikeLines > state.markerSamples.length ||
+        state.enumeration.directories > state.enumeration.directorySamples.length ||
+        state.enumeration.prunedDirectories > state.enumeration.prunedDirectorySamples.length ||
+        targets.some(
+          (target) =>
+            target.relevantFiles > target.samples.length ||
+            target.samples.some(
+              (sample) =>
+                sample.rawMetadata.matchingRows > sample.rawMetadata.rows.length ||
+                [sample.file, sample.moduleLine, sample.symbolLine].some((field) =>
+                  field?.endsWith("..."),
+                ),
+            ),
+        ),
+      targets,
+    };
+    // Reserve room for existing origin diagnostics within their unchanged 8 KiB total.
+    for (let n = 0; Buffer.byteLength(JSON.stringify(value), "utf8") > 4096 && n < 32; n++) {
+      value.truncated = true;
+      const target = [...targets].reverse().find((target) => target.samples.length > 1);
+      const extraRow = targets
+        .flatMap((target) => target.samples)
+        .find((sample) => sample.rawMetadata.rows.length > 1);
+      const anyRow = targets
+        .flatMap((target) => target.samples)
+        .find((sample) => sample.rawMetadata.rows.length);
+      if (value.enumeration.directorySamples.length) value.enumeration.directorySamples.pop();
+      else if (value.enumeration.prunedDirectorySamples.length)
+        value.enumeration.prunedDirectorySamples.pop();
+      else if (value.markerSamples.length > 1) value.markerSamples.pop();
+      else if (target) target.samples.pop();
+      else if (extraRow) extraRow.rawMetadata.rows.pop();
+      else if (value.markerSamples.length) value.markerSamples.pop();
+      else if (anyRow) anyRow.rawMetadata.rows.pop();
+      else {
+        const remaining = [...targets].reverse().find((target) => target.samples.length);
+        if (remaining) remaining.samples.pop();
+        else break;
+      }
+    }
+    if (Buffer.byteLength(JSON.stringify(value), "utf8") > 4096) {
+      value.truncated = true;
+      // Outer origin diagnostics still identify both targets; shorten only this duplicate display.
+      for (const target of targets) {
+        for (const field of ["module", "symbol"] as const) {
+          if (target.origin[field].length > 48)
+            target.origin[field] = `${target.origin[field].slice(0, 45)}...`;
+        }
+      }
+    }
+    return Buffer.byteLength(JSON.stringify(value), "utf8") <= 4096
+      ? value
+      : { unavailable: true, reason: "pre-admission size limit" };
+  } catch {
+    return { unavailable: true };
+  }
+}
+
 /** Render genuine requested-target evidence, preserving summary/negative evidence before context. */
 function compatibilityOriginDiagnostics(params: {
   legacyChunk: string;
@@ -797,6 +1220,9 @@ function compatibilityOriginDiagnostics(params: {
   recordedOrigin: UpdateCompatibilityOrigin;
   currentOrigin: UpdateCompatibilityOrigin;
   index: CompatibilityDiagnosticIndex;
+  preAdmission: CompatibilityPreAdmission;
+  distDir: string;
+  graph: ModuleGraph;
 }): string {
   try {
     const origins = [params.currentOrigin, params.recordedOrigin];
@@ -845,6 +1271,12 @@ function compatibilityOriginDiagnostics(params: {
           files: (target?.files ?? []).map((file) => ({ ...file, rows: [...file.rows] })),
         };
       });
+    const preAdmission = compatibilityPreAdmissionDiagnostics(
+      params.preAdmission,
+      origins,
+      params.distDir,
+      params.graph,
+    );
     const encode = (truncated: boolean) =>
       JSON.stringify({
         legacyChunk: diagnosticText(params.legacyChunk),
@@ -853,6 +1285,7 @@ function compatibilityOriginDiagnostics(params: {
         truncated,
         absenceScope:
           "Exact requested name/origin in inspected raw metadata, not semantic export absence",
+        preAdmission,
         targets: targets.map((target) => ({
           ...target,
           retainedFiles: target.files.length,
@@ -869,6 +1302,7 @@ function compatibilityOriginDiagnostics(params: {
         })),
       });
     let truncated =
+      ("truncated" in preAdmission && preAdmission.truncated) ||
       origins.some((origin) => origin.module.length > 128 || origin.symbol.length > 128) ||
       targets.some(
         (target) =>
@@ -943,7 +1377,8 @@ export function writeUpdateCompatibilityChunks(params: {
     ...origins.values(),
     ...required.flatMap((chunk) => chunk.exports.map((entry) => entry.origin)),
   ]);
-  for (const file of moduleFiles(distDir)) {
+  const preAdmission = createCompatibilityPreAdmission(diagnosticIndex, ownerModules.size);
+  for (const file of moduleFiles(distDir, preAdmission.enumeration)) {
     const relative = portable(path.relative(distDir, file));
     // Retained config repairs and the one-shot native hook relay are built
     // separately from the updater's runtime graph; their copies of shared
@@ -954,9 +1389,11 @@ export function writeUpdateCompatibilityChunks(params: {
       relative.startsWith("config-doctor/") ||
       relative.startsWith("native-hook-relay/")
     ) {
+      recordCompatibilityPreAdmission(preAdmission, relative, undefined, ownerModules);
       continue;
     }
     const source = fs.readFileSync(file, "utf8");
+    recordCompatibilityPreAdmission(preAdmission, relative, source, ownerModules);
     if (
       isUpdateCompatibilityChunk(source) ||
       ![...source.matchAll(/^\/\/#region (.+)$/gm)].some(
@@ -1028,6 +1465,9 @@ export function writeUpdateCompatibilityChunks(params: {
               recordedOrigin: entry.origin,
               currentOrigin: origin,
               index: diagnosticIndex,
+              preAdmission,
+              distDir,
+              graph,
             })}`,
         );
       }

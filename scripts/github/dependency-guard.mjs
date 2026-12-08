@@ -630,9 +630,70 @@ export async function reviewDependencyChanges(
   let dependencyGraphChanges = [];
   // A package removal does not waive review of patches or workspace policy.
   if (dependencyGraphFiles.length > 0 && !approval && dependencyFiles.every(isPackageLockfile)) {
-    dependencyGraphChanges = await api.paginate(
-      `/repos/${owner}/${repo}/dependency-graph/compare/${pullRequest.base?.sha}...${pullRequest.head?.sha}`,
-    );
+    try {
+      dependencyGraphChanges = await api.paginate(
+        `/repos/${owner}/${repo}/dependency-graph/compare/${pullRequest.base?.sha}...${pullRequest.head?.sha}`,
+      );
+    } catch (error) {
+      // Only a completed HTTP refusal may publish a blocked review request.
+      // Quota backoff, timeouts, aborts and superseded evaluations keep their
+      // existing recovery paths without attempting secondary writes here.
+      if (
+        !(error instanceof GitHubRateLimitError) &&
+        Number.isInteger(error?.status) &&
+        error.status >= 400 &&
+        error.status <= 599 &&
+        error.status !== 429
+      ) {
+        try {
+          // Refresh the native request timestamp and do not overwrite a review
+          // that became approved while the comparison was in flight.
+          if (!(await findMaintainerApproval(guard))) {
+            const comments = await api.paginate(`${issuePath}/comments`);
+            const trustedCommentAuthors = dependencyGuardCommentAuthors(
+              process.env.OPENCLAW_DEPENDENCY_GUARD_COMMENT_BOTS,
+            );
+            const existingGuardComment = comments.find((comment) =>
+              isDependencyGuardMarkerComment(
+                comment,
+                dependencyGraphGuardMarker,
+                trustedCommentAuthors,
+              ),
+            );
+            const { upsertComment } = createIssueMutationHelpers({
+              api,
+              issuePath,
+              owner,
+              repo,
+              labelNames: new Set(),
+            });
+            const body = withApprovalRequest(
+              guard,
+              renderBlockedDependencyComment({
+                baseRepository: `${owner}/${repo}`,
+                baseBranch: pullRequest.base.ref,
+                headSha: pullRequest.head.sha,
+                lockfileChanges,
+                dependencyManifestChanges,
+                dependencyFiles,
+              }),
+            );
+            await assertGuardUnchanged(guard);
+            await upsertComment(
+              existingGuardComment,
+              `${body}\n\nGitHub dependency comparison is unavailable (HTTP ${error.status}). This evaluation remains failed; an eligible maintainer may review the current dependency changes using the native approval request above.`,
+            );
+          }
+        } catch {
+          // The comparison failure remains primary even if this best-effort
+          // notice read, freshness check or single publication attempt fails.
+          console.warn(
+            "Could not refresh dependency review notice; preserving the comparison failure.",
+          );
+        }
+      }
+      throw error;
+    }
   }
   // Moving dependency files can change package resolution even when GitHub's
   // graph reports only removals. A renamed lockfile can also become an artifact
