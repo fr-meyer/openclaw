@@ -6315,10 +6315,11 @@ cp.spawnSync = (command, args, options) => {
         const phases: WrapperReadinessPhase[] = JSON.parse(
           readFileSync(path.join(retained, "readiness-phases.json"), "utf8"),
         );
-        expect(phases.at(-1)?.phase).toBe("loading wrapper");
-        expect(phases.filter(({ pid }) => pid).every(({ pid }) => !isProcessAlive(pid!))).toBe(
-          true,
-        );
+        expect(phases.at(-1)?.phase, failure.message).toBe("loading wrapper");
+        expect(
+          phases.filter(({ pid }) => pid).every(({ pid }) => !isProcessAlive(pid!)),
+          `${failure.message}\nRecorded fixture phases: ${JSON.stringify(phases)}`,
+        ).toBe(true);
         rmSync(retained, { recursive: true, force: true });
       }
     },

@@ -1,7 +1,14 @@
 name: Security Review
 
 on:
+  workflow_dispatch:
+    inputs:
+      pull-request:
+        description: Re-evaluate one open PR using existing CI and security checks
+        required: true
+        type: string
   pull_request_target: # zizmor: ignore[dangerous-triggers] executes trusted workflow scripts only; never checks out PR code
+    branches: [main]
     types: [opened, reopened, synchronize, ready_for_review, edited, closed]
   issue_comment:
     types: [created, edited, deleted]
@@ -26,7 +33,9 @@ jobs:
     # PR prose is not an approval input. Keep base/permission changes and
     # unknown edit payloads, plus command edits/deletions that revoke approval.
     if: >-
-      ${{ (github.event_name != 'pull_request_target' || github.event.action != 'edited' ||
+      ${{ (github.event_name != 'workflow_dispatch' ||
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch)) &&
+      (github.event_name != 'pull_request_target' || github.event.action != 'edited' ||
       github.event.changes.base || github.event.changes.maintainer_can_modify ||
       (!github.event.changes.title && !github.event.changes.body)) &&
       (github.event_name != 'issue_comment' || (github.event.issue.pull_request &&

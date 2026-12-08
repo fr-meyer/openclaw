@@ -5,6 +5,15 @@ import { isRecord } from "../utils.js";
 type ConfigMcpServers = Record<string, Record<string, unknown>>;
 type OpenClawMcpHttpTransport = "sse" | "streamable-http";
 
+/** Unknown values also require admission, never silently downgrade an identity-bearing server. */
+export function hasMcpGitHubIdentity(rawServer: unknown): boolean {
+  return (
+    isRecord(rawServer) &&
+    Object.hasOwn(rawServer, "githubIdentity") &&
+    rawServer.githubIdentity !== undefined
+  );
+}
+
 const CLI_MCP_TYPE_TO_OPENCLAW_TRANSPORT: Record<string, OpenClawMcpHttpTransport | "stdio"> = {
   http: "streamable-http",
   "streamable-http": "streamable-http",

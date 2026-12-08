@@ -95,7 +95,7 @@ async function ciState(review) {
   const jobs = [];
   for (let page = 1; ; page += 1) {
     const result = await api.request(
-      `${root}/runs/${run.id}/attempts/${run.run_attempt}/jobs?per_page=100&page=${page}`,
+      `${root}/runs/${run.id}/attempts/${run.run_attempt}/jobs?per_page=25&page=${page}`,
     );
     if (!Array.isArray(result.jobs) || !Number.isSafeInteger(result.total_count)) {
       throw new Error("CI returned an invalid job list.");
@@ -104,7 +104,7 @@ async function ciState(review) {
     if (jobs.length >= result.total_count) {
       break;
     }
-    if (result.jobs.length === 0 || page >= 100) {
+    if (result.jobs.length === 0 || page >= 400) {
       throw new Error("CI did not return the complete job list.");
     }
   }

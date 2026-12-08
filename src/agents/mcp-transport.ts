@@ -7,11 +7,16 @@
 import { StringDecoder } from "node:string_decoder";
 import type { SSEClientTransportOptions } from "@modelcontextprotocol/sdk/client/sse.js";
 import type { FetchLike, Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
+import { hasMcpGitHubIdentity } from "../config/mcp-config-normalize.js";
 import type { OpenClawConfig } from "../config/types.openclaw.js";
 import { logDebug } from "../logger.js";
 import { truncateUtf8Suffix } from "../utils/utf8-truncate.js";
 import type { SessionMcpRequesterScope } from "./agent-bundle-mcp-types.js";
 import { resolveMcpAuthProfileId, withMcpAuthProfileBearer } from "./mcp-auth-profile.js";
+import {
+  createMcpGitHubIdentityBinding,
+  type McpGitHubIdentityScope,
+} from "./mcp-github-identity.js";
 import {
   buildMcpHttpFetch,
   withoutMcpAuthorizationHeader,
@@ -33,6 +38,7 @@ type ResolvedMcpTransport = {
   connectionTimeoutMs: number;
   requestTimeoutMs: number;
   supportsParallelToolCalls: boolean;
+  validateIdentity?: () => Promise<void>;
   detachStderr?: () => void;
 };
 
@@ -130,20 +136,42 @@ export function resolveMcpTransport(
     agentDir?: string;
     prepareDataDir?: string;
     requesterScope?: SessionMcpRequesterScope;
+    githubIdentityScope?: McpGitHubIdentityScope;
+    getCurrentConfig?: () => OpenClawConfig | undefined;
+    assertActive?: () => void;
   },
 ): ResolvedMcpTransport | null {
   const resolved = resolveMcpTransportConfig(serverName, rawServer);
   if (!resolved) {
     return null;
   }
+  const managedGitHub = hasMcpGitHubIdentity(rawServer);
+  if (
+    managedGitHub &&
+    (resolved.kind !== "stdio" ||
+      options?.cfg?.mcp?.servers?.[serverName]?.githubIdentity !== "managed" ||
+      // SAFETY: managedGitHub is true only when rawServer is a record with its own githubIdentity.
+      (rawServer as Record<string, unknown>).githubIdentity !== "managed")
+  ) {
+    throw new Error("Managed GitHub identity requires an explicit local mcp.servers opt-in.");
+  }
   if (resolved.kind === "stdio") {
+    const githubIdentity = managedGitHub
+      ? createMcpGitHubIdentityBinding({
+          getConfig: options?.getCurrentConfig ?? (() => options?.cfg),
+          scope: options?.githubIdentityScope ?? {},
+          assertActive: options?.assertActive,
+        })
+      : undefined;
     const transport = new OpenClawStdioClientTransport({
       command: resolved.command,
       args: resolved.args,
       env: resolved.env,
       cwd: resolved.cwd,
       prepareDataDir: options?.prepareDataDir,
-      stderr: "pipe",
+      // Credential-bearing server startup output is not an authenticated diagnostic channel.
+      stderr: githubIdentity ? "ignore" : "pipe",
+      githubIdentity,
     });
     return {
       transport,
@@ -153,6 +181,7 @@ export function resolveMcpTransport(
       requestTimeoutMs: resolved.requestTimeoutMs,
       supportsParallelToolCalls: resolved.supportsParallelToolCalls,
       detachStderr: attachStderrLogging(serverName, transport),
+      ...(githubIdentity ? { validateIdentity: githubIdentity.assertCurrent } : {}),
     };
   }
   const authProfileId = resolveMcpAuthProfileId(rawServer);

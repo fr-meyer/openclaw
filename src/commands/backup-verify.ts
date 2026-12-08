@@ -2,7 +2,6 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import type { DatabaseSync } from "node:sqlite";
-import { toStringifiedError } from "@openclaw/normalization-core/error-coercion";
 import * as tar from "tar";
 import { loadSqliteVecExtension } from "../../packages/memory-host-sdk/src/host/sqlite-vec.js";
 import {
@@ -84,7 +83,6 @@ async function listArchiveEntries(archivePath: string) {
   let invalidReason: string | undefined;
   await tar.t({
     file: archivePath,
-    gzip: true,
     maxDecompressionRatio: BACKUP_MAX_DECOMPRESSION_RATIO,
     onwarn: (code, message) => {
       // tar skips invalid headers; a readable remainder is not a complete backup.
@@ -108,28 +106,26 @@ async function extractManifest(params: {
   archivePath: string;
   manifestEntryPath: string;
 }): Promise<string> {
-  let manifestContentPromise: Promise<Buffer | Error> | undefined;
+  let manifestContent: string | undefined;
   await tar.t({
     file: params.archivePath,
-    gzip: true,
     maxDecompressionRatio: BACKUP_MAX_DECOMPRESSION_RATIO,
     filter: (entryPath) => entryPath === params.manifestEntryPath,
-    onReadEntry: (entry) => {
-      manifestContentPromise = Promise.resolve(
-        backupManifestSizeError(entry.size) ??
-          entry.concat().catch((error: unknown) => toStringifiedError(error)),
-      );
+    async onEntry(entry) {
+      const sizeError = backupManifestSizeError(entry.size);
+      if (sizeError) {
+        throw sizeError;
+      }
+      // Await before advancing. bytes() preserves Buffer UTF-8 decoding,
+      // including BOM handling, unlike Response.text().
+      manifestContent = Buffer.from(await entry.bytes()).toString("utf8");
     },
   });
 
-  if (!manifestContentPromise) {
+  if (manifestContent === undefined) {
     throw new Error(`Archive is missing manifest entry: ${params.manifestEntryPath}`);
   }
-  const content = await manifestContentPromise;
-  if (content instanceof Error) {
-    throw content;
-  }
-  return content.toString("utf8");
+  return manifestContent;
 }
 
 function formatResult(result: BackupVerifyResult): string {
@@ -398,7 +394,6 @@ async function verifySqliteSnapshots(params: {
       const sqliteEntriesByRawPath = new Map(sqliteEntries.map((entry) => [entry.raw, entry]));
       await tar.x({
         file: params.archivePath,
-        gzip: true,
         maxDecompressionRatio: BACKUP_MAX_DECOMPRESSION_RATIO,
         cwd: tempDir,
         strict: true,

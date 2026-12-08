@@ -1,10 +1,8 @@
 import { isRecord } from "openclaw/plugin-sdk/string-coerce-runtime";
 
-export { isRecord };
-
-export const DEFAULT_MESSAGE =
+const DEFAULT_MESSAGE =
   "sessions_spawn model overrides are disabled by policy; omit model so the configured subagent default chain is used.";
-export const THINKING_MESSAGE =
+const THINKING_MESSAGE =
   "sessions_spawn thinking overrides are disabled by policy; omit thinking so configured subagent defaults are used.";
 
 export type OverrideGuardConfig = {
