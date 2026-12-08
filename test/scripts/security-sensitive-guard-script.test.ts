@@ -108,6 +108,7 @@ function runGuard(options: Options = {}) {
     for (const source of [
       "scripts/github/security-sensitive-guard.mjs",
       "scripts/github/dependency-guard.mjs",
+      "scripts/github/dependency-lock-compare.mjs",
       "scripts/github/security-review-policy.mjs",
       "scripts/github/security-review-rollout.mjs",
       "scripts/github/guard-review.mjs",

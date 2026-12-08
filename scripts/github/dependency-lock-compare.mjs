@@ -51,8 +51,24 @@ function mapping(value, location, fields) {
   return value;
 }
 
+// Identity text rejects C0 controls but permits DEL. Deprecation text instead
+// permits TAB/LF/CR for multiline content and rejects DEL. Inspect UTF-16 code
+// units without allocating or changing any accepted string bytes.
+function hasDisallowedControl(value, deprecation = false) {
+  for (let offset = 0; offset < value.length; offset += 1) {
+    const code = value.charCodeAt(offset);
+    if (
+      (code < 32 && (!deprecation || (code !== 9 && code !== 10 && code !== 13))) ||
+      (deprecation && code === 127)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function text(value, location) {
-  if (typeof value !== "string" || !value || /[\u0000-\u001f]/u.test(value)) {
+  if (typeof value !== "string" || !value || hasDisallowedControl(value)) {
     invalid(`${location} must be nonempty text.`);
   }
   return value;
@@ -64,21 +80,24 @@ function deprecationText(value) {
   if (
     typeof value !== "string" ||
     Buffer.byteLength(value) > 64 * 1024 ||
-    /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/u.test(value)
+    hasDisallowedControl(value, true)
   ) {
     invalid("deprecated metadata must be bounded free text.");
   }
 }
 
 function stringMap(value, location) {
-  for (const entry of Object.values(mapping(value, location))) text(entry, location);
+  for (const entry of Object.values(mapping(value, location))) {
+    text(entry, location);
+  }
 }
 
 function dependencyMetadata(value) {
   for (const entry of Object.values(mapping(value, "dependency metadata"))) {
     mapping(entry, "dependency metadata entry", ["injected"]);
-    if (entry.injected !== undefined && typeof entry.injected !== "boolean")
+    if (entry.injected !== undefined && typeof entry.injected !== "boolean") {
       invalid("invalid injected flag.");
+    }
   }
 }
 
@@ -89,17 +108,24 @@ function validateConfiguration(lock) {
       "excludeLinksFromLockfile",
     ]);
     for (const value of Object.values(settings)) {
-      if (typeof value !== "boolean") invalid("unsupported lockfile setting.");
+      if (typeof value !== "boolean") {
+        invalid("unsupported lockfile setting.");
+      }
     }
   }
-  if (lock.overrides !== undefined) stringMap(lock.overrides, "overrides");
+  if (lock.overrides !== undefined) {
+    stringMap(lock.overrides, "overrides");
+  }
   for (const field of ["packageExtensionsChecksum", "pnpmfileChecksum"]) {
-    if (lock[field] !== undefined) text(lock[field], field);
+    if (lock[field] !== undefined) {
+      text(lock[field], field);
+    }
   }
   if (lock.patchedDependencies !== undefined) {
     for (const patch of Object.values(mapping(lock.patchedDependencies, "patches"))) {
-      if (typeof patch === "string") text(patch, "patch hash");
-      else {
+      if (typeof patch === "string") {
+        text(patch, "patch hash");
+      } else {
         mapping(patch, "patch", ["hash", "path"]);
         text(patch.hash, "patch hash");
         text(patch.path, "patch path");
@@ -118,26 +144,37 @@ function validatePackage(metadata) {
       invalid("invalid package list metadata.");
     }
   }
-  if (metadata.hasBin !== undefined && typeof metadata.hasBin !== "boolean")
+  if (metadata.hasBin !== undefined && typeof metadata.hasBin !== "boolean") {
     invalid("invalid hasBin flag.");
-  if (metadata.deprecated !== undefined) deprecationText(metadata.deprecated);
+  }
+  if (metadata.deprecated !== undefined) {
+    deprecationText(metadata.deprecated);
+  }
   for (const field of ["engines", "peerDependencies"]) {
-    if (metadata[field] !== undefined) stringMap(metadata[field], field);
+    if (metadata[field] !== undefined) {
+      stringMap(metadata[field], field);
+    }
   }
   if (metadata.peerDependenciesMeta !== undefined) {
     for (const peer of Object.values(mapping(metadata.peerDependenciesMeta, "peer metadata"))) {
       mapping(peer, "peer metadata entry", ["optional"]);
-      if (typeof peer.optional !== "boolean") invalid("invalid optional peer flag.");
+      if (typeof peer.optional !== "boolean") {
+        invalid("invalid optional peer flag.");
+      }
     }
   }
-  if (metadata.dependenciesMeta !== undefined) dependencyMetadata(metadata.dependenciesMeta);
+  if (metadata.dependenciesMeta !== undefined) {
+    dependencyMetadata(metadata.dependenciesMeta);
+  }
 }
 
 function canonical(value) {
-  if (Array.isArray(value)) return `[${value.map(canonical).join(",")}]`;
+  if (Array.isArray(value)) {
+    return `[${value.map(canonical).join(",")}]`;
+  }
   if (value && typeof value === "object") {
     return `{${Object.keys(value)
-      .sort()
+      .toSorted()
       .map((key) => `${JSON.stringify(key)}:${canonical(value[key])}`)
       .join(",")}}`;
   }
@@ -149,11 +186,14 @@ function decodeDocuments(source) {
     invalid("lockfile exceeds the supported size.");
   }
   const documents = parseAllDocuments(source, { uniqueKeys: true, strict: true, version: "1.2" });
-  if (documents.length < 1 || documents.length > 2) invalid("unsupported document count.");
+  if (documents.length < 1 || documents.length > 2) {
+    invalid("unsupported document count.");
+  }
   let nodes = 0;
   const decode = (node, depth = 0) => {
-    if (++nodes > maxNodes || depth > 64)
+    if (++nodes > maxNodes || depth > 64) {
       invalid("lockfile structure exceeds the supported limit.");
+    }
     if (!node || isAlias(node) || node.anchor || node.tag) {
       invalid("missing nodes, aliases, anchors and explicit tags are unsupported.");
     }
@@ -169,20 +209,25 @@ function decodeDocuments(source) {
           invalid("mapping keys must be strings.");
         }
         const key = text(pair.key.value, "mapping key");
-        if (Object.hasOwn(result, key)) invalid("duplicate mapping key.");
+        if (Object.hasOwn(result, key)) {
+          invalid("duplicate mapping key.");
+        }
         result[key] = decode(pair.value, depth + 1);
       }
       return result;
     }
-    if (isSeq(node)) return node.items.map((entry) => decode(entry, depth + 1));
+    if (isSeq(node)) {
+      return node.items.map((entry) => decode(entry, depth + 1));
+    }
     if (
       !isScalar(node) ||
       (node.value !== null && !["string", "number", "boolean"].includes(typeof node.value))
     ) {
       invalid("unsupported scalar.");
     }
-    if (typeof node.value === "number" && !Number.isFinite(node.value))
+    if (typeof node.value === "number" && !Number.isFinite(node.value)) {
       invalid("nonfinite scalar.");
+    }
     return node.value;
   };
   return documents.map((document) => {
@@ -205,30 +250,42 @@ function packageIdentity(value, packages) {
   if (!/^(?:@[^/@()\s]+\/)?[^/@()\s]+@\d+\.\d+\.\d+(?:[-+][a-zA-Z0-9._+-]+)?$/u.test(base)) {
     invalid("unsupported package identity.");
   }
-  if (value.length > 8192) invalid("invalid peer context.");
-  if (packages && !Object.hasOwn(packages, base))
+  if (value.length > 8192) {
+    invalid("invalid peer context.");
+  }
+  if (packages && !Object.hasOwn(packages, base)) {
     invalid("peer context package metadata is missing.");
+  }
   const contexts = new Set();
   let depth = 0;
   let start = base.length;
   for (let offset = base.length; offset < value.length; offset += 1) {
     const character = value[offset];
-    if (character === "(") depth += 1;
-    else if (character === ")") {
+    if (character === "(") {
+      depth += 1;
+    } else if (character === ")") {
       depth -= 1;
       if (depth === 0) {
         const context = value.slice(start + 1, offset);
         const patch = /^patch_hash=[a-f0-9]{64}$/u.test(context);
         const peer = patch ? "patch_hash" : packageIdentity(context, packages);
         const name = patch ? peer : peer.slice(0, peer.lastIndexOf("@"));
-        if (contexts.has(name)) invalid("duplicate peer context.");
+        if (contexts.has(name)) {
+          invalid("duplicate peer context.");
+        }
         contexts.add(name);
         start = offset + 1;
       }
-    } else if (depth === 0) invalid("invalid peer context.");
-    if (depth < 0 || depth > 32) invalid("invalid peer context nesting.");
+    } else if (depth === 0) {
+      invalid("invalid peer context.");
+    }
+    if (depth < 0 || depth > 32) {
+      invalid("invalid peer context nesting.");
+    }
   }
-  if (depth !== 0) invalid("invalid peer context.");
+  if (depth !== 0) {
+    invalid("invalid peer context.");
+  }
   return base;
 }
 
@@ -239,12 +296,16 @@ function graph(documents) {
     atoms.set(identity, { name: `${kind}: ${name}`, document });
   };
   documents.forEach((lock, index) => {
-    if (lock.lockfileVersion !== "9.0") invalid("only pnpm lockfileVersion 9.0 is supported.");
+    if (lock.lockfileVersion !== "9.0") {
+      invalid("only pnpm lockfileVersion 9.0 is supported.");
+    }
     validateConfiguration(lock);
     const importers = mapping(lock.importers, "importers");
     const packages = mapping(lock.packages, "packages");
     const snapshots = mapping(lock.snapshots, "snapshots");
-    if (!Object.hasOwn(importers, ".")) invalid("root importer is missing.");
+    if (!Object.hasOwn(importers, ".")) {
+      invalid("root importer is missing.");
+    }
     const tooling = documents.length === 2 && index === 0;
     if (
       tooling &&
@@ -262,7 +323,9 @@ function graph(documents) {
     const snapshotPackages = new Set();
     for (const [identity, snapshot] of Object.entries(snapshots)) {
       const base = packageIdentity(identity, packages);
-      if (!Object.hasOwn(packages, base)) invalid("snapshot package metadata is missing.");
+      if (!Object.hasOwn(packages, base)) {
+        invalid("snapshot package metadata is missing.");
+      }
       snapshotPackages.add(base);
       mapping(snapshot, "snapshot", [...edgeSections, "optional", "transitivePeerDependencies"]);
       if (snapshot.optional !== undefined && typeof snapshot.optional !== "boolean") {
@@ -308,7 +371,9 @@ function graph(documents) {
       }
       if (resolution.tarball !== undefined) {
         const source = text(resolution.tarball, "tarball");
-        if (!URL.canParse(source)) invalid("unsupported tarball URL.");
+        if (!URL.canParse(source)) {
+          invalid("unsupported tarball URL.");
+        }
         const url = new URL(source);
         if (url.protocol !== "https:" || url.username || url.password || url.hash) {
           invalid("unsupported tarball URL.");
@@ -320,9 +385,13 @@ function graph(documents) {
       text(name, "dependency name");
       text(version, "dependency version");
       if (version.startsWith("link:")) {
-        if (importer === undefined || tooling) invalid("unsupported link reference.");
+        if (importer === undefined || tooling) {
+          invalid("unsupported link reference.");
+        }
         const link = text(version.slice(5), "workspace link");
-        if (posix.isAbsolute(link) || link.includes("\\")) invalid("unsupported workspace link.");
+        if (posix.isAbsolute(link) || link.includes("\\")) {
+          invalid("unsupported workspace link.");
+        }
         const target = posix.normalize(posix.join(importer, link));
         if (target.startsWith("../") || !Object.hasOwn(importers, target)) {
           invalid("workspace link target is missing.");
@@ -333,7 +402,9 @@ function graph(documents) {
       const candidates = [`${name}@${version}`, version].filter((key) =>
         Object.hasOwn(snapshots, key),
       );
-      if (candidates.length !== 1) invalid("dependency target is missing or ambiguous.");
+      if (candidates.length !== 1) {
+        invalid("dependency target is missing or ambiguous.");
+      }
     };
     for (const [importer, data] of Object.entries(importers)) {
       if (
@@ -345,7 +416,9 @@ function graph(documents) {
         invalid("unsupported importer path.");
       }
       mapping(data, "importer", tooling ? toolSections : [...directSections, "dependenciesMeta"]);
-      if (data.dependenciesMeta !== undefined) dependencyMetadata(data.dependenciesMeta);
+      if (data.dependenciesMeta !== undefined) {
+        dependencyMetadata(data.dependenciesMeta);
+      }
       put(index, "importer", importer, data.dependenciesMeta ?? {});
       for (const section of tooling ? toolSections : directSections) {
         const dependencies = mapping(
@@ -379,7 +452,9 @@ function graph(documents) {
 export function comparePnpmLockfiles(baseSource, headSource, manifest = "pnpm-lock.yaml") {
   const baseDocuments = decodeDocuments(baseSource);
   const headDocuments = decodeDocuments(headSource);
-  if (baseDocuments.length !== headDocuments.length) invalid("pnpm document layout changed.");
+  if (baseDocuments.length !== headDocuments.length) {
+    invalid("pnpm document layout changed.");
+  }
   const base = graph(baseDocuments);
   const head = graph(headDocuments);
   const changes = [];
@@ -388,7 +463,9 @@ export function comparePnpmLockfiles(baseSource, headSource, manifest = "pnpm-lo
     [head, base, "added"],
   ]) {
     for (const [identity, record] of before) {
-      if (!after.has(identity)) changes.push({ change_type, name: record.name, manifest });
+      if (!after.has(identity)) {
+        changes.push({ change_type, name: record.name, manifest });
+      }
     }
   }
   return changes;
@@ -403,7 +480,9 @@ async function lockfileBlobAtRef(api, { owner, repo, path, ref }) {
   }
   let treeSha = commit.tree.sha;
   const segments = path.split("/");
-  if (segments.length > 16) invalid("lockfile path is too deep.");
+  if (segments.length > 16) {
+    invalid("lockfile path is too deep.");
+  }
   for (const [index, segment] of segments.entries()) {
     const tree = await api.request(`/repos/${owner}/${repo}/git/trees/${treeSha}`);
     if (tree?.sha !== treeSha || tree.truncated !== false || !Array.isArray(tree.tree)) {
@@ -420,14 +499,18 @@ async function lockfileBlobAtRef(api, { owner, repo, path, ref }) {
       }
       return entry.sha;
     }
-    if (entry.type !== "tree" || entry.mode !== "040000") invalid("lockfile parent is not a tree.");
+    if (entry.type !== "tree" || entry.mode !== "040000") {
+      invalid("lockfile parent is not a tree.");
+    }
     treeSha = entry.sha;
   }
-  invalid("lockfile path is missing.");
+  return invalid("lockfile path is missing.");
 }
 
 async function readLockfile(api, { owner, repo, path, ref }) {
-  if (!/^[a-f0-9]{40}$/u.test(ref ?? "")) invalid("immutable ref is missing.");
+  if (!/^[a-f0-9]{40}$/u.test(ref ?? "")) {
+    invalid("immutable ref is missing.");
+  }
   const expectedBlob = await lockfileBlobAtRef(api, { owner, repo, path, ref });
   const encodedPath = path.split("/").map(encodeURIComponent).join("/");
   const file = await api.request(`/repos/${owner}/${repo}/contents/${encodedPath}?ref=${ref}`);
@@ -463,12 +546,13 @@ async function readLockfile(api, { owner, repo, path, ref }) {
   }
   const bytes = Buffer.from(encoded, "base64");
   const sha = createHash("sha1").update(`blob ${bytes.length}\0`).update(bytes).digest("hex");
-  if (bytes.length !== file.size || sha !== file.sha)
+  if (bytes.length !== file.size || sha !== file.sha) {
     invalid("lockfile blob identity or size mismatch.");
+  }
   try {
     return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
   } catch {
-    invalid("lockfile is not UTF-8.");
+    return invalid("lockfile is not UTF-8.");
   }
 }
 
@@ -476,14 +560,18 @@ export async function compareDependencyLockfiles(
   api,
   { owner, repo, baseSha, headSha, lockfileChanges, files },
 ) {
-  if (lockfileChanges.length > 16) invalid("too many changed lockfiles.");
+  if (lockfileChanges.length > 16) {
+    invalid("too many changed lockfiles.");
+  }
   const changes = [];
   const cache = new Map();
   let reads = 0;
   const boundedApi = {
     request: async (path) => {
       if (!cache.has(path)) {
-        if (++reads > 128) invalid("immutable read budget exceeded.");
+        if (++reads > 128) {
+          invalid("immutable read budget exceeded.");
+        }
         cache.set(path, await api.request(path));
       }
       return cache.get(path);
