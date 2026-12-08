@@ -2,6 +2,11 @@ import fs from "node:fs";
 import path from "node:path";
 import * as ts from "typescript/unstable/ast";
 import type { NativeTypeScriptParser } from "./native-typescript.mts";
+import {
+  collectEmittedOwnerSections,
+  emittedOwnerAt,
+  type EmittedOwnerSection,
+} from "./update-compat-owner-sections.mts";
 import { buildUpdateConfigRuntimeAlias } from "./update-config-runtime-compat.mts";
 
 export type UpdateCompatibilityOrigin = { module: string; symbol: string };
@@ -15,7 +20,11 @@ type ModuleBinding =
   | { kind: "file"; file: string; symbol: string; origin: UpdateCompatibilityOrigin | undefined }
   | { kind: "external"; external: string; symbol: string; origin: undefined }
   | { kind: "namespace"; namespace: string; symbol: "*"; origin: undefined };
-type ModuleInfo = {
+type ModuleSyntax = {
+  sourceFile: ts.SourceFile;
+  ownerSections: readonly EmittedOwnerSection[];
+};
+type ModuleInfo = ModuleSyntax & {
   imports: Map<string, Binding>;
   exports: Map<string, Binding>;
   stars: string[];
@@ -31,8 +40,11 @@ function namedBinding(node: ts.BindingName): string[] {
   );
 }
 
-function inspectModule(file: string, sourceFile: ts.SourceFile, sourceModule?: string): ModuleInfo {
+function inspectModule(file: string, syntax: ModuleSyntax, sourceModule?: string): ModuleInfo {
+  const { sourceFile, ownerSections } = syntax;
   const info: ModuleInfo = {
+    sourceFile,
+    ownerSections,
     imports: new Map(),
     exports: new Map(),
     stars: [],
@@ -51,9 +63,6 @@ function inspectModule(file: string, sourceFile: ts.SourceFile, sourceModule?: s
     const resolvedFile = target(specifier);
     return resolvedFile ? { file: resolvedFile, symbol } : { external: specifier, symbol };
   };
-  const regions = [...sourceFile.text.matchAll(/^\/\/#region (.+)$/gm)];
-  let regionIndex = 0;
-  let regionOwner: string | undefined;
   for (const statement of sourceFile.statements) {
     if (ts.isImportDeclaration(statement) && ts.isStringLiteral(statement.moduleSpecifier)) {
       const clause = statement.importClause;
@@ -112,15 +121,7 @@ function inspectModule(file: string, sourceFile: ts.SourceFile, sourceModule?: s
       : (ts.isFunctionDeclaration(statement) || ts.isClassDeclaration(statement)) && statement.name
         ? [statement.name.text]
         : [];
-    while (regionIndex < regions.length) {
-      const region = regions[regionIndex];
-      if (!region || region.index >= statement.getStart()) {
-        break;
-      }
-      regionOwner = region[1];
-      regionIndex += 1;
-    }
-    const owner = sourceModule ?? regionOwner;
+    const owner = sourceModule ?? emittedOwnerAt(ownerSections, statement.getStart(sourceFile));
     for (const symbol of names) {
       info.declarations.set(symbol, owner ? { module: owner, symbol } : undefined);
       if (
@@ -150,6 +151,7 @@ function moduleBindingKey(binding: ModuleBinding): string {
 }
 
 export class ModuleGraph {
+  private syntaxFiles = new Map<string, ModuleSyntax>();
   private modules = new Map<string, ModuleInfo>();
   private sourceDir: string | undefined;
   private parser: NativeTypeScriptParser;
@@ -159,13 +161,28 @@ export class ModuleGraph {
     this.sourceDir = sourceDir;
   }
 
-  info(file: string): ModuleInfo {
+  syntax(file: string, sourceText?: string): ModuleSyntax {
+    let syntax = this.syntaxFiles.get(file);
+    if (!syntax) {
+      const source = sourceText ?? fs.readFileSync(file, "utf8");
+      const sourceFile = this.parser.parseSourceFile(file, source);
+      syntax = {
+        sourceFile,
+        ownerSections: this.sourceDir === undefined ? collectEmittedOwnerSections(sourceFile) : [],
+      };
+      this.syntaxFiles.set(file, syntax);
+    }
+    return syntax;
+  }
+
+  info(file: string, sourceText?: string): ModuleInfo {
     let info = this.modules.get(file);
     if (!info) {
-      const source = fs.readFileSync(file, "utf8");
+      const syntax = this.syntax(file, sourceText);
+      const source = syntax.sourceFile.text;
       info = inspectModule(
         file,
-        this.parser.parseSourceFile(file, source),
+        syntax,
         this.sourceDir === undefined
           ? undefined
           : path.relative(this.sourceDir, file).split(path.sep).join("/"),
@@ -186,7 +203,7 @@ export class ModuleGraph {
           source ===
           buildUpdateConfigRuntimeAlias(
             delegatedTarget,
-            this.parser.parseSourceFile(targetFile, targetSource),
+            this.syntax(targetFile, targetSource).sourceFile,
           )
         ) {
           for (const name of info.exports.keys()) {
