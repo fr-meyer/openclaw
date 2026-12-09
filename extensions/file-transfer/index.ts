@@ -118,6 +118,17 @@ export default definePluginEntry({
   id: "file-transfer",
   name: "File Transfer",
   description: "Fetch, list, and write files on paired nodes via dedicated node commands.",
+  reload: {
+    // Policy reads the published runtime snapshot on every admission. Publishing
+    // policy changes must not wait for turns retaining this plugin to drain.
+    // Workspace mappings keep their separate service reload ownership.
+    noopPrefixes: [
+      "plugins.entries.file-transfer.config.policyVersion",
+      "plugins.entries.file-transfer.config.nodes",
+      "plugins.entries.file-transfer.config.literalGrants",
+      "plugins.entries.file-transfer.config.pendingReapprovals",
+    ],
+  },
   nodeHostCommands: fileTransferNodeHostCommands,
   register(api) {
     api.registerNodeHostCommand({

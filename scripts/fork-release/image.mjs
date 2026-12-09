@@ -283,7 +283,7 @@ function diagnosticJson(path) {
 // This is a non-executing diagnostic, not a build attestation or release seal.
 // Origin facts and inspection tooling are caller inputs; their hashes preserve
 // those assertions without turning them into authenticated producer evidence.
-export async function inspectLayoutStatic({
+async function inspectLayoutStatic({
   manifestPath,
   inventoryPath,
   sourceDir,
@@ -1866,13 +1866,12 @@ async function verifyRetained(planPath, receiptPath, kind) {
   };
 }
 
-export const captureRetainedGcpOrigin = (plan, path) => captureRetainedOrigin(plan, path, "gcp");
-export const captureRetainedHostedOrigin = (plan, path) =>
-  captureRetainedOrigin(plan, path, "hosted");
-export const qualifyRetainedGcp = (plan, path) => qualifyRetained(plan, path, "gcp");
-export const qualifyRetainedHosted = (plan, path) => qualifyRetained(plan, path, "hosted");
-export const verifyRetainedGcp = (plan, path) => verifyRetained(plan, path, "gcp");
-export const verifyRetainedHosted = (plan, path) => verifyRetained(plan, path, "hosted");
+const captureRetainedGcpOrigin = (plan, path) => captureRetainedOrigin(plan, path, "gcp");
+const captureRetainedHostedOrigin = (plan, path) => captureRetainedOrigin(plan, path, "hosted");
+const qualifyRetainedGcp = (plan, path) => qualifyRetained(plan, path, "gcp");
+const qualifyRetainedHosted = (plan, path) => qualifyRetained(plan, path, "hosted");
+const verifyRetainedGcp = (plan, path) => verifyRetained(plan, path, "gcp");
+const verifyRetainedHosted = (plan, path) => verifyRetained(plan, path, "hosted");
 
 async function main() {
   if (
@@ -1888,12 +1887,22 @@ async function main() {
     let report;
     try {
       need(process.argv.length === 5, "retained.arguments_refused");
-      const kind = process.argv[2].includes("-hosted") ? "hosted" : "gcp";
+      const handlers = process.argv[2].includes("-hosted")
+        ? {
+            capture: captureRetainedHostedOrigin,
+            qualify: qualifyRetainedHosted,
+            verify: verifyRetainedHosted,
+          }
+        : {
+            capture: captureRetainedGcpOrigin,
+            qualify: qualifyRetainedGcp,
+            verify: verifyRetainedGcp,
+          };
       report = process.argv[2].startsWith("capture-")
-        ? captureRetainedOrigin(process.argv[3], process.argv[4], kind)
+        ? handlers.capture(process.argv[3], process.argv[4])
         : await (process.argv[2].startsWith("qualify-")
-            ? qualifyRetained(process.argv[3], process.argv[4], kind)
-            : verifyRetained(process.argv[3], process.argv[4], kind));
+            ? handlers.qualify(process.argv[3], process.argv[4])
+            : handlers.verify(process.argv[3], process.argv[4]));
     } catch {
       report = {
         schema: `openclaw.retained-${process.argv[2].includes("-hosted") ? "hosted" : "gcp"}-diagnostics.v1`,

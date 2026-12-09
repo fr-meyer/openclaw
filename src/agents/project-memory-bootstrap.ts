@@ -1,4 +1,3 @@
-import { raceWithTimeout } from "@openclaw/retry";
 import {
   extractProjectKeysFromCuratedEntry,
   normalizeProjectAnnotationKey,
@@ -6,7 +5,6 @@ import {
   stripMemoryAnnotationCarriers,
 } from "../../packages/memory-host-sdk/src/engine-storage.js";
 import type { OpenClawConfig } from "../config/types.openclaw.js";
-import { createSubsystemLogger } from "../logging/subsystem.js";
 import {
   isAutomaticMemoryEntryEligible,
   type MemorySearchResult,
@@ -16,14 +14,6 @@ import type { EmbeddedContextFile } from "./embedded-agent-helpers.js";
 
 const PROJECT_MEMORY_BOOTSTRAP_MAX_CHARS = 2_000;
 const PROJECT_MEMORY_ENTRY_MAX_CHARS = 600;
-const PROJECT_MEMORY_ADMISSION_WAIT_MS = 10_000;
-const log = createSubsystemLogger("agents/project-memory-bootstrap");
-
-/** Main's host-owned run lifetime, not a fabricated native memory audience grant. */
-type ProjectMemoryCallerContext = {
-  signal?: AbortSignal;
-  assertCurrent(): void;
-};
 
 function isCuratedProjectContextPath(value: unknown): boolean {
   if (typeof value !== "string" || !value.trim()) {
@@ -132,53 +122,14 @@ function buildProjectMemoryBootstrap(params: {
   return lines.length > 2 ? [...lines, ""] : [];
 }
 
-type ProjectMemoryBootstrapParams = {
+export async function prepareProjectMemoryBootstrap(params: {
   cfg: OpenClawConfig;
   agentId: string;
   activeProjectKeys: readonly string[];
-  context?: ProjectMemoryCallerContext;
-};
-
-export async function prepareProjectMemoryBootstrap(
-  params: ProjectMemoryBootstrapParams,
-): Promise<string[]> {
-  const assertCallerLive = () => {
-    params.context?.assertCurrent();
-    params.context?.signal?.throwIfAborted();
-  };
-  assertCallerLive();
+}): Promise<string[]> {
   if (params.activeProjectKeys.length === 0) {
     return [];
   }
-  // Bound prompt waiting, not provider work or its caller-owned late cleanup.
-  const lines = await raceWithTimeout(
-    () => loadProjectMemoryBootstrap(params),
-    1_000,
-    () => {
-      // An expired optional budget must never turn caller retirement into success.
-      assertCallerLive();
-      log.warn(
-        "project memory recall skipped: 1000ms budget exceeded; continuing without project candidates",
-      );
-      return [];
-    },
-    {
-      signal: params.context?.signal,
-      onAbort(signal) {
-        throw signal.reason;
-      },
-    },
-  );
-  assertCallerLive();
-  return lines;
-}
-
-async function loadProjectMemoryBootstrap(params: ProjectMemoryBootstrapParams): Promise<string[]> {
-  const assertCallerLive = () => {
-    params.context?.assertCurrent();
-    params.context?.signal?.throwIfAborted();
-  };
-  assertCallerLive();
   const runtime = getMemoryRuntime();
   if (!runtime) {
     return [];
@@ -188,9 +139,7 @@ async function loadProjectMemoryBootstrap(params: ProjectMemoryBootstrapParams):
       cfg: params.cfg,
       agentId: params.agentId,
       purpose: "default",
-      admission: { signal: params.context?.signal, waitMs: PROJECT_MEMORY_ADMISSION_WAIT_MS },
     });
-    assertCallerLive();
     if (!lookup.manager?.listCuratedProjectCandidates) {
       return [];
     }
@@ -198,14 +147,11 @@ async function loadProjectMemoryBootstrap(params: ProjectMemoryBootstrapParams):
       activeProjectKeys: [...params.activeProjectKeys],
       limit: 48,
     });
-    assertCallerLive();
     return buildProjectMemoryBootstrap({
       entries: results,
       activeProjectKeys: params.activeProjectKeys,
     });
   } catch {
-    // Optional lookup failures may be omitted; caller retirement must still stop the attempt.
-    assertCallerLive();
     return [];
   }
 }

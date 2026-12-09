@@ -34,7 +34,9 @@ const availabilityRoot = realpathSync(
 );
 
 const roots: string[] = [];
-const helper = fileURLToPath(new URL("../../scripts/fork-release/native_tests.mjs", import.meta.url));
+const helper = fileURLToPath(
+  new URL("../../scripts/fork-release/native_tests.mjs", import.meta.url),
+);
 const safeEnv = () => ({
   PATH: process.env.PATH ?? "",
   LANG: "C.UTF-8",
@@ -88,7 +90,9 @@ afterEach(() => {
 });
 
 it("keeps the import/ownership mapper dependency-free and precise", () => {
-  expect(nativeSecurityAdapterForPath("test\\undici-security.test.mjs")).toBe(NATIVE_SECURITY_ADAPTER);
+  expect(nativeSecurityAdapterForPath("test\\undici-security.test.mjs")).toBe(
+    NATIVE_SECURITY_ADAPTER,
+  );
   expect(nativeSecurityAdapterForPath(NATIVE_SECURITY_ADAPTER)).toBe(NATIVE_SECURITY_ADAPTER);
   expect(nativeSecurityAdapterForPath("scripts/fork-release/native_tests.mjs")).toBe(
     NATIVE_SECURITY_ADAPTER,
@@ -275,7 +279,9 @@ it("suppresses only successfully completed adapter members and retains other own
 const mandatory = [
   NATIVE_SECURITY_ADAPTER,
   NATIVE_RUNNER_PROOF,
-  ...NATIVE_SECURITY_TEST_FILES.filter((file) => !OPTIONAL_NATIVE_SECURITY_TEST_FILES.includes(file)),
+  ...NATIVE_SECURITY_TEST_FILES.filter(
+    (file) => !OPTIONAL_NATIVE_SECURITY_TEST_FILES.includes(file),
+  ),
 ];
 
 it("security source availability reports every real mandatory owner, not a passing suite", () => {

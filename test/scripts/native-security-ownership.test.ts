@@ -40,7 +40,9 @@ const DOCKER_STANDALONE = [
 
 describe("native security suite ownership", () => {
   it("registers one actual isolated adapter in the full suite", () => {
-    expect(toolingIsolatedTestFiles.filter((file) => file === NATIVE_SECURITY_ADAPTER)).toHaveLength(1);
+    expect(
+      toolingIsolatedTestFiles.filter((file) => file === NATIVE_SECURITY_ADAPTER),
+    ).toHaveLength(1);
     expect(
       fullSuiteVitestShards.flatMap((shard) => shard.projects).filter((file) => file === ISOLATED),
     ).toHaveLength(1);
@@ -75,7 +77,10 @@ describe("native security suite ownership", () => {
     try {
       mkdirSync(path.join(root, "test/scripts"), { recursive: true });
       writeFileSync(path.join(root, "package.json"), '{"type":"module"}\n');
-      writeFileSync(path.join(root, NATIVE_SECURITY_ADAPTER), "// Synthetic metadata-only adapter.\n");
+      writeFileSync(
+        path.join(root, NATIVE_SECURITY_ADAPTER),
+        "// Synthetic metadata-only adapter.\n",
+      );
       const reasons: string[] = [];
       const shards = createChangedNodeTestShards([firstNativeSecurityTest], {
         cwd: root,
@@ -127,7 +132,9 @@ describe("native security suite ownership", () => {
   it("does not credit native coverage when the actual adapter was not discovered", () => {
     const ordinary = ["test/scripts/example.test.ts"];
     expect(expandNativeSecurityTestOwnership(ordinary)).toEqual(ordinary);
-    expect(expandNativeSecurityTestOwnership(ordinary)).not.toContain(NATIVE_SECURITY_TEST_FILES[0]);
+    expect(expandNativeSecurityTestOwnership(ordinary)).not.toContain(
+      NATIVE_SECURITY_TEST_FILES[0],
+    );
   });
 
   it("credits each declared native member through the discovered adapter exactly once", () => {
@@ -169,7 +176,7 @@ describe("native security suite ownership", () => {
     for (const file of OPTIONAL_NATIVE_SECURITY_TEST_FILES) {
       expect(expanded.includes(file)).toBe(
         existsSync(path.join(ROOT, file)) ||
-        existsSync(path.join(ROOT, "src/agents/mcp-http-tool-schema-compatibility.ts")),
+          existsSync(path.join(ROOT, "src/agents/mcp-http-tool-schema-compatibility.ts")),
       );
       expect(standalone).not.toContain(file);
     }

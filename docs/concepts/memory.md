@@ -156,18 +156,6 @@ The agent has three tools for working with memory:
 
 All three tools are provided by the active memory plugin (default: `memory-core`).
 
-Automatic project recall has a one-second prompt-preparation observation budget,
-including waits for startup, candidate reads, and cleanup. If that budget expires,
-a live turn continues without project candidates and the Gateway logs
-`project memory recall skipped`. Late results are discarded. Caller cancellation
-or run retirement still stops prompt preparation; it is not a successful omission.
-The read retains the caller's existing authority and owns any eventual cleanup.
-A separate abort-aware ten-second budget bounds waiting to enter the shared
-memory manager, not work that has already started. Neither budget cancels storage
-or shared cleanup, interrupts synchronous event-loop blocking, or guarantees
-release of a provider that never settles. Cold or busy stores can omit automatic
-recall on consecutive turns. Explicit memory tools keep their normal lifetime.
-
 When session indexing is enabled, `memory_search` can also return session
 transcript hits. Their `sessions/...jsonl` paths are search references, not files
 that `memory_get` can read. Use `sessions_search` with distinctive text from the

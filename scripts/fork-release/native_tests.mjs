@@ -7,7 +7,6 @@ import { readFileSync, realpathSync, statSync } from "node:fs";
 import { createRequire } from "node:module";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-
 // Compatibility exports retain the requested interfaces, but they now fail
 // closed with an explicit incomplete-join error before returning absent targets.
 import {

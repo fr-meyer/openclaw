@@ -225,12 +225,6 @@ export async function prepareEmbeddedAttemptSystemPrompt(params: {
           cfg: attempt.config ?? {},
           agentId: params.setup.sessionAgentId,
           activeProjectKeys,
-          context: {
-            signal: policyPreparation.signal,
-            assertCurrent() {
-              policyPreparation.assertCurrent?.();
-            },
-          },
         })
       : [];
   const projectMemoryWriteInstruction = buildProjectMemoryWriteInstruction(

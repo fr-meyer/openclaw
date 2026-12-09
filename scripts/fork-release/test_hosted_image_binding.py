@@ -87,18 +87,7 @@ def layout(root, change=None, legacy=False, source=SOURCE, payload=b"public", ve
 
 class HostedImageBindingTests(unittest.TestCase):
     def verify(self, root, receipt, manifest=MANIFEST):
-        program = """
-import {verifyImageLayout, hostedGitBuildContext} from './scripts/fork-release/image.mjs';
-const input = JSON.parse(process.argv[1]);
-try {
-  const result = await verifyImageLayout(input);
-  console.log(JSON.stringify({ok:true, imageDigest:result.imageDigest,
-                             context:hostedGitBuildContext(input.manifest)}));
-} catch (error) {
-  console.log(JSON.stringify({ok:false, error:error.message}));
-}
-"""
-        result = subprocess.run(["node", "--input-type=module", "-e", program,
+        result = subprocess.run(["node", str(ROOT / "scripts/fork-release/image-layout-probe.mjs"),
                                  json.dumps({"manifest": manifest, "receipt": receipt,
                                              "ociDir": str(root)})],
                                 cwd=ROOT, capture_output=True, text=True, timeout=20, check=True)

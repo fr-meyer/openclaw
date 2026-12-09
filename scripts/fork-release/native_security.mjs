@@ -63,7 +63,9 @@ export function nativeSecurityIntegrationStatus(sourceRoot) {
   const mandatory = [
     NATIVE_SECURITY_ADAPTER,
     NATIVE_RUNNER_PROOF,
-    ...NATIVE_SECURITY_TEST_FILES.filter((file) => !OPTIONAL_NATIVE_SECURITY_TEST_FILES.includes(file)),
+    ...NATIVE_SECURITY_TEST_FILES.filter(
+      (file) => !OPTIONAL_NATIVE_SECURITY_TEST_FILES.includes(file),
+    ),
   ];
   const ownsLegacyMcp = existsSync(
     path.join(root, "src/agents/mcp-http-tool-schema-compatibility.ts"),
@@ -119,9 +121,10 @@ export function nativeSecurityTargetsForPath(file, sourceRoot = DEFAULT_SOURCE_R
     return null;
   }
   const normalized = file.replaceAll("\\", "/").replace(/^\.\//u, "");
-  return ["scripts/fork-release/native_tests.mjs", "scripts/fork-release/native_security.mjs"].includes(
-    normalized,
-  )
+  return [
+    "scripts/fork-release/native_tests.mjs",
+    "scripts/fork-release/native_security.mjs",
+  ].includes(normalized)
     ? [NATIVE_SECURITY_ADAPTER, NATIVE_RUNNER_PROOF]
     : [adapter];
 }

@@ -52,6 +52,8 @@ const ROOT_TEST_ENTRY_GLOBS = [
   "scripts/**/*.{test,spec}.{js,mjs,cjs,ts,mts,cts}!",
   // Standalone node:test entry owns image CLI subprocess and GCP context regressions.
   "scripts/fork-release/gcp-image-context.node.mjs!",
+  // The Python hosted-image tests invoke this Node adapter by path.
+  "scripts/fork-release/image-layout-probe.mjs!",
   "test/**/*.{test,spec}.{js,mjs,cjs,ts,mts,cts}!",
   // The PR artifact Vitest suite launches this standalone Node regression by path.
   "test/scripts/pr-review-artifacts.node.mjs!",
