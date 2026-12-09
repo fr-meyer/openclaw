@@ -17,6 +17,7 @@ import {
   type OwnedStdioProcess,
 } from "../process/owned-stdio.js";
 import type { ProcessCleanupResult } from "../process/supervisor/types.js";
+import type { McpGitHubIdentityBinding } from "./mcp-github-identity.js";
 import { recordAgentCleanupFailure } from "./run-cleanup-timeout.js";
 
 type McpStdioDecoder = Pick<ReadBuffer, "append" | "readMessage" | "clear">;
@@ -34,6 +35,7 @@ type OpenClawStdioServerParameters = {
   cwd?: string;
   prepareDataDir?: string;
   stderr?: "pipe" | "overlapped" | "inherit" | "ignore";
+  githubIdentity?: McpGitHubIdentityBinding;
 };
 
 export class OpenClawStdioClientTransport implements Transport {
@@ -89,14 +91,29 @@ export class OpenClawStdioClientTransport implements Transport {
     }
 
     try {
+      const argv = [this.serverParams.command, ...(this.serverParams.args ?? [])];
+      const env = this.serverParams.exactEnv
+        ? mergeProcessEnv([this.serverParams.env])
+        : mergeProcessEnv([getDefaultEnvironment(), this.serverParams.env]);
+      const launch = this.serverParams.githubIdentity
+        ? await this.serverParams.githubIdentity.prepareLaunch(argv, env)
+        : { argv, env };
+      if (this.startupAbort.signal.aborted) {
+        throw new Error("MCP stdio transport is closed");
+      }
       const child = await createOwnedStdioProcess({
-        argv: [this.serverParams.command, ...(this.serverParams.args ?? [])],
+        argv: launch.argv,
         cwd: this.serverParams.cwd,
-        env: this.serverParams.exactEnv
-          ? mergeProcessEnv([this.serverParams.env])
-          : mergeProcessEnv([getDefaultEnvironment(), this.serverParams.env]),
-        ...(this.serverParams.exactEnv ? { exactEnv: true as const } : {}),
+        env: launch.env,
+        ...(this.serverParams.exactEnv || this.serverParams.githubIdentity
+          ? { exactEnv: true as const }
+          : {}),
         abortSignal: this.startupAbort.signal,
+        ...(this.serverParams.githubIdentity
+          ? {
+              assertCurrent: this.serverParams.githubIdentity.assertSelected,
+            }
+          : {}),
         stderrDestination:
           this.stderrStream ?? (this.serverParams.stderr === "ignore" ? undefined : process.stderr),
       });
@@ -233,7 +250,17 @@ export class OpenClawStdioClientTransport implements Transport {
     return this.close();
   }
 
-  send(message: JSONRPCMessage): Promise<void> {
+  async send(message: JSONRPCMessage): Promise<void> {
+    if (this.serverParams.githubIdentity) {
+      try {
+        await this.serverParams.githubIdentity.assertCurrent();
+        // Publication can cross the validator's promise settlement before send resumes.
+        this.serverParams.githubIdentity.assertSelected();
+      } catch (error) {
+        await this.retire();
+        throw error;
+      }
+    }
     return new Promise((resolve, reject) => {
       const stdin = this.closing ? undefined : this.process?.stdin;
       if (!stdin) {
