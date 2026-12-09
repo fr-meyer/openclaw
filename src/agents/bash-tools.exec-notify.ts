@@ -82,6 +82,7 @@ export function maybeNotifyOnExit(
     status === "completed" &&
     session.exitCode === 0 &&
     !output &&
+    !session.requiredResult?.pending &&
     session.notifyOnExitEmptySuccess !== true
   ) {
     return;

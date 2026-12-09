@@ -8,7 +8,7 @@ title: "Exec tool"
 
 Run shell commands in the workspace. `exec` is a mutating shell surface: commands can create, edit, or delete files wherever the selected host or sandbox filesystem permits. Disabling OpenClaw filesystem tools such as `write`, `edit`, or `apply_patch` does not make `exec` read-only.
 
-Supports foreground and background execution via `process`. If `process` is disallowed, `exec` runs synchronously and ignores `yieldMs`/`background`. Background sessions are scoped per agent. `process` only sees sessions from the same agent.
+Supports foreground and background execution via `process`. If `process` is disallowed, `exec` runs synchronously and ignores `yieldMs`/`background`, except that deadline-free `awaitResults` calls are refused before launch. Background sessions are scoped per agent. `process` only sees sessions from the same agent.
 
 Completed calls return command output directly. Use `process` only when `exec` reports that a command is still running and provides a `sessionId`; an identifier printed by the command is ordinary output, not a process handle.
 
@@ -36,6 +36,16 @@ Return a running process handle after this delay (ms). On the Gateway and in its
 
 <ParamField path="background" type="boolean" default="false">
 Start a deliberately independent service immediately. Request Stop leaves it running; stop it separately with its process handle. Use `yieldMs` for ordinary work. The process timeout still applies after the tool returns.
+</ParamField>
+
+<ParamField path="awaitResults" type="boolean" default="false">
+Require terminal result collection before successful prompt return. With a finite process deadline, the tool waits synchronously as before. Without a deadline, ordinary Gateway and sandbox commands use the bounded `yieldMs` handoff and retain request Stop ownership. A returned `running` handle is not completion: collect the terminal result with `process` action `poll`, even when output is empty or automatic notification fails. A completion notification alone does not collect the result.
+
+Deadline-free mode requires a native prompt collector and an available `process` tool. Node execution, detached services (`background: true`), and routes without native collection are refused before launch; use a finite timeout there. The native prompt rejects successful return while required results remain uncollected. This does not retract replies already delivered or guarantee that every visible final statement is prevented.
+
+Required results have bounded admission and retain terminal metadata after normal log expiry or eviction. Expired output is not recoverable, but the process disposition remains available to poll. Clear/remove cannot discard an uncollected required result. Failed or disposed foreground invocations abandon their hidden collection obligation without claiming successful collection; their actual process outcome remains subject to ordinary terminal retention. A durably delivered running handle retains its obligation for continuation.
+
+This bounds the tool's foreground wait, not the process lifetime. It does not extend diagnostic recovery grace or make process activity proof of useful progress.
 </ParamField>
 
 <ParamField path="timeoutSeconds" type="number" default="tools.exec.timeoutSeconds">

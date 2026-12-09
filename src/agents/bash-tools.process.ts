@@ -570,6 +570,14 @@ export function createProcessTool(
         case "kill":
         case "clear":
         case "remove": {
+          if (
+            params.action !== "kill" &&
+            (scopedSession?.requiredResult?.pending || scopedFinished?.requiredResult?.pending)
+          ) {
+            return failText(
+              "Collect the required terminal result with process poll before removal.",
+            );
+          }
           if (params.action !== "clear" && scopedSession) {
             if (!scopedSession.backgrounded) {
               return failText(`Session ${params.sessionId} is not backgrounded.`);

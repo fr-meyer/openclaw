@@ -179,6 +179,8 @@ export type ExecHostCommandParams = {
   notifySessionKey?: string;
   approvalRunningNoticeMs: number;
   processContinuationAvailable?: boolean;
+  /** Required-result calls retain invocation ownership through approval resolution. */
+  requireTerminalCollection?: boolean;
   trustedSafeBinDirs?: ReadonlySet<string>;
 };
 
@@ -235,6 +237,7 @@ export type ExecToolDetails = {
       cwd?: string;
       tail?: string;
       followUp?: string;
+      terminalResultRequired?: boolean;
     }
   | {
       status: "completed" | "failed";

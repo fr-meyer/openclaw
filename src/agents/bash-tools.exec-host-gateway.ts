@@ -1237,7 +1237,10 @@ export async function processGatewayAllowlist(
 
     // Keep the original run and its delivery callback until approval resolves.
     // Only callers with an explicit follow-up owner may detach this work.
-    if (unavailableReason === null && params.approvalFollowupMode === undefined) {
+    if (
+      params.requireTerminalCollection ||
+      (unavailableReason === null && params.approvalFollowupMode === undefined)
+    ) {
       if (params.runId) {
         emitAgentEvent({
           runId: params.runId,
