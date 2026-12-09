@@ -39,6 +39,10 @@
       - any-glob-to-any-file:
           - "extensions/pixverse/**"
           - "docs/providers/pixverse.md"
+"plugin: subagent-model-override-guard":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "extensions/subagent-model-override-guard/**"
 "plugin: typesafe":
   - changed-files:
       - any-glob-to-any-file:
