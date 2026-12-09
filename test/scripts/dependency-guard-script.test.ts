@@ -1,8 +1,10 @@
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { stringify } from "yaml";
 import {
   GITHUB_ERROR_BODY_MAX_BYTES,
   GITHUB_RESPONSE_BODY_MAX_BYTES,
@@ -21,6 +23,11 @@ import {
   renderRemovalOnlyDependencyComment,
   shouldAutoscrubDependencyLockfiles,
 } from "../../scripts/github/dependency-guard.mjs";
+import {
+  NativeDependencyDataError,
+  compareDependencyLockfiles,
+  comparePnpmLockfiles,
+} from "../../scripts/github/dependency-lock-compare.mjs";
 import { loadSecurityReviewPolicy } from "../../scripts/github/security-review-policy.mjs";
 import { useAutoCleanupTempDirTracker } from "../helpers/temp-dir.js";
 
@@ -46,6 +53,50 @@ function interruptedJsonResponse(error: Error) {
       },
     }),
   );
+}
+
+type TestDependency = { specifier: string; version: string };
+type TestLock = {
+  importers: Record<
+    string,
+    {
+      dependencies?: Record<string, TestDependency>;
+      packageManagerDependencies?: Record<string, TestDependency>;
+      configDependencies?: Record<string, never>;
+    }
+  >;
+  packages: Record<string, { resolution: { integrity: string; tarball?: string } }>;
+  snapshots: Record<string, { dependencies?: Record<string, string>; optional?: boolean }>;
+  settings?: { autoInstallPeers: boolean };
+  overrides?: Record<string, string>;
+  patchedDependencies?: Record<string, string>;
+};
+
+// Small pnpm-v9 contract fixture; not native qualification or outcome proof.
+const nativeLock = {
+  lockfileVersion: "9.0",
+  importers: { ".": { dependencies: { pnpm: { specifier: "12.4.2", version: "12.4.2" } } } },
+  packages: {
+    "pnpm@12.4.2": {
+      resolution: {
+        integrity:
+          "sha512-CK3GYTGAJ1x8ntraOdzwjJxhrU5+rzMKTzRh8QKw+QdCNFTRF/mOctR/7wYWBwZE17/8lzpqV/UJCm18NosHyQ==",
+      },
+    },
+  },
+  snapshots: { "pnpm@12.4.2": {} },
+};
+const nativeLockSource = stringify(nativeLock);
+function lockContent(source = nativeLockSource, filename = "pnpm-lock.yaml") {
+  const bytes = Buffer.from(source);
+  return {
+    type: "file",
+    path: filename,
+    size: bytes.length,
+    sha: createHash("sha1").update(`blob ${bytes.length}\0`).update(bytes).digest("hex"),
+    encoding: "base64",
+    content: bytes.toString("base64"),
+  };
 }
 
 const pullPath = "/repos/openclaw/openclaw/pulls/7";
@@ -89,6 +140,22 @@ function runDependencyGuard(
   writeFileSync(outputPath, "");
   writeFileSync(eventPath, JSON.stringify({ pull_request: pullRequest }));
   writeFileSync(logPath, "");
+  // Pin tree entries to each explicit content fixture, as the real API does.
+  const treeRoutes: Record<string, unknown> = {};
+  for (const ref of [staleSha, headSha, mergeBaseSha]) {
+    const key = `GET /repos/openclaw/openclaw/contents/pnpm-lock.yaml?ref=${ref}`;
+    const content = (routes[key] ?? lockContent()) as ReturnType<typeof lockContent>;
+    const treeSha = createHash("sha1").update(`tree:${ref}`).digest("hex");
+    treeRoutes[`GET /repos/openclaw/openclaw/git/commits/${ref}`] = {
+      sha: ref,
+      tree: { sha: treeSha },
+    };
+    treeRoutes[`GET /repos/openclaw/openclaw/git/trees/${treeSha}`] = {
+      sha: treeSha,
+      truncated: false,
+      tree: [{ path: "pnpm-lock.yaml", type: "blob", mode: "100644", sha: content.sha }],
+    };
+  }
   writeFileSync(
     fixturePath,
     JSON.stringify({
@@ -109,12 +176,15 @@ function runDependencyGuard(
           base_commit: { sha: staleSha },
           merge_base_commit: { sha: staleSha },
         },
+        [`GET /repos/openclaw/openclaw/contents/pnpm-lock.yaml?ref=${staleSha}`]: lockContent(),
+        [`GET /repos/openclaw/openclaw/contents/pnpm-lock.yaml?ref=${headSha}`]: lockContent(),
         [`GET ${issuePath}/comments`]: [],
         [`GET ${issuePath}/labels`]: [],
         "GET /repos/openclaw/openclaw/collaborators/contributor/permission": { role_name: "write" },
         "GET /repos/openclaw/openclaw/collaborators/maintainer/permission": {
           role_name: "maintain",
         },
+        ...treeRoutes,
         ...routes,
       },
     }),
@@ -158,6 +228,337 @@ function runDependencyGuard(
 }
 
 describe("dependency guard script", () => {
+  describe("native pnpm comparison", () => {
+    const encode = (value: unknown) => stringify(value);
+    const removed = () => ({
+      lockfileVersion: "9.0",
+      importers: { ".": {} },
+      packages: {},
+      snapshots: {},
+    });
+
+    it("covers the repository's actual lockfile documents without graph changes", () => {
+      const source = readFileSync(new URL("../../pnpm-lock.yaml", import.meta.url), "utf8");
+      expect(comparePnpmLockfiles(source, source)).toEqual([]);
+    });
+
+    it("accepts and preserves the authentic current-main Smithy multiline deprecation", () => {
+      const source = readFileSync(new URL("../../pnpm-lock.yaml", import.meta.url), "utf8");
+      // Exact literal block retained in main blob f2ad1259, lines 5611-5613.
+      const block = [
+        "    deprecated: |-",
+        "      Deprecated due to a bug in custom logger data redaction. Upgrade to the latest version. If you used a custom logger with this",
+        "        version, review your logs and rotate any credentials or other secrets. See https://github.com/aws/aws-sdk-js-v3/issues/8393.",
+      ].join("\n");
+      expect(source).toContain(block);
+      expect(comparePnpmLockfiles(source, source)).toEqual([]);
+      const changed = source.replace(block, block.replace("        version,", "         version,"));
+      const changes = comparePnpmLockfiles(source, changed);
+      expect(changes.some((entry) => entry.change_type === "added")).toBe(true);
+      expect(changes.some((entry) => entry.change_type === "removed")).toBe(true);
+      expect(isRemovalOnlyDependencyGraphChange(changes)).toBe(false);
+    });
+
+    it.each(["\0", "x".repeat(64 * 1024 + 1)])(
+      "refuses invalid deprecation free text",
+      (deprecated) => {
+        const lock = structuredClone(nativeLock);
+        Object.assign(lock.packages["pnpm@12.4.2"], { deprecated });
+        expect(() => comparePnpmLockfiles(nativeLockSource, encode(lock))).toThrow(
+          "bounded free text",
+        );
+      },
+    );
+
+    const sectionCases = [
+      ["direct", "dependencies"],
+      ["direct", "devDependencies"],
+      ["direct", "optionalDependencies"],
+      ["tool", "configDependencies"],
+      ["tool", "packageManagerDependencies"],
+      ["snapshot", "dependencies"],
+      ["snapshot", "optionalDependencies"],
+    ] as const;
+    function nullSection(kind: string, section: string, spelling: string, present = true) {
+      const lock = structuredClone(nativeLock) as TestLock;
+      if (kind === "tool") {
+        lock.importers["."]!.packageManagerDependencies = lock.importers["."]!.dependencies;
+        lock.importers["."]!.configDependencies = {};
+        delete lock.importers["."]!.dependencies;
+      }
+      const target = (
+        kind === "snapshot" ? lock.snapshots["pnpm@12.4.2"] : lock.importers["."]
+      ) as Record<string, unknown>;
+      if (present) {
+        target[section] =
+          kind === "snapshot"
+            ? { pnpm: "12.4.2" }
+            : { pnpm: { specifier: "12.4.2", version: "12.4.2" } };
+      } else {
+        delete target[section];
+      }
+      const before = encode(lock);
+      target[section] = null;
+      const after = encode(lock).replace(
+        `${section}: null`,
+        `${section}:${spelling ? ` ${spelling}` : ""}`,
+      );
+      const suffix = kind === "tool" ? `---\n${nativeLockSource}` : "";
+      return { before: before + suffix, after: after + suffix };
+    }
+
+    it.each(sectionCases)(
+      "rejects null/bare %s %s, never removals or an empty delta",
+      (kind, section) => {
+        for (const spelling of ["null", "~", ""]) {
+          for (const present of [true, false]) {
+            // A tooling document must retain its package-manager section marker.
+            if (kind === "tool" && section === "packageManagerDependencies" && !present) continue;
+            const { before, after } = nullSection(kind, section, spelling, present);
+            expect(comparePnpmLockfiles(before, before)).toEqual([]);
+            expect(() => comparePnpmLockfiles(before, after)).toThrow(NativeDependencyDataError);
+          }
+        }
+      },
+    );
+
+    it.each(["detect", "autoscrub", "enforce"])(
+      "keeps malformed sections failed with no write in %s",
+      (mode) => {
+        for (const [kind, section] of [
+          ["direct", "dependencies"],
+          ["tool", "configDependencies"],
+          ["snapshot", "dependencies"],
+        ]) {
+          const { before, after } = nullSection(kind!, section!, "");
+          const result = runDependencyGuard(
+            {
+              [`GET ${pullPath}/files`]: [{ filename: "pnpm-lock.yaml", status: "modified" }],
+              [`GET /repos/openclaw/openclaw/contents/pnpm-lock.yaml?ref=${staleSha}`]:
+                lockContent(before),
+              [`GET /repos/openclaw/openclaw/contents/pnpm-lock.yaml?ref=${headSha}`]:
+                lockContent(after),
+            },
+            mode,
+          );
+          expect(result.status).toBe(1);
+          expect(result.output).not.toContain("autoscrub=true");
+          expect(result.calls.some((call) => call.path === "/graphql")).toBe(false);
+          expect(result.statuses.map((call) => call.body?.state)).toEqual(["failure"]);
+        }
+      },
+    );
+
+    it("classifies real direct/package/snapshot removals, not an empty graph substitute", () => {
+      const changes = comparePnpmLockfiles(encode(nativeLock), encode(removed()));
+      expect(changes.length).toBeGreaterThan(0);
+      expect(isRemovalOnlyDependencyGraphChange(changes)).toBe(true);
+      expect(
+        isRemovalOnlyDependencyGraphChange(
+          comparePnpmLockfiles(encode(removed()), encode(nativeLock)),
+        ),
+      ).toBe(false);
+    });
+
+    it.each(["integrity", "tarball", "optional", "specifier", "settings", "overrides", "patches"])(
+      "does not classify changed %s metadata as removal-only",
+      (field) => {
+        const lock = structuredClone(nativeLock) as TestLock;
+        if (field === "integrity")
+          lock.packages["pnpm@12.4.2"]!.resolution.integrity =
+            `sha512-${Buffer.alloc(64, 1).toString("base64")}`;
+        if (field === "tarball")
+          lock.packages["pnpm@12.4.2"]!.resolution.tarball =
+            "https://registry.npmjs.org/pnpm/-/pnpm-12.4.2.tgz";
+        if (field === "optional") lock.snapshots["pnpm@12.4.2"]!.optional = true;
+        if (field === "specifier") lock.importers["."]!.dependencies!.pnpm!.specifier = "^12.4.2";
+        if (field === "settings") lock.settings = { autoInstallPeers: false };
+        if (field === "overrides") lock.overrides = { pnpm: "12.4.2" };
+        if (field === "patches") lock.patchedDependencies = { "pnpm@12.4.2": "a".repeat(64) };
+        expect(
+          isRemovalOnlyDependencyGraphChange(
+            comparePnpmLockfiles(encode(nativeLock), encode(lock)),
+          ),
+        ).toBe(false);
+      },
+    );
+
+    it("retains exact peer contexts and transitive edges", () => {
+      const lock = structuredClone(nativeLock) as TestLock;
+      lock.packages["example@1.0.0"] = structuredClone(lock.packages["pnpm@12.4.2"]!);
+      lock.snapshots["example@1.0.0(pnpm@12.4.2)"] = { dependencies: { pnpm: "12.4.2" } };
+      const head = structuredClone(lock);
+      delete head.snapshots["example@1.0.0(pnpm@12.4.2)"]!.dependencies!.pnpm;
+      expect(
+        isRemovalOnlyDependencyGraphChange(comparePnpmLockfiles(encode(lock), encode(head))),
+      ).toBe(true);
+      head.snapshots["example@1.0.0"] = head.snapshots["example@1.0.0(pnpm@12.4.2)"]!;
+      delete head.snapshots["example@1.0.0(pnpm@12.4.2)"];
+      expect(
+        isRemovalOnlyDependencyGraphChange(comparePnpmLockfiles(encode(lock), encode(head))),
+      ).toBe(false);
+    });
+
+    it("supports the pnpm12 tooling plus project v9 stream, rejecting layout loss", () => {
+      const tool = structuredClone(nativeLock) as TestLock;
+      tool.importers["."]!.packageManagerDependencies = tool.importers["."]!.dependencies;
+      tool.importers["."]!.configDependencies = {};
+      delete tool.importers["."]!.dependencies;
+      const stream = `${encode(tool)}---\n${encode(nativeLock)}`;
+      expect(comparePnpmLockfiles(stream, stream)).toEqual([]);
+      expect(() => comparePnpmLockfiles(stream, encode(nativeLock))).toThrow(
+        NativeDependencyDataError,
+      );
+    });
+
+    it.each([
+      "lockfileVersion: '9.0'\nlockfileVersion: '9.0'\n",
+      "lockfileVersion: '9.0'\nimporters: &root {}\npackages: *root\nsnapshots: {}\n",
+      "lockfileVersion: '6.0'\n",
+      "lockfileVersion: '9.0'\nimporters: { .: {} }\npackages: {}\n",
+      "lockfileVersion: '9.0'\nimporters: { .: {} }\npackages: {}\nsnapshots: {}\nunknown: true\n",
+      "lockfileVersion: '9.0'\nimporters: { .: {} }\npackages: {}\nsnapshots: [",
+    ])("refuses unsupported, ambiguous or truncated YAML", (source) => {
+      expect(() => comparePnpmLockfiles(nativeLockSource, source)).toThrow(
+        NativeDependencyDataError,
+      );
+    });
+
+    it("refuses missing transitive targets instead of treating them as removals", () => {
+      const lock = structuredClone(nativeLock) as TestLock;
+      lock.snapshots["pnpm@12.4.2"]!.dependencies = { missing: "1.0.0" };
+      expect(() => comparePnpmLockfiles(nativeLockSource, encode(lock))).toThrow(
+        "target is missing",
+      );
+    });
+
+    it.each(["detect", "autoscrub", "enforce"])(
+      "fails closed on incomplete content in %s mode",
+      (mode) => {
+        const result = runDependencyGuard(
+          {
+            [`GET ${pullPath}/files`]: [{ filename: "pnpm-lock.yaml", status: "modified" }],
+            [`GET /repos/openclaw/openclaw/contents/pnpm-lock.yaml?ref=${headSha}`]: {
+              ...lockContent(),
+              size: 1,
+            },
+          },
+          mode,
+        );
+        expect(result.status).toBe(1);
+        expect(result.output).not.toContain("autoscrub=true");
+        expect(result.calls.some((call) => call.path === "/graphql")).toBe(false);
+        expect(result.statuses.map((call) => call.body?.state)).toEqual(["failure"]);
+      },
+    );
+
+    it("compares merge-base content instead of unrelated current base updates", () => {
+      const result = runDependencyGuard(
+        {
+          [`GET ${pullPath}/files`]: [{ filename: "pnpm-lock.yaml", status: "modified" }],
+          [`GET ${comparisonPath}`]: {
+            base_commit: { sha: staleSha },
+            merge_base_commit: { sha: mergeBaseSha },
+          },
+          [`GET /repos/openclaw/openclaw/contents/pnpm-lock.yaml?ref=${mergeBaseSha}`]:
+            lockContent(),
+          [`GET /repos/openclaw/openclaw/contents/pnpm-lock.yaml?ref=${staleSha}`]: {
+            httpError: 403,
+          },
+          [`GET /repos/openclaw/openclaw/contents/pnpm-lock.yaml?ref=${headSha}`]: lockContent(
+            encode(removed()),
+          ),
+        },
+        "detect",
+      );
+      expect(result.status, result.stderr).toBe(0);
+      expect(result.output).toBe("autoscrub=false\n");
+      expect(result.calls.some((call) => call.path.includes("/dependency-graph/"))).toBe(false);
+    });
+
+    it("does not waive a manifest version change with lockfile removals", () => {
+      const manifest = (version: string) => ({
+        type: "file",
+        encoding: "base64",
+        content: Buffer.from(JSON.stringify({ dependencies: { pnpm: version } })).toString(
+          "base64",
+        ),
+      });
+      const result = runDependencyGuard(
+        {
+          [`GET ${pullPath}`]: { ...pullRequest, changed_files: 2 },
+          [`GET ${pullPath}/files`]: [
+            { filename: "package.json" },
+            { filename: "pnpm-lock.yaml", status: "modified" },
+          ],
+          [`GET /repos/openclaw/openclaw/contents/package.json?ref=${staleSha}`]:
+            manifest("12.4.2"),
+          [`GET /repos/openclaw/openclaw/contents/package.json?ref=${headSha}`]: manifest("12.4.3"),
+          [`GET /repos/openclaw/openclaw/contents/pnpm-lock.yaml?ref=${headSha}`]: lockContent(
+            encode(removed()),
+          ),
+        },
+        "enforce",
+      );
+      expect(result.status, result.stderr).toBe(0);
+      expect(result.statuses.at(-1)?.body?.state).toBe("failure");
+      expect(result.calls.some((call) => call.path === "/graphql")).toBe(false);
+    });
+
+    it.each(["120000", "160000"])(
+      "refuses symlink/submodule mode %s before reading contents",
+      (mode) => {
+        const treeSha = createHash("sha1").update(`tree:${headSha}`).digest("hex");
+        const result = runDependencyGuard(
+          {
+            [`GET ${pullPath}/files`]: [{ filename: "pnpm-lock.yaml", status: "modified" }],
+            [`GET /repos/openclaw/openclaw/git/trees/${treeSha}`]: {
+              sha: treeSha,
+              truncated: false,
+              tree: [{ path: "pnpm-lock.yaml", type: "blob", mode, sha: lockContent().sha }],
+            },
+          },
+          "detect",
+        );
+        expect(result.status).toBe(1);
+        expect(result.stderr).toContain("regular repository file");
+        expect(result.output).not.toContain("autoscrub=true");
+        expect(result.calls.some((call) => call.path === "/graphql")).toBe(false);
+      },
+    );
+
+    it("uses verified Git blob fallback for non-inline contents", async () => {
+      const payload = lockContent();
+      const treeSha = "e".repeat(40);
+      const fetchImpl = vi.fn<typeof fetch>().mockImplementation(async (url) => {
+        const pathname = new URL(String(url)).pathname;
+        const ref = pathname.split("/").at(-1);
+        const body = pathname.includes("/git/commits/")
+          ? { sha: ref, tree: { sha: treeSha } }
+          : pathname.includes("/git/trees/")
+            ? {
+                sha: treeSha,
+                truncated: false,
+                tree: [{ path: "pnpm-lock.yaml", type: "blob", mode: "100644", sha: payload.sha }],
+              }
+            : pathname.includes("/git/blobs/")
+              ? payload
+              : { ...payload, encoding: "none", content: "" };
+        return new Response(JSON.stringify(body));
+      });
+      const changes = await compareDependencyLockfiles(githubApi("token", { fetchImpl }), {
+        owner: "openclaw",
+        repo: "openclaw",
+        baseSha: staleSha,
+        headSha,
+        lockfileChanges: ["pnpm-lock.yaml"],
+        files: [{ filename: "pnpm-lock.yaml", status: "modified" }],
+      });
+      expect(changes).toEqual([]);
+      expect(fetchImpl).toHaveBeenCalledTimes(6);
+    });
+  });
+
   afterEach(() => {
     vi.useRealTimers();
   });
@@ -283,9 +684,6 @@ describe("dependency guard script", () => {
       ],
       "GET /repos/openclaw/openclaw/contents/extensions/old/package.json": manifest,
       "GET /repos/openclaw/openclaw/contents/extensions/new/package.json": manifest,
-      [`GET /repos/openclaw/openclaw/dependency-graph/compare/${staleSha}...${headSha}`]: [
-        { change_type: "removed", name: "example", manifest: "extensions/old/package.json" },
-      ],
     });
     expect(result.status, result.stderr).toBe(0);
     expect(result.statuses.at(-1)?.body?.state).toBe("failure");
@@ -298,9 +696,6 @@ describe("dependency guard script", () => {
     const routes = {
       [`GET ${pullPath}/files`]: [
         { filename: "fixtures/old-lockfile.txt", previous_filename: "pnpm-lock.yaml" },
-      ],
-      [`GET /repos/openclaw/openclaw/dependency-graph/compare/${staleSha}...${headSha}`]: [
-        { change_type: "removed", name: "example", manifest: "pnpm-lock.yaml" },
       ],
     };
     const detection = runDependencyGuard(routes, "detect");
@@ -352,7 +747,6 @@ describe("dependency guard script", () => {
         [`GET ${manifestPath}?ref=${mergeBaseSha}`]: content("1", "old"),
         [`GET ${manifestPath}?ref=${staleSha}`]: content("2", "old"),
         [`GET ${manifestPath}?ref=${headSha}`]: content(headVersion, "new"),
-        [`GET /repos/openclaw/openclaw/dependency-graph/compare/${staleSha}...${headSha}`]: [],
         "GET /repos/openclaw/openclaw/collaborators/contributor/permission": { role_name: role },
       });
       expect(result.status, result.stderr).toBe(0);
@@ -375,7 +769,6 @@ describe("dependency guard script", () => {
       [`GET ${pullPath}/files`]: [{ filename: "package.json", status }],
       [`GET ${manifestPath}?ref=${staleSha}`]: status === "added" ? { httpError: 404 } : content,
       [`GET ${manifestPath}?ref=${headSha}`]: status === "removed" ? { httpError: 404 } : content,
-      [`GET /repos/openclaw/openclaw/dependency-graph/compare/${staleSha}...${headSha}`]: [],
     });
     expect(result.status, result.stderr).toBe(0);
     expect(result.statuses.at(-1)?.body?.state).toBe("failure");
@@ -415,7 +808,7 @@ describe("dependency guard script", () => {
                 : pullRequest,
             ],
           },
-          [`GET ${pullPath}/files`]: [{ filename: "pnpm-lock.yaml" }],
+          [`GET ${pullPath}/files`]: [{ filename: "pnpm-lock.yaml", status: "modified" }],
           [`GET ${issuePath}/comments`]: {
             responses: [
               [approvalNotice],
@@ -423,12 +816,7 @@ describe("dependency guard script", () => {
               lateApproval ? [approvalNotice, approval] : [approvalNotice],
             ],
           },
-          [`GET /repos/openclaw/openclaw/dependency-graph/compare/${staleSha}...${headSha}`]: [],
-          "GET /repos/openclaw/openclaw/contents/pnpm-lock.yaml": {
-            type: "file",
-            encoding: "base64",
-            content: Buffer.from("base lockfile").toString("base64"),
-          },
+
           "POST /graphql": writeError
             ? { httpError: 403 }
             : { data: { createCommitOnBranch: { commit: { oid: staleSha } } } },
@@ -453,9 +841,7 @@ describe("dependency guard script", () => {
         expect(writes[0]?.body?.variables?.input).toMatchObject({
           expectedHeadOid: headSha,
           fileChanges: {
-            additions: [
-              { path: "pnpm-lock.yaml", contents: Buffer.from("base lockfile").toString("base64") },
-            ],
+            additions: [{ path: "pnpm-lock.yaml", contents: lockContent().content }],
           },
         });
       }
@@ -463,65 +849,22 @@ describe("dependency guard script", () => {
     },
   );
 
-  it("restores modified, deleted, and added lockfiles from the PR merge base after main advances", () => {
-    const content = (text: string) => ({
-      type: "file",
-      encoding: "base64",
-      content: Buffer.from(text).toString("base64"),
-    });
+  it("fails closed without autoscrub for added/deleted or non-pnpm lockfiles", () => {
     const result = runDependencyGuard(
       {
-        [`GET ${pullPath}`]: { ...pullRequest, changed_files: 4 },
+        [`GET ${pullPath}`]: { ...pullRequest, changed_files: 3 },
         [`GET ${pullPath}/files`]: [
           { filename: "pnpm-lock.yaml", status: "modified" },
           { filename: "tools/package-lock.json", status: "removed" },
           { filename: "new/package-lock.json", status: "added" },
-          { filename: "README.md", status: "modified" },
         ],
-        [`GET ${comparisonPath}`]: {
-          base_commit: { sha: staleSha },
-          merge_base_commit: { sha: mergeBaseSha },
-        },
-        [`GET /repos/openclaw/openclaw/dependency-graph/compare/${staleSha}...${headSha}`]: [],
-        [`GET /repos/openclaw/openclaw/contents/pnpm-lock.yaml?ref=${mergeBaseSha}`]:
-          content("original lockfile"),
-        [`GET /repos/openclaw/openclaw/contents/pnpm-lock.yaml?ref=${staleSha}`]:
-          content("unrelated main update"),
-        [`GET /repos/openclaw/openclaw/contents/tools/package-lock.json?ref=${mergeBaseSha}`]:
-          content("original nested lockfile"),
-        [`GET /repos/openclaw/openclaw/contents/tools/package-lock.json?ref=${staleSha}`]: {
-          httpError: 404,
-        },
-        [`GET /repos/openclaw/openclaw/contents/new/package-lock.json?ref=${mergeBaseSha}`]: {
-          httpError: 404,
-        },
-        [`GET /repos/openclaw/openclaw/contents/new/package-lock.json?ref=${staleSha}`]: content(
-          "independently added on main",
-        ),
-        "POST /graphql": { data: { createCommitOnBranch: { commit: { oid: rolloutSha } } } },
       },
       "autoscrub",
     );
-    expect(result.status, result.stderr).toBe(0);
-    const writes = result.calls.filter((call) => call.path === "/graphql");
-    expect(writes).toHaveLength(1);
-    expect(writes[0]?.body?.variables?.input).toEqual({
-      branch: { repositoryNameWithOwner: "openclaw/openclaw", branchName: "change" },
-      expectedHeadOid: headSha,
-      fileChanges: {
-        additions: [
-          { path: "pnpm-lock.yaml", contents: content("original lockfile").content },
-          {
-            path: "tools/package-lock.json",
-            contents: content("original nested lockfile").content,
-          },
-        ],
-        deletions: [{ path: "new/package-lock.json" }],
-      },
-      message: { headline: "chore: remove dependency lockfile change" },
-    });
-    expect(result.stdout).toContain(`Merge base: \`${mergeBaseSha}\``);
-    expect(result.stdout).not.toContain("Verification result:");
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain("only modified, unrenamed pnpm-lock.yaml");
+    expect(result.calls.some((call) => call.path === "/graphql")).toBe(false);
+    expect(result.statuses.map((call) => call.body?.state)).toEqual(["failure"]);
   });
 
   it("keeps dependency approval required when an editable fork has no autoscrub token", () => {
@@ -531,8 +874,7 @@ describe("dependency guard script", () => {
         maintainer_can_modify: true,
         head: { ...pullRequest.head, repo: { id: 2, full_name: "contributor/openclaw" } },
       },
-      [`GET ${pullPath}/files`]: [{ filename: "pnpm-lock.yaml" }],
-      [`GET /repos/openclaw/openclaw/dependency-graph/compare/${staleSha}...${headSha}`]: [],
+      [`GET ${pullPath}/files`]: [{ filename: "pnpm-lock.yaml", status: "modified" }],
     };
     const autoscrub = runDependencyGuard(routes, "autoscrub", null);
     expect(autoscrub.status, autoscrub.stderr).toBe(0);
@@ -560,7 +902,7 @@ describe("dependency guard script", () => {
       const result = runDependencyGuard(
         {
           [`GET ${pullPath}`]: { ...pullRequest, created_at: "2025-11-01T00:00:00Z" },
-          [`GET ${pullPath}/files`]: [{ filename: "pnpm-lock.yaml" }],
+          [`GET ${pullPath}/files`]: [{ filename: "pnpm-lock.yaml", status: "modified" }],
           [`GET /repos/openclaw/openclaw/compare/${rolloutSha}...${headSha}`]: {
             base_commit: { sha: rolloutSha },
             merge_base_commit: { sha: staleSha },
