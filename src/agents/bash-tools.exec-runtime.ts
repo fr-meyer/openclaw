@@ -14,6 +14,7 @@ import {
   execRequestAbortSignal,
   retainExecRequestProcess,
   withExecRequestOwners,
+  type ExecRequiredResult,
   type ExecRequestOwner,
 } from "../infra/exec-request-context.js";
 import { findPathKey, mergePathPrepend } from "../infra/path-prepend.js";
@@ -437,6 +438,7 @@ export async function runExecProcess({
   subagentSession?: boolean;
   notifyOnExitEmptySuccess?: boolean;
   requestOwners?: readonly ExecRequestOwner[];
+  requiredResult?: ExecRequiredResult;
   scopeKey?: string;
   sessionKey?: string;
   agentId?: string;
@@ -493,6 +495,7 @@ export async function runExecProcess({
       notifyFromConversationTurn: opts.notifyFromConversationTurn === true,
       notifyOnExit: opts.notifyOnExit,
       notifyOnExitEmptySuccess: opts.notifyOnExitEmptySuccess === true,
+      requiredResult: opts.requiredResult,
       exitNotified: false,
       startedAt,
       cwd: opts.workdir,
@@ -512,6 +515,9 @@ export async function runExecProcess({
     },
     opts.requestOwners,
   );
+  if (session.requiredResult) {
+    session.requiredResult.sessionId = session.id;
+  }
   withoutGatewayToolCallerIdentity(() => addSession(session));
   if (opts.requestOwners?.length) {
     retainExecRequestProcess(opts.requestOwners, waitForExecSession(session));
@@ -737,6 +743,7 @@ export async function runExecProcess({
       assertSourceCurrent?.();
       assertOperatorCurrent?.();
       assertRuntimeCurrent?.();
+      opts.requiredResult?.assertCurrent();
     };
     // Source authority covers construction; approval policy ends at native launch.
     assertCurrent();

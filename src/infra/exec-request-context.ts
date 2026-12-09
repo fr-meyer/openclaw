@@ -21,8 +21,27 @@ export type ExecRequestOwner = {
   readonly controller: AbortController;
   readonly signal: AbortSignal;
   readonly pendingProcesses: Set<Promise<void>>;
+  readonly requiredResults: Set<ExecRequiredResult>;
+  readonly resultCollectors: Set<object>;
   cleanupUncertain: boolean;
 };
+
+/** A collection obligation, not a process deadline or a diagnostic liveness lease. */
+export type ExecRequiredResult = {
+  sessionId?: string;
+  readonly pending: boolean;
+  readonly disposition: "pending" | "collected" | "abandoned";
+  readonly collector: object;
+  readonly handedOff: boolean;
+  onDisposition?: () => void;
+  assertCurrent: () => void;
+  markHandedOff: () => void;
+  collect: () => void;
+  abandon: () => void;
+};
+
+// Uncollected terminal metadata must remain recoverable without unbounded retention.
+const MAX_REQUIRED_EXEC_RESULTS = 50;
 
 type ExecRequestTurn = {
   identity: ExecRequestIdentity;
@@ -32,6 +51,7 @@ type ExecRequestTurn = {
 const state = resolveGlobalSingleton(Symbol.for("openclaw.execRequestContext"), () => ({
   context: new AsyncLocalStorage<ExecRequestTurn>(),
   turns: new Set<ExecRequestTurn>(),
+  requiredResults: new Set<ExecRequiredResult>(),
 }));
 const EVENT_OWNERS = Symbol.for("openclaw.execRequestEventOwners");
 type OwnedEvent = { [EVENT_OWNERS]?: readonly ExecRequestOwner[] };
@@ -44,6 +64,8 @@ function createExecRequestOwner(identity: ExecRequestIdentity): ExecRequestOwner
     controller,
     signal: controller.signal,
     pendingProcesses: new Set(),
+    requiredResults: new Set(),
+    resultCollectors: new Set(),
     cleanupUncertain: false,
   };
 }
@@ -54,7 +76,127 @@ export function cancelExecRequestOwners(owners: readonly ExecRequestOwner[]): vo
       const reason = createAbortError("The request that owns this command was stopped");
       owner.controller.abort(reason);
     }
+    for (const result of owner.requiredResults) {
+      result.abandon();
+    }
   }
+}
+
+/** Install only around a native prompt whose terminal boundary checks collection. */
+export function registerExecResultCollector(enabled = true) {
+  const owners = enabled ? (state.context.getStore()?.owners ?? []) : [];
+  const collector = {};
+  for (const owner of owners) {
+    owner.signal.throwIfAborted();
+    owner.resultCollectors.add(collector);
+  }
+  const pending = () => [...new Set(owners.flatMap((owner) => [...owner.requiredResults]))];
+  return {
+    pending,
+    assertCollected: () => {
+      const results = pending();
+      if (results.length > 0) {
+        throw new Error(
+          `Required exec results have not been collected: ${results.map((result) => result.sessionId ?? "starting").join(", ")}. Use process poll before completing the task.`,
+        );
+      }
+    },
+    close: () => {
+      for (const owner of owners) {
+        owner.resultCollectors.delete(collector);
+      }
+      // Failed/disposed foreground invocations have no durably delivered handle.
+      // A yielded result belongs to its admitted continuation, not this prompt.
+      for (const result of pending()) {
+        if (result.collector === collector && !result.handedOff) {
+          result.abandon();
+        }
+      }
+    },
+  };
+}
+
+function findExecResultCollector(
+  owners: readonly ExecRequestOwner[] | undefined,
+): object | undefined {
+  const currentOwners = owners ?? [];
+  const firstOwner = currentOwners[0];
+  if (!firstOwner || currentOwners.some((owner) => owner.signal.aborted)) {
+    return undefined;
+  }
+  return [...firstOwner.resultCollectors].find((collector) =>
+    currentOwners.every((owner) => owner.resultCollectors.has(collector)),
+  );
+}
+
+export function canCollectExecResults(owners: readonly ExecRequestOwner[] | undefined): boolean {
+  return findExecResultCollector(owners) !== undefined;
+}
+
+/** Reserve before launch, rechecking the exact request owners after approval awaits. */
+export function reserveExecRequiredResult(
+  owners: readonly ExecRequestOwner[] | undefined,
+): ExecRequiredResult {
+  const collector = findExecResultCollector(owners);
+  if (!collector) {
+    throw new Error(
+      "Deadline-free awaitResults requires a native result collector and process tool.",
+    );
+  }
+  if (state.requiredResults.size >= MAX_REQUIRED_EXEC_RESULTS) {
+    throw new Error("Collect outstanding required exec results before starting another command.");
+  }
+  const retainedOwners = [...(owners ?? [])];
+  let disposition: ExecRequiredResult["disposition"] = "pending";
+  let handedOff = false;
+  const finish = (next: "collected" | "abandoned") => {
+    if (disposition !== "pending") {
+      return;
+    }
+    disposition = next;
+    state.requiredResults.delete(result);
+    for (const owner of retainedOwners) {
+      owner.requiredResults.delete(result);
+    }
+    retainedOwners.length = 0;
+    result.onDisposition?.();
+  };
+  const result: ExecRequiredResult = {
+    collector,
+    get pending() {
+      return disposition === "pending";
+    },
+    get disposition() {
+      return disposition;
+    },
+    get handedOff() {
+      return handedOff;
+    },
+    assertCurrent: () => {
+      if (
+        disposition !== "pending" ||
+        retainedOwners.some(
+          (owner) => owner.signal.aborted || !owner.resultCollectors.has(collector),
+        )
+      ) {
+        throw createAbortError("Required exec result collector closed before process launch");
+      }
+    },
+    markHandedOff: () => {
+      if (disposition !== "pending") {
+        return;
+      }
+      result.assertCurrent();
+      handedOff = true;
+    },
+    collect: () => finish("collected"),
+    abandon: () => finish("abandoned"),
+  };
+  state.requiredResults.add(result);
+  for (const owner of retainedOwners) {
+    owner.requiredResults.add(result);
+  }
+  return result;
 }
 
 export function execRequestMatches(owner: ExecRequestOwner, target: ExecRequestIdentity): boolean {

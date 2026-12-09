@@ -45,7 +45,7 @@ export const execSchema = Type.Object({
   awaitResults: Type.Optional(
     Type.Boolean({
       description:
-        "Result required to finish the task; wait for terminal collection. Not for detached servers.",
+        "Result required to finish the task. Deadline-free calls yield a handle after yieldMs; collect the terminal result with process poll. Not for detached servers.",
     }),
   ),
   background: Type.Optional(

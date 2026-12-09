@@ -8,6 +8,7 @@ import { randomUUID } from "node:crypto";
 import { sliceUtf16Safe } from "@openclaw/normalization-core/utf16-slice";
 import type { SessionEventTarget } from "../auto-reply/reply/session-event-contract.js";
 import type { EventSessionRoutingPolicy } from "../infra/event-session-routing.js";
+import type { ExecRequiredResult } from "../infra/exec-request-context.js";
 import type {
   ManagedRunStdin,
   ProcessRunActivity,
@@ -54,6 +55,7 @@ type PendingPollDelivery = {
 
 /** One process record from execution through completed retention. */
 export interface ProcessSession {
+  requiredResult?: ExecRequiredResult;
   id: string;
   command: string;
   scopeKey?: string;
@@ -146,6 +148,11 @@ export function addSession(session: ProcessSession) {
   processInstanceIds.set(session, randomUUID());
   runningSessions.set(session.id, session);
   activeExecSessions.set(session.id, { session, promoted: session.backgrounded });
+  if (session.requiredResult) {
+    // Abandonment resumes ordinary expiry even if a pending result's logs
+    // already expired and the registry no longer has an armed sweep timer.
+    session.requiredResult.onDisposition = scheduleSweeper;
+  }
 }
 
 /** Sorts registered process records newest-first, including same-millisecond starts. */
@@ -181,6 +188,19 @@ export function getFinishedSession(id: string) {
 function deleteFinishedSession(id: string): boolean {
   const session = finishedSessions.get(id);
   if (!session) {
+    return false;
+  }
+  if (session.requiredResult?.pending) {
+    // Retention may discard logs, never an uncollected terminal disposition.
+    finishedSessionOutputChars -= session.aggregated.length;
+    session.aggregated = "";
+    session.tail = "";
+    session.pendingOutput = "";
+    session.pendingStdoutChars = 0;
+    session.pendingStderrChars = 0;
+    session.pendingOutputDropped = true;
+    session.pendingPollDelivery = undefined;
+    session.truncated = true;
     return false;
   }
   finishedSessions.delete(id);
@@ -363,9 +383,13 @@ export function recordNotifyOnExitRemoval(
 export function acknowledgeNotifyOnExit(record: {
   notifyOnExitRemoval?: NotifyOnExitRemoval;
   terminalPollObserved?: boolean;
+  requiredResult?: ExecRequiredResult;
 }): void {
   record.terminalPollObserved = true;
+  record.requiredResult?.collect();
+  delete record.requiredResult;
   removeNotifyOnExit(record);
+  scheduleSweeper();
 }
 
 /** Retire notification custody without claiming that retained output was observed. */
@@ -435,7 +459,7 @@ function moveToFinished(session: ProcessSession) {
     delete session.stdin;
   }
 
-  if (!session.backgrounded) {
+  if (!session.backgrounded && !session.requiredResult) {
     return;
   }
   // Keep full completed logs; evict older records rather than silently
@@ -447,15 +471,15 @@ function moveToFinished(session: ProcessSession) {
     Object.assign(session, { endedAt, expiresAt: endedAt + session.cleanupMs }),
   );
   finishedSessionOutputChars += session.aggregated.length;
-  while (
-    finishedSessions.size > MAX_FINISHED_SESSION_COUNT ||
-    (finishedSessions.size > 1 && finishedSessionOutputChars > MAX_FINISHED_SESSION_OUTPUT_CHARS)
-  ) {
-    const oldestSessionId = finishedSessions.keys().next().value;
-    if (oldestSessionId === undefined) {
+  for (const id of finishedSessions.keys()) {
+    if (
+      finishedSessions.size <= MAX_FINISHED_SESSION_COUNT &&
+      (finishedSessions.size <= 1 ||
+        finishedSessionOutputChars <= MAX_FINISHED_SESSION_OUTPUT_CHARS)
+    ) {
       break;
     }
-    deleteFinishedSession(oldestSessionId);
+    deleteFinishedSession(id);
   }
   scheduleSweeper();
 }
@@ -545,7 +569,7 @@ function scheduleSweeper() {
   for (const [id, session] of finishedSessions) {
     if (session.expiresAt <= now) {
       deleteFinishedSession(id);
-    } else {
+    } else if (!session.requiredResult?.pending || session.aggregated.length > 0) {
       nextExpiration = Math.min(nextExpiration, session.expiresAt);
     }
   }

@@ -1,7 +1,12 @@
 import type { StreamFn } from "openclaw/plugin-sdk/agent-core";
+import { registerExecResultCollector } from "../../../infra/exec-request-context.js";
 import type { ImageContent } from "../../../llm/types.js";
 import type { createTrajectoryRuntimeRecorder } from "../../../trajectory/runtime.js";
 import type { Agent, AgentMessage } from "../../runtime/index.js";
+import {
+  getInternalToolTurnCompletion,
+  setInternalToolTurnCompletion,
+} from "../../runtime/internal-hooks.js";
 import { buildSessionsYieldContextMessage } from "../../sessions-yield-context.js";
 import { agentSessionQueuePromptContext } from "../../sessions/agent-session-prompting.js";
 import {
@@ -45,6 +50,7 @@ type PromptSubmissionSession = {
     transformContext?: (messages: AgentMessage[], signal?: AbortSignal) => Promise<AgentMessage[]>;
     prepareNextTurn?: Agent["prepareNextTurn"];
     prepareNextTurnWithContext?: Agent["prepareNextTurnWithContext"];
+    followUp?: Agent["followUp"];
     continue?: () => Promise<void>;
   };
 };
@@ -139,6 +145,26 @@ export async function submitEmbeddedAttemptPrompt(input: {
       const snapshot = basePrepareNextTurn
         ? await basePrepareNextTurn.call(activeSession.agent, turn, signal)
         : await activeSession.agent.prepareNextTurn?.(signal);
+      const requiredResults = execResults.pending();
+      if (snapshot?.stop && requiredResults.length > 0 && !signal?.aborted) {
+        execResults.assertCollected();
+      }
+      if (
+        !snapshot?.stop &&
+        requiredResults.length > 0 &&
+        turn.toolResults.length === 0 &&
+        !signal?.aborted
+      ) {
+        assertSteeringCurrent();
+        input.assertHostActive?.();
+        activeSession.agent.followUp?.({
+          role: "custom",
+          customType: "required-exec-results",
+          content: `Required command results remain uncollected: ${requiredResults.map((result) => result.sessionId ?? "starting").join(", ")}. Use process poll to collect each terminal result before completing this task. A running result or completion notification does not satisfy collection.`,
+          display: false,
+          timestamp: Date.now(),
+        });
+      }
       if (lateUpdates.length === 0) {
         return snapshot;
       }
@@ -301,6 +327,12 @@ export async function submitEmbeddedAttemptPrompt(input: {
     preflightResult: armModelPromptTransform,
   };
   attachPromptCompactionRequestBudget(promptOptions, input.compactionRequestBudget);
+  const execResults = registerExecResultCollector(Boolean(activeSession.agent.followUp));
+  const previousToolTurnCompletion = getInternalToolTurnCompletion(activeSession.agent);
+  const completesToolTurn: NonNullable<ReturnType<typeof getInternalToolTurnCompletion>> = (
+    context,
+  ) => execResults.pending().length === 0 && previousToolTurnCompletion?.(context) === true;
+  setInternalToolTurnCompletion(activeSession.agent, completesToolTurn);
   const cleanupProviderPromptHistoryTransform = installProviderPromptHistoryTransform();
   try {
     // Persist after the user (or synthetic runtime prompt), retiring unconsumed
@@ -315,6 +347,9 @@ export async function submitEmbeddedAttemptPrompt(input: {
           });
     try {
       await input.promptActiveSession(input.transcriptPrompt, promptOptions);
+      // Silent/early-terminal and failed follow-up paths must not turn a
+      // collection reminder into permission to complete the task.
+      execResults.assertCollected();
     } finally {
       cleanupRuntimeContextMessage();
     }
@@ -325,6 +360,10 @@ export async function submitEmbeddedAttemptPrompt(input: {
   } finally {
     cleanupProviderPromptHistoryTransform();
     cleanupModelPromptTransform();
+    execResults.close();
+    if (getInternalToolTurnCompletion(activeSession.agent) === completesToolTurn) {
+      setInternalToolTurnCompletion(activeSession.agent, previousToolTurnCompletion);
+    }
   }
 }
 
