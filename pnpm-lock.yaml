@@ -2795,6 +2795,8 @@ importers:
 
   packages/secret-command-launcher: {}
 
+  packages/secure-mcp-bridge: {}
+
   packages/session-url-contract:
     dependencies:
       '@openclaw/normalization-core':
