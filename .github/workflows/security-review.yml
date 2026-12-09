@@ -136,6 +136,7 @@ jobs:
           persist-credentials: false
           sparse-checkout: |
             /scripts/github/dependency-guard.mjs
+            /scripts/github/dependency-lock-compare.mjs
             /scripts/github/guard-review.mjs
             /scripts/github/guard-shared.mjs
             /scripts/github/security-review-policy.mjs
@@ -163,6 +164,7 @@ jobs:
           persist-credentials: false
           sparse-checkout: |
             /scripts/github/dependency-guard.mjs
+            /scripts/github/dependency-lock-compare.mjs
             /scripts/github/guard-review.mjs
             /scripts/github/guard-shared.mjs
             /scripts/github/security-review-policy.mjs
