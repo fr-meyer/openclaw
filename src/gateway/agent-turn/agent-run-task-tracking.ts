@@ -186,6 +186,7 @@ export async function prepareAgentRunTaskTracking(params: {
         runId: params.runId,
         childSessionKey: params.resolvedSessionKey,
         task: params.request.message.trim(),
+        managedFlowLaunch: params.client?.internal?.managedFlowLaunch,
         requester: params.client?.internal?.pluginSubagentRequester,
         pluginId: normalizeOptionalString(params.client?.internal?.pluginRuntimeOwnerId),
         gatewayContextResolver: params.context.resolveGatewayContext,

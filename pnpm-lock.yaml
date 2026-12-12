@@ -652,6 +652,12 @@ importers:
         specifier: workspace:*
         version: link:../../packages/ai
 
+  extensions/pr-lifecycle-taskflow:
+    devDependencies:
+      '@openclaw/plugin-sdk':
+        specifier: workspace:*
+        version: link:../../packages/plugin-sdk
+
   extensions/a2a:
     dependencies:
       zod:

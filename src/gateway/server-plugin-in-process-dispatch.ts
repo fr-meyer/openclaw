@@ -411,6 +411,7 @@ function resolveInProcessGatewayDispatch(
     internalDeliverySuppressText: options?.internalDeliverySuppressText,
     ...(pluginRuntimeOwnerId ? { pluginRuntimeOwnerId } : {}),
     ...(nodeInvokeApprovalSessionKey ? { nodeInvokeApprovalSessionKey } : {}),
+    managedFlowLaunch: options?.managedFlowLaunch,
     pluginSubagentRequester: options?.pluginSubagentRequester,
     runtimePluginToolGrant: options?.runtimePluginToolGrant,
     pluginSubagentToolsAllow: options?.pluginSubagentToolsAllow,
@@ -429,6 +430,7 @@ function resolveInProcessGatewayDispatch(
     scope?.client,
     pluginRuntimeOwnerId ||
       options?.agentRunTracking ||
+      options?.managedFlowLaunch ||
       options?.pluginSubagentRequester ||
       options?.runtimePluginToolGrant ||
       options?.pluginSubagentToolsAllow ||
@@ -437,6 +439,7 @@ function resolveInProcessGatewayDispatch(
       ? {
           ...(options?.agentRunTracking ? { agentRunTracking: options.agentRunTracking } : {}),
           ...(pluginRuntimeOwnerId ? { pluginRuntimeOwnerId } : {}),
+          ...(options?.managedFlowLaunch ? { managedFlowLaunch: options.managedFlowLaunch } : {}),
           ...(options?.pluginSubagentRequester
             ? { pluginSubagentRequester: options.pluginSubagentRequester }
             : {}),

@@ -26,6 +26,7 @@ import {
 import { bindSwarmRunReservation } from "../swarm/swarm-scheduler.js";
 import { SUBAGENT_ENDED_REASON_ERROR } from "./subagent-lifecycle-events.js";
 import { subagentRuns } from "./subagent-registry-memory.js";
+import { SubagentRegistryWriteError } from "./subagent-registry-persistence.js";
 import { registerRequiredQueuedSubagent } from "./subagent-registry-queued-registration.js";
 import {
   createSubagentRegistrationRecord,
@@ -96,6 +97,7 @@ export class SubagentLaunchManager extends SubagentRecoveryManager {
       >,
     ): void | Promise<void> => {
       let custodyTransferred = false;
+      let registrationRetained = false;
       try {
         completionAuthority?.assertCurrent();
         options.assertCurrent?.();
@@ -112,6 +114,10 @@ export class SubagentLaunchManager extends SubagentRecoveryManager {
           throw new Error("Subagent registration owner changed during preparation");
         }
         registrationOwnership.assertCurrent();
+        options.managedFlowLaunch?.assertCurrent();
+        if (options.managedFlowLaunch && queued) {
+          throw new Error("Managed flow launch requires direct native registration");
+        }
         const generation = nextSubagentRunGeneration(
           this.options.getRunsForChildSession(childSessionKey),
           childSessionKey,
@@ -211,6 +217,90 @@ export class SubagentLaunchManager extends SubagentRecoveryManager {
             ...options,
           });
         }
+        const finishRegistration = () => {
+          if (registerParams.taskRowOwnership !== "gateway_best_effort") {
+            try {
+              const task = queued
+                ? createQueuedTaskRun(taskParams)
+                : createRunningTaskRun({
+                    ...taskParams,
+                    startedAt: now,
+                    lastEventAt: now,
+                  });
+              if (!task) {
+                if (registerParams.taskRowOwnership === "required") {
+                  throw new Error(`detached task runtime created no task row for run ${runId}`);
+                }
+                log.warn("Failed to persist background task for subagent run", { runId });
+              }
+            } catch (error) {
+              if (registerParams.taskRowOwnership !== "required") {
+                log.warn("Failed to create background task for subagent run", { runId, error });
+              } else {
+                // Direct dispatch suppressed Gateway's CLI fallback. Persist the rollback before
+                // asking the caller to abort; if that write fails, memory must match durable state.
+                rollbackRegistration();
+                try {
+                  this.options.persistOrThrow(...registeredRunIds);
+                } catch (rollbackError) {
+                  restoreDurableRegistration();
+                  // Durable state still owns this registration. Keep reconciliation active so
+                  // caller cleanup can terminalize it instead of leaving a phantom run.
+                  activateRegistrationLifecycle();
+                  throw rollbackError;
+                }
+                subagentRuns.releaseCompletionAuthority(entry);
+                throw error;
+              }
+            }
+          }
+          // Wait through Gateway RPC; the in-process lifecycle listener is the embedded fallback.
+          activateRegistrationLifecycle();
+        };
+        const launch = options.managedFlowLaunch;
+        if (launch) {
+          const context = captureOpenClawStateWorkerContext();
+          const { assertCurrent: assertLaunchCurrent, ...claim } = launch;
+          registrationRetained = true;
+          return (async () => {
+            try {
+              await this.options.persistAsyncOrThrow(
+                context,
+                {
+                  managedFlowLaunch: { claim, runId, generation },
+                  assertCurrent: () => {
+                    completionAuthority?.assertCurrent();
+                    completionAuthority?.signal.throwIfAborted();
+                    options.assertCurrent?.();
+                    assertLaunchCurrent();
+                    registrationOwnership.assertCurrent();
+                    if (
+                      !isAgentEventLifecycleGenerationCurrent(lifecycleGeneration) ||
+                      this.options.runs.get(runId) !== entry ||
+                      entry.generation !== generation ||
+                      entry.killIntent ||
+                      entry.killReconciliation
+                    ) {
+                      throw new Error("Managed flow registration owner changed before commit");
+                    }
+                  },
+                },
+                ...registeredRunIds,
+              );
+            } catch (error) {
+              if (error instanceof SubagentRegistryWriteError && error.outcome !== "not-committed") {
+                // Accepted or unknown writes retain their real registry owner for recovery.
+                // The rejecting Gateway path still must not start a model or retry the write.
+                activateRegistrationLifecycle();
+              } else {
+                rollbackRegistration();
+                subagentRuns.releaseCompletionAuthority(entry);
+              }
+              throw error;
+            }
+            finishRegistration();
+          })().finally(() => registrationOwnership.release());
+        }
         try {
           this.options.persistOrThrow(...registeredRunIds);
         } catch (error) {
@@ -218,51 +308,16 @@ export class SubagentLaunchManager extends SubagentRecoveryManager {
           subagentRuns.releaseCompletionAuthority(entry);
           throw error;
         }
-        if (registerParams.taskRowOwnership !== "gateway_best_effort") {
-          try {
-            const task = queued
-              ? createQueuedTaskRun(taskParams)
-              : createRunningTaskRun({
-                  ...taskParams,
-                  startedAt: now,
-                  lastEventAt: now,
-                });
-            if (!task) {
-              if (registerParams.taskRowOwnership === "required") {
-                throw new Error(`detached task runtime created no task row for run ${runId}`);
-              }
-              log.warn("Failed to persist background task for subagent run", { runId });
-            }
-          } catch (error) {
-            if (registerParams.taskRowOwnership !== "required") {
-              log.warn("Failed to create background task for subagent run", { runId, error });
-            } else {
-              // Direct dispatch suppressed Gateway's CLI fallback. Persist the rollback before
-              // asking the caller to abort; if that write fails, memory must match durable state.
-              rollbackRegistration();
-              try {
-                this.options.persistOrThrow(...registeredRunIds);
-              } catch (rollbackError) {
-                restoreDurableRegistration();
-                // Durable state still owns this registration. Keep reconciliation active so
-                // caller cleanup can terminalize it instead of leaving a phantom run.
-                activateRegistrationLifecycle();
-                throw rollbackError;
-              }
-              subagentRuns.releaseCompletionAuthority(entry);
-              throw error;
-            }
-          }
-        }
-        // Wait through Gateway RPC; the in-process lifecycle listener is the embedded fallback.
-        activateRegistrationLifecycle();
+        finishRegistration();
       } catch (error) {
         if (!custodyTransferred) {
           completionAuthority?.release();
         }
         throw error;
       } finally {
-        registrationOwnership.release();
+        if (!registrationRetained) {
+          registrationOwnership.release();
+        }
       }
     };
     try {

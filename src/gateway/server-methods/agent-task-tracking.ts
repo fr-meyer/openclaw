@@ -16,6 +16,7 @@ import {
   parseThreadSessionSuffix,
 } from "../../sessions/session-key-utils.js";
 import { finalizeTaskRunByRunId } from "../../tasks/detached-task-runtime.js";
+import type { ManagedFlowNativeLaunchAuthority } from "../../tasks/managed-task-flow-kill-claim.worker.js";
 import {
   isTerminalTaskStatus,
   type TaskRecord,
@@ -226,6 +227,7 @@ export async function registerPluginSubagentRunFromGateway(params: {
   runId: string;
   childSessionKey: string;
   task: string;
+  managedFlowLaunch?: ManagedFlowNativeLaunchAuthority;
   requester?: PluginSubagentRequesterContext;
   pluginId?: string;
   gatewayContextResolver?: GatewayContextResolver;
@@ -239,7 +241,17 @@ export async function registerPluginSubagentRunFromGateway(params: {
     cfg: params.cfg,
     agentId: resolveAgentIdFromSessionKey(childSessionKey),
   });
-  const requesterSessionKey = params.requester?.sessionKey ?? ownerSessionKey;
+  const launch = params.managedFlowLaunch;
+  launch?.assertCurrent();
+  if (
+    launch &&
+    (launch.childSessionKey !== childSessionKey ||
+      launch.controllerId !== `${params.pluginId}/v1` ||
+      (params.requester && params.requester.sessionKey !== launch.ownerKey))
+  ) {
+    throw new Error("Managed flow launch lost its original plugin/requester identity");
+  }
+  const requesterSessionKey = launch?.ownerKey ?? params.requester?.sessionKey ?? ownerSessionKey;
   const { adoptPausedSubagentRunForFollowUp, registerSubagentRun } =
     await import("../../agents/subagents/registry/subagent-registry.js");
   params.assertAdmissionCurrent();
@@ -250,6 +262,7 @@ export async function registerPluginSubagentRunFromGateway(params: {
   // into its own delivery, so it registers normally rather than silently
   // inheriting the paused row's audience.
   if (
+    !launch &&
     !params.requester &&
     adoptPausedSubagentRunForFollowUp({
       childSessionKey,
@@ -266,7 +279,7 @@ export async function registerPluginSubagentRunFromGateway(params: {
     {
       runId: params.runId,
       childSessionKey,
-      controllerSessionKey: ownerSessionKey,
+      controllerSessionKey: launch?.ownerKey ?? ownerSessionKey,
       requesterSessionKey,
       requesterOrigin: params.requester?.origin,
       requesterDisplayKey: params.requester ? requesterSessionKey : "main",
@@ -279,7 +292,13 @@ export async function registerPluginSubagentRunFromGateway(params: {
         ? { gatewayContextResolver: params.gatewayContextResolver }
         : {}),
     },
-    { assertCurrent: params.assertAdmissionCurrent },
+    {
+      managedFlowLaunch: launch,
+      assertCurrent: () => {
+        params.assertAdmissionCurrent();
+        launch?.assertCurrent();
+      },
+    },
   );
 }
 

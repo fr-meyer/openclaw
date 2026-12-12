@@ -19,6 +19,7 @@ import {
 } from "../../../sessions/session-lifecycle-admission.js";
 import { createLazyImportLoader } from "../../../shared/lazy-promise.js";
 import { SUBAGENT_KILL_TASK_ERROR } from "../../../tasks/detached-task-runtime-contract.js";
+import type { ManagedFlowNativeKillClaim } from "../../../tasks/managed-task-flow-kill-claim.worker.js";
 import type { TaskCancellationControl } from "../../../tasks/task-cancellation-context.js";
 import type { SubagentKillTargetState } from "../../../tasks/task-registry-control.types.js";
 import { createAgentRunDirectAbortError } from "../../run-termination.js";
@@ -32,6 +33,7 @@ import { subagentRuns } from "./subagent-registry-memory.js";
 import {
   cancelSubagentRequesterSettleWake,
   claimSubagentRunKill,
+  claimManagedFlowSubagentRunKill,
   markSubagentRunTerminated,
   releaseSubagentRunKillClaim,
 } from "./subagent-registry.js";
@@ -151,6 +153,7 @@ export async function killSubagentRun(params: {
   cancellationControl?: TaskCancellationControl;
   suppressTaskDelivery?: boolean;
   beforeSessionKill?: () => boolean;
+  managedFlowKillClaim?: ManagedFlowNativeKillClaim;
   isCurrent?: (entry: SubagentRunRecord) => boolean;
   withdrawQueuedReservation: () => void;
   refreshDescendants: () => void;
@@ -267,6 +270,24 @@ export async function killSubagentRun(params: {
       error: "Subagent session changed while the kill was pending; retry.",
     };
   };
+  const rootKillParams = {
+    runId: params.entry.runId,
+    expected: params.entry,
+    sessionId,
+    sessionLifecycleRevision,
+    suppressTaskDelivery: params.suppressTaskDelivery,
+  };
+  const claimManagedRootKill = (managedFlowKillClaim: ManagedFlowNativeKillClaim) =>
+    claimManagedFlowSubagentRunKill({
+      ...rootKillParams,
+      managedFlowKillClaim,
+      assertCurrent: () => {
+        params.cancellationControl?.assertCurrent();
+        if (!isCurrent() || !ownsSessionIncarnation()) {
+          throw new Error("Managed flow root/session ownership changed before kill commit");
+        }
+      },
+    });
   return await runExclusiveSessionLifecycleMutation({
     scope: resolved.storePath,
     identities: [childSessionKey, sessionId],
@@ -308,13 +329,9 @@ export async function killSubagentRun(params: {
         try {
           // Active completion must see cancellation before admission interruption.
           // Pending launch/recovery owners first need the drain to commit their identity.
-          killClaim = claimSubagentRunKill({
-            runId: params.entry.runId,
-            expected: params.entry,
-            sessionId,
-            sessionLifecycleRevision,
-            suppressTaskDelivery: params.suppressTaskDelivery,
-          });
+          killClaim = params.managedFlowKillClaim
+            ? await claimManagedRootKill(params.managedFlowKillClaim)
+            : claimSubagentRunKill(rootKillParams);
         } catch (error) {
           preparationResult = {
             killed: false,
@@ -445,13 +462,9 @@ export async function killSubagentRun(params: {
         });
       if (!killClaim) {
         try {
-          killClaim = claimSubagentRunKill({
-            runId: params.entry.runId,
-            expected: params.entry,
-            sessionId,
-            sessionLifecycleRevision,
-            suppressTaskDelivery: params.suppressTaskDelivery,
-          });
+          killClaim = params.managedFlowKillClaim
+            ? await claimManagedRootKill(params.managedFlowKillClaim)
+            : claimSubagentRunKill(rootKillParams);
         } catch (error) {
           return {
             killed: false,
