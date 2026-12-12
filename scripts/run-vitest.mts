@@ -1,8 +1,9 @@
 // Runs Vitest through repo project selection, local scheduling policy, output
 // watchdogs, and process-group cleanup.
 import fs from "node:fs";
-import { constants as osConstants } from "node:os";
+import { constants as osConstants, tmpdir } from "node:os";
 import path from "node:path";
+import { createTempDirTracker } from "../test/helpers/temp-dir.ts";
 import { assertTestHomeSelection } from "../test/test-home-policy.mts";
 import { agentVitestProjectOwners } from "../test/vitest/vitest.agents-paths.mjs";
 import { toolingIsolatedTestFiles } from "../test/vitest/vitest.tooling-isolated-paths.mjs";
@@ -47,6 +48,7 @@ import {
   runVitestCli,
   type exitVitestBySignal,
 } from "./lib/vitest-process.mts";
+import { findVitestResourceOwner } from "./lib/vitest-resource-ownership.mts";
 import {
   resolveVitestRuntimeCliSelections,
   shouldPrepareVitestCoreWorkers,
@@ -847,12 +849,65 @@ export function spawnWatchedVitestProcess({
         ],
       }
     : spawnParams;
-  const { child, completion: childCompletion } = spawnOwnedVitestProcess({
-    ...(testCommand
-      ? { ...testCommand, options: childSpawnParams }
-      : createPnpmRunnerSpawnSpec({ pnpmArgs, ...childSpawnParams })),
-    homeMode,
-  });
+  const lifecycleDirs = createTempDirTracker();
+  const lifecycleBaseEnv = childSpawnParams.env ?? process.env;
+  let lifecycleDirectory: string | undefined;
+  let lifecycleIdentity: string | undefined;
+  let releaseLifecycleParent: (() => void) | undefined;
+  let lifecycleGroupJoined = false;
+  if (process.platform === "linux" && homeMode !== "tooling") {
+    try {
+      const root = fs.realpathSync.native(
+        lifecycleBaseEnv.TMPDIR || lifecycleBaseEnv.TMP || lifecycleBaseEnv.TEMP || tmpdir(),
+      );
+      const containingOwner = findVitestResourceOwner(root);
+      // Standalone system TMP may have no native owner. Keep the command unchanged
+      // rather than export diagnostic storage without recoverable containing custody.
+      if (containingOwner) {
+        releaseLifecycleParent = containingOwner.claim();
+        lifecycleDirectory = lifecycleDirs.make("oc-vt-phases-", root);
+        const identity = fs.statSync(lifecycleDirectory);
+        lifecycleIdentity = `${identity.dev}:${identity.ino}`;
+      }
+    } catch {
+      // Missing diagnostics cannot change test admission or outcome.
+      lifecycleDirectory = undefined;
+      try {
+        lifecycleDirs.cleanup();
+        releaseLifecycleParent?.();
+        releaseLifecycleParent = undefined;
+      } catch {
+        // Retain the containing claim if cleanup is not verified.
+      }
+    }
+  }
+  const lifecycleEnv = { ...lifecycleBaseEnv };
+  // Never inherit another invocation's directory through a nested launcher.
+  delete lifecycleEnv.OPENCLAW_VITEST_LIFECYCLE_DIRECTORY;
+  if (lifecycleDirectory) {
+    lifecycleEnv.OPENCLAW_VITEST_LIFECYCLE_DIRECTORY = lifecycleDirectory;
+  }
+  let owned: ReturnType<typeof spawnOwnedVitestProcess>;
+  try {
+    owned = spawnOwnedVitestProcess({
+      ...(testCommand
+        ? { ...testCommand, options: { ...childSpawnParams, env: lifecycleEnv } }
+        : createPnpmRunnerSpawnSpec({ pnpmArgs, ...childSpawnParams, env: lifecycleEnv })),
+      homeMode,
+    });
+  } catch (error) {
+    try {
+      lifecycleDirs.cleanup();
+      releaseLifecycleParent?.();
+    } catch {
+      // Preserve the original spawn error and retain unverified cleanup custody.
+    }
+    throw error;
+  }
+  const { child, completion: childCompletion } = owned;
+  // Node assigns a PID before returning a successful spawn. The native child owner
+  // uses this same no-PID boundary to dispose an asynchronously failed spawn.
+  const lifecycleNeverSpawned = !child.pid;
   const childCleanup = installVitestProcessGroupCleanup({
     child,
     forceSignal: "SIGKILL",
@@ -873,6 +928,8 @@ export function spawnWatchedVitestProcess({
           console.error(message);
         },
         onTimeout: onNoOutputTimeout,
+        lifecycleDirectory,
+        lifecycleIdentity,
       });
       timeoutCompletion = termination.diagnostics.then(() => true);
     },
@@ -902,13 +959,27 @@ export function spawnWatchedVitestProcess({
   const completion = Promise.all([childCompletion, forwardedOutput])
     .then(async ([{ code: childCode, signal, groupJoined }]) => {
       const code = (await timeoutCompletion) && childCode === 0 ? 1 : childCode;
+      lifecycleGroupJoined = groupJoined;
       const result = unhandledErrors.finish();
       if (result) {
         writeVitestUnhandledErrorSummary(result, env);
       }
       return { code, signal: normalizeNodeSignal(signal), groupJoined };
     })
-    .finally(teardown);
+    .finally(() => {
+      teardown();
+      // A successful child requires the original verified group/pipes receipt and
+      // diagnostics settlement. No PID is a separate never-started cleanup receipt,
+      // not a fabricated groupJoined result; preserve any original rejection.
+      if (lifecycleGroupJoined || lifecycleNeverSpawned) {
+        try {
+          lifecycleDirs.cleanup();
+          releaseLifecycleParent?.();
+        } catch {
+          console.error("[vitest] lifecycle diagnostic cleanup unverified; custody retained.");
+        }
+      }
+    });
 
   return {
     child,
