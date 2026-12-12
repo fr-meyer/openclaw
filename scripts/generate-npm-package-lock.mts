@@ -544,6 +544,7 @@ function runtimePnpmLock(
   packageJson: UnknownRecord,
   packageDir: string,
   localPackageArtifacts: NpmLocalPackageArtifact[],
+  workspaceOverrides: OverrideMap,
 ) {
   const packages = recordAt(lockfile, "packages") ?? {};
   const snapshots = recordAt(lockfile, "snapshots") ?? {};
@@ -581,7 +582,7 @@ function runtimePnpmLock(
       return;
     }
     visitedManifests.add(manifestDir);
-    const normalized = packageJsonForNpmLock(manifest, {});
+    const normalized = packageJsonForNpmLock(manifest, workspaceOverrides);
     for (const field of fields) {
       for (const [name, spec] of Object.entries(recordAt(normalized, field) ?? {})) {
         if (
@@ -660,15 +661,15 @@ function readNpmLockOverrides(
   localPackageArtifacts: NpmLocalPackageArtifact[] = [],
 ) {
   const lockfile = readPnpmLock();
+  const workspaceOverrides = readWorkspaceOverrides();
   // npm can merge sibling override contexts at their common ancestor. Unrelated
   // workspace versions must not turn an exact runtime pin into nested-only rules.
   const plan = resolvePnpmLockOverridePlan(
-    runtimePnpmLock(lockfile, packageJson, packageDir, localPackageArtifacts),
+    runtimePnpmLock(lockfile, packageJson, packageDir, localPackageArtifacts, workspaceOverrides),
   );
   const plannedOverrides =
     mergeOverrides(plan.versionOverrides, plan.scopedVersionOverrides, {}) ?? {};
-  const mergedOverrides =
-    mergeOverrides(undefined, readWorkspaceOverrides(), plannedOverrides) ?? {};
+  const mergedOverrides = mergeOverrides(undefined, workspaceOverrides, plannedOverrides) ?? {};
   return expandScopedOverrideChildren(mergedOverrides);
 }
 
@@ -685,6 +686,29 @@ function artifactMatchesOwnOverride(artifact: NpmLocalPackageArtifact, spec: unk
     spec === "*" ||
     (typeof spec === "string" && semver.satisfies(artifact.version, spec))
   );
+}
+
+function exactRuntimeDependencySpec(name: string, spec: unknown, overrides: OverrideMap) {
+  if (typeof spec !== "string" || !semver.valid(spec)) {
+    return spec;
+  }
+  for (const [selector, value] of Object.entries(overrides)) {
+    const parsed = parsePnpmPackageKey(selector);
+    if (
+      selector !== name &&
+      (!parsed ||
+        parsed.name !== name ||
+        !semver.validRange(parsed.version) ||
+        !semver.satisfies(spec, parsed.version))
+    ) {
+      continue;
+    }
+    const ownSpec = isRecord(value) ? value["."] : value;
+    // Only project an explicit exact policy into the transient npm manifest.
+    // Ranges, aliases, file/workspace references and child-only rules keep their contracts.
+    return typeof ownSpec === "string" && semver.valid(ownSpec) ? ownSpec : spec;
+  }
+  return spec;
 }
 
 function packageJsonForNpmLock(
@@ -739,6 +763,20 @@ function packageJsonForNpmLock(
     }
   }
   const overrides = mergeOverrides(packageOverrides, policyOverrides, {}) ?? {};
+  // pnpm applies workspace overrides before resolving exact direct pins. Mirror
+  // that effective pin for graph selection and npm's direct-dependency override check.
+  // Published manifests stay untouched; final lock membership/integrity checks still apply.
+  for (const field of ["dependencies", "optionalDependencies", "peerDependencies"]) {
+    const dependencies = recordAt(normalized, field);
+    if (dependencies) {
+      normalized[field] = Object.fromEntries(
+        Object.entries(dependencies).map(([name, spec]) => [
+          name,
+          exactRuntimeDependencySpec(name, spec, overrides),
+        ]),
+      );
+    }
+  }
   for (const artifact of localPackageArtifacts) {
     const selector = `${artifact.name}@${artifact.version}`;
     const current =
@@ -1023,35 +1061,58 @@ function exactVersionFromOverrideSpec(spec: unknown) {
 }
 
 type ExactOverrideRule = {
-  selector: PackageSelector;
-  version: string | null;
-  aliasName?: string;
+  selector: string;
+  name: string;
+  range: string;
+  spec: unknown;
   children: ExactOverrideRule[];
+  parent: ExactOverrideRule | undefined;
 };
-type ExactOverrideRules = ExactOverrideRule[];
 
-function exactOverrideRulesFromOverrides(overrides: unknown): ExactOverrideRules {
-  function compile(entries: OverrideMap): ExactOverrideRules {
-    return Object.entries(entries).flatMap(([name, value]) => {
-      if (name === ".") {
-        return [];
-      }
-      const spec = isRecord(value) ? value["."] : value;
-      const version = exactVersionFromOverrideSpec(spec);
-      const alias = typeof spec === "string" ? parseNpmAliasOverrideSpec(spec) : null;
-      // Keep unsupported values as shadowing nodes: a later sibling is not
-      // npm's first matching policy merely because it has an exact version.
-      return [
-        {
-          selector: parsePkgAndParentSelector(name).targetPkg,
-          version,
-          ...(version && alias ? { aliasName: alias.name } : {}),
-          children: isRecord(value) ? compile(value) : [],
-        },
-      ];
+function exactOverrideRulesFromOverrides(
+  overrides: unknown,
+  parent?: ExactOverrideRule,
+): ExactOverrideRule[] {
+  return Object.entries(normalizeOverrides(overrides))
+    .filter(([selector]) => selector !== ".")
+    .map(([selector, spec]) => {
+      const parsed = parsePnpmPackageKey(selector);
+      const rule: ExactOverrideRule = {
+        selector,
+        name: parsed?.name ?? selector,
+        range: parsed?.version ?? "*",
+        spec: isRecord(spec) ? spec["."] : spec,
+        children: [],
+        parent,
+      };
+      rule.children = isRecord(spec) ? exactOverrideRulesFromOverrides(spec, rule) : [];
+      return rule;
     });
+}
+
+function overrideRuleMatchesPackage(rule: ExactOverrideRule, name: string, metadata: unknown) {
+  if (rule.name !== name) {
+    return false;
   }
-  return compile(normalizeOverrides(overrides));
+  if (rule.range === "*") {
+    return true;
+  }
+  if (
+    !isRecord(metadata) ||
+    typeof metadata.version !== "string" ||
+    !semver.valid(metadata.version)
+  ) {
+    return false;
+  }
+  // A selected parent can already carry its replacement version, outside the
+  // original selector range. Match the key or value as npm does for lock nodes.
+  const version = metadata.version;
+  return [rule.range, exactVersionFromOverrideSpec(rule.spec) ?? rule.spec].some(
+    (range) =>
+      typeof range === "string" &&
+      semver.validRange(range) !== null &&
+      semver.satisfies(version, range),
+  );
 }
 
 function parseLockPackagePath(lockPath: unknown) {
@@ -1081,218 +1142,72 @@ function parseLockPackagePath(lockPath: unknown) {
   return packages;
 }
 
-// Resolve the declared edge using the same nearest-node lookup regardless of
-// whether npm physically nested or hoisted the selected package.
-function resolveLockDependencyPath(packages: UnknownRecord, parent: string, name: string) {
-  const ancestors = parseLockPackagePath(parent)
-    .map((entry) => entry.path)
-    .toReversed();
-  for (const ancestor of [...ancestors, ""]) {
-    const candidate = `${ancestor ? `${ancestor}/` : ""}node_modules/${name}`;
-    if (Object.hasOwn(packages, candidate)) {
-      return candidate;
-    }
-  }
-  return undefined;
-}
-
-function selectorMatchesRange(selector: PackageSelector, spec: unknown) {
-  if (selector.bareSpecifier === undefined) {
-    return true;
-  }
-  if (typeof spec !== "string") {
-    return false;
-  }
-  const range = spec.startsWith("npm:") ? spec.slice(spec.lastIndexOf("@") + 1) : spec;
-  return Boolean(
-    semver.validRange(range) &&
-    semver.validRange(selector.bareSpecifier) &&
-    semver.intersects(range, selector.bareSpecifier),
-  );
-}
-
 type OverrideViolation = {
   actualVersion: string;
   expectedVersion: string;
   packageName: string;
-  actualName?: string;
-  expectedName?: string;
   packagePath: Array<{ name: string; path: string }>;
   path: string;
 };
 
 function collectOverrideViolations(
   lockfile: unknown,
-  overrideRules: ExactOverrideRules,
+  overrideRules: ExactOverrideRule[],
 ): OverrideViolation[] {
   const packages = recordAt(lockfile, "packages");
   if (!packages) {
     return [];
   }
-  const stablePackages = packages;
-  type Edge = { name: string; spec: string | undefined; path: string };
-  type State = { path: string; contexts: ExactOverrideRules[] };
-  const outgoing = new Map<string, Edge[]>();
-  const incoming = new Set<string>();
-  for (const [parent, metadata] of Object.entries(packages)) {
-    const specs = new Map<string, string | undefined>();
-    // Match Arborist's edge precedence: optional replaces ordinary, which
-    // replaces peer. Physical nesting never grants a different policy context.
-    for (const set of ["peerDependencies", "dependencies", "optionalDependencies"]) {
-      for (const [name, value] of Object.entries(recordAt(metadata, set) ?? {})) {
-        specs.set(name, typeof value === "string" ? value : undefined);
+  const violations: OverrideViolation[] = [];
+  for (const [lockPath, metadata] of Object.entries(packages)) {
+    const packagePath = parseLockPackagePath(lockPath);
+    const packageName = packagePath.at(-1)?.name;
+    if (!packageName) {
+      continue;
+    }
+    let contexts = [overrideRules];
+    let selectedRule: ExactOverrideRule | undefined;
+    for (const entry of packagePath) {
+      // Child policies precede inherited policies, but sibling selectors keep
+      // npm's first-match order. Unmatched ancestors retain the active context.
+      const seenSelectors = new Set<string>();
+      selectedRule = contexts.flat().find((rule) => {
+        if (seenSelectors.has(rule.selector)) {
+          return false;
+        }
+        seenSelectors.add(rule.selector);
+        return overrideRuleMatchesPackage(rule, entry.name, packages[entry.path]);
+      });
+      if (selectedRule) {
+        // A matched inherited rule leaves the previous descendant scope. Rebuild
+        // from declaration ancestry, not the history of physical-path matches.
+        contexts = [];
+        for (let rule: ExactOverrideRule | undefined = selectedRule; rule; rule = rule.parent) {
+          contexts.push([...rule.children, rule]);
+        }
+        contexts.push(overrideRules);
       }
     }
-    const edges: Edge[] = [];
-    for (const [name, spec] of specs) {
-      const target = resolveLockDependencyPath(packages, parent, name);
-      if (target) {
-        edges.push({ name, spec, path: target });
-        incoming.add(target);
-      }
-    }
-    outgoing.set(parent, edges);
-  }
-  const findings = new Map<string, OverrideViolation>();
-  const reached = new Set<string>();
-  const visited = new Set<string>();
-  const contextIds = new Map<ExactOverrideRules, number>();
-  const contextId = (context: ExactOverrideRules) => {
-    let id = contextIds.get(context);
-    if (id === undefined) {
-      id = contextIds.size;
-      contextIds.set(context, id);
-    }
-    return id;
-  };
-  function match(name: string, spec: string | undefined, contexts: ExactOverrideRules[]) {
-    for (const context of contexts) {
-      const rule = context.find(
-        (candidate) =>
-          candidate.selector.name === name && selectorMatchesRange(candidate.selector, spec),
-      );
-      if (rule) {
-        return rule;
-      }
-    }
-    return undefined;
-  }
-  function exactFallback(name: string) {
-    return overrideRules.find(
-      (rule) =>
-        rule.selector.name === name &&
-        rule.selector.bareSpecifier === undefined &&
-        rule.version !== null,
-    );
-  }
-  function record(lockPath: string, name: string, rule: ExactOverrideRule | undefined) {
-    if (!rule?.version) {
-      return;
-    }
-    const metadata = stablePackages[lockPath];
-    const version =
+    const expectedVersion = exactVersionFromOverrideSpec(selectedRule?.spec);
+    const actualVersion =
       isRecord(metadata) && typeof metadata.version === "string" ? metadata.version : undefined;
-    const actualName =
-      isRecord(metadata) && typeof metadata.name === "string" ? metadata.name : name;
-    if (version === rule.version && (!rule.aliasName || actualName === rule.aliasName)) {
-      return;
+    if (!expectedVersion || actualVersion === expectedVersion) {
+      continue;
     }
-    findings.set(`${lockPath}\0${rule.version}\0${rule.aliasName ?? ""}`, {
+    violations.push({
       path: lockPath,
-      packageName: name,
-      actualVersion: version ?? "<missing>",
-      expectedVersion: rule.version,
-      ...(rule.aliasName && actualName !== rule.aliasName
-        ? { actualName, expectedName: rule.aliasName }
-        : {}),
-      packagePath: parseLockPackagePath(lockPath),
+      packageName,
+      actualVersion: actualVersion ?? "<missing>",
+      expectedVersion,
+      packagePath,
     });
   }
-  function descend(
-    lockPath: string,
-    name: string,
-    rule: ExactOverrideRule | undefined,
-    contexts: ExactOverrideRules[],
-  ) {
-    const metadata = stablePackages[lockPath];
-    const version =
-      isRecord(metadata) && typeof metadata.version === "string" ? metadata.version : undefined;
-    const actualName =
-      isRecord(metadata) && typeof metadata.name === "string" ? metadata.name : name;
-    const provenParent =
-      version !== undefined &&
-      rule &&
-      (selectorMatchesRange(rule.selector, version) ||
-        (rule.version === version && (!rule.aliasName || actualName === rule.aliasName)));
-    // Reuse context identities instead of growing stacks around dependency
-    // cycles. The newest proven scoped context remains first.
-    if (!provenParent || rule.children.length === 0 || contexts[0] === rule.children) {
-      return contexts;
-    }
-    return [rule.children, ...contexts.filter((context) => context !== rule.children)];
-  }
-  const pending: State[] = [];
-  function seed(lockPath: string) {
-    if (lockPath === "") {
-      pending.push({ path: lockPath, contexts: [overrideRules] });
-      return;
-    }
-    const name = parseLockPackagePath(lockPath).at(-1)?.name;
-    if (!name) {
-      return;
-    }
-    const metadata = stablePackages[lockPath];
-    const version =
-      isRecord(metadata) && typeof metadata.version === "string" ? metadata.version : undefined;
-    const rule = match(name, version, [overrideRules]);
-    // No declared incoming edge proves a ranged replacement for an orphan.
-    // Keep the existing unqualified exact guard and use proven parent identity
-    // only to establish policy for its declared descendants.
-    record(lockPath, name, exactFallback(name));
-    pending.push({ path: lockPath, contexts: descend(lockPath, name, rule, [overrideRules]) });
-  }
-  seed("");
-  for (const lockPath of Object.keys(packages)) {
-    if (lockPath !== "" && !incoming.has(lockPath)) {
-      seed(lockPath);
-    }
-  }
-  function drain() {
-    while (pending.length > 0) {
-      const current = pending.pop()!;
-      const key = `${current.path}\0${current.contexts.map(contextId).join(",")}`;
-      if (visited.has(key)) {
-        continue;
-      }
-      visited.add(key);
-      reached.add(current.path);
-      for (const edge of outgoing.get(current.path) ?? []) {
-        const selected = match(edge.name, edge.spec, current.contexts);
-        const global = match(edge.name, edge.spec, [overrideRules]);
-        const fallback = global?.version ? global : exactFallback(edge.name);
-        record(edge.path, edge.name, selected?.version ? selected : fallback);
-        pending.push({
-          path: edge.path,
-          contexts: descend(edge.path, edge.name, selected, current.contexts),
-        });
-      }
-    }
-  }
-  drain();
-  // A disconnected cycle has no zero-incoming root. Inspect it once with the
-  // unqualified fallback rather than silently omitting its whole component.
-  for (const lockPath of Object.keys(packages)) {
-    if (!reached.has(lockPath)) {
-      seed(lockPath);
-      drain();
-    }
-  }
-  return [...findings.values()];
+  return violations;
 }
 
 function disableDependencyShrinkwrapOverrideConflictSources(
   lockfile: unknown,
-  overrideRules: ExactOverrideRules,
+  overrideRules: ExactOverrideRule[],
 ) {
   const packages = recordAt(lockfile, "packages");
   if (!packages) {
@@ -1330,10 +1245,7 @@ function describeOverrideViolations(violations: ReturnType<typeof collectOverrid
     .slice(0, 5)
     .map(
       (violation) =>
-        `${violation.path} locked ${violation.actualVersion}, expected ${violation.expectedVersion}` +
-        (violation.expectedName
-          ? ` (package ${violation.actualName}, expected ${violation.expectedName})`
-          : ""),
+        `${violation.path} locked ${violation.actualVersion}, expected ${violation.expectedVersion}`,
     )
     .join("; ");
 }
@@ -1346,7 +1258,7 @@ function normalizeNpmLockOverrides(
 ) {
   const npmLockPath = path.join(tempDir, "package-lock.json");
   const overrideRules = exactOverrideRulesFromOverrides(npmLockOverrides);
-  if (Object.keys(overrideRules).length === 0) {
+  if (overrideRules.length === 0) {
     return;
   }
 

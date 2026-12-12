@@ -878,7 +878,7 @@ esac
         expect(exhausted.recoveryError).toContain(JSON.stringify(entry));
         expect(await processState(entry.pid)).toMatch(/^T/u);
       }
-      // The caller's stderr boundary collapses whitespace, including ps's padded day.
+      // workspaceSyncError flattens diagnostic whitespace, including ps day padding.
       await expect(quiescence.resume()).rejects.toThrow(
         exhausted.recoveryError.replace(/\s+/gu, " ").trim(),
       );

@@ -425,8 +425,9 @@ describe("provider local service", () => {
     let socketClosed = false;
     const sockets = new Set<net.Socket>();
     const server = net.createServer((socket) => {
-      socket.resume();
       sockets.add(socket);
+      // Drain the real request so peer cancellation can reach the close event.
+      socket.resume();
       socket.on("error", () => undefined);
       socket.on("close", () => {
         sockets.delete(socket);

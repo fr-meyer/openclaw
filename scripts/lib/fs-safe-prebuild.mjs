@@ -8,8 +8,8 @@ import {
   lstatSync,
   mkdirSync,
   mkdtempSync,
-  readdirSync,
   readFileSync,
+  readdirSync,
   realpathSync,
   rmSync,
   statSync,
@@ -272,9 +272,6 @@ export function restoreFsSafePrebuild(packageRoot, env = process.env, log = cons
     writeFileSync(path.join(stageRoot, "package.json"), '{"private":true}\n');
     runNpmInstall(npmCli, ownerRoot, stageRoot, `${probe.name}@${probe.version}`, env);
     const stagedPackage = path.join(stageRoot, "node_modules", probe.name);
-    if (!lstatSync(stagedPackage).isDirectory()) {
-      throw new Error("the staged native package is not a real directory");
-    }
     const installed = JSON.parse(readFileSync(path.join(stagedPackage, "package.json"), "utf8"));
     if (installed.name !== probe.name || installed.version !== probe.version) {
       throw new Error("npm did not install the matching native package");
@@ -285,6 +282,8 @@ export function restoreFsSafePrebuild(packageRoot, env = process.env, log = cons
     // An exclusive directory reservation preserves any pre-existing package.
     mkdirSync(destination);
     installedRoot = destination;
+    // Node 24.22 rejects even an empty destination directory with errorOnExist.
+    // Keep our exclusive reservation and copy its children without overwriting.
     for (const entry of readdirSync(stagedPackage)) {
       cpSync(path.join(stagedPackage, entry), path.join(destination, entry), {
         recursive: true,

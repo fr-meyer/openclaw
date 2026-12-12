@@ -3,7 +3,7 @@
 ## Zod consumer migration
 
 [GHSA-mrhx-c7xc-m3w5](https://github.com/advisories/GHSA-mrhx-c7xc-m3w5)
-is repaired without an audit exception. Native Zod consumers use `4.6.6`.
+is targeted without an audit exception (native qualification pending). Native Zod consumers use `4.6.6`.
 The exact-version Zod patch also applies the upstream early collection-bound
 behavior to the retained `zod/v3` compatibility parser in its ESM, CommonJS,
 and TypeScript sources. Oversized bounded arrays and sets reject before
@@ -11,7 +11,7 @@ visiting children; valid, minimum-only and unbounded inputs retain their
 existing behavior. The v3 compatibility API remains available for MCP schemas.
 This does not impose a global size limit on unbounded schemas.
 
-`@a2ui/lit@0.11.0` and `@a2ui/web_core@0.11.0` are migrated together to
+`@a2ui/lit@0.12.0` and `@a2ui/web_core@0.12.0` are migrated together to
 native Zod v4, with generated declarations and source maps updated from their
 published TypeScript sources. The version-qualified dependency overrides are
 required in addition to the package patches: changing an installed manifest
@@ -25,6 +25,9 @@ Function parameter schemas resolve their own local definitions, with the
 existing catalog-document fallback retained. The inherited recursive-component
 and theme reconstruction limits in `Catalog.fromSchema` remain unchanged;
 this patch does not add a general JSON Schema reconstruction engine.
+Recursive function regressions cover legacy capabilities, standalone argument
+schemas, and catalog-level references. Native union diagnostics retain the
+full parent path without mutating the original issues.
 
 `@discord/embedded-app-sdk@2.5.0` replaces both embedded legacy parsers with
 the official native-v4 dependency. Its affected declarations are regenerated
@@ -57,10 +60,15 @@ node scripts/pre-commit/pnpm-audit-prod.mjs --audit-level=high
 For an isolated installed fixture, `ZOD_TEST_PROJECT`,
 `DISCORD_SDK_TEST_PROJECT`, `A2UI_TEST_PROJECT` and `NOWISTAY_COMPAT_SDK_ROOT` explicitly select
 that installation. They must identify the tested pinned packages, never a
-substitute schema implementation. Remove each temporary patch, its exact
+substitute schema implementation. The A2UI 0.12 regression also requires
+`A2UI_TEST_VALIDATOR_PROJECT` pointing to an installed Ajv 8.20.0 test fixture
+for actual JSON Schema validation; it is not a runtime dependency. These native
+Node tests are explicit prerequisites, outside the TS-only Vitest discovery.
+Remove each temporary patch, its exact
 registration and guard allowance only when a supported upstream consumer
 release passes the corresponding runtime/type, catalog, browser and audit
 checks without it. A passing audit alone does not prove those contracts.
+
 
 Keep existing insertion anchors when extending these patches: pnpm 12 can apply a zero-context, zero-length insertion one line early. After regeneration and installation, verify installed files against the patch's target blob hashes before testing.
 
