@@ -14,14 +14,14 @@ const PACKAGED_MERGEGUEZ_ROOT = "/app/runtime-plugins/mergeguez-pr-lifecycle";
 const PACKAGED_MERGEGUEZ_ENTRY = `${PACKAGED_MERGEGUEZ_ROOT}/index.mjs`;
 
 /** The shared Gateway facet stays conservative; only the exact packaged record advertises parity. */
-export function projectPackagedMergeguezTaskFlowRuntime(
+function projectPackagedMergeguezTaskFlowRuntime(
   tasks: PluginManagedTaskFlowRuntime,
   record: Pick<PluginRecord, "id" | "source" | "origin" | "rootDir">,
   admission?: ControllerAdmission,
 ): PluginManagedTaskFlowRuntime {
   const controllerParity =
-    tasks.availability.managedFlows === true &&
-    tasks.availability.taskRuns === true &&
+    tasks.availability.managedFlows &&
+    tasks.availability.taskRuns &&
     record.id === "mergeguez-pr-lifecycle" &&
     record.origin === "config" &&
     record.rootDir === PACKAGED_MERGEGUEZ_ROOT &&

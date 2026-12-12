@@ -1,3 +1,5 @@
+import type { SqliteWorkerCommand } from "../infra/sqlite-worker-contract.js";
+import type { ManagedTaskFlowReadOperations } from "../tasks/managed-task-flow-contract.js";
 import type { DatabaseSync } from "node:sqlite";
 import type { Selectable } from "kysely";
 import type { AcpSessionReadInput, AcpSessionRow } from "../acp/runtime/session-meta-keys.js";
@@ -110,8 +112,6 @@ export type OpenClawStateReadAuthority = {
   assertCurrent(this: void): void;
 };
 
-import type { SqliteWorkerCommand } from "../infra/sqlite-worker-contract.js";
-import type { ManagedTaskFlowReadOperations } from "../tasks/managed-task-flow-contract.js";
 
 export type OpenClawStateReadCommand =
   | SqliteWorkerCommand<ManagedTaskFlowReadOperations>

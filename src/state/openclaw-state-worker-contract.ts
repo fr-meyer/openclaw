@@ -1,3 +1,4 @@
+import type { ManagedTaskFlowWorkerOperations } from "../tasks/managed-task-flow-contract.js";
 import type { AuthProfileRowRead, UserModelAuthProfile } from "../agents/auth-profiles/types.js";
 import type { NativeHookRelayStoreWorkerOperations } from "../agents/harness/native-hook-relay-store.worker-contract.js";
 import type { McpOAuthReadOperations } from "../agents/mcp-oauth-store.kernel.js";
@@ -91,7 +92,6 @@ import type { UserProfileWorkerOperations } from "./user-profiles.worker.js";
 export type OpenClawStateWorkerOpenPreparation = { type: "deviceIdentity"; identityKey: string };
 
 /** Commands share one physical shared-state actor; bindings belong to commands, not open input. */
-import type { ManagedTaskFlowWorkerOperations } from "../tasks/managed-task-flow-contract.js";
 
 export type OpenClawStateWorkerOperations = ManagedTaskFlowWorkerOperations &
   WorktreeRetirementOperations &

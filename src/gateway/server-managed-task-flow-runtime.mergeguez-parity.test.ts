@@ -213,7 +213,7 @@ it("projects controller parity through the loaded plugin record, without changin
   const packaged = availability(pluginId, packagedEntry, "config", packagedRoot);
   expect(tasks.availability.controllerParity).toBe(false);
   expect(packaged.controllerParity).toBe(true);
-  expect(packaged.tasks.managedFlows.bindSession).toBe(tasks.managedFlows.bindSession);
+  expect(packaged.tasks.managedFlows).toBe(tasks.managedFlows);
   expect(
     availability(pluginId, oldEntry, "config", oldEntry.slice(0, oldEntry.lastIndexOf("/")))
       .controllerParity,

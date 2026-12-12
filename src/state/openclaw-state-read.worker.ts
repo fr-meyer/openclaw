@@ -200,50 +200,50 @@ serveOwnedWorkerTasks(
                         ok: true,
                         type: command.type,
                         sourceAdmitted,
-                        value: executeManagedTaskFlowReadCommand(command, {
-                          db,
-                          path: input.databasePath,
-                        }),
+                        value: executeManagedTaskFlowReadCommand<"tasks.managedFlows.capacitySnapshot">(
+                          { db, path: input.databasePath },
+                          command,
+                        ),
                       };
                     case "tasks.managedFlows.get":
                       return {
                         ok: true,
                         type: command.type,
                         sourceAdmitted,
-                        value: executeManagedTaskFlowReadCommand(command, {
-                          db,
-                          path: input.databasePath,
-                        }),
+                        value: executeManagedTaskFlowReadCommand<"tasks.managedFlows.get">(
+                          { db, path: input.databasePath },
+                          command,
+                        ),
                       };
                     case "tasks.managedFlows.list":
                       return {
                         ok: true,
                         type: command.type,
                         sourceAdmitted,
-                        value: executeManagedTaskFlowReadCommand(command, {
-                          db,
-                          path: input.databasePath,
-                        }),
+                        value: executeManagedTaskFlowReadCommand<"tasks.managedFlows.list">(
+                          { db, path: input.databasePath },
+                          command,
+                        ),
                       };
                     case "tasks.runs.get":
                       return {
                         ok: true,
                         type: command.type,
                         sourceAdmitted,
-                        value: executeManagedTaskFlowReadCommand(command, {
-                          db,
-                          path: input.databasePath,
-                        }),
+                        value: executeManagedTaskFlowReadCommand<"tasks.runs.get">(
+                          { db, path: input.databasePath },
+                          command,
+                        ),
                       };
                     case "tasks.runs.list":
                       return {
                         ok: true,
                         type: command.type,
                         sourceAdmitted,
-                        value: executeManagedTaskFlowReadCommand(command, {
-                          db,
-                          path: input.databasePath,
-                        }),
+                        value: executeManagedTaskFlowReadCommand<"tasks.runs.list">(
+                          { db, path: input.databasePath },
+                          command,
+                        ),
                       };
                   }
                 }

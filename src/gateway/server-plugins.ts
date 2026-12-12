@@ -196,7 +196,7 @@ function createGatewayPluginRuntimeBindings(
   overridePolicies: PluginSubagentOverridePolicies,
 ): {
   runtime: Pick<PluginRuntime, "gateway" | "hooks" | "nodes" | "subagent"> &
-    Pick<CreatePluginRuntimeOptions, "dispatchReplyFromConfig">;
+    Pick<CreatePluginRuntimeOptions, "dispatchReplyFromConfig" | "managedTaskFlow">;
   retire: () => void;
 } {
   const lifetime = new AbortController();

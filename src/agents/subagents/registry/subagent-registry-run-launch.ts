@@ -260,7 +260,14 @@ export class SubagentLaunchManager extends SubagentRecoveryManager {
         const launch = options.managedFlowLaunch;
         if (launch) {
           const context = captureOpenClawStateWorkerContext();
-          const { assertCurrent: assertLaunchCurrent, ...claim } = launch;
+          const assertLaunchCurrent = () => launch.assertCurrent();
+          const claim = {
+            ownerKey: launch.ownerKey,
+            controllerId: launch.controllerId,
+            flowId: launch.flowId,
+            revision: launch.revision,
+            childSessionKey: launch.childSessionKey,
+          };
           registrationRetained = true;
           return (async () => {
             try {

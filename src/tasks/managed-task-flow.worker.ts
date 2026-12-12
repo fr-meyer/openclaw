@@ -38,11 +38,6 @@ import {
 } from "./managed-task-flow.worker-codec.js";
 
 type Database = Pick<DB, "flow_runs" | "task_runs" | "subagent_runs">;
-export {
-  isManagedTaskFlowReadCommand,
-  isManagedTaskFlowWriteCommand,
-} from "./managed-task-flow-contract.js";
-
 function assertWorker(): void {
   if (isMainThread) {
     throw new Error("Managed task-flow storage requires its admitted SQLite worker");

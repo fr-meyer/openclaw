@@ -596,7 +596,8 @@ export function executeSharedStateCommand(
         if (managedFlowLaunch) {
           const { claim, runId, generation } = managedFlowLaunch;
           const row = values.find((value) => value.run_id === runId);
-          const payload: unknown = row ? JSON.parse(row.payload_json) : undefined;
+          const payload: unknown =
+            row && typeof row.payload_json === "string" ? JSON.parse(row.payload_json) : undefined;
           if (
             !row ||
             row.child_session_key !== claim.childSessionKey ||
@@ -613,7 +614,8 @@ export function executeSharedStateCommand(
         }
         if (managedFlowKillClaim) {
           const row = values.find((value) => value.run_id === managedFlowKillClaim.runId);
-          const payload: unknown = row ? JSON.parse(row.payload_json) : undefined;
+          const payload: unknown =
+            row && typeof row.payload_json === "string" ? JSON.parse(row.payload_json) : undefined;
           if (
             values.length !== 1 || deleteRunIds.length !== 0 || managedFlowLaunch ||
             !row ||

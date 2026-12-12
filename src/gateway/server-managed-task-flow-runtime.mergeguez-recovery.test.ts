@@ -341,7 +341,7 @@ it("lets packaged recovery cancel only its exact native root and holds an unknow
   await withOpenClawTestState(
     { label: "mergeguez-parity-root-cancel", layout: "state-only" },
     async (state) => {
-      await resetSubagentRegistryForTests({ persist: false });
+      resetSubagentRegistryForTests({ persist: false });
       const config = pluginConfig();
       const cfg = {
         agents: { defaults: { workspace: state.stateDir } },
@@ -383,7 +383,7 @@ it("lets packaged recovery cancel only its exact native root and holds an unknow
         sessionKey: rootKey,
         defaultSessionId: sessionId,
       });
-      await addSubagentRunForTests({
+      addSubagentRunForTests({
         runId: rootRunId,
         childSessionKey: rootKey,
         requesterSessionKey: ownerKey,
@@ -398,7 +398,7 @@ it("lets packaged recovery cancel only its exact native root and holds an unknow
       }
       const rootTaskId = root.taskRunId ?? rootRunId;
       const descendantId = "mergeguez-cancel-descendant";
-      await addSubagentRunForTests({
+      addSubagentRunForTests({
         runId: descendantId,
         childSessionKey: "agent:reviewer:subagent:mergeguez-cancel-descendant",
         requesterSessionKey: rootKey,
@@ -407,7 +407,7 @@ it("lets packaged recovery cancel only its exact native root and holds an unknow
         expectsCompletionMessage: false,
       });
       const unclaimedRunId = "mergeguez-cancel-unclaimed-run";
-      await addSubagentRunForTests({
+      addSubagentRunForTests({
         runId: unclaimedRunId,
         childSessionKey: "agent:reviewer:subagent:mergeguez-cancel-unclaimed",
         requesterSessionKey: ownerKey,
@@ -417,7 +417,7 @@ it("lets packaged recovery cancel only its exact native root and holds an unknow
         expectsCompletionMessage: false,
       });
       const foreignRunId = "mergeguez-cancel-foreign-requester";
-      await addSubagentRunForTests({
+      addSubagentRunForTests({
         runId: foreignRunId,
         childSessionKey: "agent:reviewer:subagent:mergeguez-cancel-foreign",
         requesterSessionKey: "agent:other:main",
@@ -427,7 +427,7 @@ it("lets packaged recovery cancel only its exact native root and holds an unknow
         expectsCompletionMessage: false,
       });
       const replacedRunId = "mergeguez-cancel-replaced-generation";
-      await addSubagentRunForTests({
+      addSubagentRunForTests({
         runId: replacedRunId,
         childSessionKey: "agent:reviewer:subagent:mergeguez-cancel-replaced",
         requesterSessionKey: ownerKey,
@@ -678,7 +678,7 @@ it("lets packaged recovery cancel only its exact native root and holds an unknow
       } finally {
         clearActiveEmbeddedRun(sessionId, handle, rootKey);
         await instance.dispose();
-        await resetSubagentRegistryForTests({ persist: false });
+        resetSubagentRegistryForTests({ persist: false });
       }
     },
   );

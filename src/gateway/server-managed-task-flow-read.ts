@@ -23,13 +23,17 @@ export async function executeGatewayManagedTaskFlowRead(
   command: SqliteWorkerCommand<ManagedTaskFlowReadOperations>,
 ): Promise<ManagedTaskFlowReadOperations[keyof ManagedTaskFlowReadOperations]["output"]> {
   const { runWithReadOnlyWorkers, stateContext, assertCurrent, getSignal } = context;
+  const signal = getSignal();
+  signal?.throwIfAborted();
+  assertCurrent();
   const result = await runWithReadOnlyWorkers(() =>
     executeExistingOpenClawStateRead(
       { env: stateContext.environment, path: stateContext.admission.databasePath },
       command,
-      { context: stateContext, current: true, signal: getSignal() },
+      { context: stateContext, current: true },
     ),
   );
+  signal?.throwIfAborted();
   assertCurrent();
   if (!result?.ok || result.type !== command.type || !("value" in result)) {
     throw new Error("Managed task-flow observation database became unavailable");

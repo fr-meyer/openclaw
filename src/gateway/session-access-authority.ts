@@ -25,29 +25,8 @@ import { getSessionRowProjection } from "./session-row-projection-access.js";
 import { authorizeOwnSessionMutation } from "./session-sharing-policy.js";
 import { prepareSessionSharing } from "./session-sharing-read.js";
 
-type RetainedGatewaySessionAccess = {
-  readonly signal: AbortSignal;
-  assertCurrent: () => void;
-  release: () => void;
-};
-
-export type GatewaySessionAccessAuthority = {
-  readonly target: Readonly<{
-    agentId: string;
-    sessionKey: string;
-    sessionId: string;
-    lifecycleRevision?: string;
-  }>;
-  readonly sandboxRequired: boolean;
-  /** Invocation guard, including the admitted model turn when applicable. */
-  assertCurrent: () => void;
-  /** Retain original actor, grant, sharing and tool policy for a viewer or accepted operation. */
-  retain: () => RetainedGatewaySessionAccess;
-  /** Session resource lifetime only. Revoking one collaborator must not destroy shared state. */
-  retainSession: () => RetainedGatewaySessionAccess;
-  /** Router-owned preparation hold; each service borrow has its own release. */
-  release: () => void;
-};
+import type { GatewaySessionAccessAuthority } from "./session-access-authority.types.js";
+export type { GatewaySessionAccessAuthority } from "./session-access-authority.types.js";
 
 function denied(message = "Session access changed; reopen the session before continuing."): never {
   throw new SessionMutationAuthorizationChangedError(

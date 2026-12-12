@@ -73,19 +73,19 @@ export function bindManagedFlowNativeLaunchInWorker(
   }
   const record =
     state && typeof state === "object" && !Array.isArray(state)
-      ? (state as Record<string, unknown>)
+      ? (state as Record<string, unknown>) // SAFETY: guarded non-null, non-array object.
       : undefined;
   const worker =
     record?.activeWorker &&
     typeof record.activeWorker === "object" &&
     !Array.isArray(record.activeWorker)
-      ? (record.activeWorker as Record<string, unknown>)
+      ? (record.activeWorker as Record<string, unknown>) // SAFETY: guarded non-null, non-array object.
       : undefined;
   const launch =
     record?.launchOutcome &&
     typeof record.launchOutcome === "object" &&
     !Array.isArray(record.launchOutcome)
-      ? (record.launchOutcome as Record<string, unknown>)
+      ? (record.launchOutcome as Record<string, unknown>) // SAFETY: guarded non-null, non-array object.
       : undefined;
   if (
     !worker ||
@@ -167,12 +167,12 @@ export function assertManagedFlowNativeKillClaimInWorker(
   }
   const record =
     state && typeof state === "object" && !Array.isArray(state)
-      ? (state as Record<string, unknown>)
+      ? (state as Record<string, unknown>) // SAFETY: guarded non-null, non-array object.
       : undefined;
   const matches = (value: unknown) => {
     const worker =
       value && typeof value === "object" && !Array.isArray(value)
-        ? (value as Record<string, unknown>)
+        ? (value as Record<string, unknown>) // SAFETY: guarded non-null, non-array object.
         : undefined;
     return (
       worker?.sessionKey === claim.childSessionKey &&
@@ -206,7 +206,7 @@ export function assertManagedFlowNativeKillClaimInWorker(
   }
   const run =
     payload && typeof payload === "object" && !Array.isArray(payload)
-      ? (payload as Record<string, unknown>)
+      ? (payload as Record<string, unknown>) // SAFETY: guarded non-null, non-array object.
       : undefined;
   if (
     !run ||

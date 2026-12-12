@@ -22,11 +22,6 @@ import { bindGatewayManagedTaskFlowHost } from "./server-managed-task-flow-bindi
 import type { RetainedNativeLaunch } from "./server-managed-task-flow-binding.types.js";
 import type { GatewayContextResolver } from "./server-methods/types.js";
 
-export {
-  configuredManagedFlowOwners,
-  isClaimedManagedFlowNativeRun,
-} from "./server-managed-task-flow-policy.js";
-
 type TaskFlowRuntime = PluginManagedTaskFlowRuntime;
 type GatewayLifecycleIssuer = (
   record: PluginRecord,

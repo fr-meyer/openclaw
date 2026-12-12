@@ -40,11 +40,11 @@ import {
   mapHttpError,
   parseGitHubPullRequest,
   parseMergeguezReviewEvent,
-  readJsonBody,
+  readLegacyMergeguezJsonBody,
   requestKey,
   requireJsonPost,
   verifySha256Signature,
-  writeJson,
+  writeLegacyMergeguezJson,
 } from "./http.mjs";
 
 const TOOL_NAME = "mergeguez_pr_lifecycle";
@@ -2366,7 +2366,7 @@ function createRouteHandler(options) {
       if (!release) {
         throw new Error("too_many_in_flight");
       }
-      const { body, json } = await readJsonBody(req);
+      const { body, json } = await readLegacyMergeguezJsonBody(req);
       const signatureHeader =
         options.kind === "github"
           ? req.headers["x-hub-signature-256"]
@@ -2380,11 +2380,11 @@ function createRouteHandler(options) {
           ? parseGitHubPullRequest(req, json)
           : parseMergeguezReviewEvent(req, json);
       const outcome = await options.ingest(event);
-      writeJson(res, 202, { ok: true, ...outcome });
+      writeLegacyMergeguezJson(res, 202, { ok: true, ...outcome });
       return true;
     } catch (error) {
       const mapped = mapHttpError(error);
-      writeJson(res, mapped.status, { ok: false, error: mapped.code });
+      writeLegacyMergeguezJson(res, mapped.status, { ok: false, error: mapped.code });
       return true;
     } finally {
       release?.();

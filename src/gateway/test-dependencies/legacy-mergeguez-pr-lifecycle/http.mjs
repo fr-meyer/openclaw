@@ -27,7 +27,7 @@ export function verifySha256Signature(body, secret, signature) {
   return left.length === right.length && timingSafeEqual(left, right);
 }
 
-export async function readJsonBody(req, options = {}) {
+export async function readLegacyMergeguezJsonBody(req, options = {}) {
   const maxBytes = options.maxBytes ?? MAX_BODY_BYTES;
   const timeoutMs = options.timeoutMs ?? BODY_TIMEOUT_MS;
   const chunks = [];
@@ -202,7 +202,7 @@ export function requireJsonPost(req) {
   }
 }
 
-export function writeJson(res, statusCode, body) {
+export function writeLegacyMergeguezJson(res, statusCode, body) {
   if (res.headersSent) {
     return;
   }

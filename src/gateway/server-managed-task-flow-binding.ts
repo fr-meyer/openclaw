@@ -23,7 +23,7 @@ import {
 } from "./server-managed-task-flow-policy.js";
 import { executeGatewayManagedTaskFlowRead } from "./server-managed-task-flow-read.js";
 import { loadGatewaySessionAccessPreparation } from "./session-access-authority-loader.js";
-import type { GatewaySessionAccessAuthority } from "./session-access-authority.js";
+import type { GatewaySessionAccessAuthority } from "./session-access-authority.types.js";
 
 export function bindGatewayManagedTaskFlowHost(
   input: { sessionKey: string; agentId?: string },
