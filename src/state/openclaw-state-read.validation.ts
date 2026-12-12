@@ -3,10 +3,9 @@ import { Check } from "typebox/value";
 import { SKILL_LIBRARY_MAX_SELECTIONS } from "../../packages/gateway-protocol/src/schema/skill-library.js";
 import { UserChannelIdentitySchema } from "../../packages/gateway-protocol/src/schema/users.js";
 import { isPluginBlobReadCommand } from "../plugin-state/plugin-blob-worker-contract.js";
-import type { OpenClawStateReadRequest } from "./openclaw-state-read.types.js";
-
 import { parseAgentSessionKey, isIncognitoSessionKey } from "../routing/session-key.js";
 import { isManagedTaskFlowReadCommand } from "../tasks/managed-task-flow-contract.js";
+import type { OpenClawStateReadRequest } from "./openclaw-state-read.types.js";
 
 function isManagedTaskFlowReadRequest(command: unknown): boolean {
   if (!isManagedTaskFlowReadCommand(command) || !isRecord(command.input)) {
@@ -58,7 +57,6 @@ function isManagedTaskFlowReadRequest(command: unknown): boolean {
   return false;
 }
 
-
 function isTaskSnapshotScope(input: unknown): boolean {
   return (
     isRecord(input) &&
@@ -91,8 +89,8 @@ export function isReadRequest(input: unknown): input is OpenClawStateReadRequest
     typeof coordinatorRuntime.keepAlive === "boolean" &&
     (isManagedTaskFlowReadRequest(input.command) ||
       (input.command.type === "deliveryQueue.outbound" &&
-      (input.command.id === undefined || typeof input.command.id === "string") &&
-      (input.command.mode === "pending" || input.command.mode === "unfinished")) ||
+        (input.command.id === undefined || typeof input.command.id === "string") &&
+        (input.command.mode === "pending" || input.command.mode === "unfinished")) ||
       (input.command.type === "acpSessions.metadata" &&
         Array.isArray(input.command.entries) &&
         input.command.entries.length <= 64 &&

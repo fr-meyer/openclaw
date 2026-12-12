@@ -1,4 +1,3 @@
-import { associateManagedTaskFlowFacet } from "./runtime/managed-task-flow-facet.js";
 import { toSafeImportPath } from "../shared/import-specifier.js";
 import { VERSION } from "../version.js";
 import { runPluginRegistration } from "./api-lifecycle.js";
@@ -18,6 +17,7 @@ import {
   bindGatewayContextResolver,
   getGatewayContextResolver,
 } from "./runtime/gateway-request-scope.js";
+import { associateManagedTaskFlowFacet } from "./runtime/managed-task-flow-facet.js";
 import { createRuntimeBase } from "./runtime/runtime-base.js";
 import type {
   CreatePluginRuntimeOptions,

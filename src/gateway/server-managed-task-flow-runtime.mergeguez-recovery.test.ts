@@ -2,15 +2,6 @@ import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { expect, it } from "vitest";
-import {
-  CONTROLLER_ID,
-  PHASE,
-  createState,
-} from "./test-dependencies/legacy-mergeguez-pr-lifecycle/controller.mjs";
-import {
-  __testing,
-  registerMergeguezPrLifecycle,
-} from "./test-dependencies/legacy-mergeguez-pr-lifecycle/runtime.mjs";
 import { createSubagentRunRecord } from "../agents/subagent-test-fixtures.test-helpers.js";
 import { bindSubagentRunRecord } from "../agents/subagents/registry/subagent-registry.store.codec.js";
 import type { OpenClawConfig } from "../config/types.openclaw.js";
@@ -28,6 +19,15 @@ import { withOpenClawTestState } from "../test-utils/openclaw-test-state.js";
 import { createDirectChatContext } from "./server-chat.agent-events.test-helpers.js";
 import { createGatewayManagedTaskFlowRuntime } from "./server-managed-task-flow-runtime.js";
 import type { GatewayClient } from "./server-methods/client-types.js";
+import {
+  CONTROLLER_ID,
+  PHASE,
+  createState,
+} from "./test-dependencies/legacy-mergeguez-pr-lifecycle/controller.mjs";
+import {
+  __testing,
+  registerMergeguezPrLifecycle,
+} from "./test-dependencies/legacy-mergeguez-pr-lifecycle/runtime.mjs";
 
 const pluginId = "mergeguez-pr-lifecycle";
 const packagedEntry = "/app/runtime-plugins/mergeguez-pr-lifecycle/index.mjs";
@@ -38,10 +38,7 @@ const repo = "fr-meyer/speculoos";
 const headSha = "a".repeat(40);
 const baseSha = "b".repeat(40);
 const runtimePath = fileURLToPath(
-  new URL(
-    "./test-dependencies/legacy-mergeguez-pr-lifecycle/runtime.mjs",
-    import.meta.url,
-  ),
+  new URL("./test-dependencies/legacy-mergeguez-pr-lifecycle/runtime.mjs", import.meta.url),
 );
 const runtimeSha256 = createHash("sha256").update(readFileSync(runtimePath)).digest("hex");
 

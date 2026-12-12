@@ -1,5 +1,3 @@
-import type { SqliteWorkerCommand } from "../infra/sqlite-worker-contract.js";
-import type { ManagedTaskFlowReadOperations } from "../tasks/managed-task-flow-contract.js";
 import type { DatabaseSync } from "node:sqlite";
 import type { Selectable } from "kysely";
 import type { AcpSessionReadInput, AcpSessionRow } from "../acp/runtime/session-meta-keys.js";
@@ -53,6 +51,7 @@ import type {
   ConversationRef,
   SessionBindingRecord,
 } from "../infra/outbound/session-binding.types.js";
+import type { SqliteWorkerCommand } from "../infra/sqlite-worker-contract.js";
 import type { SqliteWorkerStateContext } from "../infra/sqlite-worker-state-context.js";
 import type {
   readInterruptedUpdateCandidate,
@@ -70,6 +69,7 @@ import type {
 } from "../plugin-state/plugin-blob-worker-contract.js";
 import type { AsyncWorkScope } from "../shared/async-work-scope.js";
 import type { SkillLibraryReadOnlyOperations } from "../skills/library/selection-read.kernel.js";
+import type { ManagedTaskFlowReadOperations } from "../tasks/managed-task-flow-contract.js";
 import type {
   TaskRegistryMutationScope,
   TaskRegistryStoreSnapshot,
@@ -111,7 +111,6 @@ export type OpenClawStateReadAuthority = {
   signal: AbortSignal;
   assertCurrent(this: void): void;
 };
-
 
 export type OpenClawStateReadCommand =
   | SqliteWorkerCommand<ManagedTaskFlowReadOperations>

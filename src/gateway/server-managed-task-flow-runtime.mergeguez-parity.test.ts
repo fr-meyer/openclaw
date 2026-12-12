@@ -3,15 +3,6 @@ import { readFileSync } from "node:fs";
 import { Readable } from "node:stream";
 import { fileURLToPath } from "node:url";
 import { expect, it } from "vitest";
-import {
-  CONTROLLER_ID,
-  PHASE,
-  createState,
-} from "./test-dependencies/legacy-mergeguez-pr-lifecycle/controller.mjs";
-import {
-  __testing,
-  registerMergeguezPrLifecycle,
-} from "./test-dependencies/legacy-mergeguez-pr-lifecycle/runtime.mjs";
 import { createSubagentRunRecord } from "../agents/subagent-test-fixtures.test-helpers.js";
 import { bindSubagentRunRecord } from "../agents/subagents/registry/subagent-registry.store.codec.js";
 import type { OpenClawConfig } from "../config/types.openclaw.js";
@@ -35,6 +26,15 @@ import {
   createGatewayManagedTaskFlowRuntime,
 } from "./server-managed-task-flow-runtime.js";
 import type { GatewayClient } from "./server-methods/client-types.js";
+import {
+  CONTROLLER_ID,
+  PHASE,
+  createState,
+} from "./test-dependencies/legacy-mergeguez-pr-lifecycle/controller.mjs";
+import {
+  __testing,
+  registerMergeguezPrLifecycle,
+} from "./test-dependencies/legacy-mergeguez-pr-lifecycle/runtime.mjs";
 
 const pluginId = "mergeguez-pr-lifecycle";
 const packagedRoot = "/app/runtime-plugins/mergeguez-pr-lifecycle";
@@ -47,10 +47,7 @@ const repo = "fr-meyer/speculoos";
 const headSha = "a".repeat(40);
 const baseSha = "b".repeat(40);
 const runtimePath = fileURLToPath(
-  new URL(
-    "./test-dependencies/legacy-mergeguez-pr-lifecycle/runtime.mjs",
-    import.meta.url,
-  ),
+  new URL("./test-dependencies/legacy-mergeguez-pr-lifecycle/runtime.mjs", import.meta.url),
 );
 const runtimeSha256 = createHash("sha256").update(readFileSync(runtimePath)).digest("hex");
 
@@ -201,7 +198,8 @@ it("projects controller parity through the loaded plugin record, without changin
   ) => {
     const record = createPluginRecord({ id, source, origin, rootDir });
     builder.registry.plugins.push(record);
-    const observed = builder.createApi(record, { config: {}, registrationMode: "full" }).runtime.tasks;
+    const observed = builder.createApi(record, { config: {}, registrationMode: "full" }).runtime
+      .tasks;
     const capability: unknown = Reflect.get(observed, "availability");
     const controllerParity =
       typeof capability === "object" &&
@@ -218,15 +216,15 @@ it("projects controller parity through the loaded plugin record, without changin
     availability(pluginId, oldEntry, "config", oldEntry.slice(0, oldEntry.lastIndexOf("/")))
       .controllerParity,
   ).toBe(false);
-  expect(
-    availability(pluginId, packagedEntry, "global", packagedRoot).controllerParity,
-  ).toBe(false);
-  expect(
-    availability(pluginId, packagedEntry, "config", "/tmp/forged").controllerParity,
-  ).toBe(false);
-  expect(
-    availability("unrelated", packagedEntry, "config", packagedRoot).controllerParity,
-  ).toBe(false);
+  expect(availability(pluginId, packagedEntry, "global", packagedRoot).controllerParity).toBe(
+    false,
+  );
+  expect(availability(pluginId, packagedEntry, "config", "/tmp/forged").controllerParity).toBe(
+    false,
+  );
+  expect(availability("unrelated", packagedEntry, "config", packagedRoot).controllerParity).toBe(
+    false,
+  );
 });
 
 it("activates the packaged controller only for the real Gateway owner and exact source pin", async () => {

@@ -19,13 +19,12 @@ import {
 } from "./operator-role-policy.js";
 import { captureGatewayOperatorRunAuthority } from "./operator-run-authority.js";
 import type { GatewayClient, GatewayRequestContext } from "./server-methods/types.js";
+import type { GatewaySessionAccessAuthority } from "./session-access-authority.types.js";
 import { SessionMutationAuthorizationChangedError } from "./session-mutation-authorization-error.js";
 import { resolveSessionResourceToolPolicy } from "./session-resource-tool-policy.js";
 import { getSessionRowProjection } from "./session-row-projection-access.js";
 import { authorizeOwnSessionMutation } from "./session-sharing-policy.js";
 import { prepareSessionSharing } from "./session-sharing-read.js";
-
-import type { GatewaySessionAccessAuthority } from "./session-access-authority.types.js";
 export type { GatewaySessionAccessAuthority } from "./session-access-authority.types.js";
 
 function denied(message = "Session access changed; reopen the session before continuing."): never {

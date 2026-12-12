@@ -1,4 +1,3 @@
-import { getManagedTaskFlowFacet } from "./runtime/managed-task-flow-facet.js";
 import { createHostChannelInboundEventContextBuilder } from "../channels/inbound-event/host-context-builder.js";
 import { createHostChannelIngressRuntime } from "../channels/message-access/runtime.js";
 import { createChannelIngressDrain } from "../channels/message/ingress-drain.js";
@@ -17,7 +16,6 @@ import {
 } from "../plugin-state/plugin-state-store.js";
 import { createLazyRuntimeSurface } from "../shared/lazy-runtime.js";
 import { PluginTrustRefusalError } from "./plugin-trust.js";
-import { createPackagedMergeguezTaskFlowProjector } from "./registry-runtime-task-flow.js";
 import {
   capturePluginLifecycleAuthority,
   getPluginRecordRegistry,
@@ -26,6 +24,7 @@ import {
   isPluginRegistryPreparing,
   revokePluginRecord,
 } from "./registry-lifecycle.js";
+import { createPackagedMergeguezTaskFlowProjector } from "./registry-runtime-task-flow.js";
 import type { PluginRegistryState } from "./registry-state.js";
 import type { PluginRecord, PluginRegistry } from "./registry-types.js";
 import {
@@ -35,6 +34,7 @@ import {
   getPluginRuntimeGatewayRequestScope,
   withPluginRuntimePluginScope,
 } from "./runtime/gateway-request-scope.js";
+import { getManagedTaskFlowFacet } from "./runtime/managed-task-flow-facet.js";
 import type { PluginRuntime } from "./runtime/types.js";
 
 export function createPluginRuntimeResolver(state: PluginRegistryState) {

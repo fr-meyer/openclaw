@@ -89,7 +89,9 @@ export function createPackagedMergeguezTaskFlowProjector(
   let cached:
     | { source: PluginManagedTaskFlowRuntime; value: PluginManagedTaskFlowRuntime }
     | undefined;
-  return (source: PluginManagedTaskFlowRuntime | undefined): PluginManagedTaskFlowRuntime | undefined => {
+  return (
+    source: PluginManagedTaskFlowRuntime | undefined,
+  ): PluginManagedTaskFlowRuntime | undefined => {
     if (!source) {
       return source;
     }

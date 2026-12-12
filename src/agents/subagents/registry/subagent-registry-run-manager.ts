@@ -78,7 +78,9 @@ class SubagentRunManager extends SubagentLaunchManager {
     }
   };
 
-  private prepareSubagentRunKill(claimParams: ClaimSubagentRunKillParams): { entry: SubagentRunRecord; claim: NonNullable<SubagentRunRecord["killIntent"]> } | undefined {
+  private prepareSubagentRunKill(
+    claimParams: ClaimSubagentRunKillParams,
+  ): { entry: SubagentRunRecord; claim: NonNullable<SubagentRunRecord["killIntent"]> } | undefined {
     const runId = claimParams.runId.trim();
     const entry = this.options.runs.get(runId);
     if (
@@ -140,7 +142,8 @@ class SubagentRunManager extends SubagentLaunchManager {
           assertCurrent: () => {
             params.assertCurrent();
             if (
-              this.options.runs.get(entry.runId) !== entry || entry.killIntent !== claim ||
+              this.options.runs.get(entry.runId) !== entry ||
+              entry.killIntent !== claim ||
               entry.generation !== params.managedFlowKillClaim.generation ||
               (claim.lifecycleGeneration !== undefined &&
                 !isAgentEventLifecycleGenerationCurrent(claim.lifecycleGeneration))
@@ -154,8 +157,10 @@ class SubagentRunManager extends SubagentLaunchManager {
     } catch (error) {
       // Unknown/committed outcomes keep the exact intent for existing recovery, never replay.
       if (
-        error instanceof SubagentRegistryWriteError && error.outcome === "not-committed" &&
-        this.options.runs.get(entry.runId) === entry && entry.killIntent === claim
+        error instanceof SubagentRegistryWriteError &&
+        error.outcome === "not-committed" &&
+        this.options.runs.get(entry.runId) === entry &&
+        entry.killIntent === claim
       ) {
         entry.killIntent = undefined;
       }

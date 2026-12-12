@@ -295,7 +295,10 @@ export class SubagentLaunchManager extends SubagentRecoveryManager {
                 ...registeredRunIds,
               );
             } catch (error) {
-              if (error instanceof SubagentRegistryWriteError && error.outcome !== "not-committed") {
+              if (
+                error instanceof SubagentRegistryWriteError &&
+                error.outcome !== "not-committed"
+              ) {
                 // Accepted or unknown writes retain their real registry owner for recovery.
                 // The rejecting Gateway path still must not start a model or retry the write.
                 activateRegistrationLifecycle();

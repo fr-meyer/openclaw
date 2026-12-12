@@ -61,6 +61,8 @@ import {
   selectSkillLibraryRevisionMetadataBatch,
   selectSkillLibraryRevisionManifestsBatch,
 } from "../skills/library/selection-read.kernel.js";
+import { isManagedTaskFlowReadCommand } from "../tasks/managed-task-flow-contract.js";
+import { executeManagedTaskFlowReadCommand } from "../tasks/managed-task-flow.worker.js";
 import {
   readTaskRegistryMutationSnapshotInDatabase,
   readTaskRegistrySnapshot,
@@ -85,8 +87,6 @@ import {
 } from "./openclaw-state-read-snapshot-loader.js";
 import type { OpenClawStateReadReply } from "./openclaw-state-read.types.js";
 import { isReadRequest } from "./openclaw-state-read.validation.js";
-import { isManagedTaskFlowReadCommand } from "../tasks/managed-task-flow-contract.js";
-import { executeManagedTaskFlowReadCommand } from "../tasks/managed-task-flow.worker.js";
 import { encodeOpenClawStateWorkerError } from "./openclaw-state-worker-error.js";
 import { findSessionRepositoryWorkspaceInDatabase } from "./session-repository-workspaces.js";
 import {
@@ -200,10 +200,11 @@ serveOwnedWorkerTasks(
                         ok: true,
                         type: command.type,
                         sourceAdmitted,
-                        value: executeManagedTaskFlowReadCommand<"tasks.managedFlows.capacitySnapshot">(
-                          { db, path: input.databasePath },
-                          command,
-                        ),
+                        value:
+                          executeManagedTaskFlowReadCommand<"tasks.managedFlows.capacitySnapshot">(
+                            { db, path: input.databasePath },
+                            command,
+                          ),
                       };
                     case "tasks.managedFlows.get":
                       return {

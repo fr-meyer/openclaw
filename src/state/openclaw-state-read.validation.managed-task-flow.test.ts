@@ -1,5 +1,5 @@
-import { captureStateDatabaseCoordinatorRuntime } from "../infra/state-database-coordinator.js";
 import { describe, expect, it } from "vitest";
+import { captureStateDatabaseCoordinatorRuntime } from "../infra/state-database-coordinator.js";
 import { isReadRequest } from "./openclaw-state-read.validation.js";
 
 const ownerKey = "agent:main:publisher";

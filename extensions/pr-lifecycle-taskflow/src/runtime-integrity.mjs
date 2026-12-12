@@ -64,22 +64,18 @@ export function executableSourceSet(options = {}) {
     index: hashSourceFile(INDEX_SOURCE_PATH, reader),
     runtime: createHash("sha256")
       .update(
-        RUNTIME_SOURCE_PATHS
-          .map(
-            (path) =>
-              path.slice(path.lastIndexOf("/") + 1) + ":" + hashSourceFile(path, reader) + "\n",
-          )
-          .join(""),
+        RUNTIME_SOURCE_PATHS.map(
+          (path) =>
+            path.slice(path.lastIndexOf("/") + 1) + ":" + hashSourceFile(path, reader) + "\n",
+        ).join(""),
       )
       .digest("hex"),
     controller: createHash("sha256")
       .update(
-        CONTROLLER_SOURCE_PATHS
-          .map(
-            (path) =>
-              path.slice(path.lastIndexOf("/") + 1) + ":" + hashSourceFile(path, reader) + "\n",
-          )
-          .join(""),
+        CONTROLLER_SOURCE_PATHS.map(
+          (path) =>
+            path.slice(path.lastIndexOf("/") + 1) + ":" + hashSourceFile(path, reader) + "\n",
+        ).join(""),
       )
       .digest("hex"),
     http: hashSourceFile(HTTP_SOURCE_PATH, reader),
@@ -136,8 +132,7 @@ function registeredSourceProvenance(options) {
       ) {
         return result;
       }
-      durable &&=
-        !isDisposableRuntimePath(sourcePath) && !isDisposableRuntimePath(canonicalPath);
+      durable &&= !isDisposableRuntimePath(sourcePath) && !isDisposableRuntimePath(canonicalPath);
     }
     return { ...result, durable, verified: true };
   } catch {
