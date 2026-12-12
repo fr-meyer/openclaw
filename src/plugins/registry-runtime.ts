@@ -1,3 +1,4 @@
+import { getManagedTaskFlowFacet } from "./runtime/managed-task-flow-facet.js";
 import { createHostChannelInboundEventContextBuilder } from "../channels/inbound-event/host-context-builder.js";
 import { createHostChannelIngressRuntime } from "../channels/message-access/runtime.js";
 import { createChannelIngressDrain } from "../channels/message/ingress-drain.js";
@@ -16,6 +17,7 @@ import {
 } from "../plugin-state/plugin-state-store.js";
 import { createLazyRuntimeSurface } from "../shared/lazy-runtime.js";
 import { PluginTrustRefusalError } from "./plugin-trust.js";
+import { createPackagedMergeguezTaskFlowProjector } from "./registry-runtime-task-flow.js";
 import {
   capturePluginLifecycleAuthority,
   getPluginRecordRegistry,
@@ -25,7 +27,7 @@ import {
   revokePluginRecord,
 } from "./registry-lifecycle.js";
 import type { PluginRegistryState } from "./registry-state.js";
-import type { PluginRecord } from "./registry-types.js";
+import type { PluginRecord, PluginRegistry } from "./registry-types.js";
 import {
   bindGatewayContextResolver,
   getCanonicalGatewayContextResolver,
@@ -218,24 +220,41 @@ export function createPluginRuntimeResolver(state: PluginRegistryState) {
         });
       }
     };
+    const currentInvocationRegistry = (): PluginRegistry =>
+      getPluginRuntimeGatewayRequestScope()?.pluginRegistry ?? currentRegistry();
+
+    const runWithPluginScope = <T>(
+      run: () => T,
+      requireActive = true,
+      selectedRegistry?: PluginRegistry,
+    ): T => {
+      if (requireActive) {
+        assertRuntimeCurrent();
+      }
+      const scopedRegistry = selectedRegistry ?? currentRegistry();
+      return withPluginRuntimePluginScope(
+        {
+          pluginId,
+          pluginSource: record.source,
+          pluginOrigin: record.origin,
+          pluginTrustedOfficialInstall: record.trustedOfficialInstall,
+        },
+        run,
+        scopedRegistry,
+      );
+    };
+    const invokeSelectedRuntime = <T>(run: () => T): T => {
+      assertRuntimeCurrent();
+      return runWithPluginScope(run, false, currentInvocationRegistry());
+    };
+    const projectTasks = createPackagedMergeguezTaskFlowProjector(record, {
+      assertCurrent: assertRuntimeCurrent,
+      record,
+      invoke: invokeSelectedRuntime,
+      currentView: currentInvocationRegistry,
+    });
     const runtime = new Proxy(registryParams.runtime, {
       get(target, prop, receiver) {
-        const runWithPluginScope = <T>(run: () => T, requireActive = true): T => {
-          if (requireActive) {
-            assertRuntimeCurrent();
-          }
-          const scopedRegistry = currentRegistry();
-          return withPluginRuntimePluginScope(
-            {
-              pluginId,
-              pluginSource: record.source,
-              pluginOrigin: record.origin,
-              pluginTrustedOfficialInstall: record.trustedOfficialInstall,
-            },
-            run,
-            scopedRegistry,
-          );
-        };
         const getRuntimeProperty = () => {
           try {
             return Reflect.get(target, prop, receiver);
@@ -243,6 +262,17 @@ export function createPluginRuntimeResolver(state: PluginRegistryState) {
             return addPluginRuntimeResolutionContext({ error, record, prop });
           }
         };
+        if (
+          prop === "tasks" &&
+          (record.id === "pr-lifecycle-taskflow" || record.id === "mergeguez-pr-lifecycle")
+        ) {
+          const facet = getManagedTaskFlowFacet(target);
+          if (!facet) {
+            // This controller must never fall back to main's unrelated legacy Tasks.
+            throw new Error("Lifecycle controller native TaskFlow producer is unavailable");
+          }
+          return projectTasks(facet);
+        }
         if (prop === "state") {
           const baseState = getRuntimeProperty();
           return {

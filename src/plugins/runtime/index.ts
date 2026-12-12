@@ -1,3 +1,4 @@
+import { associateManagedTaskFlowFacet } from "./managed-task-flow-facet.js";
 import { resolveSandboxWorkspaceAuthority } from "../../agents/sandbox/workspace-authority.js";
 // Plugin runtime entrypoint assembles runtime helpers available to activated plugins.
 import { getRuntimeConfig } from "../../config/config.js";
@@ -279,6 +280,9 @@ export const createPluginRuntime: PluginRuntimeFactory = (
   ] as const) {
     const value = runtime[key];
     Object.defineProperty(runtime, key, { get: () => value });
+  }
+  if (_options.managedTaskFlow) {
+    associateManagedTaskFlowFacet(runtime, _options.managedTaskFlow);
   }
   return runtime;
 };

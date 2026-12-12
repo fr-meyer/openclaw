@@ -107,7 +107,13 @@ import {
   executeSkillUploadCommand,
 } from "../skills/lifecycle/upload-store.worker.js";
 import * as skillWorkshop from "../skills/workshop/store.worker.js";
+import {
+  assertManagedFlowNativeKillClaimInWorker,
+  bindManagedFlowNativeLaunchInWorker,
+} from "../tasks/managed-task-flow-kill-claim.worker.js";
 import { isTaskRegistryWorkerCommand } from "../tasks/task-registry.worker-contract.js";
+import { isManagedTaskFlowWriteCommand } from "../tasks/managed-task-flow-contract.js";
+import { executeManagedTaskFlowWriteCommand } from "../tasks/managed-task-flow.worker.js";
 import { executeTaskRegistryCommand } from "../tasks/task-registry.worker.js";
 import { executeTranscriptRead } from "../transcripts/store-worker-read.js";
 import {
@@ -293,6 +299,12 @@ export function executeSharedStateCommand(
         })?.record,
       { path: context.databasePath, env: getSqliteWorkerStateContext().environment },
     );
+  }
+  if (isManagedTaskFlowWriteCommand(command)) {
+    return executeManagedTaskFlowWriteCommand(command, {
+      path: context.databasePath,
+      env: getSqliteWorkerStateContext().environment,
+    });
   }
   if (isTaskRegistryWorkerCommand(command)) {
     return executeTaskRegistryCommand(
@@ -576,11 +588,46 @@ export function executeSharedStateCommand(
     }
   }
   if (command.type === "subagents.persistChanges") {
-    const { writeId, values, deleteRunIds } = command.input;
+    const { writeId, values, deleteRunIds, managedFlowLaunch, managedFlowKillClaim } = command.input;
     let committed = false;
     try {
       runOpenClawStateWriteTransaction((writer) => {
         requestSqliteWorkerOperationAdmission({ stage: "transaction", facts: writeId });
+        if (managedFlowLaunch) {
+          const { claim, runId, generation } = managedFlowLaunch;
+          const row = values.find((value) => value.run_id === runId);
+          const payload: unknown = row ? JSON.parse(row.payload_json) : undefined;
+          if (
+            !row ||
+            row.child_session_key !== claim.childSessionKey ||
+            row.requester_session_key !== claim.ownerKey ||
+            !payload ||
+            typeof payload !== "object" ||
+            !("runId" in payload) || payload.runId !== runId ||
+            !("generation" in payload) || payload.generation !== generation ||
+            !("label" in payload) || payload.label !== `plugin:${claim.controllerId.replace(/\/v1$/, "")}`
+          ) {
+            throw new Error("Managed flow launch does not match its actual registration row");
+          }
+          bindManagedFlowNativeLaunchInWorker(writer, claim, runId, generation);
+        }
+        if (managedFlowKillClaim) {
+          const row = values.find((value) => value.run_id === managedFlowKillClaim.runId);
+          const payload: unknown = row ? JSON.parse(row.payload_json) : undefined;
+          if (
+            values.length !== 1 || deleteRunIds.length !== 0 || managedFlowLaunch ||
+            !row ||
+            row.child_session_key !== managedFlowKillClaim.childSessionKey ||
+            row.requester_session_key !== managedFlowKillClaim.ownerKey ||
+            !payload || typeof payload !== "object" ||
+            !("runId" in payload) || payload.runId !== managedFlowKillClaim.runId ||
+            !("killIntent" in payload) || !payload.killIntent ||
+            !("generation" in payload) || payload.generation !== managedFlowKillClaim.generation
+          ) {
+            throw new Error("Managed flow cancellation lacks its actual root kill intent");
+          }
+          assertManagedFlowNativeKillClaimInWorker(writer, managedFlowKillClaim);
+        }
         writeSubagentRunValuesInDatabase(writer, values, deleteRunIds);
         requestSqliteWorkerOperationAdmission({ stage: "commit", facts: writeId });
         deferSqlitePostCommitPublication(writer.db, () => {

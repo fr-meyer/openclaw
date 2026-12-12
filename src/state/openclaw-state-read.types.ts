@@ -110,7 +110,11 @@ export type OpenClawStateReadAuthority = {
   assertCurrent(this: void): void;
 };
 
+import type { SqliteWorkerCommand } from "../infra/sqlite-worker-contract.js";
+import type { ManagedTaskFlowReadOperations } from "../tasks/managed-task-flow-contract.js";
+
 export type OpenClawStateReadCommand =
+  | SqliteWorkerCommand<ManagedTaskFlowReadOperations>
   | { type: "deliveryQueue.outbound"; id?: string; mode: "pending" | "unfinished" }
   | { type: "config.snapshot.read" }
   | { type: "acpSessions.metadata"; entries: readonly AcpSessionReadInput[] }
@@ -206,6 +210,14 @@ export type OpenClawStateReadRequest = {
   command: OpenClawStateReadCommand | { type: "admit" };
 };
 export type OpenClawStateReadReply = (
+  | {
+      [Kind in keyof ManagedTaskFlowReadOperations]: {
+        ok: true;
+        type: Kind;
+        sourceAdmitted: true;
+        value: ManagedTaskFlowReadOperations[Kind]["output"];
+      };
+    }[keyof ManagedTaskFlowReadOperations]
   | {
       ok: true;
       type: "deliveryQueue.outbound";

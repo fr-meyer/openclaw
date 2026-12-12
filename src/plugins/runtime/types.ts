@@ -5,6 +5,10 @@ import type { NodePluginToolDescriptor } from "../../../packages/gateway-protoco
 import type { AgentWaitResult } from "../../agents/run-wait.types.js";
 import type { OpenClawConfig } from "../../config/types.openclaw.js";
 import type { OperatorScope } from "../../gateway/operator-scopes.js";
+import type {
+  BoundManagedTaskFlows,
+  BoundManagedTaskRuns,
+} from "../../tasks/managed-task-flow-contract.js";
 import type { SubagentExecution } from "./subagent-execution.types.js";
 import type { PluginRuntimeCore, RuntimeLogger } from "./types-core.js";
 
@@ -13,12 +17,40 @@ export type { SubagentExecution } from "./subagent-execution.types.js";
 
 type PluginRuntimeChannel = import("./types-channel.js").PluginRuntimeChannel;
 
+/** Identity evidence from the real Gateway provider, not a native launch grant. */
+export type PluginLifecycleControllerCapability = Readonly<{
+  authorityVersion: 1;
+  pluginId: "pr-lifecycle-taskflow";
+  source: string;
+  rootDir: string;
+  managedFlows: true;
+  taskRuns: true;
+  nativeLaunch: true;
+}>;
+
+/** Narrow released-controller compatibility, not the removed canonical Tasks/TaskFlow API. */
+export type PluginManagedTaskFlowRuntime = {
+  readonly authorityVersion: 1;
+  readonly lifecycleController?: PluginLifecycleControllerCapability;
+  readonly availability: Readonly<{
+    managedFlows: boolean;
+    taskRuns: boolean;
+    controllerParity: boolean;
+    canonicalTaskCreate: false;
+    workerLaunch: false;
+  }>;
+  managedFlows: { bindSession(input: { sessionKey: string }): BoundManagedTaskFlows };
+  runs: { bindSession(input: { sessionKey: string; agentId?: string }): BoundManagedTaskRuns };
+};
+
 // ── Subagent runtime types ──────────────────────────────────────────
 
 type SubagentRunParams = {
   /** Revalidate command authority at the host's run admission boundary. */
   assertCurrent?: () => void;
   sessionKey: string;
+  /** Opaque owner-bound capability from a managed flow's exact prelaunch window. */
+  managedFlowLaunch?: object;
   message: string;
   /** Run with an exact empty tool surface. */
   disableTools?: boolean;
@@ -35,6 +67,8 @@ type SubagentRunParams = {
   /** Deliver the completion to the authenticated requester of the current hook invocation. */
   completionDelivery?: "current-requester";
   idempotencyKey?: string;
+  /** Existing Gateway agent timeout in seconds; preserved for released plugin runs. */
+  runTimeoutSeconds?: number;
   cwd?: string;
 };
 
@@ -137,6 +171,8 @@ export type RuntimeGatewayRequestOptions = {
 };
 
 /** Trusted in-process runtime surface injected into native plugins. */
+// The native compatibility facade replaces only the retired canonical Tasks slot.
+// Keep every other current-main Core SDK member; do not intersect incompatible task APIs.
 export type PluginRuntime = PluginRuntimeCore & {
   gateway: {
     /** Whether this process owns an active Gateway request context. */
@@ -224,6 +260,7 @@ export type CreatePluginRuntimeOptions = {
   gateway?: PluginRuntime["gateway"];
   hooks?: PluginRuntime["hooks"];
   subagent?: PluginRuntime["subagent"];
+  managedTaskFlow?: PluginManagedTaskFlowRuntime;
   nodes?: PluginRuntime["nodes"];
   /** Native policy facades avoid re-evaluating SDK dependencies during registration. */
   modelAuth?: PluginRuntime["modelAuth"];

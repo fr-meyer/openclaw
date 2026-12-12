@@ -1,4 +1,5 @@
 import type { SubagentEndReason } from "../../../context-engine/types.js";
+import type { ManagedFlowNativeLaunchAuthority } from "../../../tasks/managed-task-flow-kill-claim.worker.js";
 import type { DeliveryContext } from "../../../utils/delivery-context.types.js";
 import type { AgentRunTerminalReplySnapshot } from "../../agent-run-terminal-reply.types.js";
 import type { AgentRunSessionTarget } from "../../run-session-target.types.js";
@@ -246,6 +247,7 @@ export type SubagentRegistrationScope = {
 };
 
 export type RegisterSubagentRunOptions = {
+  managedFlowLaunch?: ManagedFlowNativeLaunchAuthority;
   assertCurrent?: () => void;
   retainOwnership?: (scope: SubagentRegistrationScope) => void;
 };

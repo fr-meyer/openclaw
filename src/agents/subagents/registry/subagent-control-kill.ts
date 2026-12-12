@@ -8,6 +8,7 @@ import {
 } from "../../../infra/agent-events.js";
 import { formatErrorMessage } from "../../../infra/errors.js";
 import { SUBAGENT_KILL_TASK_ERROR } from "../../../tasks/detached-task-runtime-contract.js";
+import type { ManagedFlowNativeKillClaim } from "../../../tasks/managed-task-flow-kill-claim.worker.js";
 import {
   captureTaskCancellationControl,
   type TaskCancellationControl,
@@ -291,6 +292,7 @@ async function killLatestSubagentRun(params: {
   scope: KillScope;
   suppressTaskDelivery?: boolean;
   beforeSessionKill?: () => boolean;
+  managedFlowKillClaim?: ManagedFlowNativeKillClaim;
   expectedRunId?: string;
   expectedGeneration?: number;
   expectedOwnerKey?: string;
@@ -547,6 +549,7 @@ export async function killSubagentRunAdmin(
   params: SubagentAdminKillParams,
   control?: {
     assertCurrent: () => void;
+    managedFlowKillClaim?: ManagedFlowNativeKillClaim;
     beforeSessionKill?: () => boolean;
     preparePublication?: KillPublicationPreparation;
   },
@@ -593,6 +596,7 @@ export async function killSubagentRunAdmin(
         tree,
         scope,
         beforeSessionKill: control?.beforeSessionKill,
+        managedFlowKillClaim: control?.managedFlowKillClaim,
         // Resolve stable task identity once; a later replacement must not inherit this Stop.
         expectedRunId: expectedRunId || (expectedTaskRunId ? entry.runId : undefined),
         expectedGeneration: params.expectedGeneration,

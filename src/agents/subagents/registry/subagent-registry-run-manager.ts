@@ -10,8 +10,10 @@ import {
 import { createSubsystemLogger } from "../../../logging/subsystem.js";
 import { clearGatewayContextResolver } from "../../../plugins/runtime/gateway-request-scope.js";
 import { runWithGatewayIndependentRootWorkAdmission } from "../../../process/gateway-work-admission.js";
+import { captureOpenClawStateWorkerContext } from "../../../state/openclaw-state-worker-context.js";
 import { SUBAGENT_KILL_TASK_ERROR } from "../../../tasks/detached-task-runtime-contract.js";
 import { finalizeTaskRunByRunId } from "../../../tasks/detached-task-runtime.js";
+import type { ManagedFlowNativeKillClaim } from "../../../tasks/managed-task-flow-kill-claim.worker.js";
 import { withSubagentOutcomeTiming } from "../announce/subagent-announce-output.js";
 import { updateSwarmCollectorCompletion } from "../swarm/swarm-collector.js";
 import { isSwarmRunActive, removeQueuedSwarmRun } from "../swarm/swarm-scheduler.js";
@@ -23,6 +25,7 @@ import {
   safeRemoveAttachmentsDir,
   updateSubagentArchiveAtMs,
 } from "./subagent-registry-helpers.js";
+import { SubagentRegistryWriteError } from "./subagent-registry-persistence.js";
 import { SubagentLaunchManager } from "./subagent-registry-run-launch.js";
 import type { SubagentManagerOptions } from "./subagent-registry-run-wait.js";
 import type { SubagentRunRecord } from "./subagent-registry.types.js";
@@ -30,6 +33,14 @@ import type { SubagentRunRecord } from "./subagent-registry.types.js";
 export { preserveSubagentRunForRestart } from "./subagent-registry-run-wait.js";
 
 const log = createSubsystemLogger("agents/subagent-registry");
+
+type ClaimSubagentRunKillParams = {
+  runId: string;
+  expected: SubagentRunRecord;
+  sessionId?: string;
+  sessionLifecycleRevision?: string;
+  suppressTaskDelivery?: boolean;
+};
 
 class SubagentRunManager extends SubagentLaunchManager {
   readonly releaseSubagentRun = (runId: string): void => {
@@ -67,13 +78,7 @@ class SubagentRunManager extends SubagentLaunchManager {
     }
   };
 
-  readonly claimSubagentRunKill = (claimParams: {
-    runId: string;
-    expected: SubagentRunRecord;
-    sessionId?: string;
-    sessionLifecycleRevision?: string;
-    suppressTaskDelivery?: boolean;
-  }): SubagentRunRecord["killIntent"] => {
+  private prepareSubagentRunKill(claimParams: ClaimSubagentRunKillParams): { entry: SubagentRunRecord; claim: NonNullable<SubagentRunRecord["killIntent"]> } | undefined {
     const runId = claimParams.runId.trim();
     const entry = this.options.runs.get(runId);
     if (
@@ -94,10 +99,66 @@ class SubagentRunManager extends SubagentLaunchManager {
       suppressTaskDelivery: claimParams.suppressTaskDelivery === true ? true : undefined,
     };
     entry.killIntent = claim;
+    return { entry, claim };
+  }
+
+  readonly claimSubagentRunKill = (
+    params: ClaimSubagentRunKillParams,
+  ): SubagentRunRecord["killIntent"] => {
+    const prepared = this.prepareSubagentRunKill(params);
+    if (!prepared) {
+      return undefined;
+    }
+    const { entry, claim } = prepared;
     try {
-      this.options.persistOrThrow(runId);
+      this.options.persistOrThrow(entry.runId);
     } catch (error) {
       entry.killIntent = undefined;
+      throw error;
+    }
+    return claim;
+  };
+
+  readonly claimManagedFlowSubagentRunKill = async (
+    params: ClaimSubagentRunKillParams & {
+      managedFlowKillClaim: ManagedFlowNativeKillClaim;
+      assertCurrent(): void;
+    },
+  ): Promise<SubagentRunRecord["killIntent"]> => {
+    const context = captureOpenClawStateWorkerContext();
+    params.assertCurrent();
+    const prepared = this.prepareSubagentRunKill(params);
+    if (!prepared) {
+      return undefined;
+    }
+    const { entry, claim } = prepared;
+    try {
+      await this.options.persistAsyncOrThrow(
+        context,
+        {
+          managedFlowKillClaim: params.managedFlowKillClaim,
+          assertCurrent: () => {
+            params.assertCurrent();
+            if (
+              this.options.runs.get(entry.runId) !== entry || entry.killIntent !== claim ||
+              entry.generation !== params.managedFlowKillClaim.generation ||
+              (claim.lifecycleGeneration !== undefined &&
+                !isAgentEventLifecycleGenerationCurrent(claim.lifecycleGeneration))
+            ) {
+              throw new Error("Managed flow root kill owner changed before commit");
+            }
+          },
+        },
+        entry.runId,
+      );
+    } catch (error) {
+      // Unknown/committed outcomes keep the exact intent for existing recovery, never replay.
+      if (
+        error instanceof SubagentRegistryWriteError && error.outcome === "not-committed" &&
+        this.options.runs.get(entry.runId) === entry && entry.killIntent === claim
+      ) {
+        entry.killIntent = undefined;
+      }
       throw error;
     }
     return claim;

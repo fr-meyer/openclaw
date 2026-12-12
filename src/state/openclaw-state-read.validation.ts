@@ -5,6 +5,60 @@ import { UserChannelIdentitySchema } from "../../packages/gateway-protocol/src/s
 import { isPluginBlobReadCommand } from "../plugin-state/plugin-blob-worker-contract.js";
 import type { OpenClawStateReadRequest } from "./openclaw-state-read.types.js";
 
+import { parseAgentSessionKey, isIncognitoSessionKey } from "../routing/session-key.js";
+import { isManagedTaskFlowReadCommand } from "../tasks/managed-task-flow-contract.js";
+
+function isManagedTaskFlowReadRequest(command: unknown): boolean {
+  if (!isManagedTaskFlowReadCommand(command) || !isRecord(command.input)) {
+    return false;
+  }
+  const input: Record<string, unknown> = command.input;
+  if (
+    typeof input.ownerKey !== "string" ||
+    input.ownerKey !== input.ownerKey.trim() ||
+    !parseAgentSessionKey(input.ownerKey) ||
+    isIncognitoSessionKey(input.ownerKey) ||
+    typeof input.controllerId !== "string" ||
+    !input.controllerId.trim() ||
+    input.controllerId !== input.controllerId.trim()
+  ) {
+    return false;
+  }
+  switch (command.type) {
+    case "tasks.managedFlows.capacitySnapshot": {
+      const owners = input.ownerSessionKeys;
+      return (
+        Array.isArray(owners) &&
+        owners.length >= 1 &&
+        owners.length <= 64 &&
+        owners.includes(input.ownerKey) &&
+        new Set(owners).size === owners.length &&
+        owners.every(
+          (owner) =>
+            typeof owner === "string" &&
+            owner === owner.trim() &&
+            Boolean(parseAgentSessionKey(owner)) &&
+            !isIncognitoSessionKey(owner),
+        )
+      );
+    }
+    case "tasks.managedFlows.get":
+      return typeof input.flowId === "string" && Boolean(input.flowId.trim());
+    case "tasks.managedFlows.list":
+      return true;
+    case "tasks.runs.get":
+      return (
+        typeof input.taskId === "string" &&
+        Boolean(input.taskId.trim()) &&
+        typeof input.legacyOwnerObservation === "boolean"
+      );
+    case "tasks.runs.list":
+      return typeof input.legacyOwnerObservation === "boolean";
+  }
+  return false;
+}
+
+
 function isTaskSnapshotScope(input: unknown): boolean {
   return (
     isRecord(input) &&
@@ -35,7 +89,8 @@ export function isReadRequest(input: unknown): input is OpenClawStateReadRequest
     isRecord(coordinatorRuntime) &&
     typeof coordinatorRuntime.directory === "string" &&
     typeof coordinatorRuntime.keepAlive === "boolean" &&
-    ((input.command.type === "deliveryQueue.outbound" &&
+    (isManagedTaskFlowReadRequest(input.command) ||
+      (input.command.type === "deliveryQueue.outbound" &&
       (input.command.id === undefined || typeof input.command.id === "string") &&
       (input.command.mode === "pending" || input.command.mode === "unfinished")) ||
       (input.command.type === "acpSessions.metadata" &&

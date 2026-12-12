@@ -12,6 +12,7 @@ import { normalizeToolPolicyName } from "../agents/tool-policy.js";
 import { getActivePluginRegistry } from "../plugins/runtime.js";
 import type { PluginSubagentRequesterContext } from "../plugins/runtime/subagent-requester-context.js";
 import type { RuntimePluginToolGrant } from "../plugins/runtime/tool-grant.js";
+import type { ManagedFlowNativeLaunchAuthority } from "../tasks/managed-task-flow-kill-claim.worker.js";
 import type { AgentRuntimeIdentity } from "./agent-runtime-identity-token.js";
 import {
   bindInProcessSubagentResume,
@@ -48,6 +49,7 @@ export function createSyntheticPluginRuntimeClient(params?: {
   internalDeliverySuppressText?: boolean;
   pluginRuntimeOwnerId?: string;
   nodeInvokeApprovalSessionKey?: string;
+  managedFlowLaunch?: ManagedFlowNativeLaunchAuthority;
   pluginSubagentRequester?: PluginSubagentRequesterContext;
   runtimePluginToolGrant?: RuntimePluginToolGrant;
   pluginSubagentToolsAllow?: string[];
@@ -103,6 +105,7 @@ export function createSyntheticPluginRuntimeClient(params?: {
       ...(params?.nodeInvokeApprovalSessionKey
         ? { nodeInvokeApprovalSessionKey: params.nodeInvokeApprovalSessionKey }
         : {}),
+      ...(params?.managedFlowLaunch ? { managedFlowLaunch: params.managedFlowLaunch } : {}),
       ...(params?.pluginSubagentRequester
         ? { pluginSubagentRequester: params.pluginSubagentRequester }
         : {}),
