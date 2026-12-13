@@ -1,11 +1,10 @@
-import { bindExecFollowupSource } from "../auto-reply/reply/exec-followup-source.js";
 /**
  * Exec tool policy, host dispatch, and process lifecycle pipeline.
  */
 import { normalizeOptionalString } from "@openclaw/normalization-core/string-coerce";
+import { bindExecFollowupSource } from "../auto-reply/reply/exec-followup-source.js";
 import { resolveStateDir } from "../config/paths.js";
 import { createAbortError } from "../infra/abort-signal.js";
-import type { AgentToolResult } from "./runtime/index.js";
 import {
   loadExecApprovals,
   maxAsk,
@@ -20,6 +19,7 @@ import {
   rejectUnsafeExecControlShellCommand,
   rejectUnsafeExecLiveStateSqliteShellCommand,
 } from "../infra/exec-control-command-guard.js";
+import { captureExecRequestOwners, execRequestAbortSignal } from "../infra/exec-request-context.js";
 import { resolveExecSafeBinRuntimePolicy } from "../infra/exec-safe-bin-runtime-policy.js";
 import { logInfo } from "../logger.js";
 import { parseAgentSessionKey, resolveAgentIdFromSessionKey } from "../routing/session-key.js";
@@ -27,7 +27,6 @@ import { isSecretEgressProxyActive } from "../secrets/egress-proxy/registry.js";
 import type { SecretStoreExecEnvironment } from "../secrets/store/secret-store.js";
 import { createDeferredCore } from "../shared/deferred.js";
 import { normalizeDeliveryContext } from "../utils/delivery-context.shared.js";
-import { captureExecRequestOwners, execRequestAbortSignal } from "../infra/exec-request-context.js";
 import { captureAgentToolSourceExecutionGuard } from "./agent-tool-source-execution-guard.js";
 import { markBackgrounded } from "./bash-process-registry.js";
 import { describeExecTool } from "./bash-tools.descriptions.js";
@@ -76,6 +75,7 @@ import {
   createExecToolExecutionTimeoutResolver,
   resolveExecDefaultTimeoutSec,
 } from "./exec-tool-timeout.js";
+import type { AgentToolResult } from "./runtime/index.js";
 import { resolveStoredSubagentCapabilities } from "./subagents/spawn/subagent-capabilities.js";
 import { EXEC_TOOL_DISPLAY_SUMMARY } from "./tool-description-presets.js";
 import type { AgentToolWithMeta } from "./tools/common.js";
@@ -116,7 +116,10 @@ export function createExecTool(
   const allowBackground =
     defaults?.processToolAvailabilityRef?.value ?? defaults?.allowBackground ?? true;
   const defaultTimeoutSec = resolveExecDefaultTimeoutSec(defaults?.timeoutSec);
-  const boundRequestOwners = captureExecRequestOwners({ runId: defaults?.runId, sessionId: defaults?.sessionId });
+  const boundRequestOwners = captureExecRequestOwners({
+    runId: defaults?.runId,
+    sessionId: defaults?.sessionId,
+  });
   const captureCompletionSource = bindExecFollowupSource();
   const defaultPathPrepend = normalizePathPrepend(defaults?.pathPrepend);
   const {
@@ -194,9 +197,9 @@ export function createExecTool(
     getExecutionTimeoutMs: createExecToolExecutionTimeoutResolver(defaults),
     prepareBeforeToolCallParams: requestPreparation.prepareBeforeToolCallParams,
     finalizeBeforeToolCallParams: requestPreparation.finalizeBeforeToolCallParams,
-    execute: async (toolCallId, args, signal, onUpdate) => {
+    execute: async (toolCallId, args, callerSignal, onUpdate) => {
       const requestOwners = boundRequestOwners;
-      signal = execRequestAbortSignal(requestOwners, signal);
+      const signal = execRequestAbortSignal(requestOwners, callerSignal);
       signal?.throwIfAborted();
       const assertSourceActive = captureAgentToolSourceExecutionGuard(signal);
       assertSupportedExecParams(args);

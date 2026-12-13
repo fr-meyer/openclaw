@@ -266,7 +266,6 @@ Paste literal text:
 - [Exec tool](/tools/exec)
 - [Exec approvals](/tools/exec-approvals)
 
-
 ### Explicit non-PTY input
 
 The gateway exec tool accepts `stdin: "pipe"` to keep a non-PTY child input pipe

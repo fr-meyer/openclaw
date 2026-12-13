@@ -1,4 +1,3 @@
-import { activeExecRequestOwners, execRequestGatewayIdentity } from "../../infra/exec-request-context.js";
 // Session active-run cancellation and agent-scope resolution.
 import {
   normalizeOptionalString,
@@ -31,6 +30,10 @@ import {
   assertAgentRunLifecycleGenerationCurrent,
   getAgentEventLifecycleGeneration,
 } from "../../infra/agent-events.js";
+import {
+  activeExecRequestOwners,
+  execRequestGatewayIdentity,
+} from "../../infra/exec-request-context.js";
 import { normalizeAgentId, parseAgentSessionKey } from "../../routing/session-key.js";
 import { captureAgentJobSession, setGatewayDedupeEntry } from "../agent-turn/agent-job.js";
 import { waitForChatAbortTerminalPersistence } from "../chat-abort-lifecycle-internal.js";
@@ -169,7 +172,13 @@ export const sessionAbortHandlers: GatewayRequestHandlers = {
       ? resolveWorkerInferenceTarget(context.workerEnvironmentService, requestedRunId)
       : undefined;
     const retainedRunIdentity = requestedRunId
-      ? activeExecRequestOwners({ runId: requestedRunId, gatewayIdentity: execRequestGatewayIdentity(context.chatAbortControllers) }, () => true)[0]?.identity
+      ? activeExecRequestOwners(
+          {
+            runId: requestedRunId,
+            gatewayIdentity: execRequestGatewayIdentity(context.chatAbortControllers),
+          },
+          () => true,
+        )[0]?.identity
       : undefined;
     const embeddedRun = requestedRunId
       ? resolveActiveEmbeddedRunOwnerByRunId(requestedRunId)
@@ -271,8 +280,10 @@ export const sessionAbortHandlers: GatewayRequestHandlers = {
             defaultAgentId: stableTargetOwner,
           }) === normalizeAgentId(targetAgentId)) ||
         (embeddedRun !== undefined &&
-          resolveSessionKeyAgentId(embeddedRunSessionKey, cfg) === normalizeAgentId(targetAgentId)) ||
-        (retainedRunIdentity?.sessionKey === key && retainedRunIdentity.agentId === normalizeAgentId(targetAgentId))
+          resolveSessionKeyAgentId(embeddedRunSessionKey, cfg) ===
+            normalizeAgentId(targetAgentId)) ||
+        (retainedRunIdentity?.sessionKey === key &&
+          retainedRunIdentity.agentId === normalizeAgentId(targetAgentId))
       : [...context.chatAbortControllers.values()].some(
           (entry) =>
             entry.controlUiVisible !== false &&

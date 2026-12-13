@@ -8,11 +8,7 @@ const ProcessExecutionFactsSchema = Type.Object(
     runId: Type.String(),
     sessionId: Type.Optional(Type.String()),
     pid: Type.Optional(Type.Number()),
-    mode: Type.Union([
-      Type.Literal("child"),
-      Type.Literal("pty"),
-      Type.Literal("anchored-shell"),
-    ]),
+    mode: Type.Union([Type.Literal("child"), Type.Literal("pty"), Type.Literal("anchored-shell")]),
     stdinMode: Type.Union([
       Type.Literal("inherit"),
       Type.Literal("pipe-open"),

@@ -1,4 +1,3 @@
-import { withExecRequestActor, execRequestGatewayIdentity } from "../../infra/exec-request-context.js";
 import { normalizeAgentRunTimeoutPhase } from "@openclaw/normalization-core/agent-run-terminal-outcome";
 import { err, ok } from "@openclaw/normalization-core/result";
 import { ErrorCodes, errorShape } from "../../../packages/gateway-protocol/src/index.js";
@@ -32,6 +31,10 @@ import {
   validateAgentRunDelegatedAuthority,
 } from "../../infra/agent-run-registry.js";
 import { formatErrorMessage, readErrorName, toErrorObject } from "../../infra/errors.js";
+import {
+  withExecRequestActor,
+  execRequestGatewayIdentity,
+} from "../../infra/exec-request-context.js";
 import { withTimeout } from "../../infra/fs-safe.js";
 import { defaultRuntime } from "../../runtime.js";
 import type { CreatedDetachedTaskRun } from "../../tasks/detached-task-runtime-contract.js";
@@ -376,25 +379,35 @@ export function dispatchAgentRunFromGateway(
         }
       : ingressOptsWithSpawnFacts;
     const invoke = () =>
-      withExecRequestActor(registeredRunEntry ? {
-        gatewayIdentity: execRequestGatewayIdentity(params.context.chatAbortControllers),
-        runId: params.runId, sessionKey: registeredRunEntry.sessionKey, sessionId: registeredRunEntry.sessionId,
-        agentId: registeredRunEntry.agentId, ownerConnId: registeredRunEntry.ownerConnId,
-        ownerDeviceId: registeredRunEntry.ownerDeviceId, controlUiVisible: registeredRunEntry.controlUiVisible,
-        turnKind: registeredRunEntry.turnKind,
-      } : undefined, () => runWithCanonicalSkillWorkspace(params.canonicalSkillWorkspaceDir, () =>
-        agentCommandFromGatewayIngress(
-          cronCreatorAuthorityCapability
-            ? { ...ingressOptsWithTaskBinding, cronCreatorAuthorityCapability }
-            : ingressOptsWithTaskBinding,
-          defaultRuntime,
-          params.context.deps,
-          {
-            restoreAdmittedRecovery: params.restoreAdmittedRecovery,
-          },
-          params.commandRuntimeContext,
-        ),
-      ));
+      withExecRequestActor(
+        registeredRunEntry
+          ? {
+              gatewayIdentity: execRequestGatewayIdentity(params.context.chatAbortControllers),
+              runId: params.runId,
+              sessionKey: registeredRunEntry.sessionKey,
+              sessionId: registeredRunEntry.sessionId,
+              agentId: registeredRunEntry.agentId,
+              ownerConnId: registeredRunEntry.ownerConnId,
+              ownerDeviceId: registeredRunEntry.ownerDeviceId,
+              controlUiVisible: registeredRunEntry.controlUiVisible,
+              turnKind: registeredRunEntry.turnKind,
+            }
+          : undefined,
+        () =>
+          runWithCanonicalSkillWorkspace(params.canonicalSkillWorkspaceDir, () =>
+            agentCommandFromGatewayIngress(
+              cronCreatorAuthorityCapability
+                ? { ...ingressOptsWithTaskBinding, cronCreatorAuthorityCapability }
+                : ingressOptsWithTaskBinding,
+              defaultRuntime,
+              params.context.deps,
+              {
+                restoreAdmittedRecovery: params.restoreAdmittedRecovery,
+              },
+              params.commandRuntimeContext,
+            ),
+          ),
+      );
     const cancel = task && createTrackedTaskCancellation(task);
     if (createdTask && task && cancel) {
       const assertTaskOwnerCurrent = () => {

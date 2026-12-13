@@ -394,7 +394,8 @@ export function getActiveBackgroundExecSessionCount(): number {
 export function waitForExecSession(session: ProcessSession): Promise<void> {
   const active = activeExecSessions.get(session.id);
   return active?.session === session
-    ? (active.settled ??= createDeferredCore()).promise : Promise.resolve();
+    ? (active.settled ??= createDeferredCore()).promise
+    : Promise.resolve();
 }
 
 /** Joins registered exec cleanup, including foreground and hidden processes. */

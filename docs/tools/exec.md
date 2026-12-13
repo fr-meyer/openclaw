@@ -340,7 +340,6 @@ Notes:
 - [`apply_patch`](/tools/apply-patch) — apply a structured edit instead of shelling out
 - [Tokenjuice](/tools/tokenjuice) — compacting large command output
 
-
 ### Explicit non-PTY input
 
 The gateway exec tool accepts `stdin: "pipe"` to keep a non-PTY child input pipe

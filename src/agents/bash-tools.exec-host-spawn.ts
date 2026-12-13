@@ -36,6 +36,7 @@ export async function prepareHostExecSpawn(params: {
       : shellArgv,
     env: params.env,
     cwd: params.workdir,
-    stdinMode: params.stdinMode ?? (params.usePty ? ("pipe-open" as const) : ("pipe-closed" as const)),
+    stdinMode:
+      params.stdinMode ?? (params.usePty ? ("pipe-open" as const) : ("pipe-closed" as const)),
   };
 }
