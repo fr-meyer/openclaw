@@ -6,7 +6,6 @@ import {
   withInheritedExecRequestOwners,
 } from "../../infra/exec-request-context.js";
 import { resolveGlobalSingleton } from "../../shared/global-singleton.js";
-import type { captureNativeExecFollowupSource } from "./exec-followup-dispatch.js";
 import type { FollowupRunnerParams } from "./followup-turn-admission.js";
 import type { FollowupRun } from "./queue/types.js";
 type SourceOrigin = Pick<
@@ -25,11 +24,30 @@ type SourceOrigin = Pick<
   | "originatingChatType"
   | "queuedFollowupReplyDisposition"
 >;
+export type ExecFollowupOutcome = "settled" | "refused" | "cancelled" | "coalesced";
+export type ExecFollowupReceipt = {
+  cancel: () => boolean;
+  settled: Promise<ExecFollowupOutcome>;
+};
+
+// The source owns this structural contract; it must not import its native dispatcher.
+// The dispatcher is checked against it while the real factory remains runner-bound.
+type CapturedExecFollowupSource = {
+  release: () => void;
+  run: <T>(run: () => T) => T;
+  enqueue: (text: string, ownerMetadata: object) => ExecFollowupReceipt;
+};
+
 export type ExecFollowupSourceContext = {
   queued: SourceOrigin;
   defaults: FollowupRunnerParams;
   sessionId: string;
-  captureNative: typeof captureNativeExecFollowupSource;
+  captureNative: (
+    origin: ExecFollowupSourceContext,
+    sessionKey: string | undefined,
+    ceiling?: readonly string[],
+    requestOwners?: readonly ExecRequestOwner[],
+  ) => Promise<CapturedExecFollowupSource | undefined>;
 };
 const source = resolveGlobalSingleton(
   Symbol.for("openclaw.nativeExecFollowupSource"),
@@ -45,7 +63,7 @@ export function adoptExecFollowupTarget(sessionId: string): void {
 export function withExecFollowupSource<T>(
   queued: FollowupRun,
   defaults: FollowupRunnerParams,
-  captureNative: typeof captureNativeExecFollowupSource,
+  captureNative: ExecFollowupSourceContext["captureNative"],
   run: () => T,
 ): T {
   // Retain only the real source routing, grants and native delivery callbacks.
