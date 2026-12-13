@@ -2,9 +2,7 @@ import crypto from "node:crypto";
 import { normalizeChatType } from "../../channels/chat-type.js";
 import type { SessionEntry } from "../../config/sessions.js";
 import { loadSessionEntry } from "../../config/sessions/session-accessor.js";
-import type { TypingMode } from "../../config/types.js";
 import type { OpenClawConfig } from "../../config/types.openclaw.js";
-import type { GatewayContextResolver } from "../../gateway/server-methods/types.js";
 import { formatErrorMessage } from "../../infra/errors.js";
 import { defaultRuntime } from "../../runtime.js";
 import { resolveSendPolicy } from "../../sessions/send-policy.js";
@@ -26,7 +24,7 @@ import {
   type CompactionNoticePhase,
 } from "./compaction-notice.js";
 import { assertExecFollowupCurrent } from "./exec-followup-metadata.js";
-import type { InternalGetReplyOptions } from "./get-reply.types.js";
+import type { FollowupRunnerParams } from "./followup-runner.types.js";
 import { refreshActiveGoalContext } from "./inbound-meta.js";
 import {
   admitFollowupRunLifecycle,
@@ -40,20 +38,8 @@ import {
   createReplySessionEntryHandle,
   ReplySessionGenerationInvalidatedError as FollowupSessionGenerationInvalidatedError,
 } from "./session-entry-handle.js";
-import type { TypingController } from "./typing.js";
 
-export type FollowupRunnerParams = {
-  resolveGatewayContext?: GatewayContextResolver;
-  opts?: InternalGetReplyOptions;
-  typing: TypingController;
-  typingMode: TypingMode;
-  sessionEntry?: SessionEntry;
-  sessionStore?: Record<string, SessionEntry>;
-  sessionKey?: string;
-  storePath?: string;
-  defaultModel: string;
-  toolProgressDetail?: "explain" | "raw";
-};
+export type { FollowupRunnerParams } from "./followup-runner.types.js";
 
 export async function settleQueuedFollowupPresentation(
   defaults: FollowupRunnerParams,
