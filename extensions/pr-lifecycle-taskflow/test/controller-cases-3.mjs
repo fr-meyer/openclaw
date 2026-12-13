@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import { createHmac } from "node:crypto";
 import { Readable } from "node:stream";
-import test from "node:test";
 import {
   PHASE,
   applyPullRequestEvent,
@@ -36,6 +35,8 @@ import {
   reserve,
   reviewResult,
 } from "./controller-helpers-1.mjs";
+
+const { test } = process.env.VITEST === "true" ? await import("vitest") : await import("node:test");
 
 void test("unstructured remediator success retries only when findings have paths", () => {
   const reviewed = applyCurrentReview(

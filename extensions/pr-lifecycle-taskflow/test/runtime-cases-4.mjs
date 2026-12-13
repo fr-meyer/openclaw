@@ -1,5 +1,4 @@
 import assert from "node:assert/strict";
-import test from "node:test";
 import { PHASE, createState } from "../src/controller.mjs";
 import { __testing, registerPrLifecycleTaskflow } from "../src/runtime.mjs";
 import {
@@ -14,6 +13,8 @@ import {
   toolFor,
 } from "./runtime-helpers-1.mjs";
 import { details } from "./runtime-helpers-2.mjs";
+
+const { test } = process.env.VITEST === "true" ? await import("vitest") : await import("node:test");
 
 void test("one controller-owned review lease fences concurrent PR review launches", async () => {
   const { api, bound, calls } = makeApi();

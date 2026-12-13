@@ -1,5 +1,4 @@
 import assert from "node:assert/strict";
-import test from "node:test";
 import { PHASE } from "../src/controller.mjs";
 import { __testing, registerPrLifecycleTaskflow } from "../src/runtime.mjs";
 import {
@@ -19,6 +18,8 @@ import {
   launchWaitingReview,
   notificationCandidate,
 } from "./runtime-helpers-2.mjs";
+
+const { test } = process.env.VITEST === "true" ? await import("vitest") : await import("node:test");
 
 void test("notify renders each kind only in its truthful lifecycle phase", async () => {
   const { api, bound, calls } = makeApi(pluginConfig({ notificationSessionKey: OWNER }));

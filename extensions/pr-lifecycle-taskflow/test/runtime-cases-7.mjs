@@ -1,5 +1,4 @@
 import assert from "node:assert/strict";
-import test from "node:test";
 import { PHASE } from "../src/controller.mjs";
 import { __testing, registerPrLifecycleTaskflow } from "../src/runtime.mjs";
 import {
@@ -15,6 +14,8 @@ import {
   toolFor,
 } from "./runtime-helpers-1.mjs";
 import { details, launchWaitingReview, notificationCandidate } from "./runtime-helpers-2.mjs";
+
+const { test } = process.env.VITEST === "true" ? await import("vitest") : await import("node:test");
 
 void test("a worker agent main-ledger task is attached to the launched worker", async () => {
   const { api, bound, calls, storeFor } = makeApi();

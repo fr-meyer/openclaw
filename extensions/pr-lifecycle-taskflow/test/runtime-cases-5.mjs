@@ -1,5 +1,4 @@
 import assert from "node:assert/strict";
-import test from "node:test";
 import { PHASE } from "../src/controller.mjs";
 import { __testing, registerPrLifecycleTaskflow } from "../src/runtime.mjs";
 import {
@@ -14,6 +13,8 @@ import {
   toolFor,
 } from "./runtime-helpers-1.mjs";
 import { details, launchWaitingReview } from "./runtime-helpers-2.mjs";
+
+const { test } = process.env.VITEST === "true" ? await import("vitest") : await import("node:test");
 
 void test("repositories that share a workspace still serialize review launches", async () => {
   const { api, bound, calls } = makeApi(
