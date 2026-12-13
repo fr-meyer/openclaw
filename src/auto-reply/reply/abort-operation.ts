@@ -1,3 +1,4 @@
+import { activeExecRequestOwners, cancelExecRequestOwners, currentExecRequestGatewayIdentity } from "../../infra/exec-request-context.js";
 // Handles abort requests and active reply run cancellation.
 import { normalizeOptionalString } from "@openclaw/normalization-core/string-coerce";
 import { getAcpSessionManager } from "../../acp/control-plane/manager.js";
@@ -38,7 +39,7 @@ import { resolveConversationBindingContextFromMessage } from "./conversation-bin
 import { clearSessionQueues } from "./queue.js";
 import { replyRunRegistry } from "./reply-run-registry.js";
 
-export function abortSessionRunTargetWithOutcome(params: { key?: string; sessionId?: string }): {
+export function abortSessionRunTargetWithOutcome(params: { key?: string; sessionId?: string; gatewayIdentity?: object }): {
   active: boolean;
   aborted: boolean;
   retirement?: Promise<void>;
@@ -59,6 +60,15 @@ export function abortSessionRunTargetWithOutcome(params: { key?: string; session
   }
 
   let aborted = key ? replyRunRegistry.abort(key) : false;
+  // The native caller has already authorized this exact channel Stop target.
+  const retained = key && explicitSessionId ? activeExecRequestOwners({
+    sessionKey: key, sessionId: explicitSessionId, gatewayIdentity: params.gatewayIdentity ?? currentExecRequestGatewayIdentity(),
+  }, (identity) => identity.controlUiVisible !== false && identity.turnKind !== "btw") : [];
+  active = active || retained.length > 0;
+  if (retained.some((owner) => !owner.signal.aborted)) {
+    cancelExecRequestOwners(retained);
+    aborted = true;
+  }
   for (const sessionId of sessionIds) {
     aborted = abortEmbeddedAgentRun(sessionId) || aborted;
   }

@@ -12,6 +12,7 @@ import { createPtyAdapter } from "./adapters/pty.js";
 import { GRACEFUL_CANCEL_TIMEOUT_MS } from "./cancellation-policy.js";
 import type {
   ManagedRun,
+  ProcessExecutionFacts,
   ProcessExtinctionResult,
   ProcessSupervisor,
   ProcessScopeCleanupPolicy,
@@ -212,6 +213,17 @@ export function createProcessSupervisor(): ProcessSupervisor & {
       requiresProcessTree(scope, external),
     );
     const requireProcessTree = treeCleanupOwners.length > 0;
+    if (
+      input.requireOwnedProcessTree &&
+      (input.mode !== "child" ||
+        input.stdinMode !== "pipe-open" ||
+        external ||
+        !requireProcessTree)
+    ) {
+      throw new Error(
+        "Writable child stdin requires an existing native scope process-tree cleanup owner",
+      );
+    }
     // A queued replacement must still own authority before stopping the surviving run.
     if (!owner.terminationReason) {
       input.assertCurrent?.();
@@ -629,7 +641,26 @@ export function createProcessSupervisor(): ProcessSupervisor & {
         }),
       ]);
 
+      const execution: ProcessExecutionFacts | undefined = input.requireOwnedProcessTree
+        ? {
+            runId,
+            pid: adapter.pid,
+            mode: input.mode,
+            stdinMode:
+              input.mode === "child"
+                ? (input.stdinMode ?? (input.input !== undefined ? "pipe-closed" : "inherit"))
+                : input.mode === "pty"
+                  ? "pty"
+                  : "inherit",
+            cleanup: Object.freeze({
+              ownership: external ? "external" : "supervisor",
+              processTreeRequired: requireProcessTree,
+              processTreeOwnerCount: treeCleanupOwners.length,
+            }),
+          }
+        : undefined;
       const managedRun: ManagedRun = {
+        ...(execution ? { execution: Object.freeze(execution) } : {}),
         activity: Object.freeze({
           get deadlineAtMs() {
             return overallDeadline.deadlineMs === null

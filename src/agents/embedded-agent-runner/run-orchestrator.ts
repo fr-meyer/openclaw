@@ -108,6 +108,8 @@ import {
   toNormalizedUsage,
 } from "./usage-accumulator.js";
 
+import { withExecRequestTurn } from "../../infra/exec-request-context.js";
+
 const EMPTY_EMBEDDED_AGENT_CONFIG: OpenClawConfig = Object.freeze({});
 
 export function runEmbeddedAgent(
@@ -593,7 +595,11 @@ async function runEmbeddedAgentInternal(
             const runWithPreparedRuntime = () =>
               withPluginRuntimeGenerationScope(preparedModelRuntime, () => {
                 context = AsyncLocalStorage.snapshot();
-                return runPrepared();
+                return withExecRequestTurn({
+                  identity: { runId: params.runId, sessionId: params.sessionId,
+                    sessionKey: params.sessionKey, agentId: workspaceResolution.agentId },
+                  abortSignal: params.abortSignal,
+                }, runPrepared);
               });
             return params.pluginGeneration
               ? await withPreparedModelRuntimePluginGenerationScope(

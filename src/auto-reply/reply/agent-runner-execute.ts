@@ -15,6 +15,7 @@ import {
   type RunReplyAgentParams,
 } from "./agent-runner-core.js";
 import { executeAgentTurn } from "./agent-runner-execution.js";
+import { withExecFollowupSource } from "./exec-followup-source.js";
 import { markPostCompactionModelFailurePayload } from "./agent-runner-failure-reply.js";
 import { runMemoryFlushIfNeeded, runSessionCompactionIfNeeded } from "./agent-runner-memory.js";
 import { accountAgentTurnCompaction } from "./agent-runner-result-accounting.js";
@@ -264,11 +265,15 @@ export async function executePreparedReplyAgentRun(
     },
     () =>
       traceAgentPhase("reply.run_agent_turn", () =>
-        executeAgentTurn({
+        withExecFollowupSource(followupRun, {
+          resolveGatewayContext: getGatewayContextResolver(replyOperation), opts, typing, typingMode,
+          sessionEntry: activeSessionEntry, sessionStore: activeSessionStore, sessionKey, storePath,
+          defaultModel, toolProgressDetail,
+        }, () => executeAgentTurn({
           ...context,
           resolveVisibleReplyDelivery: input.resolveVisibleReplyDelivery,
           replyThreading: replyThreadingOverride ?? sessionCtx.ReplyThreading,
-        }),
+        })),
       ),
   );
   const operationSuperseded = isReplyOperationSuperseded(replyOperation);

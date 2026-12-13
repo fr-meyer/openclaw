@@ -4,6 +4,7 @@
  * tool result details consumed across exec hosts and process controls.
  */
 import type { OpenClawConfig } from "../config/types.openclaw.js";
+import type { ProcessExecutionFacts } from "../process/supervisor/types.js";
 import type { EventSessionRoutingPolicy } from "../infra/event-session-routing.js";
 import type {
   ExecApprovalDecision,
@@ -182,6 +183,8 @@ export type ExecToolApprovalReview = {
 
 /** Structured details returned by exec tool calls. */
 export type ExecToolDetails = {
+  /** Actual same-run native admission facts, never inferred from writable stdin. */
+  execution?: ProcessExecutionFacts;
   approvalReviews?: readonly ExecToolApprovalReview[];
   approvalReviewOutcome?: "approved" | "denied" | "reviewing";
 } & (

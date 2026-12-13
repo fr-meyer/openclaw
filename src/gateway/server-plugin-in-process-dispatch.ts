@@ -51,6 +51,11 @@ import {
 
 const operatorToolGatewayAuthority = new AsyncLocalStorage<OperatorToolGatewayAuthority>();
 
+/** Ordinary queued turns carry their own source, never the invoking tool authority. */
+export function runOutsideOperatorToolGatewayAuthority<T>(run: () => T): T {
+  return operatorToolGatewayAuthority.exit(run);
+}
+
 export function readOperatorToolGatewayAuthority(): OperatorToolGatewayAuthority | undefined {
   return operatorToolGatewayAuthority.getStore();
 }
@@ -93,9 +98,11 @@ export async function withOperatorToolGatewayAuthority<T>(
           ? withPluginRuntimeGatewayRequestScope(
               {
                 ...scope,
-                client: mergePluginRuntimeClientInternal(scope.client, {
-                  operatorRunAuthority: captured.authority,
-                }),
+                client: mergePluginRuntimeClientInternal(
+                  scope.client,
+                  { operatorRunAuthority: captured.authority },
+                  intersectOperatorScopes(scope.client.connect.scopes ?? [], captured.authority.scopes),
+                ),
               },
               run,
             )

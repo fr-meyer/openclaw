@@ -1,3 +1,4 @@
+import { activeExecRequestOwners, cancelExecRequestOwners, execRequestGatewayIdentity } from "../../infra/exec-request-context.js";
 import type { Result } from "@openclaw/normalization-core/result";
 import {
   ErrorCodes,
@@ -448,10 +449,25 @@ function prepareChatSessionAbort(
   const pendingAgent = resolvePendingRuns("agent:");
   const pendingChat = resolvePendingRuns(PENDING_CHAT_SEND_DEDUPE_PREFIX);
   const pendingPlans = [pendingAgent, pendingChat];
+  // A normal gateway controller retires at caller return. Exact authenticated
+  // retained exec/source ownership remains selectable until its real settlement.
+  const retainedSessionId = params.requiredSessionId ?? params.sessionId;
+  const retainedOwners = retainedSessionId ? [...new Set(sessionKeys.flatMap((sessionKey) => activeExecRequestOwners({
+    sessionKey, sessionId: retainedSessionId, agentId: params.agentId, gatewayIdentity: execRequestGatewayIdentity(params.context.chatAbortControllers),
+    ...(selectedRunId ? { runId: selectedRunId } : {}),
+  }, () => true)))].filter((owner) => ![...owner.turnRunIds].some((id) => params.context.chatAbortControllers.has(id))) : [];
+  const retainedIsProtected = (owner: (typeof retainedOwners)[number]) =>
+    owner.identity.controlUiVisible === false || (params.preserveSideRuns === true && owner.identity.turnKind === "btw");
+  const retainedAuthorized = new Set(retainedSessionId ? sessionKeys.flatMap((sessionKey) => activeExecRequestOwners({
+    sessionKey, sessionId: retainedSessionId, agentId: params.agentId, gatewayIdentity: execRequestGatewayIdentity(params.context.chatAbortControllers),
+    ...(selectedRunId ? { runId: selectedRunId } : {}),
+  }, (identity) => canRequesterAbortChatRun(identity, params.requester))) : []);
+  const retainedTargets = retainedOwners.filter((owner) => retainedAuthorized.has(owner) &&
+    (params.includeProtectedRuns === true || !retainedIsProtected(owner)));
+  const retainedUnauthorized = retainedOwners.some((owner) => !retainedAuthorized.has(owner) &&
+    (params.includeProtectedRuns === true || !retainedIsProtected(owner)));
   const hasAuthorizedGatewayRuns =
-    authorizedRuns.length > 0 ||
-    queuedPlan.authorized.length > 0 ||
-    pendingPlans.some((plan) => plan.authorizedRuns.length > 0);
+    authorizedRuns.length > 0 || queuedPlan.authorized.length > 0 || pendingPlans.some((plan) => plan.authorizedRuns.length > 0) || retainedTargets.length > 0;
   const isLifecycleAbort = Boolean(
     params.cascadeDescendants || params.onAuthorizedAfterQueuedAbort,
   );
@@ -464,15 +480,16 @@ function prepareChatSessionAbort(
   const hasControllerRepresentedWorkerRun =
     hasWorkerRun && matchedActiveRunIds.some((runId) => workerCancellation?.runIds.includes(runId));
   const hasUnauthorizedOwner =
-    hasUnauthorizedActiveRuns ||
+    retainedUnauthorized || hasUnauthorizedActiveRuns ||
     queuedPlan.hasUnauthorizedRuns ||
     pendingPlans.some((plan) => plan.hasUnauthorizedRuns) ||
     (hasWorkerRun && !hasControllerRepresentedWorkerRun && !params.requester.isAdmin);
   const hasProtectedLifecycleRuns =
-    hasProtectedActiveRuns || pendingPlans.some((plan) => plan.hasProtectedRuns);
+    hasProtectedActiveRuns || pendingPlans.some((plan) => plan.hasProtectedRuns) || retainedOwners.some(retainedIsProtected);
   const hasUnauthorizedProtectedOwner =
     hasUnauthorizedProtectedActiveRuns ||
-    pendingPlans.some((plan) => plan.hasUnauthorizedProtectedRuns);
+    pendingPlans.some((plan) => plan.hasUnauthorizedProtectedRuns) ||
+    retainedOwners.some((owner) => retainedIsProtected(owner) && !retainedAuthorized.has(owner));
   const hasUnauthorizedLifecycleOwner = isLifecycleAbort && hasUnauthorizedProtectedOwner;
   const canRunLifecycleCleanup = !hasUnauthorizedOwner && !hasProtectedLifecycleRuns;
   // Keep ordinary chat.abort's admin worker behavior; only the injected broad
@@ -523,6 +540,18 @@ function prepareChatSessionAbort(
       params.assertCurrent?.();
       cancelWorker();
       return result;
+    }
+    for (const owner of retainedTargets) {
+      params.assertCurrent?.();
+      const stillCurrent = retainedSessionId && sessionKeys.some((sessionKey) => activeExecRequestOwners({
+        sessionKey, sessionId: retainedSessionId, agentId: params.agentId,
+        gatewayIdentity: execRequestGatewayIdentity(params.context.chatAbortControllers),
+        ...(selectedRunId ? { runId: selectedRunId } : {}),
+      }, (identity) => canRequesterAbortChatRun(identity, params.requester)).includes(owner));
+      if (stillCurrent && !owner.signal.aborted) {
+        cancelExecRequestOwners([owner]);
+        if (selectedRunId ?? owner.identity.runId) recordRun((selectedRunId ?? owner.identity.runId)!);
+      }
     }
     snapshots = authorizedRuns.flatMap(({ runId, entry }) => {
       const text = params.context.chatRunState.resolveBuffer(runId, { final: true }).text;

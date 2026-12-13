@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import { assertExecFollowupCurrent } from "./exec-followup-source.js";
 import { normalizeChatType } from "../../channels/chat-type.js";
 import type { SessionEntry } from "../../config/sessions.js";
 import { loadSessionEntry } from "../../config/sessions/session-accessor.js";
@@ -120,6 +121,7 @@ export async function admitFollowupTurn(params: {
   onCompactionNoticePayload?: (payload: ReplyPayload, turn: AdmittedFollowupTurn) => Promise<void>;
 }): Promise<FollowupAdmissionResult> {
   const assertOperatorCurrent = () => {
+    assertExecFollowupCurrent(params.queued);
     params.queued.operatorAuthority?.assertCurrent();
   };
   assertOperatorCurrent();

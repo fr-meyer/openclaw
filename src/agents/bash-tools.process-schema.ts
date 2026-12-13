@@ -2,7 +2,37 @@ import { asOptionalRecord } from "@openclaw/normalization-core/record-coerce";
 import { Type } from "typebox";
 import { defineToolOutputSchema } from "./schema/tool-output-schema.js";
 
+const closed = { additionalProperties: false } as const;
+const ProcessExecutionFactsSchema = Type.Object(
+  {
+    runId: Type.String(),
+    sessionId: Type.Optional(Type.String()),
+    pid: Type.Optional(Type.Number()),
+    mode: Type.Union([
+      Type.Literal("child"),
+      Type.Literal("pty"),
+      Type.Literal("anchored-shell"),
+    ]),
+    stdinMode: Type.Union([
+      Type.Literal("inherit"),
+      Type.Literal("pipe-open"),
+      Type.Literal("pipe-closed"),
+      Type.Literal("pty"),
+    ]),
+    cleanup: Type.Object(
+      {
+        ownership: Type.Union([Type.Literal("supervisor"), Type.Literal("external")]),
+        processTreeRequired: Type.Boolean(),
+        processTreeOwnerCount: Type.Number(),
+      },
+      closed,
+    ),
+  },
+  closed,
+);
+
 const sessionProperties = {
+  execution: Type.Optional(ProcessExecutionFactsSchema),
   sessionId: Type.String(),
   name: Type.Optional(Type.String()),
 };
@@ -29,7 +59,6 @@ const sessionListProperties = {
   tail: Type.String(),
   truncated: Type.Boolean(),
 };
-const closed = { additionalProperties: false } as const;
 
 const ProcessFailureSchema = Type.Object(
   { status: Type.Literal("failed"), error: Type.String() },

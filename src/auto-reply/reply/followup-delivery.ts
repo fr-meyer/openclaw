@@ -1,3 +1,4 @@
+import { assertExecFollowupCurrent } from "./exec-followup-source.js";
 /** Prepares queued follow-up payloads for source-channel delivery. */
 import { hasOutboundReplyContent } from "openclaw/plugin-sdk/reply-payload";
 import {
@@ -429,6 +430,7 @@ async function sendFollowupPayloads(params: {
   const crossChannelFailures: ReplyPayload[] = [];
   const queuedPayloads: ReplyPayload[] = [];
   const dispatchPayload = async (payload: ReplyPayload) => {
+    assertExecFollowupCurrent(turn.queued);
     if (deliverQueuedBatch) {
       queuedPayloads.push(payload);
     } else {
@@ -466,6 +468,7 @@ async function sendFollowupPayloads(params: {
       await dispatchPayload(payload);
     } else if (isRoutableChannel(originatingChannel) && originatingTo) {
       const metadata = getReplyPayloadMetadata(payload);
+      assertExecFollowupCurrent(turn.queued);
       const result = await routeReply({
         payload,
         channel: originatingChannel,
@@ -536,6 +539,7 @@ async function sendFollowupPayloads(params: {
     });
   }
   if (params.kind !== "final" && queuedPayloads.length > 0) {
+    assertExecFollowupCurrent(turn.queued);
     await deliverQueuedBatch?.({
       kind: "queued-followup",
       runId: params.runId,
@@ -561,6 +565,7 @@ export async function deliverFollowupDecision(params: {
   kind?: ReplyDispatchKind;
 }): Promise<FollowupDeliveryResult> {
   const { decision, turn, defaults } = params;
+  assertExecFollowupCurrent(turn.queued);
   if (decision.kind === "suppress") {
     logVerbose(`followup queue: delivery suppressed (${decision.reason})`);
     return { kind: "completed", payloads: [] };

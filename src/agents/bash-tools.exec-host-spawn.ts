@@ -11,6 +11,7 @@ export async function prepareHostExecSpawn(params: {
   pathPrepend?: string[];
   githubProfileDir?: string;
   usePty: boolean;
+  stdinMode?: "pipe-open" | "pipe-closed";
 }) {
   const { shell, args: shellArgs } = getShellConfig();
   const commandWithPathPrepend = wrapPosixCommandWithPathPrepend(
@@ -35,6 +36,6 @@ export async function prepareHostExecSpawn(params: {
       : shellArgv,
     env: params.env,
     cwd: params.workdir,
-    stdinMode: params.usePty ? ("pipe-open" as const) : ("pipe-closed" as const),
+    stdinMode: params.stdinMode ?? (params.usePty ? ("pipe-open" as const) : ("pipe-closed" as const)),
   };
 }

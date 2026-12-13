@@ -1,3 +1,4 @@
+import { withExecSourceToolCeiling } from "../../../infra/exec-request-context.js";
 /**
  * Submits or skips the prompt after build/preflight and before stream execution.
  * It may assume prompt context is assembled and admission state is published.
@@ -46,7 +47,7 @@ type PromptSubmissionSession = {
   messages: AgentMessage[];
   [agentSessionQueuePromptContext]: AgentSession[typeof agentSessionQueuePromptContext];
   agent: {
-    state: { messages: AgentMessage[] };
+    state: { messages: AgentMessage[]; tools?: readonly { name: string }[] };
     streamFn: StreamFn;
     transformContext?: (messages: AgentMessage[], signal?: AbortSignal) => Promise<AgentMessage[]>;
     continue?: () => Promise<void>;
@@ -209,7 +210,7 @@ export async function submitEmbeddedAttemptPrompt(input: {
             persistedUserIdempotencyKey,
           });
     try {
-      await input.promptActiveSession(input.transcriptPrompt, promptOptions);
+      await withExecSourceToolCeiling(() => activeSession.agent.state.tools?.map((tool) => tool.name), () => input.promptActiveSession(input.transcriptPrompt, promptOptions));
     } finally {
       cleanupRuntimeContextMessage();
     }

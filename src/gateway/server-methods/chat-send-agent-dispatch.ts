@@ -1,3 +1,4 @@
+import { withExecRequestActor, execRequestGatewayIdentity } from "../../infra/exec-request-context.js";
 // Detached chat.send dispatch owns runtime delivery, post-dispatch persistence, and terminalization.
 import { performance } from "node:perf_hooks";
 import {
@@ -312,7 +313,13 @@ export function startChatDispatch(params: StartChatDispatchParams): void {
           applyChatSendManagedMedia(ctx, pluginBoundMedia, managedMediaApplyMode);
           const dispatchInbound = () => {
             assertWorkspaceRunOwnership?.();
-            return dispatchInboundMessageWithProjectedDispatcher({
+            const owner = activeRunAbort.entry;
+            return withExecRequestActor(owner ? {
+              gatewayIdentity: execRequestGatewayIdentity(context.chatAbortControllers),
+              runId: clientRunId, sessionKey: owner.sessionKey, sessionId: owner.sessionId,
+              agentId: owner.agentId, ownerConnId: owner.ownerConnId, ownerDeviceId: owner.ownerDeviceId,
+              controlUiVisible: owner.controlUiVisible, turnKind: owner.turnKind,
+            } : undefined, () => dispatchInboundMessageWithProjectedDispatcher({
               ctx,
               cfg,
               toolsAllow,
@@ -456,7 +463,7 @@ export function startChatDispatch(params: StartChatDispatchParams): void {
                   );
                 },
               },
-            });
+            }));
           };
           const dispatchWithRetry = () =>
             runAcceptedChatSendDispatch({

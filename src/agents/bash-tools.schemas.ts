@@ -50,6 +50,12 @@ export const execSchema = Type.Object({
       description: "Process lifetime in seconds; 0 disables.",
     }),
   ),
+  stdin: Type.Optional(
+    optionalStringEnum(["closed", "pipe"] as const, {
+      description:
+        "Host child input: closed by default; pipe keeps non-PTY stdin writable. Requires process continuation and a normal native process-tree cleanup owner; not supported with PTY, node, or sandbox.",
+    }),
+  ),
   pty: Type.Optional(
     Type.Boolean({
       description: "PTY for TTY-required CLIs/coding agents.",
@@ -77,7 +83,7 @@ export const execSchema = Type.Object({
 });
 
 /** Exec parameters when no process-control continuation is authorized. */
-export const execCompletionSchema = Type.Omit(execSchema, ["yieldMs", "background"]);
+export const execCompletionSchema = Type.Omit(execSchema, ["yieldMs", "background", "stdin"]);
 
 /** Parameters exposed by node-only exec surfaces. */
 export const nodeExecSchema = Type.Object({

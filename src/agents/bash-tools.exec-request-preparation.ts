@@ -41,6 +41,7 @@ export type ExecToolArgs = Record<string, unknown> & {
   background?: boolean;
   timeoutSeconds?: number;
   pty?: boolean;
+  stdin?: "closed" | "pipe";
   elevated?: boolean;
   host?: string;
   ask?: string;
@@ -64,9 +65,17 @@ const resolvedExecWorkdirPreparedStates = new WeakMap<
   ExecToolArgs,
   ResolvedExecWorkdirPreparedState
 >();
-const XML_ARG_VALUE_EXEC_PARAM_KEYS = ["command", "workdir", "host", "ask", "node"] as const;
+const XML_ARG_VALUE_EXEC_PARAM_KEYS = ["command", "workdir", "host", "ask", "node", "stdin"] as const;
 
 export function assertSupportedExecParams(args: unknown): void {
+  if (isRecord(args) && args.stdin !== undefined) {
+    if (args.stdin !== "closed" && args.stdin !== "pipe") {
+      throw new ToolInputError('exec parameter "stdin" must be "closed" or "pipe"');
+    }
+    if (args.pty === true) {
+      throw new ToolInputError('exec parameter "stdin" cannot be combined with "pty": true');
+    }
+  }
   if (isRecord(args) && Object.hasOwn(args, "timeout")) {
     throw new ToolInputError(
       'exec parameter "timeout" is unsupported; use "timeoutSeconds" instead',

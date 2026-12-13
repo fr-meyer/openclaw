@@ -1,3 +1,5 @@
+import { adoptCurrentExecRequestSession } from "../../../infra/exec-request-context.js";
+import { adoptExecFollowupTarget } from "../../../auto-reply/reply/exec-followup-source.js";
 import {
   runWithoutOwnedSessionTranscriptWrites,
   withOwnedSessionTranscriptWrites,
@@ -78,6 +80,8 @@ export async function createEmbeddedRunSessionPromptState(input: {
   };
 
   const notifySessionIdChanged = () => {
+    adoptCurrentExecRequestSession(params.runId, activeSessionId);
+    adoptExecFollowupTarget(activeSessionId);
     // Update host provenance before callbacks can close the exact run owner.
     registerAgentRunContext(params.runId, { sessionId: activeSessionId, lifecycleGeneration });
     params.replyOperation?.updateSessionId(activeSessionId);

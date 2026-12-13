@@ -4,6 +4,9 @@ import {
   classifyAgentRunTerminalOutcome,
 } from "../../agents/agent-run-terminal-outcome.js";
 import { hasCompletedSourceReplyDeliveryEvidence } from "../../agents/embedded-agent-runner/delivery-evidence.js";
+import { withExecFollowupSource, assertExecFollowupCurrent, execFollowupSourceRefused } from "./exec-followup-source.js";
+import { withoutGatewayToolCallerIdentity } from "../../agents/tools/gateway-caller-context.js";
+import { runOutsideOperatorToolGatewayAuthority } from "../../gateway/server-plugin-in-process-dispatch.js";
 import type { ProgressContinuationCapability } from "../../channels/progress-continuation.js";
 import { clearAgentRunContext } from "../../infra/agent-run-registry.js";
 import { formatErrorMessage } from "../../infra/errors.js";
@@ -91,9 +94,11 @@ export function createFollowupRunner(
   // Every queue handoff, including delivery retries, retains this host owner
   // without borrowing the invoking turn's request-local authority.
   const runFollowup = (queued: FollowupRun): Promise<void> =>
-    withPluginRuntimeGatewayContextResolver(resolveGatewayContext, () => executeFollowup(queued), {
-      inheritRequestScope: false,
-    });
+    withoutGatewayToolCallerIdentity(() => runOutsideOperatorToolGatewayAuthority(() =>
+      withPluginRuntimeGatewayContextResolver(resolveGatewayContext, () => executeFollowup(queued), {
+        inheritRequestScope: false,
+      }),
+    ));
   const executeFollowup = async (queued: FollowupRun): Promise<void> => {
     let disposition: FollowupDrainDisposition = { kind: "retry", error: undefined };
     let operation: ReplyOperation | undefined;
@@ -154,7 +159,7 @@ export function createFollowupRunner(
       admittedRunId = turn.runId;
       operation = turn.operation;
       queuedFollowupAdmitted = true;
-      const execution = await executeFollowupTurn({
+      const execution = await withExecFollowupSource(turn.queued, { ...defaults, sessionEntry: turn.session.current() }, () => executeFollowupTurn({
         turn,
         defaults,
         onToolResult: async (payload, identity) => {
@@ -177,7 +182,7 @@ export function createFollowupRunner(
             kind: "block",
           });
         },
-      });
+      }));
       // A closed execution result is terminal queue work. Commit consumption
       // before accounting/delivery so their failures cannot replay model or tool effects.
       disposition = { kind: "consumed" };
@@ -258,7 +263,7 @@ export function createFollowupRunner(
       } catch {
         operatorAuthorityLost = true;
       }
-      if (operatorAuthorityLost) {
+      if (operatorAuthorityLost || execFollowupSourceRefused(queued)) {
         // Revoked input is terminal; retrying it would hold the queue indefinitely.
         disposition = { kind: "consumed" };
         completion = { kind: "aborted" };
@@ -281,6 +286,10 @@ export function createFollowupRunner(
         disposition = { kind: "retry", error };
       }
     } finally {
+      if (admittedTurn && disposition.kind === "consumed") {
+        try { assertExecFollowupCurrent(admittedTurn.queued); }
+        catch { completion = { kind: "aborted" }; terminalPayloads = []; }
+      }
       const sourceDisposition = admittedTurn?.queued.queuedFollowupReplyDisposition;
       if (
         disposition.kind === "consumed" &&
