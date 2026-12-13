@@ -312,7 +312,7 @@ export async function prepareGatewaySessionAccessAuthority(request: {
       assertRun();
       assertActor();
     };
-    const retain = (sessionOnly: boolean): RetainedGatewaySessionAccess => {
+    const retain = (sessionOnly: boolean): ReturnType<GatewaySessionAccessAuthority["retain"]> => {
       assertCurrent();
       const assert = sessionOnly ? assertSession : assertActor;
       assert();
