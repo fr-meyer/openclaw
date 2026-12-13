@@ -201,6 +201,7 @@
   "test-media-understanding",
   "test-node-mocks",
   "test-state",
+  "test-temp-dir",
   "text-autolink-runtime",
   "text-grapheme",
   "text-utility-runtime",
