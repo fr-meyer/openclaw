@@ -57,8 +57,12 @@ function notifyPhysicalWait() {
 }
 export function observeExecResultPhysicalWait() {
   const owners = state.context.getStore()?.owners ?? [];
-  const observation = {
-    onChange: undefined as ((pending: boolean) => void) | undefined,
+  const observation: {
+    onChange: ((pending: boolean) => void) | undefined;
+    readonly pending: boolean;
+    dispose: () => boolean;
+  } = {
+    onChange: undefined,
     get pending() {
       return owners.some((owner) =>
         [...owner.requiredResults].some((result) => result.pending && result.running),
