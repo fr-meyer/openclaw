@@ -172,18 +172,21 @@ export async function executePreparedReplyAgentRun(
   const preflightCompactionApplied =
     (activeSessionEntry?.compactionCount ?? 0) > prePreflightCompactionCount;
 
-  const runFollowupTurn = createFollowupRunner({
-    resolveGatewayContext: getGatewayContextResolver(replyOperation),
-    opts,
-    typing,
-    typingMode,
-    sessionEntry: activeSessionEntry,
-    sessionStore: activeSessionStore,
-    sessionKey,
-    storePath,
-    defaultModel,
-    toolProgressDetail,
-  });
+  const runFollowupTurn = createFollowupRunner(
+    {
+      resolveGatewayContext: getGatewayContextResolver(replyOperation),
+      opts,
+      typing,
+      typingMode,
+      sessionEntry: activeSessionEntry,
+      sessionStore: activeSessionStore,
+      sessionKey,
+      storePath,
+      defaultModel,
+      toolProgressDetail,
+    },
+    captureNativeExecFollowupSource,
+  );
   setRunFollowupTurn(runFollowupTurn);
 
   replyOperation.setPhase("running");

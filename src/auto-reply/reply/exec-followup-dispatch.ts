@@ -109,7 +109,7 @@ export async function captureNativeExecFollowupSource(
   retainExecRequestSource(owners, sourceSettled);
   let runner: ReturnType<typeof createFollowupRunner>;
   try {
-    runner = createFollowupRunner(defaults);
+    runner = createFollowupRunner(defaults, captureNativeExecFollowupSource);
   } catch (error) {
     release();
     throw error;

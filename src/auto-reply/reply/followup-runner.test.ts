@@ -7,6 +7,7 @@ import {
 } from "../../plugins/runtime/gateway-request-scope.js";
 import { getReplyPayloadMetadata, setReplyPayloadMetadata } from "../reply-payload.js";
 import type { ReplyPayload } from "../types.js";
+import { captureNativeExecFollowupSource } from "./exec-followup-dispatch.js";
 import type { AdmittedFollowupTurn } from "./followup-turn-admission.js";
 import type { FollowupExecutionResult } from "./followup-turn-execution.js";
 import type { FollowupRun } from "./queue.js";
@@ -203,11 +204,14 @@ describe("createFollowupRunner", () => {
         order.push("delivery");
         return { kind: "completed", payloads: [] };
       });
-      const run = createFollowupRunner({
-        typing: createTypingController(),
-        typingMode: "never",
-        defaultModel: "claude",
-      });
+      const run = createFollowupRunner(
+        {
+          typing: createTypingController(),
+          typingMode: "never",
+          defaultModel: "claude",
+        },
+        captureNativeExecFollowupSource,
+      );
       if (succeeds) {
         await run(turn.queued);
         expect(order).toEqual(["execution-settled", "delivery", "delivery"]);
@@ -250,11 +254,14 @@ describe("createFollowupRunner", () => {
       order.push(params.kind === "block" ? "notice-delivered" : "final-delivered");
       return { kind: "completed", payloads: [] };
     });
-    await createFollowupRunner({
-      typing: createTypingController(),
-      typingMode: "never",
-      defaultModel: "claude",
-    })(turn.queued);
+    await createFollowupRunner(
+      {
+        typing: createTypingController(),
+        typingMode: "never",
+        defaultModel: "claude",
+      },
+      captureNativeExecFollowupSource,
+    )(turn.queued);
     expect(order).toEqual([
       "notice-delivered",
       "compaction-finished",
@@ -278,11 +285,14 @@ describe("createFollowupRunner", () => {
     });
     state.deliver.mockResolvedValue({ kind: "source-retry" });
 
-    await createFollowupRunner({
-      typing: createTypingController(),
-      typingMode: "never",
-      defaultModel: "claude",
-    })(turn.queued);
+    await createFollowupRunner(
+      {
+        typing: createTypingController(),
+        typingMode: "never",
+        defaultModel: "claude",
+      },
+      captureNativeExecFollowupSource,
+    )(turn.queued);
 
     expect(deliver).toHaveBeenCalledExactlyOnceWith(
       expect.objectContaining({
@@ -308,11 +318,14 @@ describe("createFollowupRunner", () => {
       state.resolveDecision.mockReturnValue({ kind: "suppress", reason });
       state.deliver.mockResolvedValue({ kind: "completed", payloads: [] });
 
-      await createFollowupRunner({
-        typing: createTypingController(),
-        typingMode: "never",
-        defaultModel: "claude",
-      })(turn.queued);
+      await createFollowupRunner(
+        {
+          typing: createTypingController(),
+          typingMode: "never",
+          defaultModel: "claude",
+        },
+        captureNativeExecFollowupSource,
+      )(turn.queued);
 
       expect(deliver).toHaveBeenCalledExactlyOnceWith({
         kind: "queued-followup",
@@ -362,11 +375,14 @@ describe("createFollowupRunner", () => {
       state.account.mockResolvedValue(undefined);
       state.deliver.mockResolvedValue({ kind: "completed", payloads: [] });
 
-      await createFollowupRunner({
-        typing: createTypingController(),
-        typingMode: "never",
-        defaultModel: "claude",
-      })(turn.queued);
+      await createFollowupRunner(
+        {
+          typing: createTypingController(),
+          typingMode: "never",
+          defaultModel: "claude",
+        },
+        captureNativeExecFollowupSource,
+      )(turn.queued);
 
       expect(deliver).toHaveBeenCalledExactlyOnceWith(
         expect.objectContaining({
@@ -412,12 +428,15 @@ describe("createFollowupRunner", () => {
           return { kind: "source-retry" };
         },
       );
-    const run = createFollowupRunner({
-      resolveGatewayContext,
-      typing: createTypingController(),
-      typingMode: "instant",
-      defaultModel: "claude",
-    });
+    const run = createFollowupRunner(
+      {
+        resolveGatewayContext,
+        typing: createTypingController(),
+        typingMode: "instant",
+        defaultModel: "claude",
+      },
+      captureNativeExecFollowupSource,
+    );
     await withPluginRuntimeGatewayRequestScope(
       {
         resolveGatewayContext: otherGatewayContext,
@@ -445,7 +464,10 @@ describe("createFollowupRunner", () => {
     controller.abort();
     const queued = createQueuedRun({ abortSignal: controller.signal });
 
-    await createFollowupRunner({ typing, typingMode: "instant", defaultModel: "claude" })(queued);
+    await createFollowupRunner(
+      { typing, typingMode: "instant", defaultModel: "claude" },
+      captureNativeExecFollowupSource,
+    )(queued);
 
     expect(state.admit).not.toHaveBeenCalled();
     expect(state.completeLifecycle).toHaveBeenCalledWith(queued);
@@ -459,7 +481,10 @@ describe("createFollowupRunner", () => {
     state.admit.mockResolvedValue({ kind: "deferred", reason: "active-run" });
 
     await expect(
-      createFollowupRunner({ typing, typingMode: "instant", defaultModel: "claude" })(queued),
+      createFollowupRunner(
+        { typing, typingMode: "instant", defaultModel: "claude" },
+        captureNativeExecFollowupSource,
+      )(queued),
     ).rejects.toBeInstanceOf(FollowupRunDeferredError);
 
     expect(state.completeLifecycle).not.toHaveBeenCalled();
@@ -477,9 +502,10 @@ describe("createFollowupRunner", () => {
       operation: turn.operation,
     });
 
-    await createFollowupRunner({ typing, typingMode: "instant", defaultModel: "claude" })(
-      turn.queued,
-    );
+    await createFollowupRunner(
+      { typing, typingMode: "instant", defaultModel: "claude" },
+      captureNativeExecFollowupSource,
+    )(turn.queued);
 
     expect(order).toEqual(["operation-complete"]);
     expect(state.completeLifecycle).toHaveBeenCalledWith(turn.queued);
@@ -494,7 +520,10 @@ describe("createFollowupRunner", () => {
     state.execute.mockRejectedValue(failure);
 
     await expect(
-      createFollowupRunner({ typing, typingMode: "instant", defaultModel: "claude" })(turn.queued),
+      createFollowupRunner(
+        { typing, typingMode: "instant", defaultModel: "claude" },
+        captureNativeExecFollowupSource,
+      )(turn.queued),
     ).rejects.toBe(failure);
 
     expect(state.completeLifecycle).not.toHaveBeenCalled();
@@ -512,9 +541,10 @@ describe("createFollowupRunner", () => {
     state.admit.mockResolvedValue({ kind: "admitted", turn });
     state.execute.mockRejectedValue(new Error("aborted before execution start"));
 
-    await createFollowupRunner({ typing, typingMode: "instant", defaultModel: "claude" })(
-      turn.queued,
-    );
+    await createFollowupRunner(
+      { typing, typingMode: "instant", defaultModel: "claude" },
+      captureNativeExecFollowupSource,
+    )(turn.queued);
 
     expect(state.completeLifecycle).toHaveBeenCalledWith(turn.queued);
     expect(state.clearRunContext).toHaveBeenCalledWith("run-1");
@@ -541,7 +571,10 @@ describe("createFollowupRunner", () => {
     state.admit.mockRejectedValueOnce(failure);
 
     await expect(
-      createFollowupRunner({ typing, typingMode: "never", defaultModel: "claude" })(turn.queued),
+      createFollowupRunner(
+        { typing, typingMode: "never", defaultModel: "claude" },
+        captureNativeExecFollowupSource,
+      )(turn.queued),
     ).resolves.toBeUndefined();
 
     expect(state.execute).not.toHaveBeenCalled();
@@ -565,9 +598,10 @@ describe("createFollowupRunner", () => {
     });
     state.deliver.mockRejectedValue(failure);
 
-    await createFollowupRunner({ typing, typingMode: "instant", defaultModel: "claude" })(
-      turn.queued,
-    );
+    await createFollowupRunner(
+      { typing, typingMode: "instant", defaultModel: "claude" },
+      captureNativeExecFollowupSource,
+    )(turn.queued);
 
     expect(state.execute).toHaveBeenCalledOnce();
     expect(state.account).toHaveBeenCalledOnce();
@@ -617,16 +651,19 @@ describe("createFollowupRunner", () => {
     );
     state.completeLifecycle.mockImplementation(() => order.push("lifecycle-complete"));
 
-    await createFollowupRunner({
-      typing,
-      typingMode: "instant",
-      defaultModel: "claude",
-      opts: {
-        onQueuedFollowupSettled: () => {
-          order.push("presentation-settled");
+    await createFollowupRunner(
+      {
+        typing,
+        typingMode: "instant",
+        defaultModel: "claude",
+        opts: {
+          onQueuedFollowupSettled: () => {
+            order.push("presentation-settled");
+          },
         },
       },
-    })(turn.queued);
+      captureNativeExecFollowupSource,
+    )(turn.queued);
 
     expect(order).toEqual([
       "progress-drained",
@@ -699,16 +736,19 @@ describe("createFollowupRunner", () => {
         };
       });
 
-      await createFollowupRunner({
-        typing: createTypingController(),
-        typingMode: "never",
-        defaultModel: "claude",
-        opts: {
-          onQueuedFollowupSettled: async () => {
-            openAtCleanup = continuationOpen;
+      await createFollowupRunner(
+        {
+          typing: createTypingController(),
+          typingMode: "never",
+          defaultModel: "claude",
+          opts: {
+            onQueuedFollowupSettled: async () => {
+              openAtCleanup = continuationOpen;
+            },
           },
         },
-      })(turn.queued);
+        captureNativeExecFollowupSource,
+      )(turn.queued);
 
       await expect(adopt()).resolves.toBe(false);
       expect(openAtCleanup).toBe(true);
@@ -733,12 +773,15 @@ describe("createFollowupRunner", () => {
       state.account.mockResolvedValue(undefined);
       state.deliver.mockResolvedValue({ kind: "completed", payloads: [] });
 
-      await createFollowupRunner({
-        typing,
-        typingMode: "instant",
-        defaultModel: "claude",
-        opts: { commentaryPayloadsEnabled: !commentaryPayloadsEnabled },
-      })(turn.queued);
+      await createFollowupRunner(
+        {
+          typing,
+          typingMode: "instant",
+          defaultModel: "claude",
+          opts: { commentaryPayloadsEnabled: !commentaryPayloadsEnabled },
+        },
+        captureNativeExecFollowupSource,
+      )(turn.queued);
 
       expect(state.resolveDecision).toHaveBeenCalledWith(
         expect.objectContaining({
@@ -763,9 +806,10 @@ describe("createFollowupRunner", () => {
     state.resolveDecision.mockReturnValue({ kind: "suppress", reason: "silent" });
     state.deliver.mockResolvedValue({ kind: "completed", payloads: [] });
 
-    await createFollowupRunner({ typing, typingMode: "instant", defaultModel: "claude" })(
-      turn.queued,
-    );
+    await createFollowupRunner(
+      { typing, typingMode: "instant", defaultModel: "claude" },
+      captureNativeExecFollowupSource,
+    )(turn.queued);
 
     expect(state.execute).toHaveBeenCalledOnce();
     expect(state.account).toHaveBeenCalledOnce();
@@ -790,12 +834,15 @@ describe("createFollowupRunner", () => {
     state.account.mockResolvedValue({});
     state.deliver.mockResolvedValue({ kind: "completed", payloads: [] });
 
-    await createFollowupRunner({
-      typing,
-      typingMode: "instant",
-      defaultModel: "claude",
-      opts: { onObservedReplyDelivery },
-    })(turn.queued);
+    await createFollowupRunner(
+      {
+        typing,
+        typingMode: "instant",
+        defaultModel: "claude",
+        opts: { onObservedReplyDelivery },
+      },
+      captureNativeExecFollowupSource,
+    )(turn.queued);
 
     expect(onObservedReplyDelivery).toHaveBeenCalledOnce();
   });
