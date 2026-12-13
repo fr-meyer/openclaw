@@ -3,10 +3,11 @@ import { withExecSourceToolCeiling } from "../../../infra/exec-request-context.j
  * Submits or skips the prompt after build/preflight and before stream execution.
  * It may assume prompt context is assembled and admission state is published.
  */
+import { registerExecResultCollector } from "../../../infra/exec-request-context.js";
 import type { StreamFn } from "openclaw/plugin-sdk/agent-core";
 import type { ImageContent } from "../../../llm/types.js";
 import type { createTrajectoryRuntimeRecorder } from "../../../trajectory/runtime.js";
-import type { AgentMessage } from "../../runtime/index.js";
+import type { Agent, AgentMessage } from "../../runtime/index.js";
 import { agentSessionQueuePromptContext } from "../../sessions/agent-session-prompting.js";
 import {
   attachPromptCompactionRequestBudget,
@@ -50,6 +51,8 @@ type PromptSubmissionSession = {
     state: { messages: AgentMessage[]; tools?: readonly { name: string }[] };
     streamFn: StreamFn;
     transformContext?: (messages: AgentMessage[], signal?: AbortSignal) => Promise<AgentMessage[]>;
+    prepareNextTurnWithContext?: Agent["prepareNextTurnWithContext"];
+    followUp?: Agent["followUp"];
     continue?: () => Promise<void>;
   };
 };
@@ -197,6 +200,23 @@ export async function submitEmbeddedAttemptPrompt(input: {
     preflightResult: armModelPromptTransform,
   };
   attachPromptCompactionRequestBudget(promptOptions, input.compactionRequestBudget);
+  const execResults = registerExecResultCollector(Boolean(activeSession.agent.followUp));
+  const previousPrepare = activeSession.agent.prepareNextTurnWithContext;
+  const prepare: NonNullable<Agent["prepareNextTurnWithContext"]> = async (turn, signal) => {
+    const snapshot = await previousPrepare?.call(activeSession.agent, turn, signal);
+    const pending = execResults.pending();
+    if (pending.length && !signal?.aborted) {
+      if (snapshot?.stop) execResults.assertCollected();
+      if (turn.toolResults.length === 0) {
+        assertSteeringCurrent();
+        activeSession.agent.followUp?.({ role: "custom", customType: "required-exec-results",
+          content: `Required command results remain uncollected: ${pending.map((result) => result.sessionId ?? "starting").join(", ")}. Use process poll to collect terminal results before completing this task. A running handle or completion notification does not satisfy collection.`,
+          display: false, timestamp: Date.now() });
+      }
+    }
+    return snapshot;
+  };
+  activeSession.agent.prepareNextTurnWithContext = prepare;
   const cleanupProviderPromptHistoryTransform = installProviderPromptHistoryTransform();
   try {
     // Persist after the user (or synthetic runtime prompt), retiring unconsumed
@@ -211,6 +231,7 @@ export async function submitEmbeddedAttemptPrompt(input: {
           });
     try {
       await withExecSourceToolCeiling(() => activeSession.agent.state.tools?.map((tool) => tool.name), () => input.promptActiveSession(input.transcriptPrompt, promptOptions));
+      execResults.assertCollected();
     } finally {
       cleanupRuntimeContextMessage();
     }
@@ -221,6 +242,8 @@ export async function submitEmbeddedAttemptPrompt(input: {
   } finally {
     cleanupProviderPromptHistoryTransform();
     cleanupModelPromptTransform();
+    execResults.close();
+    if (activeSession.agent.prepareNextTurnWithContext === prepare) activeSession.agent.prepareNextTurnWithContext = previousPrepare;
   }
 }
 

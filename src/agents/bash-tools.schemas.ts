@@ -40,6 +40,7 @@ export const execSchema = Type.Object({
       description: "Milliseconds before backgrounding; default 10000.",
     }),
   ),
+  awaitResults: Type.Optional(Type.Boolean({ description: "Require terminal collection before successful prompt return. Deadline-free calls yield after yieldMs; collect terminal result with process poll. Not for detached services." })),
   background: Type.Optional(
     Type.Boolean({
       description: "Background now; timeoutSeconds applies.",

@@ -12,6 +12,24 @@ Supports foreground and background execution via `process`. If `process` is disa
 
 Completed calls return command output directly. Use `process` only when `exec` reports that a command is still running and provides a `sessionId`; an identifier printed by the command is ordinary output, not a process handle.
 
+## Required terminal collection
+
+`awaitResults: true` opts an ordinary command into required terminal collection.
+A finite process timeout keeps synchronous completion. With an explicit
+`timeoutSeconds: 0`, the call may yield a process handle after `yieldMs`; collect
+the terminal result with `process poll` before completing the task. A running
+handle, log page while still running, or automatic completion notification does
+not satisfy collection. Terminal results count only after the real tool-result
+acknowledgment boundary.
+
+Deadline-free collection requires the native admitted prompt, its process tool,
+and gateway or sandbox execution. Node-host, explicit detached background, and
+completion-only surfaces are refused before launch. Required approval waits stay
+inside the native invocation, rather than detaching execution into another turn.
+Only physical required-process work pauses the unused native prompt budget;
+terminal-but-uncollected metadata does not pause it or add a deadline/TTL.
+Ordinary calls and deliberate detached services retain their existing behavior.
+
 ## Parameters
 
 <ParamField path="command" type="string" required>

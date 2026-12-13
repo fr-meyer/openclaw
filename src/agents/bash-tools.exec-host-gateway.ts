@@ -1317,7 +1317,7 @@ export async function processGatewayAllowlist(
 
     // Keep the original run and its delivery callback until approval resolves.
     // Only callers with an explicit follow-up owner may detach this work.
-    const mustStayInline = params.requireInlineApproval === true || params.stdinMode === "pipe-open";
+    const mustStayInline = params.requireInlineApproval === true || params.stdinMode === "pipe-open" || params.requireTerminalCollection === true;
     if (mustStayInline && unavailableReason !== null) {
       // The approval record may already exist. No continuation is installed,
       // and observing its late decision must never start a hidden process.
