@@ -56,8 +56,7 @@ import { reconcileTerminalWorkerEvent } from "./runtime-status.mjs";
 import { buildWorkerMessage, dispatchWorker } from "./runtime-worker-orchestration.mjs";
 import { ensureFlowWorkspace } from "./runtime-workspace-primitives.mjs";
 
-// oxlint-disable-next-line no-underscore-dangle -- Preserve existing named public __testing export contract.
-export const __testing = {
+const runtimeTesting = {
   normalizeRuntimeConfig,
   acquirePullRequestAdmissionLock,
   latestMatchingFlow,
@@ -110,3 +109,5 @@ export const __testing = {
   persistMergedReceipt,
   runtimeSourceIntegrity,
 };
+
+export { runtimeTesting as __testing };

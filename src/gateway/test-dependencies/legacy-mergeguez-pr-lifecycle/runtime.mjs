@@ -3236,8 +3236,7 @@ export function registerMergeguezPrLifecycle(api) {
   });
 }
 
-// eslint-disable-next-line no-underscore-dangle -- This internal test surface is not plugin API.
-export const __testing = {
+const runtimeTesting = {
   captureCapacitySnapshot,
   recoverObservedState,
   withTaskBindingClosure,
@@ -3287,3 +3286,5 @@ export const __testing = {
   mergedState,
   runtimeSourceIntegrity,
 };
+
+export { runtimeTesting as __testing };
