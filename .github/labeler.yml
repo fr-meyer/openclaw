@@ -912,6 +912,10 @@
   - changed-files:
       - any-glob-to-any-file:
           - "extensions/perplexity/**"
+"extensions: pr-lifecycle-taskflow":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "extensions/pr-lifecycle-taskflow/**"
 "extensions: sglang":
   - changed-files:
       - any-glob-to-any-file:
