@@ -6,6 +6,7 @@
 import type { ChildProcessWithoutNullStreams } from "node:child_process";
 import { sliceUtf16Safe } from "@openclaw/normalization-core/utf16-slice";
 import type { EventSessionRoutingPolicy } from "../infra/event-session-routing.js";
+import type { ExecRequiredResult } from "../infra/exec-request-context.js";
 import type {
   ManagedRunStdin,
   ProcessExecutionFacts,
@@ -55,7 +56,6 @@ type PendingPollDelivery = {
 };
 
 /** One process record from execution through completed retention. */
-import type { ExecRequiredResult } from "../infra/exec-request-context.js";
 
 export interface ProcessSession {
   requiredResult?: ExecRequiredResult;
@@ -148,7 +148,9 @@ export function isProcessSessionIdTaken(id: string): boolean {
 export function addSession(session: ProcessSession) {
   processSessionStartOrders.set(session, nextProcessSessionStartOrder++);
   runningSessions.set(session.id, session);
-  if (session.requiredResult) session.requiredResult.onDisposition = scheduleSweeper;
+  if (session.requiredResult) {
+    session.requiredResult.onDisposition = scheduleSweeper;
+  }
   activeExecSessions.set(session.id, { session, promoted: session.backgrounded });
 }
 
@@ -180,9 +182,13 @@ function deleteFinishedSession(id: string): boolean {
   }
   if (session.requiredResult?.pending) {
     finishedSessionOutputChars -= session.aggregated.length;
-    session.aggregated = ""; session.tail = ""; session.pendingOutput = [];
-    session.pendingStdoutChars = 0; session.pendingStderrChars = 0;
-    session.pendingOutputDropped = true; session.truncated = true;
+    session.aggregated = "";
+    session.tail = "";
+    session.pendingOutput = [];
+    session.pendingStdoutChars = 0;
+    session.pendingStderrChars = 0;
+    session.pendingOutputDropped = true;
+    session.truncated = true;
     delete session.pendingPollDelivery;
     return false;
   }
@@ -455,8 +461,13 @@ function moveToFinished(session: ProcessSession) {
   );
   finishedSessionOutputChars += session.aggregated.length;
   for (const id of finishedSessions.keys()) {
-    if (finishedSessions.size <= MAX_FINISHED_SESSION_COUNT &&
-        (finishedSessions.size <= 1 || finishedSessionOutputChars <= MAX_FINISHED_SESSION_OUTPUT_CHARS)) break;
+    if (
+      finishedSessions.size <= MAX_FINISHED_SESSION_COUNT &&
+      (finishedSessions.size <= 1 ||
+        finishedSessionOutputChars <= MAX_FINISHED_SESSION_OUTPUT_CHARS)
+    ) {
+      break;
+    }
     deleteFinishedSession(id);
   }
   scheduleSweeper();

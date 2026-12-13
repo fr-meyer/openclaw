@@ -34,8 +34,7 @@ import type { SecretStoreExecEnvironment } from "../secrets/store/secret-store.j
 import { createDeferredCore } from "../shared/deferred.js";
 import { normalizeDeliveryContext } from "../utils/delivery-context.shared.js";
 import { captureAgentToolSourceExecutionGuard } from "./agent-tool-source-execution-guard.js";
-import { acknowledgeNotifyOnExit } from "./bash-process-registry.js";
-import { markBackgrounded } from "./bash-process-registry.js";
+import { acknowledgeNotifyOnExit, markBackgrounded } from "./bash-process-registry.js";
 import { describeExecTool } from "./bash-tools.descriptions.js";
 import { processGatewayAllowlist } from "./bash-tools.exec-host-gateway.js";
 import { executeNodeHostCommand } from "./bash-tools.exec-host-node.js";

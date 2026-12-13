@@ -1,6 +1,6 @@
+import { MAX_TIMER_TIMEOUT_MS } from "@openclaw/normalization-core/number-coercion";
 /** Owns the execution deadline, approval pauses, and one compaction grace. */
 import { observeExecResultPhysicalWait } from "../../../infra/exec-request-context.js";
-import { MAX_TIMER_TIMEOUT_MS } from "@openclaw/normalization-core/number-coercion";
 import { observeAgentRunApprovalWait } from "../../agent-run-approval-wait.js";
 import type { AgentSession } from "../../sessions/index.js";
 import { log } from "../logger.js";
@@ -134,7 +134,10 @@ export function prepareEmbeddedAttemptTimeout(input: {
       scheduleAbortTimer(deadline.remainingMs, deadline.compactionGraceUsed);
     }
   };
-  approvalWait.onChange = (pending) => { approvalPending = pending; updatePause(); };
+  approvalWait.onChange = (pending) => {
+    approvalPending = pending;
+    updatePause();
+  };
   physicalWait.onChange = updatePause;
   if (attempt.timeoutMs >= MAX_TIMER_TIMEOUT_MS) {
     attempt.onAttemptDeadlineChanged?.({ kind: "unlimited" });

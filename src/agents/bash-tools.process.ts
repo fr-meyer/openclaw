@@ -548,7 +548,9 @@ export function createProcessTool(
             truncated: record.truncated,
           });
           return scopedFinished
-            ? attachInternalToolResultAcknowledgement(result, () => acknowledgeNotifyOnExit(scopedFinished))
+            ? attachInternalToolResultAcknowledgement(result, () =>
+                acknowledgeNotifyOnExit(scopedFinished),
+              )
             : result;
         }
 
@@ -638,7 +640,11 @@ export function createProcessTool(
         }
 
         case "clear": {
-          if (scopedFinished?.requiredResult?.pending) return failText("Collect the required terminal result with process poll before removal.");
+          if (scopedFinished?.requiredResult?.pending) {
+            return failText(
+              "Collect the required terminal result with process poll before removal.",
+            );
+          }
           if (scopedFinished) {
             resetPollRetrySuggestion(params.sessionId);
             deleteSession(params.sessionId);
@@ -648,7 +654,11 @@ export function createProcessTool(
         }
 
         case "remove": {
-          if (scopedSession?.requiredResult?.pending || scopedFinished?.requiredResult?.pending) return failText("Collect the required terminal result with process poll before removal.");
+          if (scopedSession?.requiredResult?.pending || scopedFinished?.requiredResult?.pending) {
+            return failText(
+              "Collect the required terminal result with process poll before removal.",
+            );
+          }
           if (scopedSession) {
             if (!scopedSession.backgrounded) {
               return failText(`Session ${params.sessionId} is not backgrounded.`);
