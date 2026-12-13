@@ -1,4 +1,3 @@
-import { carryExecFollowupMetadata } from "../exec-followup-source.js";
 import { stableStringify } from "@openclaw/normalization-core";
 import { normalizeOptionalString } from "@openclaw/normalization-core/string-coerce";
 import { readToolAllowlistIntersection } from "../../../agents/tool-policy.js";
@@ -7,6 +6,7 @@ import { combineChannelAdmissionEvidence } from "../../../channels/message-acces
 import { channelRouteDedupeKey } from "../../../plugin-sdk/channel-route.js";
 import { resolveGlobalSingleton } from "../../../shared/global-singleton.js";
 import { normalizeMessageChannel } from "../../../utils/message-channel.js";
+import { carryExecFollowupMetadata } from "../exec-followup-metadata.js";
 import {
   resolveReplyOperatorAuthorityKey,
   resolveReplyScreenToolTarget,

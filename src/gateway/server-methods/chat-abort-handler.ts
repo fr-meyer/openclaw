@@ -1,4 +1,3 @@
-import { activeExecRequestOwners, cancelExecRequestOwners, execRequestGatewayIdentity } from "../../infra/exec-request-context.js";
 import type { Result } from "@openclaw/normalization-core/result";
 // RPC adapter for chat.abort; cancellation policy lives in the sibling modules.
 import {
@@ -6,6 +5,11 @@ import {
   errorShape,
   validateChatAbortParams,
 } from "../../../packages/gateway-protocol/src/index.js";
+import {
+  activeExecRequestOwners,
+  cancelExecRequestOwners,
+  execRequestGatewayIdentity,
+} from "../../infra/exec-request-context.js";
 import { normalizeAgentId } from "../../routing/session-key.js";
 import { parseAgentSessionKey } from "../../sessions/session-key-utils.js";
 import { resolveStateContentionPresentation } from "../../sessions/session-run-error-presentation.js";
@@ -277,24 +281,42 @@ export async function handleChatAbortRequestWithLifecycle(
   };
   if (!active) {
     // Exact run Stop remains real after normal caller/controller retirement.
-    const retainedOwners = activeExecRequestOwners({ runId, gatewayIdentity: execRequestGatewayIdentity(context.chatAbortControllers) }, () => true);
+    const retainedOwners = activeExecRequestOwners(
+      { runId, gatewayIdentity: execRequestGatewayIdentity(context.chatAbortControllers) },
+      () => true,
+    );
     if (retainedOwners.length) {
       let accepted = false;
       for (const owner of retainedOwners) {
         const identity = owner.identity;
-        if (!identity.sessionKey || !identity.sessionId) continue;
+        if (!identity.sessionKey || !identity.sessionId) {
+          continue;
+        }
         const target = {
-          sessionKey: identity.sessionKey, sessionId: identity.sessionId, agentId: identity.agentId,
-          ownerConnId: identity.ownerConnId, ownerDeviceId: identity.ownerDeviceId,
+          sessionKey: identity.sessionKey,
+          sessionId: identity.sessionId,
+          agentId: identity.agentId,
+          ownerConnId: identity.ownerConnId,
+          ownerDeviceId: identity.ownerDeviceId,
         };
-        if (!authorizeRunTarget(target)) return;
+        if (!authorizeRunTarget(target)) {
+          return;
+        }
       }
       for (const owner of retainedOwners) {
-        if (!owner.identity.sessionKey || !owner.identity.sessionId) continue;
+        if (!owner.identity.sessionKey || !owner.identity.sessionId) {
+          continue;
+        }
         assertCurrent();
-        if (!owner.signal.aborted) { cancelExecRequestOwners([owner]); accepted = true; }
+        if (!owner.signal.aborted) {
+          cancelExecRequestOwners([owner]);
+          accepted = true;
+        }
       }
-      if (accepted) { await respondWithWorkerRuns([runId]); return; }
+      if (accepted) {
+        await respondWithWorkerRuns([runId]);
+        return;
+      }
     }
     const readPendingRunForAbort = (
       entry: GatewayRequestContext["dedupe"] extends Map<string, infer T> ? T | undefined : never,

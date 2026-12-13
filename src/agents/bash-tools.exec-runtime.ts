@@ -1,9 +1,11 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import path from "node:path";
-import { captureExecFollowupSource, type bindExecFollowupSource } from "../auto-reply/reply/exec-followup-source.js";
-import { execRequestAbortSignal, readExecSourceToolCeiling, retainExecRequestProcess, withExecRequestOwners, type ExecRequestOwner, type ExecRequiredResult } from "../infra/exec-request-context.js";
 import { normalizeStringEntries } from "@openclaw/normalization-core/string-normalization";
 import { truncateUtf16Safe } from "@openclaw/normalization-core/utf16-slice";
+import {
+  captureExecFollowupSource,
+  type bindExecFollowupSource,
+} from "../auto-reply/reply/exec-followup-source.js";
 import { recordDiagnosticToolExecutionDeadline } from "../infra/diagnostic-tool-execution-liveness.js";
 import { formatErrorMessage } from "../infra/errors.js";
 import {
@@ -18,14 +20,21 @@ import {
   type ExecApprovalDecision,
   type ExecTarget,
 } from "../infra/exec-approvals.js";
+import {
+  execRequestAbortSignal,
+  readExecSourceToolCeiling,
+  retainExecRequestProcess,
+  withExecRequestOwners,
+  type ExecRequestOwner,
+  type ExecRequiredResult,
+} from "../infra/exec-request-context.js";
 import { requestHeartbeat } from "../infra/heartbeat-wake.js";
 import { findPathKey, mergePathPrepend } from "../infra/path-prepend.js";
 import { withSystemEventOwner } from "../infra/system-event-ownership.js";
 import { enqueueSystemEventWithReceipt } from "../infra/system-events.js";
 import { logWarn } from "../logger.js";
 import { redactToolPayloadText } from "../logging/redact.js";
-import type { ManagedRun } from "../process/supervisor/index.js";
-import { getProcessSupervisor } from "../process/supervisor/index.js";
+import { type ManagedRun, getProcessSupervisor } from "../process/supervisor/index.js";
 import type { RunExit, SpawnInput, TerminationReason } from "../process/supervisor/types.js";
 import type {
   SecretEgressProcessGrant,
@@ -45,8 +54,8 @@ import {
 } from "../utils/delivery-context.shared.js";
 import { resolveSafeTimeoutDelayMs } from "../utils/timer-delay.js";
 import { captureAgentToolSourceExecutionGuard } from "./agent-tool-source-execution-guard.js";
-import type { ProcessSession } from "./bash-process-registry.js";
 import {
+  type ProcessSession,
   addSession,
   appendOutput,
   isProcessSessionIdTaken,
@@ -69,8 +78,12 @@ import type {
   ExecProcessOutcome,
   ExecToolDetails,
 } from "./bash-tools.exec-types.js";
-import type { BashSandboxConfig } from "./bash-tools.shared.js";
-import { chunkString, clampWithDefault, readEnvInt } from "./bash-tools.shared.js";
+import {
+  type BashSandboxConfig,
+  chunkString,
+  clampWithDefault,
+  readEnvInt,
+} from "./bash-tools.shared.js";
 import { recordAgentCleanupFailure } from "./run-cleanup-timeout.js";
 import type { AgentToolResult } from "./runtime/index.js";
 import { createSessionSlug } from "./session-slug.js";
@@ -282,7 +295,9 @@ export function applyShellPath(env: Record<string, string>, shellPath?: string |
 type ExitSource = NonNullable<Awaited<ReturnType<typeof captureExecFollowupSource>>>;
 const exitSources = new WeakMap<ProcessSession, ExitSource>();
 function releaseExecExitSource(session: ProcessSession) {
-  const source = exitSources.get(session); exitSources.delete(session); source?.release();
+  const source = exitSources.get(session);
+  exitSources.delete(session);
+  source?.release();
 }
 
 function maybeNotifyOnExit(session: ProcessSession, status: "completed" | "failed") {
@@ -333,16 +348,24 @@ function maybeNotifyOnExit(session: ProcessSession, status: "completed" | "faile
       const receipt = source.enqueue(eventText, session);
       exitSources.delete(session); // The actual queued turn lifecycle now owns release.
       recordNotifyOnExitRemoval(session, receipt.cancel);
-      void receipt.settled.catch((error: unknown) => logWarn(`exec: completion settlement failed (${formatErrorMessage(error)}); use process poll.`));
+      void receipt.settled.catch((error: unknown) =>
+        logWarn(
+          `exec: completion settlement failed (${formatErrorMessage(error)}); use process poll.`,
+        ),
+      );
     } catch (error) {
       releaseExecExitSource(session);
-      logWarn(`exec: completion was not admitted (${formatErrorMessage(error)}); use process poll.`);
+      logWarn(
+        `exec: completion was not admitted (${formatErrorMessage(error)}); use process poll.`,
+      );
     }
     return;
   }
   // No authenticated ordinary-reply producer: never substitute an unowned wake
   // for an operator-bound source whose continuation could not be captured.
-  if (session.execSourceRequired) return;
+  if (session.execSourceRequired) {
+    return;
+  }
   const remove = enqueueSystemEventWithReceipt(
     eventText,
     session.agentId ? withSystemEventOwner(eventOptions, session.agentId) : eventOptions,
@@ -621,9 +644,7 @@ export async function runExecProcess({
     opts.stdinMode === "pipe-open" &&
     (opts.usePty || opts.sandbox || opts.processContinuationAvailable === false)
   ) {
-    throw new Error(
-      "Writable stdin requires a non-PTY host child with process continuation",
-    );
+    throw new Error("Writable stdin requires a non-PTY host child with process continuation");
   }
   let assertSourceActive: (() => void) | undefined =
     captureAgentToolSourceExecutionGuard(initialStartupSignal);
@@ -669,22 +690,27 @@ export async function runExecProcess({
     backgrounded: false,
     cursorKeyMode: opts.usePty ? "unknown" : "normal",
   };
-  if (opts.requiredResult) opts.requiredResult.sessionId = sessionId;
+  if (opts.requiredResult) {
+    opts.requiredResult.sessionId = sessionId;
+  }
   Object.assign(session, withExecRequestOwners({}, opts.requestOwners));
   withoutGatewayToolCallerIdentity(() => addSession(session));
   retainExecRequestProcess(opts.requestOwners, waitForExecSession(session));
   const requiredResult = opts.requiredResult;
   const previousRequiredDisposition = requiredResult?.onDisposition;
   const onRequiredDisposition = () => {
-    try { previousRequiredDisposition?.(); }
-    finally {
+    try {
+      previousRequiredDisposition?.();
+    } finally {
       if (requiredResult?.disposition === "abandoned" && requiredResult.running) {
         session.cancellationRequested = true;
         supervisor.cancel(sessionId, "manual-cancel");
       }
     }
   };
-  if (requiredResult) requiredResult.onDisposition = onRequiredDisposition;
+  if (requiredResult) {
+    requiredResult.onDisposition = onRequiredDisposition;
+  }
 
   // Foreground delivery keeps its caller context only until yield, abort, or exit.
   // Clearing the callback also releases the completed turn's captured authority.
@@ -876,9 +902,15 @@ export async function runExecProcess({
 
   let managedRun: ManagedRun | null = null;
   const requestSignal = execRequestAbortSignal(opts.requestOwners);
-  const onRequestStopped = () => { session.cancellationRequested = true; supervisor.cancel(sessionId, "manual-cancel"); };
+  const onRequestStopped = () => {
+    session.cancellationRequested = true;
+    supervisor.cancel(sessionId, "manual-cancel");
+  };
   requestSignal?.addEventListener("abort", onRequestStopped, { once: true });
-  const onOperatorRevoked = () => { session.cancellationRequested = true; supervisor.cancel(sessionId, "manual-cancel"); };
+  const onOperatorRevoked = () => {
+    session.cancellationRequested = true;
+    supervisor.cancel(sessionId, "manual-cancel");
+  };
   let usingPty = opts.usePty && !opts.sandbox;
   const assertPreSpawnAuthorized = async () => {
     assertSourceActive?.();
@@ -933,13 +965,25 @@ export async function runExecProcess({
     requestSignal?.throwIfAborted();
     session.execSourceRequired = Boolean(operatorAuthority);
     try {
-      const source = opts.notifyOnExit ? await (opts.captureCompletionSource ?? captureExecFollowupSource)(opts.sessionKey ? resolveEventSessionKeyForPolicy(opts.sessionKey, opts.eventRouting ?? {}) : undefined, readExecSourceToolCeiling(opts.requestOwners), opts.requestOwners) : undefined;
-      if (source) exitSources.set(session, source);
+      const source = opts.notifyOnExit
+        ? await (opts.captureCompletionSource ?? captureExecFollowupSource)(
+            opts.sessionKey
+              ? resolveEventSessionKeyForPolicy(opts.sessionKey, opts.eventRouting ?? {})
+              : undefined,
+            readExecSourceToolCeiling(opts.requestOwners),
+            opts.requestOwners,
+          )
+        : undefined;
+      if (source) {
+        exitSources.set(session, source);
+      }
       opts.captureCompletionSource = undefined;
     } catch (error) {
       opts.captureCompletionSource = undefined;
       session.execSourceRequired = true;
-      logWarn(`exec: automatic completion has no admitted source (${formatErrorMessage(error)}); use process poll.`);
+      logWarn(
+        `exec: automatic completion has no admitted source (${formatErrorMessage(error)}); use process poll.`,
+      );
     }
     const spawnSpec = await prepareSpawnSpec();
     usingPty = spawnSpec.mode === "pty";
@@ -997,7 +1041,9 @@ export async function runExecProcess({
       }),
     ).finally(() => {
       releaseExecExitSource(session);
-      if (requiredResult?.onDisposition === onRequiredDisposition) requiredResult.onDisposition = previousRequiredDisposition;
+      if (requiredResult?.onDisposition === onRequiredDisposition) {
+        requiredResult.onDisposition = previousRequiredDisposition;
+      }
       requestSignal?.removeEventListener("abort", onRequestStopped);
       onSettledBeforeNotify = undefined;
       onActivity = undefined;
@@ -1062,7 +1108,9 @@ export async function runExecProcess({
       return finalOutcome;
     } finally {
       releaseExecExitSource(session);
-      if (requiredResult?.onDisposition === onRequiredDisposition) requiredResult.onDisposition = previousRequiredDisposition;
+      if (requiredResult?.onDisposition === onRequiredDisposition) {
+        requiredResult.onDisposition = previousRequiredDisposition;
+      }
       requestSignal?.removeEventListener("abort", onRequestStopped);
       onSettledBeforeNotify = undefined;
       onActivity = undefined;

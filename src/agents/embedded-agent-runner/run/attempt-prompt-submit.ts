@@ -1,10 +1,10 @@
+import type { StreamFn } from "openclaw/plugin-sdk/agent-core";
 import { withExecSourceToolCeiling } from "../../../infra/exec-request-context.js";
 /**
  * Submits or skips the prompt after build/preflight and before stream execution.
  * It may assume prompt context is assembled and admission state is published.
  */
 import { registerExecResultCollector } from "../../../infra/exec-request-context.js";
-import type { StreamFn } from "openclaw/plugin-sdk/agent-core";
 import type { ImageContent } from "../../../llm/types.js";
 import type { createTrajectoryRuntimeRecorder } from "../../../trajectory/runtime.js";
 import type { Agent, AgentMessage } from "../../runtime/index.js";
@@ -206,12 +206,18 @@ export async function submitEmbeddedAttemptPrompt(input: {
     const snapshot = await previousPrepare?.call(activeSession.agent, turn, signal);
     const pending = execResults.pending();
     if (pending.length && !signal?.aborted) {
-      if (snapshot?.stop) execResults.assertCollected();
+      if (snapshot?.stop) {
+        execResults.assertCollected();
+      }
       if (turn.toolResults.length === 0) {
         assertSteeringCurrent();
-        activeSession.agent.followUp?.({ role: "custom", customType: "required-exec-results",
+        activeSession.agent.followUp?.({
+          role: "custom",
+          customType: "required-exec-results",
           content: `Required command results remain uncollected: ${pending.map((result) => result.sessionId ?? "starting").join(", ")}. Use process poll to collect terminal results before completing this task. A running handle or completion notification does not satisfy collection.`,
-          display: false, timestamp: Date.now() });
+          display: false,
+          timestamp: Date.now(),
+        });
       }
     }
     return snapshot;
@@ -230,7 +236,10 @@ export async function submitEmbeddedAttemptPrompt(input: {
             persistedUserIdempotencyKey,
           });
     try {
-      await withExecSourceToolCeiling(() => activeSession.agent.state.tools?.map((tool) => tool.name), () => input.promptActiveSession(input.transcriptPrompt, promptOptions));
+      await withExecSourceToolCeiling(
+        () => activeSession.agent.state.tools?.map((tool) => tool.name),
+        () => input.promptActiveSession(input.transcriptPrompt, promptOptions),
+      );
       execResults.assertCollected();
     } finally {
       cleanupRuntimeContextMessage();
@@ -243,7 +252,9 @@ export async function submitEmbeddedAttemptPrompt(input: {
     cleanupProviderPromptHistoryTransform();
     cleanupModelPromptTransform();
     execResults.close();
-    if (activeSession.agent.prepareNextTurnWithContext === prepare) activeSession.agent.prepareNextTurnWithContext = previousPrepare;
+    if (activeSession.agent.prepareNextTurnWithContext === prepare) {
+      activeSession.agent.prepareNextTurnWithContext = previousPrepare;
+    }
   }
 }
 

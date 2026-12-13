@@ -16,6 +16,7 @@ import {
   getAgentEventLifecycleGeneration,
   withAgentRunLifecycleGeneration,
 } from "../../infra/agent-events.js";
+import { withExecRequestTurn } from "../../infra/exec-request-context.js";
 import {
   buildHandledBeforeAgentReplyPayloads,
   runBeforeAgentReplyForTurn,
@@ -107,8 +108,6 @@ import {
   mergeUsageIntoAccumulator,
   toNormalizedUsage,
 } from "./usage-accumulator.js";
-
-import { withExecRequestTurn } from "../../infra/exec-request-context.js";
 
 const EMPTY_EMBEDDED_AGENT_CONFIG: OpenClawConfig = Object.freeze({});
 
@@ -595,11 +594,18 @@ async function runEmbeddedAgentInternal(
             const runWithPreparedRuntime = () =>
               withPluginRuntimeGenerationScope(preparedModelRuntime, () => {
                 context = AsyncLocalStorage.snapshot();
-                return withExecRequestTurn({
-                  identity: { runId: params.runId, sessionId: params.sessionId,
-                    sessionKey: params.sessionKey, agentId: workspaceResolution.agentId },
-                  abortSignal: params.abortSignal,
-                }, runPrepared);
+                return withExecRequestTurn(
+                  {
+                    identity: {
+                      runId: params.runId,
+                      sessionId: params.sessionId,
+                      sessionKey: params.sessionKey,
+                      agentId: workspaceResolution.agentId,
+                    },
+                    abortSignal: params.abortSignal,
+                  },
+                  runPrepared,
+                );
               });
             return params.pluginGeneration
               ? await withPreparedModelRuntimePluginGenerationScope(

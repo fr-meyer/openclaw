@@ -27,8 +27,7 @@ import { stripMalformedXmlArgValueSuffixFromKeys } from "./agent-tools.params.js
 import { DEFAULT_PATH, applyPathPrepend, applyShellPath } from "./bash-tools.exec-runtime.js";
 import type { ExecToolDefaults } from "./bash-tools.exec-types.js";
 import { type ExecWorkdirResolution, resolveExecWorkdir } from "./bash-tools.exec-workdir.js";
-import { buildSandboxEnv, coerceEnv } from "./bash-tools.shared.js";
-import type { BashSandboxConfig } from "./bash-tools.shared.js";
+import { buildSandboxEnv, coerceEnv, type BashSandboxConfig } from "./bash-tools.shared.js";
 import { prepareGitHubToolEnvironment } from "./github-tool-identity.js";
 import { sanitizeEnvVars } from "./sandbox/sanitize-env-vars.js";
 import { ToolInputError } from "./tools/common.js";
@@ -66,7 +65,14 @@ const resolvedExecWorkdirPreparedStates = new WeakMap<
   ExecToolArgs,
   ResolvedExecWorkdirPreparedState
 >();
-const XML_ARG_VALUE_EXEC_PARAM_KEYS = ["command", "workdir", "host", "ask", "node", "stdin"] as const;
+const XML_ARG_VALUE_EXEC_PARAM_KEYS = [
+  "command",
+  "workdir",
+  "host",
+  "ask",
+  "node",
+  "stdin",
+] as const;
 
 export function assertSupportedExecParams(args: unknown): void {
   if (isRecord(args) && args.stdin !== undefined) {

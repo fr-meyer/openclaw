@@ -1,4 +1,3 @@
-import { withExecRequestActor, execRequestGatewayIdentity } from "../../infra/exec-request-context.js";
 // Detached chat.send dispatch owns runtime delivery, post-dispatch persistence, and terminalization.
 import { performance } from "node:perf_hooks";
 import {
@@ -14,6 +13,10 @@ import { isReplyPayloadStatusNotice } from "../../auto-reply/reply-payload.js";
 import { isInternalSourceReplyChannel } from "../../auto-reply/reply/source-reply-delivery-mode.js";
 import { readAgentRunTerminalOutcome } from "../../channels/turn/agent-run-terminal-outcome.js";
 import { measureDiagnosticsTimelineSpan } from "../../infra/diagnostics-timeline.js";
+import {
+  withExecRequestActor,
+  execRequestGatewayIdentity,
+} from "../../infra/exec-request-context.js";
 import { isProgressCardRefreshInputProvenance } from "../../sessions/input-provenance.js";
 import { OPENCLAW_SQLITE_BUSY_TIMEOUT_MS } from "../../state/openclaw-state-db-contract.js";
 import { isOperatorUiClient } from "../../utils/message-channel.js";
@@ -314,156 +317,169 @@ export function startChatDispatch(params: StartChatDispatchParams): void {
           const dispatchInbound = () => {
             assertWorkspaceRunOwnership?.();
             const owner = activeRunAbort.entry;
-            return withExecRequestActor(owner ? {
-              gatewayIdentity: execRequestGatewayIdentity(context.chatAbortControllers),
-              runId: clientRunId, sessionKey: owner.sessionKey, sessionId: owner.sessionId,
-              agentId: owner.agentId, ownerConnId: owner.ownerConnId, ownerDeviceId: owner.ownerDeviceId,
-              controlUiVisible: owner.controlUiVisible, turnKind: owner.turnKind,
-            } : undefined, () => dispatchInboundMessageWithProjectedDispatcher({
-              ctx,
-              cfg,
-              toolsAllow,
-              dispatcherOptions: replyDispatch.dispatcherOptions,
-              onSessionMetadataChanges: (changes) =>
-                changes.forEach((change) => emitSessionsChanged(context, change)),
-              replyOptions: {
-                prepareAssistantTranscriptMessage: replyDispatch.prepareAssistantTranscriptMessage,
-                ...(isInternalSourceReplyChannel(ctx)
-                  ? { resolveReplyDelivery: replyDispatch.resolveReplyDelivery }
-                  : {}),
-                ...(admission.admittedSessionSettings
-                  ? { admittedSessionSettings: admission.admittedSessionSettings }
-                  : {}),
-                runId: clientRunId,
-                stateAcquisitionDeadline,
-                operatorAuthority: admission.operatorAuthority,
-                providerReviewAcknowledgment: request.providerReviewAcknowledgment,
-                dashboardReadAdmission,
-                skillWorkshopProposalRevision,
-                skillLibraryAuthoring,
-                ...(cronCreatorAuthority
-                  ? { cronCreatorAuthorityCapability: cronCreatorAuthority }
-                  : {}),
-                ...(isOperatorUiClient(clientInfo)
-                  ? {
-                      promptCacheKey: resolveWebchatPromptCacheKey({
-                        agentId,
-                        provider: resolvedSessionModel.provider,
-                        model: resolvedSessionModel.model,
-                        sessionKey: activeRunScopeKey,
-                      }),
-                    }
-                  : {}),
-                ...(supportsTaskSuggestions
-                  ? { taskSuggestionDeliveryMode: "gateway" as const }
-                  : {}),
-                requestedSessionId,
-                expectedActiveReplyOperation: admission.expectedActiveReplyOperation,
-                ...(restartSafeAdmission
-                  ? {
-                      expectedExistingSessionId: admittedSessionId,
-                      pinExpectedExistingSession: true,
-                      newlyCreatedSessionId: admission.initialSessionEntry?.sessionId,
-                    }
-                  : entry?.sessionId
-                    ? { expectedExistingSessionId: entry.sessionId }
-                    : {}),
-                resumeRequestedSession: reconnectResumeRequested,
-                onSessionPrepared: admission.onSessionPrepared,
-                abortSignal: activeRunAbort.controller.signal,
-                getProviderLoginConfig: context.getRuntimeConfig,
-                assertProviderLoginAuthority: () => {
-                  client?.connectionSignal?.throwIfAborted();
-                  if (client?.invalidated || !client?.connect.scopes?.includes("operator.admin")) {
-                    throw new Error("Provider login authority is no longer active.");
-                  }
-                },
-                // Keep a Gateway-owned cancel identity after this chat.send
-                // terminalizes while the prompt waits in followup/collect queue.
-                onFollowupQueueDisposition: queuedFollowup.onQueueDisposition,
-                onQueuedFollowupReplyBatch: queuedFollowup.onQueuedFollowupReplyBatch,
-                turnAdoptionLifecycle: queuedFollowup.lifecycle,
-                images: replyOptionImages,
-                imageOrder: imageOrder.length > 0 ? imageOrder : undefined,
-                media: replyOptionMedia,
-                ...(p.timeoutMs !== undefined ? { timeoutOverrideMs: p.timeoutMs } : {}),
-                thinkingLevelOverride: p.thinking,
-                fastModeOverride: p.fastMode,
-                queueModeOverride: p.queueMode,
-                userTurnTranscriptRecorder: userTurnRecorder,
-                ...(p.queueMode === "steer"
-                  ? { messageInjectionDisposition: "rejected" as const }
-                  : {}),
-                ...(restartSafeAdmission ? { suppressNextUserMessagePersistence: true } : {}),
-                fastModeAutoOnSecondsOverride: p.fastAutoOnSeconds,
-                onAgentRunStart: (runId, _identity, options) => {
-                  replyDispatchRun = options;
-                  if (activeRunAbort.markExecutionStarted()) {
-                    admission.armOperatorRunCancellation();
-                    emitSessionsChanged(
-                      context,
-                      { sessionKey, agentId, reason: "agent.run.started" },
-                      { accessChanged: false },
-                    );
-                  }
-                  agentRunStarted = replyDispatch.captureAgentTranscriptStart(runId);
-                  emitServerTiming(
-                    "agent-run-started",
-                    runId !== clientRunId ? { agentRunId: runId } : undefined,
-                    dispatchStartedAtMs,
-                  );
-                  const connId = typeof client?.connId === "string" ? client.connId : undefined;
-                  const wantsToolEvents = hasGatewayClientCap(
-                    client?.connect?.caps,
-                    GATEWAY_CLIENT_CAPS.TOOL_EVENTS,
-                  );
-                  if (connId && wantsToolEvents) {
-                    context.registerToolEventRecipient(runId, connId);
-                    // Register for any other active runs *in the same session* so
-                    // late-joining clients (e.g. page refresh mid-response) receive
-                    // in-progress tool events without leaking cross-session data.
-                    const compatibilityOwnerAgentId = tryResolveSessionCompatibilityOwnerAgentId(
-                      cfg,
-                      sessionKey,
-                    );
-                    const selectedSessionAgentId = selectedAgent.agentId;
-                    for (const [activeRunId, active] of context.chatAbortControllers) {
-                      const sameSelectedAgent =
-                        selectedSessionAgentId !== undefined &&
-                        chatRunBelongsToSelectedAgent({
-                          agentId: active.agentId,
-                          sessionKey: active.sessionKey,
-                          defaultAgentId: compatibilityOwnerAgentId,
-                          selectedAgentId: selectedSessionAgentId,
-                        });
-                      const sameSession = active.sessionKey === sessionKey && sameSelectedAgent;
-                      if (activeRunId !== runId && sameSession) {
-                        context.registerToolEventRecipient(activeRunId, connId);
-                      }
-                    }
-                  }
-                  return options?.completionSource;
-                },
-                onModelSelected: (modelSelection) => {
-                  updateChatRunProvider(context.chatAbortControllers, {
+            return withExecRequestActor(
+              owner
+                ? {
+                    gatewayIdentity: execRequestGatewayIdentity(context.chatAbortControllers),
                     runId: clientRunId,
-                    providerId: modelSelection.provider,
-                    authProviderId: resolveProviderIdForAuth(modelSelection.provider, {
-                      config: cfg,
-                    }),
-                  });
-                  replyDispatch.onModelSelected(modelSelection);
-                  emitServerTiming(
-                    "model-selected",
-                    {
-                      provider: modelSelection.provider,
-                      model: modelSelection.model,
+                    sessionKey: owner.sessionKey,
+                    sessionId: owner.sessionId,
+                    agentId: owner.agentId,
+                    ownerConnId: owner.ownerConnId,
+                    ownerDeviceId: owner.ownerDeviceId,
+                    controlUiVisible: owner.controlUiVisible,
+                    turnKind: owner.turnKind,
+                  }
+                : undefined,
+              () =>
+                dispatchInboundMessageWithProjectedDispatcher({
+                  ctx,
+                  cfg,
+                  toolsAllow,
+                  dispatcherOptions: replyDispatch.dispatcherOptions,
+                  onSessionMetadataChanges: (changes) =>
+                    changes.forEach((change) => emitSessionsChanged(context, change)),
+                  replyOptions: {
+                    prepareAssistantTranscriptMessage:
+                      replyDispatch.prepareAssistantTranscriptMessage,
+                    ...(isInternalSourceReplyChannel(ctx)
+                      ? { resolveReplyDelivery: replyDispatch.resolveReplyDelivery }
+                      : {}),
+                    ...(admission.admittedSessionSettings
+                      ? { admittedSessionSettings: admission.admittedSessionSettings }
+                      : {}),
+                    runId: clientRunId,
+                    stateAcquisitionDeadline,
+                    operatorAuthority: admission.operatorAuthority,
+                    providerReviewAcknowledgment: request.providerReviewAcknowledgment,
+                    dashboardReadAdmission,
+                    skillWorkshopProposalRevision,
+                    skillLibraryAuthoring,
+                    ...(cronCreatorAuthority
+                      ? { cronCreatorAuthorityCapability: cronCreatorAuthority }
+                      : {}),
+                    ...(isOperatorUiClient(clientInfo)
+                      ? {
+                          promptCacheKey: resolveWebchatPromptCacheKey({
+                            agentId,
+                            provider: resolvedSessionModel.provider,
+                            model: resolvedSessionModel.model,
+                            sessionKey: activeRunScopeKey,
+                          }),
+                        }
+                      : {}),
+                    ...(supportsTaskSuggestions
+                      ? { taskSuggestionDeliveryMode: "gateway" as const }
+                      : {}),
+                    requestedSessionId,
+                    expectedActiveReplyOperation: admission.expectedActiveReplyOperation,
+                    ...(restartSafeAdmission
+                      ? {
+                          expectedExistingSessionId: admittedSessionId,
+                          pinExpectedExistingSession: true,
+                          newlyCreatedSessionId: admission.initialSessionEntry?.sessionId,
+                        }
+                      : entry?.sessionId
+                        ? { expectedExistingSessionId: entry.sessionId }
+                        : {}),
+                    resumeRequestedSession: reconnectResumeRequested,
+                    onSessionPrepared: admission.onSessionPrepared,
+                    abortSignal: activeRunAbort.controller.signal,
+                    getProviderLoginConfig: context.getRuntimeConfig,
+                    assertProviderLoginAuthority: () => {
+                      client?.connectionSignal?.throwIfAborted();
+                      if (
+                        client?.invalidated ||
+                        !client?.connect.scopes?.includes("operator.admin")
+                      ) {
+                        throw new Error("Provider login authority is no longer active.");
+                      }
                     },
-                    dispatchStartedAtMs,
-                  );
-                },
-              },
-            }));
+                    // Keep a Gateway-owned cancel identity after this chat.send
+                    // terminalizes while the prompt waits in followup/collect queue.
+                    onFollowupQueueDisposition: queuedFollowup.onQueueDisposition,
+                    onQueuedFollowupReplyBatch: queuedFollowup.onQueuedFollowupReplyBatch,
+                    turnAdoptionLifecycle: queuedFollowup.lifecycle,
+                    images: replyOptionImages,
+                    imageOrder: imageOrder.length > 0 ? imageOrder : undefined,
+                    media: replyOptionMedia,
+                    ...(p.timeoutMs !== undefined ? { timeoutOverrideMs: p.timeoutMs } : {}),
+                    thinkingLevelOverride: p.thinking,
+                    fastModeOverride: p.fastMode,
+                    queueModeOverride: p.queueMode,
+                    userTurnTranscriptRecorder: userTurnRecorder,
+                    ...(p.queueMode === "steer"
+                      ? { messageInjectionDisposition: "rejected" as const }
+                      : {}),
+                    ...(restartSafeAdmission ? { suppressNextUserMessagePersistence: true } : {}),
+                    fastModeAutoOnSecondsOverride: p.fastAutoOnSeconds,
+                    onAgentRunStart: (runId, _identity, options) => {
+                      replyDispatchRun = options;
+                      if (activeRunAbort.markExecutionStarted()) {
+                        admission.armOperatorRunCancellation();
+                        emitSessionsChanged(
+                          context,
+                          { sessionKey, agentId, reason: "agent.run.started" },
+                          { accessChanged: false },
+                        );
+                      }
+                      agentRunStarted = replyDispatch.captureAgentTranscriptStart(runId);
+                      emitServerTiming(
+                        "agent-run-started",
+                        runId !== clientRunId ? { agentRunId: runId } : undefined,
+                        dispatchStartedAtMs,
+                      );
+                      const connId = typeof client?.connId === "string" ? client.connId : undefined;
+                      const wantsToolEvents = hasGatewayClientCap(
+                        client?.connect?.caps,
+                        GATEWAY_CLIENT_CAPS.TOOL_EVENTS,
+                      );
+                      if (connId && wantsToolEvents) {
+                        context.registerToolEventRecipient(runId, connId);
+                        // Register for any other active runs *in the same session* so
+                        // late-joining clients (e.g. page refresh mid-response) receive
+                        // in-progress tool events without leaking cross-session data.
+                        const compatibilityOwnerAgentId =
+                          tryResolveSessionCompatibilityOwnerAgentId(cfg, sessionKey);
+                        const selectedSessionAgentId = selectedAgent.agentId;
+                        for (const [activeRunId, active] of context.chatAbortControllers) {
+                          const sameSelectedAgent =
+                            selectedSessionAgentId !== undefined &&
+                            chatRunBelongsToSelectedAgent({
+                              agentId: active.agentId,
+                              sessionKey: active.sessionKey,
+                              defaultAgentId: compatibilityOwnerAgentId,
+                              selectedAgentId: selectedSessionAgentId,
+                            });
+                          const sameSession = active.sessionKey === sessionKey && sameSelectedAgent;
+                          if (activeRunId !== runId && sameSession) {
+                            context.registerToolEventRecipient(activeRunId, connId);
+                          }
+                        }
+                      }
+                      return options?.completionSource;
+                    },
+                    onModelSelected: (modelSelection) => {
+                      updateChatRunProvider(context.chatAbortControllers, {
+                        runId: clientRunId,
+                        providerId: modelSelection.provider,
+                        authProviderId: resolveProviderIdForAuth(modelSelection.provider, {
+                          config: cfg,
+                        }),
+                      });
+                      replyDispatch.onModelSelected(modelSelection);
+                      emitServerTiming(
+                        "model-selected",
+                        {
+                          provider: modelSelection.provider,
+                          model: modelSelection.model,
+                        },
+                        dispatchStartedAtMs,
+                      );
+                    },
+                  },
+                }),
+            );
           };
           const dispatchWithRetry = () =>
             runAcceptedChatSendDispatch({

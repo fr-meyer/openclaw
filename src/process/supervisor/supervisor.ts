@@ -215,10 +215,7 @@ export function createProcessSupervisor(): ProcessSupervisor & {
     const requireProcessTree = treeCleanupOwners.length > 0;
     if (
       input.requireOwnedProcessTree &&
-      (input.mode !== "child" ||
-        input.stdinMode !== "pipe-open" ||
-        external ||
-        !requireProcessTree)
+      (input.mode !== "child" || input.stdinMode !== "pipe-open" || external || !requireProcessTree)
     ) {
       throw new Error(
         "Writable child stdin requires an existing native scope process-tree cleanup owner",

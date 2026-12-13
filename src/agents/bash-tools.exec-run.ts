@@ -1,11 +1,10 @@
-import { bindExecFollowupSource } from "../auto-reply/reply/exec-followup-source.js";
 /**
  * Exec tool policy, host dispatch, and process lifecycle pipeline.
  */
 import { normalizeOptionalString } from "@openclaw/normalization-core/string-coerce";
+import { bindExecFollowupSource } from "../auto-reply/reply/exec-followup-source.js";
 import { resolveStateDir } from "../config/paths.js";
 import { createAbortError } from "../infra/abort-signal.js";
-import type { AgentToolResult } from "./runtime/index.js";
 import {
   loadExecApprovals,
   maxAsk,
@@ -20,6 +19,13 @@ import {
   rejectUnsafeExecControlShellCommand,
   rejectUnsafeExecLiveStateSqliteShellCommand,
 } from "../infra/exec-control-command-guard.js";
+import {
+  captureExecRequestOwners,
+  execRequestAbortSignal,
+  canCollectExecResults,
+  reserveExecRequiredResult,
+  type ExecRequiredResult,
+} from "../infra/exec-request-context.js";
 import { resolveExecSafeBinRuntimePolicy } from "../infra/exec-safe-bin-runtime-policy.js";
 import { logInfo } from "../logger.js";
 import { parseAgentSessionKey, resolveAgentIdFromSessionKey } from "../routing/session-key.js";
@@ -27,10 +33,8 @@ import { isSecretEgressProxyActive } from "../secrets/egress-proxy/registry.js";
 import type { SecretStoreExecEnvironment } from "../secrets/store/secret-store.js";
 import { createDeferredCore } from "../shared/deferred.js";
 import { normalizeDeliveryContext } from "../utils/delivery-context.shared.js";
-import { captureExecRequestOwners, execRequestAbortSignal, canCollectExecResults, reserveExecRequiredResult, type ExecRequiredResult } from "../infra/exec-request-context.js";
-import { acknowledgeNotifyOnExit } from "./bash-process-registry.js";
-import { attachInternalToolResultAcknowledgement } from "./runtime/internal-hooks.js";
 import { captureAgentToolSourceExecutionGuard } from "./agent-tool-source-execution-guard.js";
+import { acknowledgeNotifyOnExit } from "./bash-process-registry.js";
 import { markBackgrounded } from "./bash-process-registry.js";
 import { describeExecTool } from "./bash-tools.descriptions.js";
 import { processGatewayAllowlist } from "./bash-tools.exec-host-gateway.js";
@@ -78,6 +82,8 @@ import {
   createExecToolExecutionTimeoutResolver,
   resolveExecDefaultTimeoutSec,
 } from "./exec-tool-timeout.js";
+import type { AgentToolResult } from "./runtime/index.js";
+import { attachInternalToolResultAcknowledgement } from "./runtime/internal-hooks.js";
 import { resolveStoredSubagentCapabilities } from "./subagents/spawn/subagent-capabilities.js";
 import { EXEC_TOOL_DISPLAY_SUMMARY } from "./tool-description-presets.js";
 import type { AgentToolWithMeta } from "./tools/common.js";
@@ -118,7 +124,10 @@ export function createExecTool(
   const backgroundAvailable =
     defaults?.processToolAvailabilityRef?.value ?? defaults?.allowBackground ?? true;
   const defaultTimeoutSec = resolveExecDefaultTimeoutSec(defaults?.timeoutSec);
-  const boundRequestOwners = captureExecRequestOwners({ runId: defaults?.runId, sessionId: defaults?.sessionId });
+  const boundRequestOwners = captureExecRequestOwners({
+    runId: defaults?.runId,
+    sessionId: defaults?.sessionId,
+  });
   const captureCompletionSource = bindExecFollowupSource();
   const defaultPathPrepend = normalizePathPrepend(defaults?.pathPrepend);
   const {
@@ -196,9 +205,9 @@ export function createExecTool(
     getExecutionTimeoutMs: createExecToolExecutionTimeoutResolver(defaults),
     prepareBeforeToolCallParams: requestPreparation.prepareBeforeToolCallParams,
     finalizeBeforeToolCallParams: requestPreparation.finalizeBeforeToolCallParams,
-    execute: async (toolCallId, args, signal, onUpdate) => {
+    execute: async (toolCallId, args, callerSignal, onUpdate) => {
       const requestOwners = boundRequestOwners;
-      signal = execRequestAbortSignal(requestOwners, signal);
+      const signal = execRequestAbortSignal(requestOwners, callerSignal);
       signal?.throwIfAborted();
       const assertSourceActive = captureAgentToolSourceExecutionGuard(signal);
       assertSupportedExecParams(args);
@@ -223,8 +232,11 @@ export function createExecTool(
       };
       let params = requestPreparation.normalizeParams(args);
       const configuredTimeout = params.timeoutSeconds ?? defaultTimeoutSec;
-      const requiredHandoff = params.awaitResults === true && !(Number.isFinite(configuredTimeout) && configuredTimeout > 0);
-      const allowBackground = backgroundAvailable && (params.awaitResults !== true || requiredHandoff);
+      const requiredHandoff =
+        params.awaitResults === true &&
+        !(Number.isFinite(configuredTimeout) && configuredTimeout > 0);
+      const allowBackground =
+        backgroundAvailable && (params.awaitResults !== true || requiredHandoff);
       let requiredResult: ExecRequiredResult | undefined;
       const resolveExecEnvPrepared = requestPreparation.isResolveExecEnvPrepared(
         args as ExecToolArgs,
@@ -306,8 +318,16 @@ export function createExecTool(
         sandboxRequired: defaults?.sandboxRequired,
       });
       const host = target.effectiveHost;
-      if (requiredHandoff && (host === "node" || params.background === true || !backgroundAvailable || !canCollectExecResults(requestOwners))) {
-        throw new Error("Deadline-free awaitResults requires native terminal collection, a process tool and ordinary gateway/sandbox execution. Use a finite timeout on unsupported routes.");
+      if (
+        requiredHandoff &&
+        (host === "node" ||
+          params.background === true ||
+          !backgroundAvailable ||
+          !canCollectExecResults(requestOwners))
+      ) {
+        throw new Error(
+          "Deadline-free awaitResults requires native terminal collection, a process tool and ordinary gateway/sandbox execution. Use a finite timeout on unsupported routes.",
+        );
       }
 
       const explicitSecurity = defaults?.security;
@@ -558,7 +578,8 @@ export function createExecTool(
             pendingMaxOutput: DEFAULT_PENDING_MAX_OUTPUT,
             cleanupMs,
             captureCompletionSource,
-            requestOwners: params.background === true && allowBackground ? undefined : requestOwners,
+            requestOwners:
+              params.background === true && allowBackground ? undefined : requestOwners,
             processContinuationAvailable: allowBackground,
             stdinMode: params.stdin === "pipe" ? "pipe-open" : undefined,
             requireInlineApproval: params.awaitResults === true,
@@ -594,7 +615,9 @@ export function createExecTool(
           });
         }
 
-        if (requiredHandoff) requiredResult = reserveExecRequiredResult(requestOwners);
+        if (requiredHandoff) {
+          requiredResult = reserveExecRequiredResult(requestOwners);
+        }
         run = await runExecProcess({
           command: params.command,
           execCommand: execCommandOverride,
@@ -769,9 +792,10 @@ export function createExecTool(
         }
         const returnedResult = attachExecApprovalReview(toolResult, approvalReview);
         if (requiredResult) {
-          const onAcknowledged = completed.status === "settled"
-            ? () => acknowledgeNotifyOnExit(run.session)
-            : () => requiredResult?.markHandedOff();
+          const onAcknowledged =
+            completed.status === "settled"
+              ? () => acknowledgeNotifyOnExit(run.session)
+              : () => requiredResult?.markHandedOff();
           attachInternalToolResultAcknowledgement(returnedResult, onAcknowledged);
         }
         return returnedResult;

@@ -1,8 +1,8 @@
-import { getAgentRunContext } from "./agent-run-registry.js";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { isAgentRunDirectAbortReason } from "../agents/run-termination.js";
 import { resolveGlobalSingleton } from "../shared/global-singleton.js";
 import { createAbortError } from "./abort-signal.js";
+import { getAgentRunContext } from "./agent-run-registry.js";
 
 export type ExecRequestIdentity = {
   runId?: string;
@@ -50,12 +50,20 @@ export type ExecRequiredResult = {
 // Uncollected terminal metadata must remain recoverable without unbounded retention.
 const MAX_REQUIRED_EXEC_RESULTS = 50;
 
-function notifyPhysicalWait() { for (const observe of physicalWaitObservers) observe(); }
+function notifyPhysicalWait() {
+  for (const observe of physicalWaitObservers) {
+    observe();
+  }
+}
 export function observeExecResultPhysicalWait() {
   const owners = state.context.getStore()?.owners ?? [];
   const observation = {
     onChange: undefined as ((pending: boolean) => void) | undefined,
-    get pending() { return owners.some((owner) => [...owner.requiredResults].some((result) => result.pending && result.running)); },
+    get pending() {
+      return owners.some((owner) =>
+        [...owner.requiredResults].some((result) => result.pending && result.running),
+      );
+    },
     dispose: () => physicalWaitObservers.delete(update),
   };
   const update = () => observation.onChange?.(observation.pending);
@@ -80,16 +88,28 @@ const state = resolveGlobalSingleton(Symbol.for("openclaw.execRequestContext"), 
 }));
 const physicalWaitObservers = state.physicalWaitObservers;
 const toolCeiling = state.toolCeiling;
-export function withExecSourceToolCeiling<T>(read: () => readonly string[] | undefined, run: () => T): T {
+export function withExecSourceToolCeiling<T>(
+  read: () => readonly string[] | undefined,
+  run: () => T,
+): T {
   const names = read();
-  for (const owner of state.context.getStore()?.owners ?? []) owner.toolCeiling = names ? Object.freeze([...names]) : undefined;
+  for (const owner of state.context.getStore()?.owners ?? []) {
+    owner.toolCeiling = names ? Object.freeze([...names]) : undefined;
+  }
   return toolCeiling.run(read, run);
 }
-export function readExecSourceToolCeiling(owners?: readonly ExecRequestOwner[]): readonly string[] | undefined {
+export function readExecSourceToolCeiling(
+  owners?: readonly ExecRequestOwner[],
+): readonly string[] | undefined {
   const current = toolCeiling.getStore()?.();
-  const ceilings = (owners ?? state.context.getStore()?.owners ?? []).map((owner) => owner.toolCeiling).filter((names): names is readonly string[] => names !== undefined);
+  const ceilings = (owners ?? state.context.getStore()?.owners ?? [])
+    .map((owner) => owner.toolCeiling)
+    .filter((names): names is readonly string[] => names !== undefined);
   const sets = [...(current ? [current] : []), ...ceilings];
-  return sets.length ? sets[0].filter((name) => sets.every((names) => names.includes(name))) : undefined;
+  const firstSet = sets[0];
+  return firstSet
+    ? firstSet.filter((name) => sets.every((names) => names.includes(name)))
+    : undefined;
 }
 
 const inheritedOwners = state.inheritedOwners;
@@ -210,8 +230,13 @@ export function reserveExecRequiredResult(
   };
   const result: ExecRequiredResult = {
     collector,
-    get running() { return running; },
-    markProcessSettled: () => { running = false; notifyPhysicalWait(); },
+    get running() {
+      return running;
+    },
+    markProcessSettled: () => {
+      running = false;
+      notifyPhysicalWait();
+    },
     get pending() {
       return disposition === "pending";
     },
@@ -249,7 +274,7 @@ export function reserveExecRequiredResult(
   return result;
 }
 
-export function execRequestMatches(owner: ExecRequestOwner, target: ExecRequestIdentity): boolean {
+function execRequestMatches(owner: ExecRequestOwner, target: ExecRequestIdentity): boolean {
   return (
     (target.runId === undefined || owner.turnRunIds.has(target.runId)) &&
     (target.sessionKey === undefined || owner.identity.sessionKey === target.sessionKey) &&
@@ -286,7 +311,12 @@ export function activeExecRequestOwners(
           identity.ownerConnId?.trim() || identity.ownerDeviceId?.trim(),
         );
         return owners.filter((owner) => {
-          if (owner.identity.gatewayIdentity && owner.identity.gatewayIdentity !== target.gatewayIdentity) return false;
+          if (
+            owner.identity.gatewayIdentity &&
+            owner.identity.gatewayIdentity !== target.gatewayIdentity
+          ) {
+            return false;
+          }
           // An admitted current actor may stop its continuation. An unbound wake
           // inherits the request's actor and protections at its current location.
           const current = hasBoundActor ? identity : { ...owner.identity, ...identity };
@@ -309,7 +339,7 @@ export function adoptCurrentExecRequestSession(runId: string, sessionId: string)
 }
 
 /** Only the accepted session binding or compaction owner updates request identity. */
-export function adoptExecRequestSession(params: {
+function adoptExecRequestSession(params: {
   runId: string;
   previousSessionId: string;
   sessionId: string;
@@ -340,21 +370,35 @@ export function adoptExecRequestSession(params: {
 /** The real per-instance native controller map is the host-only namespace. */
 export function execRequestGatewayIdentity(controllers: object): object {
   let token = state.gateways.get(controllers);
-  if (!token) { token = Object.freeze({}); state.gateways.set(controllers, token); }
+  if (!token) {
+    token = Object.freeze({});
+    state.gateways.set(controllers, token);
+  }
   return token;
 }
-export function currentExecRequestGatewayIdentity(): object | undefined { return state.actor.getStore()?.gatewayIdentity; }
+export function currentExecRequestGatewayIdentity(): object | undefined {
+  return state.actor.getStore()?.gatewayIdentity;
+}
 
 /** Trusted gateway entry only: actor facts come from its registered abort owner. */
-export function withExecRequestActor<T>(identity: ExecRequestIdentity | undefined, run: () => T): T {
+export function withExecRequestActor<T>(
+  identity: ExecRequestIdentity | undefined,
+  run: () => T,
+): T {
   return state.actor.run(identity ? Object.freeze({ ...identity }) : undefined, run);
 }
 
 /** Retains authenticated Stop routing through the actual source lifecycle, not caller return. */
-export function retainExecRequestSource(owners: readonly ExecRequestOwner[] | undefined, settled: Promise<void>): void {
+export function retainExecRequestSource(
+  owners: readonly ExecRequestOwner[] | undefined,
+  settled: Promise<void>,
+): void {
   for (const owner of owners ?? []) {
     owner.pendingSources.add(settled);
-    void settled.then(() => owner.pendingSources.delete(settled), () => owner.pendingSources.delete(settled));
+    void settled.then(
+      () => owner.pendingSources.delete(settled),
+      () => owner.pendingSources.delete(settled),
+    );
   }
 }
 
@@ -399,17 +443,30 @@ export async function withExecRequestTurn<T>(
     turnKind: params.identity.turnKind,
   };
   const actor = state.actor.getStore();
-  const actorIsCurrent = actor?.runId === params.identity.runId &&
+  const actorIsCurrent =
+    actor?.runId === params.identity.runId &&
     (!actor?.sessionId || actor.sessionId === params.identity.sessionId) &&
     (!actor?.agentId || actor.agentId === params.identity.agentId);
-  if (actor?.runId === params.identity.runId && !actorIsCurrent) throw new Error("Authenticated exec request actor target generation changed");
-  const identity = actor && actorIsCurrent ? {
-    ...baseIdentity,
-    gatewayIdentity: actor.gatewayIdentity,
-    ownerConnId: actor.ownerConnId, ownerDeviceId: actor.ownerDeviceId,
-    controlUiVisible: actor.controlUiVisible === false || baseIdentity.controlUiVisible === false ? false : actor.controlUiVisible ?? baseIdentity.controlUiVisible,
-    turnKind: actor.turnKind === "btw" || baseIdentity.turnKind === "btw" ? "btw" : actor.turnKind ?? baseIdentity.turnKind,
-  } : baseIdentity;
+  if (actor?.runId === params.identity.runId && !actorIsCurrent) {
+    throw new Error("Authenticated exec request actor target generation changed");
+  }
+  const identity: ExecRequestIdentity =
+    actor && actorIsCurrent
+      ? {
+          ...baseIdentity,
+          gatewayIdentity: actor.gatewayIdentity,
+          ownerConnId: actor.ownerConnId,
+          ownerDeviceId: actor.ownerDeviceId,
+          controlUiVisible:
+            actor.controlUiVisible === false || baseIdentity.controlUiVisible === false
+              ? false
+              : (actor.controlUiVisible ?? baseIdentity.controlUiVisible),
+          turnKind:
+            actor.turnKind === "btw" || baseIdentity.turnKind === "btw"
+              ? "btw"
+              : (actor.turnKind ?? baseIdentity.turnKind),
+        }
+      : baseIdentity;
   const inherited = params.owners ?? sameTurn?.owners ?? inheritedOwners.getStore();
   const owners = inherited?.length ? inherited : [createExecRequestOwner(identity)];
   for (const owner of owners) {
@@ -420,7 +477,9 @@ export async function withExecRequestTurn<T>(
   }
   const turn = { identity, owners };
   const retireAfterOwnedSettlement = () => {
-    const pending = [...new Set(owners.flatMap((owner) => [...owner.pendingProcesses, ...owner.pendingSources]))];
+    const pending = [
+      ...new Set(owners.flatMap((owner) => [...owner.pendingProcesses, ...owner.pendingSources])),
+    ];
     if (pending.length) {
       void Promise.allSettled(pending).then(retireAfterOwnedSettlement);
       return;
@@ -446,7 +505,11 @@ export async function withExecRequestTurn<T>(
       // Final native generation barrier also covers skipped/silent/early-terminal
       // prompt paths, which need not execute the provider preparation hook.
       const pending = [...new Set(owners.flatMap((owner) => [...owner.requiredResults]))];
-      if (pending.length) throw new Error(`Required exec results have not been collected: ${pending.map((item) => item.sessionId ?? "starting").join(", ")}. Use process poll before completing the task.`);
+      if (pending.length) {
+        throw new Error(
+          `Required exec results have not been collected: ${pending.map((item) => item.sessionId ?? "starting").join(", ")}. Use process poll before completing the task.`,
+        );
+      }
       return result;
     });
   } finally {
