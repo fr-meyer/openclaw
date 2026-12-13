@@ -190,7 +190,7 @@ export function registerPrLifecycleTaskflow(api) {
         `Loaded ${sourceIntegrity.path} at sha256:${sourceIntegrity.sha256}; ` +
         `modules=${JSON.stringify(sourceIntegrity.modules ?? {})}; ` +
         `durable=${sourceIntegrity.durable}; ` +
-        `registeredSourceMatched=${sourceIntegrity.registration?.verified === true}.`,
+        `registeredSourceMatched=${sourceIntegrity.registration?.verified ?? false}.`,
     );
     return;
   }
