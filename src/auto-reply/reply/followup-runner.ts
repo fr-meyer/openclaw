@@ -19,7 +19,7 @@ import type { ReplyPayload } from "../types.js";
 import type { AgentTurnExecutionResult } from "./agent-runner-execution.types.js";
 import { accountFollowupTurn } from "./agent-runner-result-accounting.js";
 import { assertExecFollowupCurrent, execFollowupSourceRefused } from "./exec-followup-metadata.js";
-import { withExecFollowupSource } from "./exec-followup-source.js";
+import { withExecFollowupSource, type ExecFollowupSourceContext } from "./exec-followup-source.js";
 import { deliverFollowupDecision, resolveFollowupDeliveryDecision } from "./followup-delivery.js";
 import {
   admitFollowupTurn,
@@ -87,6 +87,7 @@ function resolveFollowupCompletion(
 /** Creates the function that drains one queued follow-up run. */
 export function createFollowupRunner(
   initialDefaults: FollowupRunnerParams,
+  captureNative: ExecFollowupSourceContext["captureNative"],
 ): (queued: FollowupRun) => Promise<void> {
   const resolveGatewayContext = Object.hasOwn(initialDefaults, "resolveGatewayContext")
     ? initialDefaults.resolveGatewayContext
@@ -169,6 +170,7 @@ export function createFollowupRunner(
       const execution = await withExecFollowupSource(
         turn.queued,
         { ...defaults, sessionEntry: turn.session.current() },
+        captureNative,
         () =>
           executeFollowupTurn({
             turn,
