@@ -32,7 +32,7 @@ export const execSchema = Type.Object({
   ),
   env: Type.Optional(
     Type.Record(Type.String(), Type.String(), {
-      description: "Literal env; omit=inherit.",
+      description: "Literal overrides; no expansion. Omit to inherit.",
     }),
   ),
   yieldMs: Type.Optional(
