@@ -1331,10 +1331,14 @@ function toScopedIncludePattern(arg: string, cwd: string) {
   if (isGlobTarget(relative) || isTestFileTarget(relative)) {
     return relative;
   }
-  const testGlob =
-    relative === "extensions" || relative.startsWith("extensions/")
-      ? "*.test.{ts,mjs}"
-      : "*.test.ts";
+  // Match the owning project's test types, not every path under extensions.
+  // UI and dedicated extension projects still own TypeScript-only tests.
+  const includesMjs =
+    relative === "extensions" ||
+    (relative.startsWith("extensions/") &&
+      !isPluginControlUiPath(relative) &&
+      resolveExtensionTestConfig(relative) === EXTENSIONS_VITEST_CONFIG);
+  const testGlob = includesMjs ? "*.test.{ts,mjs}" : "*.test.ts";
   if (isExistingFileTarget(arg, cwd) || isLikelyFileTarget(relative)) {
     const directory = normalizePathPattern(path.posix.dirname(relative));
     return directory === "." ? `**/${testGlob}` : `${directory}/**/${testGlob}`;
