@@ -27,57 +27,56 @@ export const execSchema = Type.Object({
   command: Type.String({ description: "Shell command." }),
   workdir: Type.Optional(
     Type.String({
-      description: "Omit/empty string: default; whitespace-only invalid.",
+      description: "empty string=default; no whitespace-only.",
     }),
   ),
   env: Type.Optional(
     Type.Record(Type.String(), Type.String(), {
-      description: "Literal overrides; no expansion. Omit to inherit.",
+      description: "Literal env; omit=inherit.",
     }),
   ),
   yieldMs: Type.Optional(
     Type.Number({
-      description: "Milliseconds before backgrounding; default 10000.",
+      description: "Milliseconds to yield; default10000.",
     }),
   ),
   background: Type.Optional(
     Type.Boolean({
-      description: "Background now; timeoutSeconds applies.",
+      description: "Service; timeout applies.",
     }),
   ),
   timeoutSeconds: Type.Optional(
     Type.Number({
-      description: "Process lifetime in seconds; 0 disables.",
+      description: "Lifetime seconds;0 disables.",
     }),
   ),
   stdin: Type.Optional(
     optionalStringEnum(["closed", "pipe"] as const, {
       description:
-        "Host child input: closed by default; pipe keeps non-PTY stdin writable. Requires process continuation and a normal native process-tree cleanup owner; not supported with PTY, node, or sandbox.",
+        "Host child: closed(default)/pipe(writable). Pipe needs process+native tree cleanup; no PTY/node/sandbox.",
     }),
   ),
   pty: Type.Optional(
     Type.Boolean({
-      description: "PTY for TTY-required CLIs/coding agents.",
+      description: "PTY for TTYs.",
     }),
   ),
   elevated: Type.Optional(
     Type.Boolean({
-      description: "Host elevation if allowed.",
+      description: "Elevate if allowed.",
     }),
   ),
   host: optionalStringEnum(EXEC_TOOL_HOST_VALUES, {
-    description: "Omit/auto: inherit configured host.",
+    description: "auto=host default.",
   }),
   ask: Type.Optional(
     Type.String({
-      description:
-        "Requests stricter approvals under tools.exec.mode and host policy; channel-origin calls cannot override host ask=off.",
+      description: "Tightens tools.exec.mode/host policy; channel-origin can't override ask=off.",
     }),
   ),
   node: Type.Optional(
     Type.String({
-      description: "Node id/name for host=node.",
+      description: "Node id/name; host=node.",
     }),
   ),
 });

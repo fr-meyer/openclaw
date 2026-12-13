@@ -6,7 +6,7 @@ import {
   withInheritedExecRequestOwners,
 } from "../../infra/exec-request-context.js";
 import { resolveGlobalSingleton } from "../../shared/global-singleton.js";
-import type { FollowupRunnerParams } from "./followup-turn-admission.js";
+import type { FollowupRunnerParams } from "./followup-runner.types.js";
 import type { FollowupRun } from "./queue/types.js";
 type SourceOrigin = Pick<
   FollowupRun,

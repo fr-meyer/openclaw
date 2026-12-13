@@ -152,11 +152,7 @@ export type ExecProcessHandle = {
 };
 
 // Keep the public runtime exports while type/config consumers import the leaf directly.
-export {
-  isRequestedExecTargetAllowed,
-  renderExecTargetLabel,
-  resolveExecTarget,
-} from "./bash-tools.exec-target.js";
+export { renderExecTargetLabel, resolveExecTarget } from "./bash-tools.exec-target.js";
 
 /** Normalizes notification snippets to a compact single-line form. */
 export function normalizeNotifyOutput(value: string) {
@@ -782,12 +778,19 @@ export async function runExecProcess({
   const requestSignal = execRequestAbortSignal(opts.requestOwners);
   const onRequestStopped = () => {
     session.cancellationRequested = true;
-    supervisor.cancel(sessionId, "manual-cancel");
+    if (managedRun) {
+      managedRun.cancel("manual-cancel");
+    } else {
+      // The supervisor reserves cancellation before native startup returns the handle.
+      supervisor.cancel(sessionId, "manual-cancel");
+    }
   };
   requestSignal?.addEventListener("abort", onRequestStopped, { once: true });
   const onOperatorRevoked = () => {
     session.cancellationRequested = true;
-    supervisor.cancel(sessionId, "manual-cancel");
+    // Keep the original run's cancellation hook through sandbox artifact finalization,
+    // after the supervisor may have released its completed transport lookup.
+    managedRun?.cancel("manual-cancel");
   };
   let usingPty = opts.usePty && !opts.sandbox;
   const assertPreSpawnAuthorized = async () => {
