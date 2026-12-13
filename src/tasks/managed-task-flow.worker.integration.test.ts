@@ -13,12 +13,20 @@ const ownerKey = "agent:main:publisher";
 const foreignOwnerKey = "agent:main:foreign";
 const controllerId = "publisher/v1";
 
-it("persists managed flows and unknown native runs through the schema-20 state workers", async () => {
+it("persists managed flows and unknown native runs through canonical state workers", async () => {
   await withOpenClawTestState(
     { label: "managed-flow-worker", layout: "state-only" },
     async (state) => {
       const database = openOpenClawStateDatabase({ env: state.env });
-      expect(OPENCLAW_STATE_SCHEMA_VERSION).toBe(20);
+      // Managed flows reuse the canonical schema, not a feature-local version.
+      expect(database.db.prepare("PRAGMA user_version").get()).toEqual({
+        user_version: OPENCLAW_STATE_SCHEMA_VERSION,
+      });
+      expect(
+        database.db
+          .prepare("SELECT role, schema_version FROM schema_meta WHERE meta_key = 'primary'")
+          .get(),
+      ).toEqual({ role: "global", schema_version: OPENCLAW_STATE_SCHEMA_VERSION });
       const context = captureOpenClawStateWorkerContext({ path: database.path, env: state.env });
       const read = async (command: Parameters<typeof executeExistingOpenClawStateRead>[1]) => {
         const reply = await executeExistingOpenClawStateRead(
