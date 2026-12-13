@@ -156,8 +156,8 @@ export function refreshPolicySnapshot(state, policyInput, now = Date.now(), opti
 const TERMINAL_PHASES = new Set([PHASE.MERGE_READY, PHASE.MERGED, PHASE.FAILED, PHASE.CANCELLED]);
 const SHA_PATTERN = /^[0-9a-f]{40}$/;
 const REPO_PATTERN = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
-// oxlint-disable-next-line no-control-regex -- Reject control bytes in TaskFlow text fields.
-const SAFE_TEXT_PATTERN = /^[^\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]*$/;
+// Allow HT/LF/CR, printable ASCII, and non-ASCII UTF-16 code units; reject other C0 and DEL.
+const SAFE_TEXT_PATTERN = /^[\t\n\r -~\u0080-\uffff]*$/;
 const MAX_SEEN_EVENTS = 64;
 const MAX_FINDINGS = 50;
 
@@ -1370,8 +1370,8 @@ export function recoverState(
   return applyWorkerFailure(state, state.activeWorker.sessionKey, "worker_not_active", now);
 }
 
-// oxlint-disable-next-line default-param-last -- Existing plugin API keeps the trailing event id stable.
-export function blockState(state, reason, now = Date.now(), eventId) {
+export function blockState(state, reason, now = Date.now(), ...eventIds) {
+  const eventId = eventIds.length > 0 ? eventIds[0] : undefined;
   if (state.activeWorker && state.orphanedWorker) {
     // A single orphan slot cannot represent two live runs. Preserve the
     // original state rather than silently dropping either worker identity.
