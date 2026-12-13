@@ -138,32 +138,32 @@ export function readySince(state) {
 
 export async function olderReadyWaiter(boundFlows, flow, state, policies) {
   return await withTaskBindings(async () => {
-    // Fully evaluate all matching waiters before selecting the first result.
-    const olderWaiters = (await lifecycleFlows(boundFlows))
-      .filter((other) => other.flowId !== flow.flowId)
-      .filter((other) => {
-        const otherState = stateOf(other);
-        if (!otherState || occupyingWorkerKind(otherState)) {
-          return false;
-        }
-        if (
-          otherState.phase !== PHASE.REVIEW_QUEUED &&
-          otherState.phase !== PHASE.REMEDIATION_QUEUED
-        ) {
-          return false;
-        }
-        if (otherState.wait?.kind !== "parallel_slot") {
-          return false;
-        }
-        if (!sharesReviewContentionDomain(otherState, state, policies)) {
-          return false;
-        }
-        const otherReady = readySince(otherState);
-        const selfReady = readySince(state);
-        return otherReady < selfReady || (otherReady === selfReady && other.flowId < flow.flowId);
-      });
-    const [olderWaiter] = olderWaiters;
-    return olderWaiter;
+    const candidateFlows = (await lifecycleFlows(boundFlows)).filter(
+      (other) => other.flowId !== flow.flowId,
+    );
+    // Finish every predicate evaluation before selecting the first matching flow.
+    const olderReadyFlags = candidateFlows.map((other) => {
+      const otherState = stateOf(other);
+      if (!otherState || occupyingWorkerKind(otherState)) {
+        return false;
+      }
+      if (
+        otherState.phase !== PHASE.REVIEW_QUEUED &&
+        otherState.phase !== PHASE.REMEDIATION_QUEUED
+      ) {
+        return false;
+      }
+      if (otherState.wait?.kind !== "parallel_slot") {
+        return false;
+      }
+      if (!sharesReviewContentionDomain(otherState, state, policies)) {
+        return false;
+      }
+      const otherReady = readySince(otherState);
+      const selfReady = readySince(state);
+      return otherReady < selfReady || (otherReady === selfReady && other.flowId < flow.flowId);
+    });
+    return candidateFlows.find((_other, index) => olderReadyFlags[index]);
   });
 }
 

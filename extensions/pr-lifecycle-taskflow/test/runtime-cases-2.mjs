@@ -4,7 +4,6 @@ import { EventEmitter } from "node:events";
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import test, { afterEach } from "node:test";
 import { pathToFileURL } from "node:url";
 import { useAutoCleanupTempDirTracker } from "openclaw/plugin-sdk/test-temp-dir";
 import { PHASE } from "../src/controller.mjs";
@@ -26,6 +25,9 @@ import {
   reviewEvent,
   toolFor,
 } from "./runtime-helpers-1.mjs";
+
+const { test, afterEach } =
+  process.env.VITEST === "true" ? await import("vitest") : await import("node:test");
 
 const tempDirs = useAutoCleanupTempDirTracker(afterEach);
 const REGISTERED_SOURCE = {

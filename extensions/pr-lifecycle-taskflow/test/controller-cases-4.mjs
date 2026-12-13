@@ -1,5 +1,4 @@
 import assert from "node:assert/strict";
-import test from "node:test";
 import {
   PHASE,
   applyWorkerFailure,
@@ -9,6 +8,8 @@ import {
   reserveWorker,
 } from "../src/controller.mjs";
 import { NOW, policy, prEvent, reserve } from "./controller-helpers-1.mjs";
+
+const { test } = process.env.VITEST === "true" ? await import("vitest") : await import("node:test");
 
 void test("infrastructure retries exhaust into a non-auto-requeued block", () => {
   let state = reserve(

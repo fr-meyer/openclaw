@@ -1,5 +1,4 @@
 import assert from "node:assert/strict";
-import test from "node:test";
 import {
   PHASE,
   applyReviewResult,
@@ -20,6 +19,8 @@ import {
   taskflowGateReceipt,
 } from "./runtime-helpers-1.mjs";
 import { launchWaitingReview, ownerAuthorizeAndContinue } from "./runtime-helpers-2.mjs";
+
+const { test } = process.env.VITEST === "true" ? await import("vitest") : await import("node:test");
 
 void test("automatic merge rechecks exact-head review and checks before an authorized merge", async () => {
   const repositoryPolicy = authorizedAutoMergePolicy();
