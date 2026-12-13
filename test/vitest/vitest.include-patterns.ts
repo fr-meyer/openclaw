@@ -87,12 +87,12 @@ function isPlainRepoRelativePath(value: string): boolean {
   return value.split("/").every((segment) => segment !== "" && segment !== "." && segment !== "..");
 }
 
-function directoryTestPatternRoot(value: string): string | null {
+function directoryTestPatternRoot(value: string, testSuffix: string): string | null {
   const normalized = value.trim().replaceAll("\\", "/").replace(/^\.\//u, "");
-  if (normalized === "**/*.test.ts") {
+  if (normalized === `**/*${testSuffix}`) {
     return "";
   }
-  const suffix = "/**/*.test.ts";
+  const suffix = `/**/*${testSuffix}`;
   if (!normalized.endsWith(suffix)) {
     return null;
   }
@@ -104,9 +104,9 @@ function isAtOrUnder(value: string, root: string): boolean {
   return root === "" || value === root || value.startsWith(`${root}/`);
 }
 
-function patternIsFullyUnderDirectory(pattern: string, root: string): boolean {
+function patternIsFullyUnderDirectory(pattern: string, root: string, testSuffix: string): boolean {
   const normalized = pattern.trim().replaceAll("\\", "/").replace(/^\.\//u, "");
-  if (!normalized.endsWith(".test.ts")) {
+  if (!normalized.endsWith(testSuffix)) {
     return false;
   }
   const literalPrefix = literalPrefixForGlobPattern(normalized).replace(/\/+$/u, "");
@@ -118,11 +118,18 @@ function intersectDirectoryTestPattern(
   candidatePattern: string,
   matchesGlob: GlobMatcher,
 ): string[] | null {
-  const candidateRoot = directoryTestPatternRoot(candidatePattern);
+  const testSuffix = /\.test\.(?:ts|mjs)$/u.exec(candidatePattern.trim())?.[0];
+  if (!testSuffix) {
+    return null;
+  }
+  const candidateRoot = directoryTestPatternRoot(candidatePattern, testSuffix);
   if (candidateRoot === null) {
     return includePatterns.some((pattern) => {
-      const includeRoot = directoryTestPatternRoot(pattern);
-      return includeRoot !== null && patternIsFullyUnderDirectory(candidatePattern, includeRoot);
+      const includeRoot = directoryTestPatternRoot(pattern, testSuffix);
+      return (
+        includeRoot !== null &&
+        patternIsFullyUnderDirectory(candidatePattern, includeRoot, testSuffix)
+      );
     })
       ? [candidatePattern]
       : null;
@@ -131,10 +138,15 @@ function intersectDirectoryTestPattern(
   const result: string[] = [];
   let hasAmbiguousOverlap = false;
   for (const includePattern of includePatterns) {
-    const includeRoot = directoryTestPatternRoot(includePattern);
+    const includeSuffix = /\.test\.(?:ts|mjs)$/u.exec(includePattern.trim())?.[0];
+    // Different literal test extensions cannot overlap, even under one directory.
+    if (includeSuffix && includeSuffix !== testSuffix) {
+      continue;
+    }
+    const includeRoot = directoryTestPatternRoot(includePattern, testSuffix);
     if (includeRoot !== null && isAtOrUnder(candidateRoot, includeRoot)) {
       return [candidatePattern];
-    } else if (patternIsFullyUnderDirectory(includePattern, candidateRoot)) {
+    } else if (patternIsFullyUnderDirectory(includePattern, candidateRoot, testSuffix)) {
       result.push(includePattern);
     } else if (patternsCouldOverlap(candidatePattern, includePattern, matchesGlob)) {
       hasAmbiguousOverlap = true;
@@ -144,6 +156,13 @@ function intersectDirectoryTestPattern(
     return null;
   }
   return [...new Set(result)];
+}
+
+function expandTestExtensionPattern(pattern: string): string[] {
+  const suffix = ".test.{ts,mjs}";
+  return pattern.endsWith(suffix)
+    ? ["ts", "mjs"].map((extension) => `${pattern.slice(0, -suffix.length)}.test.${extension}`)
+    : [pattern];
 }
 
 export function intersectIncludePatterns(
@@ -171,11 +190,16 @@ export function intersectIncludePatterns(
       }
       // Watch directory targets retain their glob so newly added tests appear.
       // Only generated directory globs have a provable ownership intersection.
-      const intersection = intersectDirectoryTestPattern(includePatterns, candidate, matchesGlob);
-      if (!intersection) {
-        throw new Error(`cannot safely intersect non-literal include path: ${candidate}`);
+      // Split only the generated ts/mjs suffix; each branch still needs the
+      // same containment proof. Keep globs so watch discovers future files.
+      const expandedIncludes = includePatterns.flatMap(expandTestExtensionPattern);
+      for (const variant of expandTestExtensionPattern(candidate)) {
+        const intersection = intersectDirectoryTestPattern(expandedIncludes, variant, matchesGlob);
+        if (!intersection) {
+          throw new Error(`cannot safely intersect non-literal include path: ${candidate}`);
+        }
+        result.push(...intersection);
       }
-      result.push(...intersection);
       continue;
     }
     if (
