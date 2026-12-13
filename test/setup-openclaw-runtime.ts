@@ -9,6 +9,7 @@ import type { OpenClawConfig } from "../src/config/config.js";
 import type { OutboundSendDeps } from "../src/infra/outbound/deliver.js";
 import { createEmptyPluginRegistry } from "../src/plugins/registry-empty.js";
 import type { PluginRegistry } from "../src/plugins/registry.js";
+import { recordQaGatewayPhase } from "./helpers/qa-gateway-cleanup.ts";
 import { installSharedTestSetup } from "./setup.shared.js";
 
 installSharedTestSetup();
@@ -368,10 +369,13 @@ async function installDefaultPluginRegistry(): Promise<void> {
 await installDefaultPluginRegistry();
 
 beforeAll(async () => {
+  recordQaGatewayPhase("beforeAll", "runtime.installdefaultpluginregistry", "begin");
   await installDefaultPluginRegistry();
+  recordQaGatewayPhase("beforeAll", "runtime.installdefaultpluginregistry", "complete");
 });
 
 afterEach(async () => {
+  recordQaGatewayPhase("afterEach", "runtime.cleanup-helpers", "begin");
   const {
     drainOpenClawAgentWriteQueuesForTest,
     clearSessionStoreCacheForTest,
@@ -382,27 +386,52 @@ afterEach(async () => {
     resetModelsJsonReadyCacheForTest,
     resetPreparedModelRuntimeSnapshotsForTest,
   } = await loadWorkerCleanupHelpers();
+  recordQaGatewayPhase("afterEach", "runtime.cleanup-helpers", "complete");
+  recordQaGatewayPhase("afterEach", "runtime.drainopenclawagentwritequeuesfortest", "begin");
   await drainOpenClawAgentWriteQueuesForTest();
+  recordQaGatewayPhase("afterEach", "runtime.drainopenclawagentwritequeuesfortest", "complete");
+  recordQaGatewayPhase("afterEach", "runtime.drainsessionstorewriterqueuesfortest", "begin");
   await drainSessionStoreWriterQueuesForTest();
+  recordQaGatewayPhase("afterEach", "runtime.drainsessionstorewriterqueuesfortest", "complete");
   clearSessionStoreCacheForTest();
+  recordQaGatewayPhase("afterEach", "runtime.drainfilelockstatefortest", "begin");
   await drainFileLockStateForTest();
+  recordQaGatewayPhase("afterEach", "runtime.drainfilelockstatefortest", "complete");
   resetFileLockStateForTest();
   resetContextWindowCacheForTest();
   resetModelsJsonReadyCacheForTest();
+  recordQaGatewayPhase("afterEach", "runtime.resetpreparedmodelruntimesnapshotsfortest", "begin");
   await resetPreparedModelRuntimeSnapshotsForTest();
+  recordQaGatewayPhase(
+    "afterEach",
+    "runtime.resetpreparedmodelruntimesnapshotsfortest",
+    "complete",
+  );
+  recordQaGatewayPhase("afterEach", "runtime.installdefaultpluginregistry", "begin");
   await installDefaultPluginRegistry();
+  recordQaGatewayPhase("afterEach", "runtime.installdefaultpluginregistry", "complete");
 });
 
 afterAll(async () => {
+  recordQaGatewayPhase("afterAll", "runtime.cleanup-helpers", "begin");
   const {
     clearSessionStoreCacheForTest,
     drainFileLockStateForTest,
     drainOpenClawAgentWriteQueuesForTest,
     drainSessionStoreWriterQueuesForTest,
   } = await loadWorkerCleanupHelpers();
+  recordQaGatewayPhase("afterAll", "runtime.cleanup-helpers", "complete");
+  recordQaGatewayPhase("afterAll", "runtime.drainopenclawagentwritequeuesfortest", "begin");
   await drainOpenClawAgentWriteQueuesForTest();
+  recordQaGatewayPhase("afterAll", "runtime.drainopenclawagentwritequeuesfortest", "complete");
+  recordQaGatewayPhase("afterAll", "runtime.drainsessionstorewriterqueuesfortest", "begin");
   await drainSessionStoreWriterQueuesForTest();
+  recordQaGatewayPhase("afterAll", "runtime.drainsessionstorewriterqueuesfortest", "complete");
   clearSessionStoreCacheForTest();
+  recordQaGatewayPhase("afterAll", "runtime.drainfilelockstatefortest", "begin");
   await drainFileLockStateForTest();
+  recordQaGatewayPhase("afterAll", "runtime.drainfilelockstatefortest", "complete");
+  recordQaGatewayPhase("afterAll", "runtime.settleplugincacheretirements", "begin");
   await settlePluginCacheRetirements();
+  recordQaGatewayPhase("afterAll", "runtime.settleplugincacheretirements", "complete");
 });
