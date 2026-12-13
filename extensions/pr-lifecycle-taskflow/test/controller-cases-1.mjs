@@ -1,5 +1,4 @@
 import assert from "node:assert/strict";
-import test from "node:test";
 import {
   PHASE,
   applyCheckSuiteEvent,
@@ -32,6 +31,8 @@ import {
   reserve,
   reviewResult,
 } from "./controller-helpers-1.mjs";
+
+const { test } = process.env.VITEST === "true" ? await import("vitest") : await import("node:test");
 
 void test("normalizes policy and enforces actor separation", () => {
   const normalized = normalizePolicy(policy());

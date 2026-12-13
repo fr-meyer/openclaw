@@ -3,7 +3,6 @@ import { execFileSync } from "node:child_process";
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import test, { afterEach } from "node:test";
 import { useAutoCleanupTempDirTracker } from "openclaw/plugin-sdk/test-temp-dir";
 import { PHASE, createState } from "../src/controller.mjs";
 import { __testing, registerPrLifecycleTaskflow } from "../src/runtime.mjs";
@@ -19,6 +18,9 @@ import {
   toolFor,
 } from "./runtime-helpers-1.mjs";
 import { createWorkspaceHeadMismatchBlock, details } from "./runtime-helpers-2.mjs";
+
+const { test, afterEach } =
+  process.env.VITEST === "true" ? await import("vitest") : await import("node:test");
 
 const tempDirs = useAutoCleanupTempDirTracker(afterEach);
 
@@ -107,68 +109,66 @@ void test("owner admit independently revalidates and reopens a corrected workspa
   assert.equal(calls.subagents.length, 0);
 });
 
-void test("owner admit leaves a workspace-head block unchanged when revalidation still fails", async (t) => {
-  for (const scenario of [
-    {
-      name: "persistent head mismatch",
-      identity: {
-        topLevel: "/workspace/example-repo",
-        headSha: SHA_C,
-        repository: "example-org/example-repo",
-        clean: true,
-      },
-      reason: `workspace_head_mismatch:expected=${SHA_A}:actual=${SHA_C}`,
+for (const scenario of [
+  {
+    name: "persistent head mismatch",
+    identity: {
+      topLevel: "/workspace/example-repo",
+      headSha: SHA_C,
+      repository: "example-org/example-repo",
+      clean: true,
     },
-    {
-      name: "dirty workspace",
-      identity: {
-        topLevel: "/workspace/example-repo",
-        headSha: SHA_A,
-        repository: "example-org/example-repo",
-        clean: false,
-      },
-      reason: "workspace_dirty",
+    reason: `workspace_head_mismatch:expected=${SHA_A}:actual=${SHA_C}`,
+  },
+  {
+    name: "dirty workspace",
+    identity: {
+      topLevel: "/workspace/example-repo",
+      headSha: SHA_A,
+      repository: "example-org/example-repo",
+      clean: false,
     },
-    {
-      name: "wrong repository",
-      identity: {
-        topLevel: "/workspace/example-repo",
-        headSha: SHA_A,
-        repository: "example-org/other",
-        clean: true,
-      },
-      reason: "workspace_repository_mismatch",
+    reason: "workspace_dirty",
+  },
+  {
+    name: "wrong repository",
+    identity: {
+      topLevel: "/workspace/example-repo",
+      headSha: SHA_A,
+      repository: "example-org/other",
+      clean: true,
     },
-  ]) {
-    await t.test(scenario.name, async () => {
-      const { api, bound, calls } = makeApi();
-      const blocked = await createWorkspaceHeadMismatchBlock(api, bound, calls);
-      const before = bound.get(blocked.flowId);
-      api.testReadWorkspaceIdentity = async () => scenario.identity;
+    reason: "workspace_repository_mismatch",
+  },
+]) {
+  void test(`owner admit leaves a workspace-head block unchanged when revalidation still fails: ${scenario.name}`, async () => {
+    const { api, bound, calls } = makeApi();
+    const blocked = await createWorkspaceHeadMismatchBlock(api, bound, calls);
+    const before = bound.get(blocked.flowId);
+    api.testReadWorkspaceIdentity = async () => scenario.identity;
 
-      const output = details(
-        await toolFor(calls, OWNER).execute("reject-workspace", {
-          action: "admit",
-          flowId: blocked.flowId,
-          expectedRevision: blocked.revision,
-          repo: "example-org/example-repo",
-          prNumber: 42,
-          headSha: SHA_A,
-          baseSha: SHA_B,
-          baseRef: "dev",
-        }),
-      );
+    const output = details(
+      await toolFor(calls, OWNER).execute("reject-workspace", {
+        action: "admit",
+        flowId: blocked.flowId,
+        expectedRevision: blocked.revision,
+        repo: "example-org/example-repo",
+        prNumber: 42,
+        headSha: SHA_A,
+        baseSha: SHA_B,
+        baseRef: "dev",
+      }),
+    );
 
-      assert.equal(output.admit.accepted, false);
-      assert.equal(
-        output.admit.reason,
-        `owner_admit_workspace_revalidation_failed:${scenario.reason}`,
-      );
-      assert.deepEqual(bound.get(blocked.flowId), before);
-      assert.equal(calls.subagents.length, 0);
-    });
-  }
-});
+    assert.equal(output.admit.accepted, false);
+    assert.equal(
+      output.admit.reason,
+      `owner_admit_workspace_revalidation_failed:${scenario.reason}`,
+    );
+    assert.deepEqual(bound.get(blocked.flowId), before);
+    assert.equal(calls.subagents.length, 0);
+  });
+}
 
 void test("owner workspace revalidation refuses a stale revision without probing or mutation", async () => {
   const { api, bound, calls } = makeApi();

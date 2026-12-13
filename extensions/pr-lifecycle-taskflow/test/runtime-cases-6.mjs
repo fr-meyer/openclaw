@@ -1,5 +1,4 @@
 import assert from "node:assert/strict";
-import test from "node:test";
 import { PHASE, mergePolicyDigest, normalizePolicy } from "../src/controller.mjs";
 import { __testing, registerPrLifecycleTaskflow } from "../src/runtime.mjs";
 import {
@@ -24,6 +23,8 @@ import {
   launchWaitingReview,
   ownerAuthorizeAndContinue,
 } from "./runtime-helpers-2.mjs";
+
+const { test } = process.env.VITEST === "true" ? await import("vitest") : await import("node:test");
 
 void test("old-head review completion releases the retained lease after synchronize", async () => {
   const { api, bound, calls } = makeApi();

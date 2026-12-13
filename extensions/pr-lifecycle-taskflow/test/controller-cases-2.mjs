@@ -1,5 +1,4 @@
 import assert from "node:assert/strict";
-import test from "node:test";
 import {
   PHASE,
   applyPullRequestEvent,
@@ -23,6 +22,8 @@ import {
   prEvent,
   reserve,
 } from "./controller-helpers-1.mjs";
+
+const { test } = process.env.VITEST === "true" ? await import("vitest") : await import("node:test");
 
 void test("retries only publication-confirmed retryable reviews within budget", () => {
   const state = createState(prEvent(), policy({ maxRetries: 1 }), NOW);
