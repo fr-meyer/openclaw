@@ -11,7 +11,11 @@ import {
 } from "../../infra/exec-request-context.js";
 import { scheduleFollowupDrainAfterReplyOperationClear } from "./agent-runner-core.js";
 import { installExecFollowupSourceGuard } from "./exec-followup-metadata.js";
-import type { ExecFollowupSourceContext } from "./exec-followup-source.js";
+import type {
+  ExecFollowupOutcome as Outcome,
+  ExecFollowupReceipt as Receipt,
+  ExecFollowupSourceContext,
+} from "./exec-followup-source.js";
 import { createFollowupRunner } from "./followup-runner.js";
 import {
   completeFollowupRunLifecycle,
@@ -21,14 +25,12 @@ import {
 } from "./queue.js";
 import type { FollowupRun } from "./queue/types.js";
 import { replyRunRegistry } from "./reply-run-registry.js";
-type Outcome = "settled" | "refused" | "cancelled" | "coalesced";
-type Receipt = { cancel: () => boolean; settled: Promise<Outcome> };
 export async function captureNativeExecFollowupSource(
   origin: ExecFollowupSourceContext,
   sessionKey: string | undefined,
   ceiling?: readonly string[],
   requestOwners?: readonly ExecRequestOwner[],
-) {
+): ReturnType<ExecFollowupSourceContext["captureNative"]> {
   if (!origin || !sessionKey || origin.queued.run.sessionKey !== sessionKey) {
     return undefined;
   }
