@@ -125,7 +125,8 @@ async function startGatewayServerWithSdkHost(
       if (!closePromise) {
         closePromise = sdkResourceHost
           .run(async () => {
-            const finishPreludeObservation = observeDiagnosticsTimelineSpan("gateway.close-prelude");
+            const finishPreludeObservation =
+              observeDiagnosticsTimelineSpan("gateway.close-prelude");
             let preludeFailed = true;
             try {
               const prelude = beginClosePrelude(optsLocal);
@@ -136,7 +137,8 @@ async function startGatewayServerWithSdkHost(
             } finally {
               finishPreludeObservation(preludeFailed);
             }
-            const finishPrepareObservation = observeDiagnosticsTimelineSpan("gateway.close-prepare");
+            const finishPrepareObservation =
+              observeDiagnosticsTimelineSpan("gateway.close-prepare");
             let preparationFailed = true;
             let close: Awaited<ReturnType<typeof prepareClose>>;
             try {

@@ -133,18 +133,18 @@ async function startConfigRpcGateway(
   const port = await getFreePort();
   recordQaGatewayPhase(hook, "config-rpc.port", "complete");
   recordQaGatewayPhase(hook, "config-rpc.server-start", "begin");
-  const startServer = () => startGatewayServer(port, {
-    auth: { mode: "token", token: GATEWAY_TOKEN },
-    prepareConfigSnapshot: prepareHostConfigSnapshot,
-    controlUiEnabled: false,
-    hotReloadRecovery,
-  });
+  const startServer = () =>
+    startGatewayServer(port, {
+      auth: { mode: "token", token: GATEWAY_TOKEN },
+      prepareConfigSnapshot: prepareHostConfigSnapshot,
+      controlUiEnabled: false,
+      hotReloadRecovery,
+    });
   server = await (generation > 0
-    ? measureDiagnosticsTimelineSpan(
-        "config-rpc.server-start",
-        startServer,
-        { attributes: { fixtureGeneration: generation }, omitErrorMessage: true },
-      )
+    ? measureDiagnosticsTimelineSpan("config-rpc.server-start", startServer, {
+        attributes: { fixtureGeneration: generation },
+        omitErrorMessage: true,
+      })
     : startServer());
   if (generation > 0) {
     try {
@@ -212,7 +212,10 @@ async function stopConfigRpcGateway(hook = "afterEach") {
         await measureDiagnosticsTimelineSpan(
           "config-rpc.server-close",
           () => closingServer?.close(),
-          { attributes: { fixtureGeneration: generation, targetGeneration }, omitErrorMessage: true },
+          {
+            attributes: { fixtureGeneration: generation, targetGeneration },
+            omitErrorMessage: true,
+          },
         );
       } else {
         await closingServer?.close();

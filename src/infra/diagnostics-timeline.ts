@@ -149,8 +149,8 @@ const nativeLifecycleSpanLabels = new Set([
 function hasNativeLifecycleObserver(): boolean {
   return Boolean(
     process.env.OPENCLAW_VITEST_LIFECYCLE_DIRECTORY &&
-      typeof process.send === "function" &&
-      nativeLifecycleSpans.hasSubscribers,
+    typeof process.send === "function" &&
+    nativeLifecycleSpans.hasSubscribers,
   );
 }
 
@@ -176,9 +176,10 @@ function publishNativeLifecycleSpan(event: DiagnosticsTimelineEvent): void {
     const context = getActiveDiagnosticsTimelineSpan();
     const attributes = { ...context?.attributes, ...event.attributes };
     const traceName = event.attributes?.traceName;
-    const owner = typeof traceName === "string" && nativeLifecycleSpanLabels.has(traceName)
-      ? traceName
-      : event.name;
+    const owner =
+      typeof traceName === "string" && nativeLifecycleSpanLabels.has(traceName)
+        ? traceName
+        : event.name;
     if (!canObserveNativeSpan(owner, attributes)) {
       return;
     }
@@ -498,12 +499,8 @@ function startNativeDiagnosticsTimelineSpan(
     const inheritedGeneration = inherited?.fixtureGeneration;
     const inheritedTarget = inherited?.targetGeneration;
     const attributes = {
-      ...(observationNumber(inheritedGeneration)
-        ? { fixtureGeneration: inheritedGeneration }
-        : {}),
-      ...(observationNumber(inheritedTarget)
-        ? { targetGeneration: inheritedTarget }
-        : {}),
+      ...(observationNumber(inheritedGeneration) ? { fixtureGeneration: inheritedGeneration } : {}),
+      ...(observationNumber(inheritedTarget) ? { targetGeneration: inheritedTarget } : {}),
       ...options.attributes,
     };
     if (!canObserveNativeSpan(name, attributes)) {
