@@ -262,10 +262,12 @@ function emitLifecycleReceipts(directory, identity) {
         const spanEvents = Array.isArray(recentInput)
           ? recentInput.slice(-8).map(span).filter(Boolean)
           : [];
-        const pendingLoss = !Array.isArray(pendingInput) ||
+        const pendingLoss =
+          !Array.isArray(pendingInput) ||
           pendingInput.length > 4 ||
           pendingSpans.length !== Math.min(pendingInput.length, 4);
-        const recentLoss = !Array.isArray(recentInput) ||
+        const recentLoss =
+          !Array.isArray(recentInput) ||
           recentInput.length > 8 ||
           spanEvents.length !== Math.min(recentInput.length, 8);
         const projected = {

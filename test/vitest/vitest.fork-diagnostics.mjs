@@ -204,18 +204,19 @@ if (isMainThread && process.send && lifecycleDirectory && !process[lifecycleInst
           phaseEvents.push(event);
           if (phaseEvents.length > 16) phaseEvents.shift();
         }
-        const snapshot = () => JSON.stringify({
-          version: 1,
-          workerPid: process.pid,
-          enteredWithoutCompletion: [...pendingPhases.values()],
-          lastCompletedPhase,
-          lastFailedPhase,
-          phasesTruncated,
-          events: phaseEvents,
-          pendingSpans: [...pendingSpans.values()],
-          spanEvents,
-          spansTruncated,
-        });
+        const snapshot = () =>
+          JSON.stringify({
+            version: 1,
+            workerPid: process.pid,
+            enteredWithoutCompletion: [...pendingPhases.values()],
+            lastCompletedPhase,
+            lastFailedPhase,
+            phasesTruncated,
+            events: phaseEvents,
+            pendingSpans: [...pendingSpans.values()],
+            spanEvents,
+            spansTruncated,
+          });
         let receipt = snapshot();
         // Keep the original 6144-byte file/read cap. Drop only optional span history first.
         while (Buffer.byteLength(receipt) > 6_144 && spanEvents.length) {
