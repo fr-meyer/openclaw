@@ -39,7 +39,7 @@ const state = resolveGlobalSingleton(Symbol.for("openclaw.execRequestContext"), 
   turns: new Set<ExecRequestTurn>(),
   toolCeiling: new AsyncLocalStorage<() => readonly string[] | undefined>(),
   inheritedOwners: new AsyncLocalStorage<readonly ExecRequestOwner[] | undefined>(),
-  actor: new AsyncLocalStorage<Readonly<ExecRequestIdentity> | undefined>(),
+  actor: new AsyncLocalStorage<{ identity: Readonly<ExecRequestIdentity> } | undefined>(),
   gateways: new WeakMap<object, object>(),
   physicalWaitObservers: new Set<() => void>(),
 }));
@@ -201,7 +201,7 @@ export function execRequestGatewayIdentity(controllers: object): object {
   return token;
 }
 export function currentExecRequestGatewayIdentity(): object | undefined {
-  return state.actor.getStore()?.gatewayIdentity;
+  return state.actor.getStore()?.identity.gatewayIdentity;
 }
 
 /** Trusted gateway entry only: actor facts come from its registered abort owner. */
@@ -209,7 +209,26 @@ export function withExecRequestActor<T>(
   identity: ExecRequestIdentity | undefined,
   run: () => T,
 ): T {
-  return state.actor.run(identity ? Object.freeze({ ...identity }) : undefined, run);
+  const actor = identity ? { identity: Object.freeze({ ...identity }) } : undefined;
+  return state.actor.run(actor, run);
+}
+
+/** Only the accepted native session binding may advance the authenticated actor's SID. */
+export function adoptExecRequestActorSession(params: {
+  runId: string;
+  sessionKey: string;
+  previousSessionId: string;
+  sessionId: string;
+}): void {
+  const actor = state.actor.getStore();
+  if (
+    actor?.identity.runId !== params.runId ||
+    actor.identity.sessionKey !== params.sessionKey ||
+    actor.identity.sessionId !== params.previousSessionId
+  ) {
+    return;
+  }
+  actor.identity = Object.freeze({ ...actor.identity, sessionId: params.sessionId });
 }
 
 /** Retains authenticated Stop routing through the actual source lifecycle, not caller return. */
@@ -266,7 +285,7 @@ export async function withExecRequestTurn<T>(
     controlUiVisible: runFacts?.isControlUiVisible ?? params.identity.controlUiVisible,
     turnKind: params.identity.turnKind,
   };
-  const actor = state.actor.getStore();
+  const actor = state.actor.getStore()?.identity;
   const actorIsCurrent =
     actor?.runId === params.identity.runId &&
     (!actor?.sessionId || actor.sessionId === params.identity.sessionId) &&
