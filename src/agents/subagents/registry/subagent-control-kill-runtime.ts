@@ -271,7 +271,10 @@ export async function killSubagentRun(params: {
     };
   };
   const rootKillParams = {
-    runId: params.entry.runId,
+    // Launch acceptance can remap the selected row while admission drains.
+    get runId() {
+      return params.entry.runId;
+    },
     expected: params.entry,
     sessionId,
     sessionLifecycleRevision,
