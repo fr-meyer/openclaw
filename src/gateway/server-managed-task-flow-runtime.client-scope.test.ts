@@ -57,6 +57,8 @@ it("binds status and worker views only to the current client actor and exact nat
         label: "plugin:publisher",
         generation: 3,
         expectsCompletionMessage: false,
+        completion: { required: false },
+        delivery: { status: "not_required" },
       });
       const nativeRow = bindSubagentRunRecord(nativeRun);
       await executeManagedTaskFlowFixtureWrite(nativeContext, {
