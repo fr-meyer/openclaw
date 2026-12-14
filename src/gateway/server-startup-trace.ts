@@ -2,6 +2,7 @@ import { monitorEventLoopDelay, performance } from "node:perf_hooks";
 import { consumeGatewayBootstrapSteps } from "../cli/startup-trace.js";
 import type { OpenClawConfig } from "../config/types.openclaw.js";
 import {
+  createDiagnosticsTimelineSpanId,
   emitDiagnosticsTimelineEvent,
   isDiagnosticsTimelineEnabled,
 } from "../infra/diagnostics-timeline.js";
@@ -199,7 +200,7 @@ export function createGatewayStartupTrace(log: GatewayLogger, startedAt = perfor
       options: { omitErrorMessage?: boolean } = {},
     ): Promise<T> {
       const before = performance.now();
-      const spanId = `gateway-startup-${++spanSequence}`;
+      const spanId = createDiagnosticsTimelineSpanId(`gateway-startup-${++spanSequence}`);
       emitDiagnosticsTimelineEvent(
         {
           type: "span.start",

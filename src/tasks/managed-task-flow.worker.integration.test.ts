@@ -151,6 +151,7 @@ it("persists managed flows and unknown native runs through canonical state worke
         controllerSessionKey: ownerKey,
         label: "plugin:publisher",
         endedAt: Date.now(),
+        completion: { required: false },
         delivery: { status: "pending" },
       });
       const row = bindSubagentRunRecord(unknownRun);
@@ -195,6 +196,8 @@ it("persists managed flows and unknown native runs through canonical state worke
         controllerSessionKey: "agent:reviewer:main",
         label: "plugin:publisher",
         generation: 1,
+        completion: { required: false },
+        delivery: { status: "pending" },
       });
       const liveRow = bindSubagentRunRecord(liveRun);
       const livePersist = await executeManagedTaskFlowFixtureWrite(context, {
@@ -342,6 +345,8 @@ it("persists managed flows and unknown native runs through canonical state worke
         controllerSessionKey: "agent:reviewer:main",
         label: "plugin:publisher",
         generation: cancelGeneration,
+        completion: { required: false },
+        delivery: { status: "pending" },
       });
       const cancelRow = bindSubagentRunRecord(cancelRun);
       const nativePersist = await executeManagedTaskFlowFixtureWrite(context, {
@@ -471,6 +476,8 @@ it("persists managed flows and unknown native runs through canonical state worke
         controllerSessionKey: "agent:reviewer:main",
         label: "plugin:publisher",
         generation: otherOwnerGeneration,
+        completion: { required: false },
+        delivery: { status: "pending" },
       });
       const otherOwnerRow = bindSubagentRunRecord(otherOwnerRun);
       const otherOwnerPersist = await executeManagedTaskFlowFixtureWrite(context, {
@@ -619,6 +626,8 @@ it("persists managed flows and unknown native runs through canonical state worke
         label: "plugin:publisher",
         generation: 1,
         expectsCompletionMessage: false,
+        completion: { required: false },
+        delivery: { status: "not_required" },
       });
       const firstLaunchReceipt = await executeManagedTaskFlowFixtureWrite(context, {
         type: "subagents.persistChanges",

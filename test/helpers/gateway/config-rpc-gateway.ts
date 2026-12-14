@@ -9,6 +9,12 @@ import { invalidateConfigGetResponseCache } from "../../../src/gateway/config-ge
 import { pruneStaleControlPlaneBuckets } from "../../../src/gateway/control-plane-rate-limit.js";
 import { configRawPayload } from "../../../src/gateway/server.config-patch.test-support.js";
 import { startGatewayServer } from "../../../src/gateway/server.js";
+import {
+  createDiagnosticsTimelineSpanId,
+  emitDiagnosticsTimelineEvent,
+  measureDiagnosticsTimelineSpan,
+  nextDiagnosticsTimelineObservationGeneration,
+} from "../../../src/infra/diagnostics-timeline.js";
 import { resetGatewayRestartStateForInProcessRestart } from "../../../src/infra/restart.js";
 import { resetLogger, setLoggerOverride } from "../../../src/logging/logger.js";
 import { clearPluginMetadataLifecycleCaches } from "../../../src/plugins/plugin-metadata-lifecycle.js";
@@ -24,6 +30,8 @@ const GATEWAY_TOKEN = "config-rpc-synthetic-token";
 let state: Awaited<ReturnType<typeof createOpenClawTestState>>;
 let server: Awaited<ReturnType<typeof startGatewayServer>> | undefined;
 let client: GatewayClient | undefined;
+let observationGeneration = 0;
+const observedServerGenerations = new WeakMap<object, number>();
 const hotReloadRecovery = vi.fn(() => ({ status: "emitted" as const }));
 const unarmedConfigWatchers: ReturnType<typeof chokidar.watch>[] = [];
 
@@ -74,6 +82,8 @@ async function startConfigRpcGateway(
   { configRelativePath, watchConfigFiles = true }: ConfigRpcGatewayOptions = {},
   hook = "beforeEach",
 ) {
+  const generation = nextDiagnosticsTimelineObservationGeneration();
+  observationGeneration = generation;
   recordQaGatewayPhase(hook, "config-rpc.start", "begin");
   recordQaGatewayPhase(hook, "config-rpc.state", "begin");
   state = await createOpenClawTestState({
@@ -123,12 +133,32 @@ async function startConfigRpcGateway(
   const port = await getFreePort();
   recordQaGatewayPhase(hook, "config-rpc.port", "complete");
   recordQaGatewayPhase(hook, "config-rpc.server-start", "begin");
-  server = await startGatewayServer(port, {
+  const startServer = () => startGatewayServer(port, {
     auth: { mode: "token", token: GATEWAY_TOKEN },
     prepareConfigSnapshot: prepareHostConfigSnapshot,
     controlUiEnabled: false,
     hotReloadRecovery,
   });
+  server = await (generation > 0
+    ? measureDiagnosticsTimelineSpan(
+        "config-rpc.server-start",
+        startServer,
+        { attributes: { fixtureGeneration: generation }, omitErrorMessage: true },
+      )
+    : startServer());
+  if (generation > 0) {
+    try {
+      observedServerGenerations.set(server, generation);
+      emitDiagnosticsTimelineEvent({
+        type: "mark",
+        name: "config-rpc.handle-published",
+        spanId: createDiagnosticsTimelineSpanId(),
+        attributes: { fixtureGeneration: generation, targetGeneration: generation },
+      });
+    } catch {
+      // Handle correlation is optional; do not replace the acquired server or its result.
+    }
+  }
   recordQaGatewayPhase(hook, "config-rpc.server-start", "complete");
   const connected = createDeferredCore();
   client = new GatewayClient({
@@ -160,6 +190,7 @@ async function startConfigRpcGateway(
 }
 
 async function stopConfigRpcGateway(hook = "afterEach") {
+  const generation = observationGeneration;
   recordQaGatewayPhase(hook, "config-rpc.stop", "begin");
   // This fixture has no run loop. Retire direct RPC restart timers before
   // teardown and after its owners drain so they cannot reach the next case.
@@ -173,7 +204,19 @@ async function stopConfigRpcGateway(hook = "afterEach") {
     },
     async () => {
       recordQaGatewayPhase(hook, "config-rpc.server-close", "begin");
-      await server?.close();
+      const closingServer = server;
+      if (generation > 0) {
+        const targetGeneration = closingServer
+          ? (observedServerGenerations.get(closingServer) ?? 0)
+          : 0;
+        await measureDiagnosticsTimelineSpan(
+          "config-rpc.server-close",
+          () => closingServer?.close(),
+          { attributes: { fixtureGeneration: generation, targetGeneration }, omitErrorMessage: true },
+        );
+      } else {
+        await closingServer?.close();
+      }
       recordQaGatewayPhase(hook, "config-rpc.server-close", "complete");
       server = undefined;
     },
