@@ -1,3 +1,4 @@
+import { observeDiagnosticsTimelineSpan } from "../infra/diagnostics-timeline.js";
 import { formatErrorMessage } from "../infra/errors.js";
 import { LegacyPluginSdkResourceHost } from "../plugins/legacy-sdk-resource-host.js";
 import { hasRetainedPluginRuntimeCloseError } from "../plugins/runtime-close-error.js";
@@ -124,11 +125,26 @@ async function startGatewayServerWithSdkHost(
       if (!closePromise) {
         closePromise = sdkResourceHost
           .run(async () => {
-            const prelude = beginClosePrelude(optsLocal);
-            clearTimeout(postReadyWorkTimer);
-            releasePostReadyWork();
-            await prelude;
-            const close = await prepareClose(optsLocal);
+            const finishPreludeObservation = observeDiagnosticsTimelineSpan("gateway.close-prelude");
+            let preludeFailed = true;
+            try {
+              const prelude = beginClosePrelude(optsLocal);
+              clearTimeout(postReadyWorkTimer);
+              releasePostReadyWork();
+              await prelude;
+              preludeFailed = false;
+            } finally {
+              finishPreludeObservation(preludeFailed);
+            }
+            const finishPrepareObservation = observeDiagnosticsTimelineSpan("gateway.close-prepare");
+            let preparationFailed = true;
+            let close: Awaited<ReturnType<typeof prepareClose>>;
+            try {
+              close = await prepareClose(optsLocal);
+              preparationFailed = false;
+            } finally {
+              finishPrepareObservation(preparationFailed);
+            }
             await runGatewayCloseSteps({
               owner: gatewayKernel,
               close,

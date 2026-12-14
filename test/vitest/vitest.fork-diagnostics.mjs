@@ -35,57 +35,176 @@ if (isMainThread && process.send && lifecycleDirectory && !process[lifecycleInst
   let lastCompletedPhase;
   let lastFailedPhase;
   let phasesTruncated = false;
+  const pendingSpans = new Map();
+  const spanEvents = [];
+  let spansTruncated = false;
+  const nativeLifecycleSpanLabels = new Set([
+    "config-rpc.server-start",
+    "config-rpc.handle-published",
+    "config-rpc.server-close",
+    "gateway.close-prelude",
+    "gateway.close-prepare",
+    "config.snapshot",
+    "config.auth",
+    "runtime.config",
+    "plugins.bootstrap",
+    "gateway.kernel-state",
+    "gateway.lifecycle",
+    "gateway.core-runtime",
+    "gateway.request-runtime",
+    "gateway.shutdown-runtime-import",
+    "gateway.active-work-import",
+    "gateway.ws-attach",
+    "gateway.ws-imports",
+    "http.listen",
+    "runtime.post-attach",
+    "plugins.runtime-post-bind",
+    "post-attach.log",
+    "post-attach.system-ca",
+    "sidecars.acp.identity-reconcile",
+    "sidecars.acp.runtime-ready",
+    "sidecars.channel-skip",
+    "sidecars.channel-start",
+    "sidecars.channels",
+    "sidecars.chat-metadata",
+    "sidecars.internal-hooks",
+    "sidecars.main-session-recovery",
+    "sidecars.main-session-recovery-load",
+    "sidecars.main-session-recovery-scan",
+    "sidecars.model-auth",
+    "sidecars.model-runtime",
+    "sidecars.plugin-services",
+    "sidecars.reply-runtime",
+    "sidecars.total",
+    "shutdown.connection-dependent-sidecars",
+    "shutdown.received-connection-work",
+    "shutdown.terminal-sessions",
+    "shutdown.gateway-lifetime-sidecars",
+    "shutdown.post-ready-sidecars",
+    "shutdown.gateway_stop-plugin-hooks",
+    "shutdown.gateway-close-prelude",
+    "shutdown.late-sidecar-cleanup",
+    "shutdown.gateway-close",
+    "restart.close.acp-session-manager",
+    "restart.close.bundle-runtimes",
+    "restart.close.channels",
+    "restart.close.config-reloader",
+    "restart.close.gmail-watcher",
+    "restart.close.http-server",
+    "restart.close.plugin-services",
+    "restart.close.reply-drain",
+    "restart.close.session-end-drain",
+    "restart.close.websocket-server",
+  ]);
+
+  function span(value) {
+    try {
+      if (!value || typeof value !== "object") {
+        return undefined;
+      }
+      const { owner, event, spanId, generation, atMs, parentSpanId, targetGeneration } = value;
+      if (
+        typeof owner !== "string" ||
+        owner.length > 64 ||
+        !nativeLifecycleSpanLabels.has(owner) ||
+        typeof event !== "string" ||
+        !["begin", "complete", "failed", "mark"].includes(event) ||
+        !Number.isSafeInteger(spanId) ||
+        spanId <= 0 ||
+        !Number.isSafeInteger(generation) ||
+        generation <= 0 ||
+        !Number.isSafeInteger(atMs) ||
+        atMs < 0 ||
+        (parentSpanId !== undefined &&
+          (!Number.isSafeInteger(parentSpanId) || parentSpanId <= 0)) ||
+        (targetGeneration !== undefined &&
+          (!Number.isSafeInteger(targetGeneration) || targetGeneration < 0))
+      ) {
+        return undefined;
+      }
+      return {
+        owner,
+        event,
+        spanId,
+        generation,
+        atMs,
+        ...(parentSpanId !== undefined ? { parentSpanId } : {}),
+        ...(targetGeneration !== undefined ? { targetGeneration } : {}),
+      };
+    } catch {
+      // Invalid/accessor-backed span metadata is unavailable; retain no unchecked values.
+      return undefined;
+    }
+  }
   if (lifecyclePath) {
     subscribe("openclaw.test.gateway-lifecycle", (value) => {
       try {
-        if (
-          !value ||
-          typeof value !== "object" ||
-          typeof value.hook !== "string" ||
-          typeof value.owner !== "string" ||
-          !/^(?:task|beforeEach|beforeAll|afterEach|afterAll|qa-cleanup|file-teardown)$/u.test(
-            value.hook,
-          ) ||
-          !/^[a-z][a-z0-9 .:-]{0,63}$/u.test(value.owner) ||
-          !["begin", "complete", "failed"].includes(value.event)
-        ) {
-          return;
-        }
-        if (
-          value.hook === "task" &&
-          value.owner === "start" &&
-          value.event === "begin" &&
-          ![...pendingPhases.values()].some((phase) => phase.hook !== "task")
-        ) {
-          pendingPhases.clear();
-          phaseEvents.length = 0;
-          lastCompletedPhase = undefined;
-          lastFailedPhase = undefined;
-        }
-        const event = {
-          sequence: ++phaseSequence,
-          hook: value.hook,
-          owner: value.owner,
-          event: value.event,
-        };
-        const key = `${value.hook}:${value.owner}`;
-        const previous = pendingPhases.get(key);
-        if (value.event === "begin") {
-          pendingPhases.set(key, previous ? { ...previous, ambiguous: true } : event);
+        const observedSpan = value?.kind === "span" ? span(value) : undefined;
+        if (observedSpan) {
+          if (observedSpan.event === "begin") {
+            pendingSpans.set(observedSpan.spanId, observedSpan);
+          } else if (observedSpan.event !== "mark") {
+            pendingSpans.delete(observedSpan.spanId);
+          }
+          while (pendingSpans.size > 4) {
+            pendingSpans.delete(pendingSpans.keys().next().value);
+            spansTruncated = true;
+          }
+          spanEvents.push(observedSpan);
+          if (spanEvents.length > 8) {
+            spanEvents.shift();
+            spansTruncated = true;
+          }
         } else {
-          // A timed-out invocation may finish after a same-label invocation starts.
-          // Without changing caller promises, do not pretend either one settled both.
-          if (!previous?.ambiguous) pendingPhases.delete(key);
-          if (value.event === "complete") lastCompletedPhase = event;
-          else lastFailedPhase = event;
+          if (
+            !value ||
+            typeof value !== "object" ||
+            typeof value.hook !== "string" ||
+            typeof value.owner !== "string" ||
+            !/^(?:task|beforeEach|beforeAll|afterEach|afterAll|qa-cleanup|file-teardown)$/u.test(
+              value.hook,
+            ) ||
+            !/^[a-z][a-z0-9 .:-]{0,63}$/u.test(value.owner) ||
+            !["begin", "complete", "failed"].includes(value.event)
+          ) {
+            return;
+          }
+          if (
+            value.hook === "task" &&
+            value.owner === "start" &&
+            value.event === "begin" &&
+            ![...pendingPhases.values()].some((phase) => phase.hook !== "task")
+          ) {
+            pendingPhases.clear();
+            phaseEvents.length = 0;
+            lastCompletedPhase = undefined;
+            lastFailedPhase = undefined;
+          }
+          const event = {
+            sequence: ++phaseSequence,
+            hook: value.hook,
+            owner: value.owner,
+            event: value.event,
+          };
+          const key = `${value.hook}:${value.owner}`;
+          const previous = pendingPhases.get(key);
+          if (value.event === "begin") {
+            pendingPhases.set(key, previous ? { ...previous, ambiguous: true } : event);
+          } else {
+            // A timed-out invocation may finish after a same-label invocation starts.
+            // Without changing caller promises, do not pretend either one settled both.
+            if (!previous?.ambiguous) pendingPhases.delete(key);
+            if (value.event === "complete") lastCompletedPhase = event;
+            else lastFailedPhase = event;
+          }
+          while (pendingPhases.size > 8) {
+            pendingPhases.delete(pendingPhases.keys().next().value);
+            phasesTruncated = true;
+          }
+          phaseEvents.push(event);
+          if (phaseEvents.length > 16) phaseEvents.shift();
         }
-        while (pendingPhases.size > 8) {
-          pendingPhases.delete(pendingPhases.keys().next().value);
-          phasesTruncated = true;
-        }
-        phaseEvents.push(event);
-        if (phaseEvents.length > 16) phaseEvents.shift();
-        const receipt = JSON.stringify({
+        const snapshot = () => JSON.stringify({
           version: 1,
           workerPid: process.pid,
           enteredWithoutCompletion: [...pendingPhases.values()],
@@ -93,7 +212,22 @@ if (isMainThread && process.send && lifecycleDirectory && !process[lifecycleInst
           lastFailedPhase,
           phasesTruncated,
           events: phaseEvents,
+          pendingSpans: [...pendingSpans.values()],
+          spanEvents,
+          spansTruncated,
         });
+        let receipt = snapshot();
+        // Keep the original 6144-byte file/read cap. Drop only optional span history first.
+        while (Buffer.byteLength(receipt) > 6_144 && spanEvents.length) {
+          spanEvents.shift();
+          spansTruncated = true;
+          receipt = snapshot();
+        }
+        while (Buffer.byteLength(receipt) > 6_144 && pendingSpans.size) {
+          pendingSpans.delete(pendingSpans.keys().next().value);
+          spansTruncated = true;
+          receipt = snapshot();
+        }
         if (Buffer.byteLength(receipt) <= 6_144) {
           const fd = fs.openSync(
             `${lifecyclePath}.tmp`,
