@@ -212,6 +212,8 @@ it("keeps production routes disabled while owned status, report and recovery wor
         label: `plugin:${pluginId}`,
         generation: 2,
         expectsCompletionMessage: false,
+        completion: { required: false },
+        delivery: { status: "not_required" },
       });
       await executeManagedTaskFlowFixtureWrite(nativeContext, {
         type: "subagents.persistChanges",
@@ -513,6 +515,8 @@ it("lets packaged recovery cancel only its exact native root and holds an unknow
         label: `plugin:${pluginId}`,
         generation: 3,
         expectsCompletionMessage: false,
+        completion: { required: false },
+        delivery: { status: "not_required" },
       });
       await executeManagedTaskFlowFixtureWrite(nativeContext, {
         type: "subagents.persistChanges",
