@@ -330,6 +330,8 @@ it("binds packaged status and reviewer reports to the exact native SQLite flow a
         label: `plugin:${pluginId}`,
         generation: 3,
         expectsCompletionMessage: false,
+        completion: { required: false },
+        delivery: { status: "not_required" },
       });
       const nativeRow = bindSubagentRunRecord(nativeRun);
       await executeManagedTaskFlowFixtureWrite(nativeContext, {
@@ -460,6 +462,8 @@ it("binds packaged status and reviewer reports to the exact native SQLite flow a
             label: `plugin:${pluginId}`,
             generation,
             expectsCompletionMessage: false,
+            completion: { required: false },
+            delivery: { status: "not_required" },
           });
           if (persistNative) {
             await executeManagedTaskFlowFixtureWrite(nativeContext, {
@@ -820,6 +824,8 @@ it("admits one packaged native root and never relaunches after a lost acknowledg
             label: `plugin:${pluginId}`,
             generation: 1,
             expectsCompletionMessage: false,
+            completion: { required: false },
+            delivery: { status: "not_required" },
           });
           const row = bindSubagentRunRecord(native);
           const saved = await executeManagedTaskFlowFixtureWrite(nativeContext, {
