@@ -390,6 +390,8 @@ it("lets packaged recovery cancel only its exact native root and holds an unknow
         childSessionKey: rootKey,
         requesterSessionKey: ownerKey,
         controllerSessionKey: ownerKey,
+        completion: { required: false },
+        delivery: { status: "not_required" },
         label: `plugin:${pluginId}`,
         generation: 3,
         expectsCompletionMessage: false,
@@ -405,6 +407,8 @@ it("lets packaged recovery cancel only its exact native root and holds an unknow
         childSessionKey: "agent:reviewer:subagent:mergeguez-cancel-descendant",
         requesterSessionKey: rootKey,
         controllerSessionKey: rootKey,
+        completion: { required: false },
+        delivery: { status: "not_required" },
         generation: 3,
         expectsCompletionMessage: false,
       });
@@ -414,6 +418,8 @@ it("lets packaged recovery cancel only its exact native root and holds an unknow
         childSessionKey: "agent:reviewer:subagent:mergeguez-cancel-unclaimed",
         requesterSessionKey: ownerKey,
         controllerSessionKey: ownerKey,
+        completion: { required: false },
+        delivery: { status: "not_required" },
         label: `plugin:${pluginId}`,
         generation: 3,
         expectsCompletionMessage: false,
@@ -424,6 +430,8 @@ it("lets packaged recovery cancel only its exact native root and holds an unknow
         childSessionKey: "agent:reviewer:subagent:mergeguez-cancel-foreign",
         requesterSessionKey: "agent:other:main",
         controllerSessionKey: "agent:other:main",
+        completion: { required: false },
+        delivery: { status: "not_required" },
         label: `plugin:${pluginId}`,
         generation: 3,
         expectsCompletionMessage: false,
@@ -434,9 +442,27 @@ it("lets packaged recovery cancel only its exact native root and holds an unknow
         childSessionKey: "agent:reviewer:subagent:mergeguez-cancel-replaced",
         requesterSessionKey: ownerKey,
         controllerSessionKey: ownerKey,
+        completion: { required: false },
+        delivery: { status: "not_required" },
         label: `plugin:${pluginId}`,
         generation: 4,
         expectsCompletionMessage: false,
+      });
+      const nativeRunIds = [rootRunId, descendantId, unclaimedRunId, foreignRunId, replacedRunId];
+      // Recovery observes committed native rows, while exact-root stop also uses the live registry.
+      await executeManagedTaskFlowFixtureWrite(nativeContext, {
+        type: "subagents.persistChanges",
+        input: {
+          writeId: "mergeguez-cancel-native-runs",
+          values: nativeRunIds.map((runId) => {
+            const run = subagentRuns.get(runId);
+            if (!run) {
+              throw new Error(`Expected registered native cancellation fixture: ${runId}`);
+            }
+            return bindSubagentRunRecord(run);
+          }),
+          deleteRunIds: [],
+        },
       });
       const blocked = (runId: string, sessionKey: string, taskId = runId) => ({
         ...initial,
@@ -559,6 +585,15 @@ it("lets packaged recovery cancel only its exact native root and holds an unknow
         await callAs(async () => {
           const runs = tasks.runs.bindSession({ sessionKey: ownerKey });
           try {
+            expect(await runs.get(rootTaskId)).toMatchObject({
+              observationSource: "native-subagent",
+              id: rootTaskId,
+              runId: rootRunId,
+              childSessionKey: rootKey,
+              requesterSessionKey: ownerKey,
+              generation: 3,
+              status: "running",
+            });
             for (const [taskId, flow] of [
               [unclaimedRunId, rootFlow],
               [foreignRunId, foreignFlow],
