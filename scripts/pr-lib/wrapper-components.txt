@@ -107,6 +107,8 @@ scripts/changed-lanes.mts
 scripts/check-changelog-attributions.mjs
 scripts/check-changelog-attributions.mts
 scripts/crabbox-untrusted-bootstrap.sh
+scripts/fork-release/native_security.mjs
+scripts/fork-release/native_tests.mjs
 scripts/lib/arg-utils.mts
 scripts/lib/arg-utils.runtime.mjs
 scripts/lib/bundled-plugin-paths.mjs

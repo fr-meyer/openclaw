@@ -31,7 +31,24 @@ export type RunExit = {
   noOutputTimedOut: boolean;
 };
 
+/** Actual native launch admission, not a promise of terminal tree extinction. */
+export type ProcessExecutionFacts = Readonly<{
+  runId: string;
+  /** Public exec handle added by the owning exec session, not by the adapter. */
+  sessionId?: string;
+  pid?: number;
+  mode: "child" | "pty" | "anchored-shell";
+  stdinMode: "inherit" | "pipe-open" | "pipe-closed" | "pty";
+  cleanup: Readonly<{
+    ownership: "supervisor" | "external";
+    processTreeRequired: boolean;
+    processTreeOwnerCount: number;
+  }>;
+}>;
+
 export type ManagedRun = {
+  /** Published only for an admitted native owned-input launch after readiness. */
+  readonly execution?: ProcessExecutionFacts;
   readonly activity: ProcessRunActivity;
   runId: string;
   pid?: number;
@@ -109,6 +126,8 @@ export type ProcessAdapterStartup<Adapter extends SpawnProcessAdapter> = {
 };
 
 type SpawnBaseInput = {
+  /** Require an existing real scope tree-cleanup owner; never synthesize one. */
+  requireOwnedProcessTree?: true;
   /** The local subprocess transports execution owned outside its local process tree. */
   cleanupOwnership?: "external";
   /** Revalidate the caller at deferred spawn and private-input delivery boundaries. */

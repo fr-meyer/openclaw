@@ -1,4 +1,5 @@
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -57,6 +58,43 @@ const otherReview = {
   description: "PR #8: Security review has not completed",
   creator: { login: "github-actions[bot]", type: "Bot" },
 };
+
+// Match the immutable-read contract already used by the dependency-guard suite.
+// These fixture records are not native GitHub or runtime acceptance evidence.
+function lockfileFixture() {
+  const bytes = Buffer.from(
+    "lockfileVersion: '9.0'\nimporters: { .: {} }\npackages: {}\nsnapshots: {}\n",
+  );
+  const content = {
+    type: "file",
+    path: "pnpm-lock.yaml",
+    size: bytes.length,
+    sha: createHash("sha1").update(`blob ${bytes.length}\0`).update(bytes).digest("hex"),
+    encoding: "base64",
+    content: bytes.toString("base64"),
+  };
+  const comparison = {
+    base_commit: { sha: pr.base.sha },
+    merge_base_commit: { sha: pr.base.sha },
+  };
+  const routes: Record<string, unknown> = {
+    [`GET /repos/openclaw/openclaw/compare/${pr.base.sha}...${head}?per_page=1&page=2`]: comparison,
+  };
+  for (const ref of [pr.base.sha, head]) {
+    const treeSha = createHash("sha1").update(`tree:${ref}`).digest("hex");
+    routes[`GET /repos/openclaw/openclaw/git/commits/${ref}`] = {
+      sha: ref,
+      tree: { sha: treeSha },
+    };
+    routes[`GET /repos/openclaw/openclaw/git/trees/${treeSha}`] = {
+      sha: treeSha,
+      truncated: false,
+      tree: [{ path: "pnpm-lock.yaml", type: "blob", mode: "100644", sha: content.sha }],
+    };
+    routes[`GET /repos/openclaw/openclaw/contents/pnpm-lock.yaml?ref=${ref}`] = content;
+  }
+  return { routes, content, comparison };
+}
 
 function evaluate(routes: Record<string, unknown> = {}, mode = "enforce", deadline?: number) {
   const root = tempDirs.make("security-review-");
@@ -168,16 +206,20 @@ describe("combined security review entry point", () => {
     },
   );
 
-  it("recovers the dependency-graph read deadline without granting contributor approval", () => {
-    const graphPath = `/repos/openclaw/openclaw/dependency-graph/compare/${pr.base.sha}...${head}`;
+  it("recovers the immutable comparison read deadline without granting contributor approval", () => {
+    const fixture = lockfileFixture();
+    const comparisonPath = `/repos/openclaw/openclaw/compare/${pr.base.sha}...${head}`;
     const result = evaluate({
+      ...fixture.routes,
       [rolePath]: { role_name: "read" },
       [`GET ${pullPath}/files`]: [files[0], { filename: "pnpm-lock.yaml", status: "modified" }],
-      [`GET ${graphPath}`]: { responses: [{ requestTimeout: "fetch" }, []] },
+      [`GET ${comparisonPath}?per_page=1&page=2`]: {
+        responses: [{ requestTimeout: "fetch" }, fixture.comparison],
+      },
     });
     expect(result.status, result.stderr).toBe(0);
     expect(result.waits).toEqual([1_000]);
-    expect(result.requests.filter((entry) => entry.path === graphPath)).toHaveLength(2);
+    expect(result.requests.filter((entry) => entry.path === comparisonPath)).toHaveLength(2);
     expect(result.combined.at(-1)).toBe("failure");
     expect(result.reviews.some((entry) => entry.body?.state === "success")).toBe(false);
     expect(result.stdout).toContain("awaiting maintainer approval");
@@ -203,8 +245,10 @@ describe("combined security review entry point", () => {
   });
 
   it("recovers a lockfile read deadline before submitting one cleanup commit", () => {
+    const fixture = lockfileFixture();
     const result = evaluate(
       {
+        ...fixture.routes,
         [`GET ${pullPath}`]: {
           ...pr,
           changed_files: 1,
@@ -212,20 +256,9 @@ describe("combined security review entry point", () => {
         },
         [`GET ${pullPath}/files`]: [{ filename: "pnpm-lock.yaml", status: "modified" }],
         [rolePath]: { role_name: "read" },
-        [`GET /repos/openclaw/openclaw/dependency-graph/compare/${pr.base.sha}...${head}`]: [],
-        [`GET /repos/openclaw/openclaw/compare/${pr.base.sha}...${head}`]: {
-          base_commit: { sha: pr.base.sha },
-          merge_base_commit: { sha: pr.base.sha },
-        },
         [`GET /repos/openclaw/openclaw/contents/pnpm-lock.yaml?ref=${pr.base.sha}`]: {
-          responses: [
-            { requestTimeout: "fetch" },
-            {
-              type: "file",
-              encoding: "base64",
-              content: Buffer.from("lockfileVersion: '9.0'\n").toString("base64"),
-            },
-          ],
+          // Native comparison succeeds first; time out the cleanup's own read.
+          responses: [fixture.content, { requestTimeout: "fetch" }, fixture.content],
         },
         "POST /graphql": { data: { createCommitOnBranch: { commit: { oid: "e".repeat(40) } } } },
       },
@@ -238,6 +271,11 @@ describe("combined security review entry point", () => {
     );
     expect(afterWait[0]).toMatchObject({ method: "GET", path: pullPath });
     expect(result.requests.filter((entry) => entry.path === "/graphql")).toHaveLength(1);
+    expect(
+      result.requests.filter(
+        (entry) => entry.path === "/repos/openclaw/openclaw/contents/pnpm-lock.yaml",
+      ),
+    ).toHaveLength(6);
   });
 
   it.each([
@@ -298,7 +336,9 @@ describe("combined security review entry point", () => {
   ])("keeps cleanup $name separate from dependency approval", (scenario) => {
     const { response, unavailable } = scenario;
     const baseReadDenied = "baseReadDenied" in scenario && scenario.baseReadDenied;
+    const fixture = lockfileFixture();
     const routes = {
+      ...fixture.routes,
       [`GET ${pullPath}`]: {
         ...pr,
         changed_files: 1,
@@ -307,18 +347,9 @@ describe("combined security review entry point", () => {
       },
       [`GET ${pullPath}/files`]: [{ filename: "pnpm-lock.yaml", status: "modified" }],
       [rolePath]: { role_name: "read" },
-      [`GET /repos/openclaw/openclaw/dependency-graph/compare/${pr.base.sha}...${head}`]: [],
-      [`GET /repos/openclaw/openclaw/compare/${pr.base.sha}...${head}`]: {
-        base_commit: { sha: pr.base.sha },
-        merge_base_commit: { sha: pr.base.sha },
-      },
-      [`GET /repos/openclaw/openclaw/contents/pnpm-lock.yaml`]: baseReadDenied
-        ? response
-        : {
-            type: "file",
-            encoding: "base64",
-            content: Buffer.from("lockfileVersion: '9.0'\n").toString("base64"),
-          },
+      [`GET /repos/openclaw/openclaw/contents/pnpm-lock.yaml?ref=${pr.base.sha}`]: baseReadDenied
+        ? { responses: [fixture.content, response] }
+        : fixture.content,
       "POST /graphql": response,
     };
     const cleanup = evaluate(routes, "autoscrub");
@@ -326,6 +357,11 @@ describe("combined security review entry point", () => {
     expect(cleanup.requests.filter((entry) => entry.path === "/graphql")).toHaveLength(
       baseReadDenied ? 0 : 1,
     );
+    expect(
+      cleanup.requests.filter(
+        (entry) => entry.path === "/repos/openclaw/openclaw/contents/pnpm-lock.yaml",
+      ),
+    ).toHaveLength(3);
     expect(cleanup.reviews.some((entry) => entry.body?.state === "success")).toBe(false);
     expect(cleanup.waits).toEqual([]);
     if (unavailable) {

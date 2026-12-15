@@ -1,9 +1,9 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   findExpiredDeprecatedDoctorRecords,
   main,
 } from "../../scripts/check-doctor-deprecation-registry.js";
-import { listDoctorDeprecationCompatRecords } from "../../src/commands/doctor/shared/deprecation-compat.js";
+import * as doctorCompat from "../../src/commands/doctor/shared/deprecation-compat.js";
 import { createCapturedIo } from "../helpers/captured-io.js";
 
 const deadlineRecord = {
@@ -32,20 +32,29 @@ describe("doctor deprecation registry guard", () => {
 
   it("prints every offending code and date with actionable guidance", () => {
     const asOf = "9999-12-31";
-    const offenders = findExpiredDeprecatedDoctorRecords(
-      listDoctorDeprecationCompatRecords(),
-      asOf,
-    );
-    const { io, readStderr } = createCapturedIo();
-    const exitCode = main(["--as-of", asOf], io);
-    const stderr = readStderr();
-
-    expect(offenders.length).toBeGreaterThan(0);
-    expect(exitCode).toBe(1);
-    for (const offender of offenders) {
-      expect(stderr).toContain(`${offender.code}: removeAfter ${offender.removeAfter}`);
+    const [template] = doctorCompat.listDoctorDeprecationCompatRecords();
+    if (!template) {
+      throw new Error("Expected a doctor compatibility record template.");
     }
-    expect(stderr).toContain("Remove each migration after supported-upgrade proof");
-    expect(stderr).toContain("move it to removal-pending with a documented blocker");
+    const records = [{ ...template, ...deadlineRecord }];
+    const registry = vi
+      .spyOn(doctorCompat, "listDoctorDeprecationCompatRecords")
+      .mockReturnValue(records);
+    try {
+      const offenders = findExpiredDeprecatedDoctorRecords(records, asOf);
+      const { io, readStderr } = createCapturedIo();
+      const exitCode = main(["--as-of", asOf], io);
+      const stderr = readStderr();
+
+      expect(offenders.length).toBeGreaterThan(0);
+      expect(exitCode).toBe(1);
+      for (const offender of offenders) {
+        expect(stderr).toContain(`${offender.code}: removeAfter ${offender.removeAfter}`);
+      }
+      expect(stderr).toContain("Remove each migration after supported-upgrade proof");
+      expect(stderr).toContain("move it to removal-pending with a documented blocker");
+    } finally {
+      registry.mockRestore();
+    }
   });
 });

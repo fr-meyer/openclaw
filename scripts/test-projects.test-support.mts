@@ -86,6 +86,10 @@ import {
   detectChangedLanes,
   listChangedPathsFromGit as listChangedPathsFromGitSource,
 } from "./changed-lanes.mts";
+import {
+  nativeSecurityAdapterForPath,
+  nativeSecurityTargetsForPath,
+} from "./fork-release/native_tests.mjs";
 import { parsePermissiveBooleanToken } from "./lib/arg-utils.mts";
 import {
   getChangedPathFacts,
@@ -1331,11 +1335,19 @@ function toScopedIncludePattern(arg: string, cwd: string) {
   if (isGlobTarget(relative) || isTestFileTarget(relative)) {
     return relative;
   }
+  // Match the owning project's test types, not every path under extensions.
+  // UI and dedicated extension projects still own TypeScript-only tests.
+  const includesMjs =
+    relative === "extensions" ||
+    (relative.startsWith("extensions/") &&
+      !isPluginControlUiPath(relative) &&
+      resolveExtensionTestConfig(relative) === EXTENSIONS_VITEST_CONFIG);
+  const testGlob = includesMjs ? "*.test.{ts,mjs}" : "*.test.ts";
   if (isExistingFileTarget(arg, cwd) || isLikelyFileTarget(relative)) {
     const directory = normalizePathPattern(path.posix.dirname(relative));
-    return directory === "." ? "**/*.test.ts" : `${directory}/**/*.test.ts`;
+    return directory === "." ? `**/${testGlob}` : `${directory}/**/${testGlob}`;
   }
-  return `${relative.replace(/\/+$/u, "")}/**/*.test.ts`;
+  return `${relative.replace(/\/+$/u, "")}/**/${testGlob}`;
 }
 
 const EXPLICIT_TEST_TARGET_ROOTS = ["src", "test", "extensions", "ui", "packages", "apps"];
@@ -3792,6 +3804,10 @@ function resolveToolingTestTargets(
   cwd = process.cwd(),
   options: ChangedTestTargetOptions = {},
 ) {
+  const nativeOwners = nativeSecurityTargetsForPath(changedPath);
+  if (nativeOwners) {
+    return nativeOwners;
+  }
   if (
     /^test\/scripts\/(?:ci-(?:checkout|git-owner|linux-git|platform-checkout|windows-process-census)\.test(?:-support)?\.ts|generated-publisher\.test-support\.ts|openclaw-performance-(?:workflow\.test(?:-support)?|git-lifecycle\.test)\.ts|plugin-release-git-lifecycle\.test\.ts|release-workflow-git-lifecycle\.test\.ts|fixtures\/(?:ci-platform-checkout\.mjs|ci-checkout-auth\.py|ci-windows-process-census\.(?:mjs|py)))$/u.test(
       changedPath,
@@ -4065,7 +4081,9 @@ export function resolveChangedTestTargetPlan(
   }
   const cwd = options.cwd ?? process.cwd();
   const executableChangedPaths = changedPaths.filter(
-    (changedPath) => !isDeletedChangedTestTarget(changedPath, cwd),
+    (changedPath) =>
+      nativeSecurityAdapterForPath(changedPath) !== null ||
+      !isDeletedChangedTestTarget(changedPath, cwd),
   );
   const toolingTargets = resolveToolingChangedTestTargets(executableChangedPaths, cwd, options);
   if (toolingTargets) {

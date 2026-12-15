@@ -9,6 +9,7 @@ import type {
   SessionMcpRuntimeManager,
 } from "./agent-bundle-mcp-types.js";
 import type { McpServerConnectionResolved } from "./mcp-connection-resolver.js";
+import type { McpGitHubIdentityScope } from "./mcp-github-identity.js";
 
 export const SESSION_MCP_RUNTIME_MANAGER_KEY = Symbol.for("openclaw.sessionMcpRuntimeManager");
 export const SESSION_MCP_RUNTIME_SWEEP_INTERVAL_MS = 60 * 1000;
@@ -35,21 +36,23 @@ export function shouldLoadRequesterScopedMcpHarnessRuntime(params: {
   return (manager?.getAdvertisedScopedCatalog(params.sessionId)?.tools.length ?? 0) > 0;
 }
 
-export type CreateSessionMcpRuntime = (params: {
-  sessionId: string;
-  sessionKey?: string;
-  workspaceDir: string;
-  agentDir?: string;
-  cfg?: OpenClawConfig;
-  manifestRegistry?: Pick<PluginManifestRegistry, "plugins">;
-  includeServerNames?: ReadonlySet<string>;
-  excludeServerNames?: ReadonlySet<string>;
-  safeServerNamesByServer?: ReadonlyMap<string, string>;
-  connectionOverrides?: ReadonlyMap<string, McpServerConnectionResolved>;
-  redactConnectionServerNames?: ReadonlySet<string>;
-  requesterScope?: SessionMcpRequesterScope;
-  requesterConnect?: RequesterMcpConnect;
-  configFingerprint?: string;
-  toolOverrides?: Pick<SessionToolOverrides, "mcpServers" | "mcpToolsDeny">;
-  toolDenylist?: string[];
-}) => SessionMcpRuntime | Promise<SessionMcpRuntime>;
+export type CreateSessionMcpRuntime = (
+  params: McpGitHubIdentityScope & {
+    sessionId: string;
+    sessionKey?: string;
+    workspaceDir: string;
+    agentDir?: string;
+    cfg?: OpenClawConfig;
+    manifestRegistry?: Pick<PluginManifestRegistry, "plugins">;
+    includeServerNames?: ReadonlySet<string>;
+    excludeServerNames?: ReadonlySet<string>;
+    safeServerNamesByServer?: ReadonlyMap<string, string>;
+    connectionOverrides?: ReadonlyMap<string, McpServerConnectionResolved>;
+    redactConnectionServerNames?: ReadonlySet<string>;
+    requesterScope?: SessionMcpRequesterScope;
+    requesterConnect?: RequesterMcpConnect;
+    configFingerprint?: string;
+    toolOverrides?: Pick<SessionToolOverrides, "mcpServers" | "mcpToolsDeny">;
+    toolDenylist?: string[];
+  },
+) => SessionMcpRuntime | Promise<SessionMcpRuntime>;

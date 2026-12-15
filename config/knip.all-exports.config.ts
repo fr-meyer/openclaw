@@ -50,6 +50,10 @@ const ROOT_TEST_ENTRY_GLOBS = [
   "*.{test,spec}.{js,mjs,cjs,ts,mts,cts}!",
   "src/**/*.{test,spec}.{js,mjs,cjs,ts,mts,cts}!",
   "scripts/**/*.{test,spec}.{js,mjs,cjs,ts,mts,cts}!",
+  // Standalone node:test entry owns image CLI subprocess and GCP context regressions.
+  "scripts/fork-release/gcp-image-context.node.mjs!",
+  // The Python hosted-image tests invoke this Node adapter by path.
+  "scripts/fork-release/image-layout-probe.mjs!",
   "test/**/*.{test,spec}.{js,mjs,cjs,ts,mts,cts}!",
   // The PR artifact Vitest suite launches this standalone Node regression by path.
   "test/scripts/pr-review-artifacts.node.mjs!",
@@ -140,7 +144,12 @@ const workspaces = Object.fromEntries(
           return relative.startsWith("../") ? [] : [`${relative}!`];
         }),
         ...(workspace === "."
-          ? [".agents/skills/**/scripts/**/*.{js,mjs,cjs,ts,mts,cts}!", ...ROOT_TEST_ENTRY_GLOBS]
+          ? [
+              // Documented source-checkout CLI is invoked by path, not a static import.
+              "scripts/pnpm.mjs",
+              ".agents/skills/**/scripts/**/*.{js,mjs,cjs,ts,mts,cts}!",
+              ...ROOT_TEST_ENTRY_GLOBS,
+            ]
           : [
               TEST_ENTRY_GLOB,
               // Vitest's root aliases execute these Discord-owned runtime adapters.

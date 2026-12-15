@@ -12,6 +12,24 @@ Supports foreground and background execution via `process`. If `process` is disa
 
 Completed calls return command output directly. Use `process` only when `exec` reports that a command is still running and provides a `sessionId`; an identifier printed by the command is ordinary output, not a process handle.
 
+## Required terminal collection
+
+`awaitResults: true` opts an ordinary command into required terminal collection.
+A finite process timeout keeps synchronous completion. With an explicit
+`timeoutSeconds: 0`, the call may yield a process handle after `yieldMs`; collect
+the terminal result with `process poll` before completing the task. A running
+handle, log page while still running, or automatic completion notification does
+not satisfy collection. Terminal results count only after the real tool-result
+acknowledgment boundary.
+
+Deadline-free collection requires the native admitted prompt, its process tool,
+and gateway or sandbox execution. Node-host, explicit detached background, and
+completion-only surfaces are refused before launch. Required approval waits stay
+inside the native invocation, rather than detaching execution into another turn.
+Only physical required-process work pauses the unused native prompt budget;
+terminal-but-uncollected metadata does not pause it or add a deadline/TTL.
+Ordinary calls and deliberate detached services retain their existing behavior.
+
 ## Parameters
 
 <ParamField path="command" type="string" required>
@@ -339,3 +357,27 @@ Notes:
 - [Code Mode](/tools/code-mode) — a runtime where the model writes a program that calls the hidden tool catalog
 - [`apply_patch`](/tools/apply-patch) — apply a structured edit instead of shelling out
 - [Tokenjuice](/tools/tokenjuice) — compacting large command output
+
+### Explicit non-PTY input
+
+The gateway exec tool accepts `stdin: "pipe"` to keep a non-PTY child input pipe
+open for the existing process tool. Omitting `stdin` (or selecting `"closed"`)
+retains closed child stdin by default. An explicit stdin selection cannot be
+combined with `pty: true`; ordinary PTY calls without `stdin` are unchanged.
+The option requires process continuation and is not available on node, sandbox,
+or completion-only surfaces. Existing command, cwd, environment, approval,
+caller, timeout, output limits, cancellation and cleanup policies still apply.
+
+The supervisor must find an existing normal scope owner requiring native
+process-tree cleanup before it launches this child. A missing owner, an
+external backend, or a different mode is refused, not replaced by a fake owner
+or a forced PTY fallback. Native cleanup failures remain failures; launch
+admission is not proof of final descendant extinction.
+
+After successful native readiness, the same run's mode, stdin mode, handle, PID,
+and actual cleanup-owner admission are returned as `execution` facts. Exec
+publishes these facts in visible tool text as well as structured details, so a
+text-only native facade does not hide them. Existing process poll/log running
+and terminal details retain the same facts. The stdin-writable/idle hint alone does not prove
+transport mode or ownership. No process-input protocol freshness deadline is
+renewed by reading these facts.

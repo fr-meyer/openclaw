@@ -8,9 +8,18 @@ function quotePowerShellLiteral(value: string): string {
 }
 
 /** Carry only a selected profile path through supervision; resolve its token in the child. */
-export function buildGitHubExecLaunchArgv(argv: string[], profileDir: string): string[] {
+export function buildGitHubExecLaunchArgv(
+  argv: string[],
+  profileDir: string,
+  credentialGeneration?: string,
+): string[] {
   const workerUrl = resolveRuntimeProcessEntrypointUrl("githubExec");
-  const launcher = [process.execPath, ...resolveRuntimeWorkerArgv(workerUrl), profileDir];
+  const launcher = [
+    process.execPath,
+    ...resolveRuntimeWorkerArgv(workerUrl),
+    profileDir,
+    ...(credentialGeneration === undefined ? [] : [credentialGeneration]),
+  ];
   if (process.platform === "win32") {
     // getShellConfig owns a fresh PowerShell -Command process on Windows. Keep it as
     // the command owner; a Node wrapper's private Job could kill retained descendants.
@@ -36,4 +45,24 @@ export function buildGitHubExecLaunchArgv(argv: string[], profileDir: string): s
   const enterResolverDir = `cd ${resolverDir} 2>/dev/null || { printf '%s\\n' 'GitHub Identity launcher is unavailable. Restart OpenClaw, then retry.' >&2; exit 1; }`;
   const bootstrap = `set +x; GH_TOKEN="$(${enterResolverDir}; exec ${launcher.map(quoteCliArg).join(" ")})" || exit $?; export GH_TOKEN; GITHUB_TOKEN=; export GITHUB_TOKEN; exec "$@"`;
   return ["/bin/sh", "-c", bootstrap, "openclaw-github-exec", ...argv];
+}
+
+/** Stdio uses the same private credential resolver, without parsing the configured argv. */
+export function buildGitHubStdioLaunchArgv(
+  argv: string[],
+  profileDir: string,
+  credentialGeneration: string,
+): string[] {
+  if (process.platform !== "win32") {
+    return buildGitHubExecLaunchArgv(argv, profileDir, credentialGeneration);
+  }
+  const command = [
+    "$OutputEncoding = [Console]::InputEncoding = [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false);",
+    `& ${argv.map(quotePowerShellLiteral).join(" ")}; exit $LASTEXITCODE`,
+  ].join(" ");
+  return buildGitHubExecLaunchArgv(
+    ["powershell.exe", "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", command],
+    profileDir,
+    credentialGeneration,
+  );
 }

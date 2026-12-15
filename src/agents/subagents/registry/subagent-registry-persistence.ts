@@ -5,6 +5,7 @@ import type { OpenClawStateWorkerContext } from "../../../state/openclaw-state-w
 import { runOpenClawStateWorkerOperation } from "../../../state/openclaw-state-worker-store.js";
 import { normalizeSubagentRunState } from "./subagent-delivery-state.js";
 import { bindCapturedSubagentRunRecord } from "./subagent-registry.store.codec.js";
+import type { SubagentRegistryWrite } from "./subagent-registry.store.kernel.js";
 import type { SubagentRunRecord } from "./subagent-registry.types.js";
 
 type PendingRegistryWrite = { runIds: Set<string>; superseded: Set<string> };
@@ -35,6 +36,8 @@ export type SubagentRegistryWriteOptions = {
   context: OpenClawStateWorkerContext;
   assertCurrent?: () => void;
   onCommitted?: () => void;
+  managedFlowLaunch?: SubagentRegistryWrite["managedFlowLaunch"];
+  managedFlowKillClaim?: SubagentRegistryWrite["managedFlowKillClaim"];
 };
 
 /** Retains captured rows, original database admission, and publication through actor settlement. */
@@ -57,10 +60,12 @@ export async function persistSubagentRegistryChangesAsync(
         snapshot.set(runId, normalizeSubagentRunState(structuredClone(entry)));
       }
     }
-    const write = {
+    const write: SubagentRegistryWrite = {
       writeId: randomUUID(),
       values: [...snapshot.values()].map(bindCapturedSubagentRunRecord),
       deleteRunIds: runIds.filter((runId) => !snapshot.has(runId)),
+      managedFlowLaunch: options.managedFlowLaunch,
+      managedFlowKillClaim: options.managedFlowKillClaim,
     };
     const { context } = options;
     const assertDatabase = () => {

@@ -305,7 +305,7 @@ describe("backup commands", () => {
       );
       const extracted = path.join(backupDir, "extracted");
       await fs.mkdir(extracted);
-      await actualTar.x({ file: result.archivePath, gzip: true, cwd: extracted });
+      await actualTar.x({ file: result.archivePath, cwd: extracted });
       const manifest = JSON.parse(
         await fs.readFile(path.join(extracted, result.archiveRoot, "manifest.json"), "utf8"),
       ) as CapturedBackupManifest;

@@ -526,18 +526,18 @@ describe("node bootstrap distribution", () => {
 
   it("rejects streamed bytes that differ from the verified source", async () => {
     const { provider } = await fixture();
-    // oxlint-disable-next-line typescript/unbound-method -- Fault injection reapplies the original ReadEntry receiver below.
-    const writeEntry = tar.ReadEntry.prototype.write;
+    // oxlint-disable-next-line typescript/unbound-method -- Fault injection reapplies the original WriteEntry receiver below.
+    const encodeEntry = tar.WriteEntry.prototype.encode;
     let substituted = false;
-    const writer = vi.spyOn(tar.ReadEntry.prototype, "write").mockImplementation(function (
-      this: tar.ReadEntry,
-      chunk,
+    const writer = vi.spyOn(tar.WriteEntry.prototype, "encode").mockImplementation(function (
+      this: tar.WriteEntry,
+      ...args
     ) {
       if (this.path === "package/dist/shared.js") {
         substituted = true;
-        return writeEntry.call(this, Buffer.alloc(chunk.length, 0x20));
+        this.body = Buffer.alloc(this.size, 0x20);
       }
-      return writeEntry.call(this, chunk);
+      return encodeEntry.apply(this, args);
     });
     try {
       await expect(provider.prepare()).rejects.toThrow(

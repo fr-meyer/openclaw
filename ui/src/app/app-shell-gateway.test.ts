@@ -81,6 +81,8 @@ function createProfileAppearanceGateway(profileId: string | null) {
   } as unknown as ShellGatewayHost;
   return {
     async completeProfileAppearance(this: void, accent = "#336699") {
+      // The profile request owner is lazy. Settle its import before polling the RPC.
+      await vi.dynamicImportSettled();
       await vi.waitFor(() => {
         expect(pendingResponses).toHaveLength(1);
       });

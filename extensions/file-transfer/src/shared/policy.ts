@@ -182,7 +182,7 @@ function matchesPendingReapproval(
 function readPluginConfigFromRuntimeConfig(): Record<string, unknown> | null {
   const cfg = getRuntimeConfig();
   const plugins = asOptionalObjectRecord((cfg as { plugins?: unknown }).plugins);
-  if (!plugins) {
+  if (!plugins || plugins.enabled === false) {
     return null;
   }
   const entries = asOptionalObjectRecord(plugins.entries);
@@ -190,19 +190,17 @@ function readPluginConfigFromRuntimeConfig(): Record<string, unknown> | null {
     return null;
   }
   const entry = asOptionalObjectRecord(entries["file-transfer"]);
-  if (!entry) {
+  if (!entry || entry.enabled === false) {
     return null;
   }
   return asNullableRecord(entry.config);
 }
 
-function readFileTransferConfig(
-  pluginConfig?: Record<string, unknown>,
-): FileTransferPolicyConfig | null {
-  return (
-    readFileTransferConfigFromPluginConfig(readPluginConfigFromRuntimeConfig()) ??
-    readFileTransferConfigFromPluginConfig(pluginConfig)
-  );
+function readFileTransferConfig(): FileTransferPolicyConfig | null {
+  // Gateway admissions use only the published runtime policy. Its absence must
+  // not resurrect authority captured by a retained plugin registration.
+  // Delegated reads opt in separately via evaluateFileReadPolicySnapshot.
+  return readFileTransferConfigFromPluginConfig(readPluginConfigFromRuntimeConfig());
 }
 
 function readNodes(config: FileTransferPolicyConfig): FilePolicyConfig | null {
@@ -364,7 +362,7 @@ type FilePolicyInput = {
 function evaluateFilePolicyInternal(
   input: FilePolicyInput,
   constraintsOnly: boolean,
-  pluginPolicy = readFileTransferConfig(input.pluginConfig),
+  pluginPolicy = readFileTransferConfig(),
 ): FilePolicyDecision {
   // Reject literal traversal sequences before consulting any allow/deny
   // glob list. minimatch on the raw string can wrongly accept
@@ -531,7 +529,7 @@ export function snapshotNodeFileReadPolicy(input: {
   nodeDisplayName?: string;
   pluginConfig?: Record<string, unknown>;
 }) {
-  const policy = readFileTransferConfig(input.pluginConfig);
+  const policy = readFileTransferConfig();
   const nodes = policy && readNodes(policy);
   const resolved = nodes && resolveNodePolicy(nodes, input.nodeId, input.nodeDisplayName);
   if (!resolved) {

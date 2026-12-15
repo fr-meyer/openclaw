@@ -42,6 +42,10 @@ type SessionMcpRuntimeManagerStore = {
   runtimeWorkChains: Map<string, Promise<unknown>>;
   disposalInFlight?: Promise<void>;
   pendingDisposals: Map<string, Set<Promise<void>>>;
+  /** Uncertified managed owners remain authoritative after callable runtimes are unpublished. */
+  managedCleanupRefusals: Map<string, Set<SessionMcpRuntime>>;
+  /** Admission provenance survives configuration removal before cleanup can be certified. */
+  managedRuntimeOwners: WeakSet<SessionMcpRuntime>;
   createRuntime: CreateSessionMcpRuntime;
   now: () => number;
   idleSweepIntervalMs: number;
@@ -96,6 +100,8 @@ export function createSessionMcpRuntimeManagerStore(
      */
     runtimeWorkChains: new Map(),
     pendingDisposals: new Map(),
+    managedCleanupRefusals: new Map(),
+    managedRuntimeOwners: new WeakSet(),
     createRuntime: opts.createRuntime ?? createSessionMcpRuntime,
     now: opts.now ?? Date.now,
     idleSweepIntervalMs: opts.idleSweepIntervalMs ?? SESSION_MCP_RUNTIME_SWEEP_INTERVAL_MS,
@@ -173,19 +179,36 @@ export function createSessionMcpRuntimeManagerLifecycle(store: SessionMcpRuntime
       }
     }
   };
-  const disposeRuntime = async (runtime: SessionMcpRuntime, releaseSlot = true) => {
+  const disposeRuntime = async (
+    runtimeKey: string,
+    runtime: SessionMcpRuntime,
+    releaseSlot = true,
+  ) => {
     try {
       await runtime.dispose();
       if (!runtime.joinCleanup) {
         throw new Error("MCP runtime does not expose cleanup ownership");
       }
       await runtime.joinCleanup();
+      // Only this owner's certified join can release its refusal, never replacement or retry.
+      const refused = store.managedCleanupRefusals.get(runtimeKey);
+      refused?.delete(runtime);
+      if (refused?.size === 0) {
+        store.managedCleanupRefusals.delete(runtimeKey);
+      }
+      store.managedRuntimeOwners.delete(runtime);
       const slot = store.runtimeSlots.get(runtime);
       if (releaseSlot && slot) {
         store.liveRuntimeSlots.delete(slot);
         store.runtimeSlots.delete(runtime);
       }
     } catch (error) {
+      if (runtime.managedGitHubScopeKey !== undefined || store.managedRuntimeOwners.has(runtime)) {
+        const refused =
+          store.managedCleanupRefusals.get(runtimeKey) ?? new Set<SessionMcpRuntime>();
+        refused.add(runtime);
+        store.managedCleanupRefusals.set(runtimeKey, refused);
+      }
       recordAgentCleanupFailure();
       throw error;
     }
@@ -220,6 +243,13 @@ export function createSessionMcpRuntimeManagerLifecycle(store: SessionMcpRuntime
     return disposal;
   };
   const forgetSessionKeysForSessionId = (sessionId: string) => {
+    if (
+      [...store.managedCleanupRefusals.keys()].some(
+        (key) => parseRuntimeCacheSessionId(key) === sessionId,
+      )
+    ) {
+      return;
+    }
     for (const [sessionKey, mappedSessionId] of store.sessionIdBySessionKey.entries()) {
       if (mappedSessionId === sessionId) {
         store.sessionIdBySessionKey.delete(sessionKey);
@@ -239,7 +269,10 @@ export function createSessionMcpRuntimeManagerLifecycle(store: SessionMcpRuntime
         keys.add(runtimeKey);
       }
     }
-    for (const runtimeKey of store.pendingDisposals.keys()) {
+    for (const runtimeKey of [
+      ...store.pendingDisposals.keys(),
+      ...store.managedCleanupRefusals.keys(),
+    ]) {
       if (parseRuntimeCacheSessionId(runtimeKey) === sessionId) {
         keys.add(runtimeKey);
       }
@@ -288,7 +321,11 @@ export function createSessionMcpRuntimeManagerLifecycle(store: SessionMcpRuntime
 
   const sweepIdleRuntimes = async (): Promise<number> => {
     const nowMs = store.now();
-    const expired: Array<{ runtimeKey: string; runtime: SessionMcpRuntime }> = [];
+    const expired: Array<{
+      runtimeKey: string;
+      runtime: SessionMcpRuntime;
+      disposal?: Promise<void>;
+    }> = [];
     for (const [runtimeKey, runtime] of store.runtimesBySessionId.entries()) {
       const idleTtlMs = store.runtimeSlots.get(runtime)?.idleTtlMs ?? 0;
       if (idleTtlMs === 0 || (runtime.activeLeases ?? 0) > 0) {
@@ -302,22 +339,28 @@ export function createSessionMcpRuntimeManagerLifecycle(store: SessionMcpRuntime
       if (store.runtimeWorkChains.has(runtimeKey)) {
         continue;
       }
+      // Reserve synchronously before unpublishing. Admission must join managed closure,
+      // but unconfigured idle runtimes retain their existing nonblocking disposal path.
+      const disposal =
+        runtime.managedGitHubScopeKey !== undefined || store.managedRuntimeOwners.has(runtime)
+          ? runExclusiveOnRuntimeKeys([runtimeKey], () => disposeRuntime(runtimeKey, runtime))
+          : undefined;
       store.runtimesBySessionId.delete(runtimeKey);
       store.connectionMetaByRuntimeKey.delete(runtimeKey);
-      expired.push({ runtimeKey, runtime });
+      expired.push({ runtimeKey, runtime, disposal });
     }
     const touchedSessionIds = new Set(expired.map(({ runtime }) => runtime.sessionId));
+    await Promise.allSettled(
+      expired.map(({ runtimeKey, runtime, disposal }) =>
+        trackDisposal([runtimeKey], () => disposal ?? disposeRuntime(runtimeKey, runtime)),
+      ),
+    );
     for (const sessionId of touchedSessionIds) {
       if (runtimeKeysForSessionId(sessionId).length === 0) {
         store.deferredRetirementSessionIds.delete(sessionId);
         forgetSessionKeysForSessionId(sessionId);
       }
     }
-    await Promise.allSettled(
-      expired.map(({ runtimeKey, runtime }) =>
-        trackDisposal([runtimeKey], () => disposeRuntime(runtime)),
-      ),
-    );
     ensureIdleSweepTimer();
     return expired.length;
   };
@@ -365,8 +408,16 @@ export function createSessionMcpRuntimeManagerLifecycle(store: SessionMcpRuntime
     const runtime = store.runtimesBySessionId.get(runtimeKey);
     store.runtimesBySessionId.delete(runtimeKey);
     store.connectionMetaByRuntimeKey.delete(runtimeKey);
+    const owners = new Set(store.managedCleanupRefusals.get(runtimeKey));
     if (runtime) {
-      await disposeRuntime(runtime);
+      owners.add(runtime);
+    }
+    const outcomes = await Promise.allSettled(
+      [...owners].map((owner) => disposeRuntime(runtimeKey, owner)),
+    );
+    const failed = outcomes.find((outcome) => outcome.status === "rejected");
+    if (failed) {
+      throw failed.reason;
     }
   };
 
@@ -381,6 +432,7 @@ export function createSessionMcpRuntimeManagerLifecycle(store: SessionMcpRuntime
               ...store.runtimesBySessionId.keys(),
               ...store.runtimeWorkChains.keys(),
               ...store.pendingDisposals.keys(),
+              ...store.managedCleanupRefusals.keys(),
             ]
           : [sessionId, ...runtimeKeysForSessionId(sessionId)],
       ),
@@ -397,7 +449,6 @@ export function createSessionMcpRuntimeManagerLifecycle(store: SessionMcpRuntime
       if (sessionId === undefined) {
         clearIdleSweepTimer();
         store.configReload = undefined;
-        store.sessionIdBySessionKey.clear();
         store.deferredRetirementSessionIds.clear();
         store.requiredRetirementSessionIds.clear();
         store.advertisedScopedCatalogBySessionId.clear();
@@ -407,12 +458,16 @@ export function createSessionMcpRuntimeManagerLifecycle(store: SessionMcpRuntime
           store.requiredRetirementSessionIds.delete(sessionId);
         }
         store.advertisedScopedCatalogBySessionId.delete(sessionId);
-        forgetSessionKeysForSessionId(sessionId);
       }
       const outcomes = await Promise.allSettled([
         ...previousDisposals,
         ...runtimeKeys.map(disposeRuntimeKeyNow),
       ]);
+      for (const id of sessionId === undefined
+        ? new Set(store.sessionIdBySessionKey.values())
+        : [sessionId]) {
+        forgetSessionKeysForSessionId(id);
+      }
       const failed = outcomes.find((outcome) => outcome.status === "rejected");
       ensureIdleSweepTimer();
       if (failed) {

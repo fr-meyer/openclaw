@@ -2,6 +2,7 @@
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 
 type VitestProcessSignal = "SIGINT" | "SIGKILL" | "SIGTERM";
 type KillProcess = (pid: number, signal?: VitestProcessSignal | 0) => boolean;
@@ -35,12 +36,16 @@ type DiagnosticsParams = {
   signal: AbortSignal;
   log?: (message: string) => void;
   probe?: DiagnosticsProbe;
+  lifecycleDirectory?: string;
+  lifecycleIdentity?: string;
 };
 type TimeoutTerminationParams = ProcessGroupParams & {
   diagnosticsDeadlineMs?: number;
   log?: (message: string) => void;
   onTimeout?: () => void;
   startDiagnostics?: (signal: AbortSignal) => Promise<void>;
+  lifecycleDirectory?: string;
+  lifecycleIdentity?: string;
   setTimeoutFn?: typeof setTimeout;
   clearTimeoutFn?: typeof clearTimeout;
 };
@@ -215,6 +220,22 @@ export async function writeVitestProcessDiagnostics(params: DiagnosticsParams) {
     probe("ps", ["-o", processColumns, "-p", String(pid)], probeParams),
     probe("pgrep", ["-g", String(pid)], probeParams),
     probe("lsof", ["-nP", "-a", "-p", String(pid), "-d", "0-64", "-Fft"], probeParams),
+    platform === "linux" && params.lifecycleDirectory && params.lifecycleIdentity
+      ? probe(
+          process.execPath,
+          [
+            fileURLToPath(new URL("./lib/vitest-fork-os-observer.mjs", import.meta.url)),
+            "--lifecycle",
+            params.lifecycleDirectory,
+            params.lifecycleIdentity,
+          ],
+          probeParams,
+        ).then((output) => {
+          if (output && !params.signal.aborted) {
+            log(output);
+          }
+        })
+      : Promise.resolve(null),
   ]);
   if (params.signal.aborted) {
     return;
@@ -276,6 +297,8 @@ export function terminateVitestProcessGroupForTimeout(params: TimeoutTermination
     ((signal: AbortSignal) =>
       writeVitestProcessDiagnostics({
         childPid: params.child.pid,
+        lifecycleDirectory: params.lifecycleDirectory,
+        lifecycleIdentity: params.lifecycleIdentity,
         log,
         platform,
         signal,

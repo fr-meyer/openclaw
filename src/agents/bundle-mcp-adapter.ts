@@ -1,5 +1,6 @@
 // Shared mechanics for projecting bundle MCP config into provider-owned runners.
 import { isRecord } from "../../packages/normalization-core/src/record-coerce.js";
+import { hasMcpGitHubIdentity } from "../config/mcp-config-normalize.js";
 import type { BundleMcpServerConfig } from "../plugins/bundle-mcp.js";
 export { isRecord } from "../../packages/normalization-core/src/record-coerce.js";
 
@@ -29,6 +30,11 @@ export function normalizeBundleMcpServerConfig(
     booleans?: readonly (keyof BundleMcpServerConfig)[];
   } = {},
 ): Record<string, unknown> {
+  if (hasMcpGitHubIdentity(server)) {
+    throw new Error(
+      "Managed GitHub MCP identity requires the native OpenClaw stdio runtime; provider-owned MCP projection is not supported.",
+    );
+  }
   const next: Record<string, unknown> = {};
   for (const field of [...COMMON_STRING_FIELDS, ...(fields.strings ?? [])]) {
     if (typeof server[field] === "string") {

@@ -43,6 +43,24 @@ async function resolvePullRequests(api, event, eventName, repository) {
     throw new Error("Security review event does not identify the expected repository.");
   }
   const prefix = `/repos/${repository}`;
+  if (eventName === "workflow_dispatch") {
+    if (process.env.GITHUB_REF !== `refs/heads/${defaultBranch}`) {
+      throw new Error("Security re-evaluation must use the trusted default branch.");
+    }
+    const input = event.inputs?.["pull-request"];
+    const number =
+      typeof input === "string" && /^[1-9][0-9]*$/u.test(input) ? Number(input) : Number.NaN;
+    if (!positiveInteger(number)) {
+      throw new Error("Security re-evaluation requires a valid pull request number.");
+    }
+    const pullRequest = await api.request(`${prefix}/pulls/${number}`);
+    if (!reviewable(pullRequest, repository, defaultBranch)) {
+      throw new Error(
+        "Security re-evaluation requires an open non-draft PR to the default branch.",
+      );
+    }
+    return [{ pr: number, head: pullRequest.head.sha }];
+  }
   if (eventName === "pull_request_target" || eventName === "issue_comment") {
     if (
       eventName === "issue_comment" &&

@@ -52,6 +52,20 @@ class ScriptExit extends Error {
   }
 }
 
+function expectDockerSetupPersistsKey(script: string, key: string): void {
+  const stateHelper = readFileSync("scripts/docker/protected-runtime.sh", "utf8");
+  const persistedKeys = expectDefined(
+    stateHelper.match(/^OPENCLAW_DOCKER_SETUP_ENV_KEYS=\(\n([\s\S]*?)^\)/mu)?.[1],
+    "Docker setup persisted environment keys",
+  )
+    .trim()
+    .split(/\s+/u);
+
+  expect(persistedKeys).toContain(key);
+  expect(script).toContain('source "$ROOT_DIR/scripts/docker/protected-runtime.sh"');
+  expect(script).toContain('upsert_env "$ENV_FILE" "${OPENCLAW_DOCKER_SETUP_ENV_KEYS[@]}"');
+}
+
 function extractNonrootNodePreflight(): string {
   const script = readFileSync(NONROOT_RUNNER_PATH, "utf8");
   const match = script.match(/node -e '\n([\s\S]*?)\n'\ncommand -v npm/u);
@@ -1091,7 +1105,7 @@ printf 'status=%s\\n' "$status"
     const script = readFileSync(DOCKER_SETUP_PATH, "utf8");
 
     expect(script).toContain('export OPENCLAW_INSTALL_BROWSER="${OPENCLAW_INSTALL_BROWSER:-}"');
-    expect(script).toContain("OPENCLAW_INSTALL_BROWSER \\");
+    expectDockerSetupPersistsKey(script, "OPENCLAW_INSTALL_BROWSER");
     expect(script).toContain('--build-arg "OPENCLAW_INSTALL_BROWSER=${OPENCLAW_INSTALL_BROWSER}"');
   });
 
@@ -1180,7 +1194,7 @@ printf 'status=%s\\n' "$status"
     expect(dockerSetup).toContain(
       'export OPENCLAW_IMAGE_PIP_PACKAGES="${OPENCLAW_IMAGE_PIP_PACKAGES:-}"',
     );
-    expect(dockerSetup).toContain("OPENCLAW_IMAGE_PIP_PACKAGES \\");
+    expectDockerSetupPersistsKey(dockerSetup, "OPENCLAW_IMAGE_PIP_PACKAGES");
     expect(dockerSetup).toContain(
       '--build-arg "OPENCLAW_IMAGE_PIP_PACKAGES=${OPENCLAW_IMAGE_PIP_PACKAGES}"',
     );

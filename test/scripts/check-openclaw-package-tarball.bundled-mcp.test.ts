@@ -11,7 +11,7 @@ import {
 } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join, resolve } from "node:path";
-import { create as createTar, ReadEntry } from "tar";
+import { createSync as createTar, ReadEntrySync } from "tar";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import { resolveNpmRunner } from "../../scripts/npm-runner.mts";
 import { resolvePnpmRunner } from "../../scripts/pnpm-runner.mts";
@@ -286,11 +286,10 @@ describe("bundled browser MCP package", () => {
             cwd: root,
             file: tarball,
             gzip: { level: 1 },
-            sync: true,
             strict: true,
             filter(path, entry) {
               if (
-                entry instanceof ReadEntry &&
+                entry instanceof ReadEntrySync &&
                 (path === target || path.startsWith(`${target}/`))
               ) {
                 removed += 1;

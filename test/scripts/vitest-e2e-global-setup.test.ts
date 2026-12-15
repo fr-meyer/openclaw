@@ -25,6 +25,15 @@ type SetupCommandRunner = NonNullable<Parameters<typeof runE2eGlobalSetup>[0]>;
 const posixIt = process.platform === "win32" ? it.skip : it;
 const PROCESS_TIMEOUT_MS = process.env.CI ? 15_000 : 5_000;
 
+function createBuildEnv(): NodeJS.ProcessEnv {
+  // Build-path fixtures must not inherit CI's consumer-only skip flags.
+  return {
+    ...process.env,
+    OPENCLAW_E2E_SKIP_BUILD: "0",
+    OPENCLAW_E2E_USE_PREBUILT_DIST: "0",
+  };
+}
+
 describe("vitest E2E global setup", () => {
   it("runs both build commands sequentially with their exact environments", async () => {
     let resolveFirstCommand!: (status: number) => void;
@@ -36,7 +45,8 @@ describe("vitest E2E global setup", () => {
       .mockImplementationOnce(() => firstCommand)
       .mockResolvedValueOnce(0);
 
-    const setupPromise = runE2eGlobalSetup(runCommand);
+    const env = createBuildEnv();
+    const setupPromise = runE2eGlobalSetup(runCommand, env);
     await vi.waitFor(() => expect(runCommand).toHaveBeenCalledTimes(1));
     resolveFirstCommand(0);
     await setupPromise;
@@ -44,15 +54,12 @@ describe("vitest E2E global setup", () => {
       [
         ["scripts/run-node.mjs", "--version"],
         {
-          ...process.env,
+          ...env,
           OPENCLAW_BUILD_PRIVATE_QA: "1",
           OPENCLAW_RUN_NODE_SKIP_DTS_BUILD: "0",
         },
       ],
-      [
-        ["--import", "tsx", "scripts/tsdown-build.mts", "--config", "tsdown.ai.config.ts"],
-        process.env,
-      ],
+      [["--import", "tsx", "scripts/tsdown-build.mts", "--config", "tsdown.ai.config.ts"], env],
     ]);
   });
 
@@ -61,7 +68,7 @@ describe("vitest E2E global setup", () => {
       .fn<SetupCommandRunner>()
       .mockResolvedValueOnce(0)
       .mockResolvedValueOnce(23);
-    await expect(runE2eGlobalSetup(runCommand)).rejects.toThrow(
+    await expect(runE2eGlobalSetup(runCommand, createBuildEnv())).rejects.toThrow(
       "E2E setup command failed with exit code 23: --import tsx scripts/tsdown-build.mts --config tsdown.ai.config.ts",
     );
   });
@@ -112,7 +119,7 @@ await runE2eGlobalSetup(undefined, process.env);`;
             "--eval",
             runnerScript,
           ],
-          { detached: true, stdio: ["pipe", "pipe", "pipe"] },
+          { detached: true, stdio: ["pipe", "pipe", "pipe"], env: createBuildEnv() },
         );
         const closed = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>(
           (resolve) => {

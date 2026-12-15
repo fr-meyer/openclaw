@@ -93,6 +93,65 @@ The same `docs` server, written straight into config:
 
 An enabled server needs either a command (stdio) or a URL (SSE or Streamable HTTP). The exact server name `__proto__` is reserved; choose a different name. Setting `enabled: false` keeps the definition around without connecting it. Keep credentials out of config literals — store sensitive headers and environment values through the supported secret mechanisms.
 
+## Managed GitHub identity for local stdio
+
+A trusted local server can explicitly use the selected agent's managed
+[GitHub Identity](/gateway/config-tools/github-identity). Add `githubIdentity: "managed"`
+to that server's operator-owned `mcp.servers` entry:
+
+```json5
+{
+  mcp: {
+    servers: {
+      githubTools: {
+        command: "your-mcp-server",
+        githubIdentity: "managed",
+      },
+    },
+  },
+}
+```
+
+This requires an existing managed system identity or agent override. It never
+falls back to ambient GitHub tokens, a native keyring account, or the requester's
+personal GitHub connection. Do not copy tokens or a static `GH_CONFIG_DIR` into
+server configuration. Bundled server declarations cannot grant themselves this
+access. Servers without the opt-in retain their existing environment behavior.
+
+OpenClaw selects the identity through its existing GitHub identity owner. The
+existing private local launcher validates the selected private profile and binds
+its token as `GH_TOKEN` only when launching the server; `GITHUB_TOKEN` remains
+cleared, matching managed local exec. Tokens do not enter configuration,
+process supervision, catalog fingerprints, or native authentication diagnostics.
+Configured and ambient GitHub token/profile overrides are scrubbed. Because
+startup output may contain credentials, opted-in servers' stderr and raw startup
+error details are not logged.
+
+A persistent child is bound to one selected identity and one trusted caller
+scope. Native static harness calls carry caller isolation separately from
+requester connection authentication; this does not enable requester resolvers.
+The binding follows its existing published runtime-config owner, including system
+selection and agent override removal/inheritance. OpenClaw checks selection,
+profile privacy, and the credential file's non-secret generation before MCP
+messages, then checks published selection synchronously before writing a frame. A selection change, reconnect, local
+credential rotation, deletion, or permission change retires the old connection;
+the next operation must bind a current valid identity. Concurrent callers join
+the same retirement before a replacement can launch. If cleanup cannot confirm
+closure, rebinding remains refused across failed replacements and ordinary
+manager teardown/reacquisition; retrying or forgetting a callable runtime does
+not certify closure. An operation already sent
+is never automatically replayed. An invalid or tokenless profile cannot start
+the configured server. These are point-in-time local checks, not an atomic
+filesystem lease, continuous GitHub API verification, or remote token revocation. A trusted server may retain the
+launch token while idle, but cannot receive a new MCP request after local
+validation fails.
+
+This opt-in is supported by OpenClaw's native local stdio runtime, not HTTP/SSE,
+node-host connections, or provider-owned MCP subprocesses. Provider-owned config
+projection refuses it rather than silently dropping the requirement. Treat the
+server as credential-trusted code: this binding is not an OS-user sandbox and
+cannot stop that program from exposing its own credential through tool content.
+
 ## Approvals
 
 Codex MCP tool approvals follow the session permission posture: the default full-permission posture does not prompt, while stricter modes check tools without safety annotations (`workspace` can use automatic review; `guarded` and `read-only` can prompt the operator).
@@ -118,7 +177,7 @@ Run `openclaw mcp doctor <name> --probe`. Doctor validates the saved definition 
 
 Confirm the `command` resolves in the Gateway process environment and that `cwd` exists. Arguments belong in `args`, and an explicit `transport: "stdio"` requires a non-empty command.
 
-For servers launched by OpenClaw's built-in MCP client, debug logs prefix stderr diagnostics with `bundle-mcp:<name>:`. Unicode characters survive split writes, and shutdown diagnostics are retained. Output without a newline is briefly buffered for up to 250 ms before being logged as progress fragments; this does not wait for the server to stop writing. A diagnostic exceeding the 8 KiB buffer retains its Unicode-safe tail with a `[stderr line truncated]` marker.
+For servers launched by OpenClaw's built-in MCP client without `githubIdentity: "managed"`, debug logs prefix stderr diagnostics with `bundle-mcp:<name>:`. Unicode characters survive split writes, and shutdown diagnostics are retained. Output without a newline is briefly buffered for up to 250 ms before being logged as progress fragments; this does not wait for the server to stop writing. A diagnostic exceeding the 8 KiB buffer retains its Unicode-safe tail with a `[stderr line truncated]` marker.
 
 ### An HTTP server needs authorization
 

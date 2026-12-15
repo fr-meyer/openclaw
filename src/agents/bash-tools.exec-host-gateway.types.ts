@@ -1,5 +1,7 @@
+import type { bindExecFollowupSource } from "../auto-reply/reply/exec-followup-source.js";
 import type { ExecAsk, ExecSecurity } from "../infra/exec-approvals.js";
 import type { ExecAutoReviewer } from "../infra/exec-auto-review.js";
+import type { ExecRequestOwner } from "../infra/exec-request-context.js";
 import type { SafeBinProfile } from "../infra/exec-safe-bin-policy.js";
 import type { SecretEgressSentinelBinding } from "../secrets/egress-proxy/proxy-server.js";
 import type {
@@ -59,7 +61,13 @@ export type ProcessGatewayAllowlistParams = {
   maxOutput: number;
   pendingMaxOutput: number;
   cleanupMs?: number;
+  captureCompletionSource?: ReturnType<typeof bindExecFollowupSource>;
+  requestOwners?: readonly ExecRequestOwner[];
   processContinuationAvailable?: boolean;
+  /** Validated exec input intent; a writable pipe must not escape a deferred invocation. */
+  stdinMode?: "pipe-open";
+  requireInlineApproval?: boolean;
+  requireTerminalCollection?: boolean;
   trustedSafeBinDirs?: ReadonlySet<string>;
 };
 

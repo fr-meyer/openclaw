@@ -1,4 +1,5 @@
 import { expect, it } from "vitest";
+import { captureControlUiE2eFailureDiagnostics } from "../test-helpers/control-ui-e2e-diagnostics.ts";
 import { controlUiBundledSettingsStorageKey } from "../test-helpers/control-ui-e2e.ts";
 import {
   SESSION_DRAG_MIME,
@@ -751,6 +752,27 @@ suite.define(() => {
     });
 
     try {
+      // Observe real menu dispatches without changing selection or sort behavior.
+      await page.addInitScript(() => {
+        const state = window as Window & { openclawE2eSidebarSortEvents?: string[] };
+        const events: string[] = [];
+        state.openclawE2eSidebarSortEvents = events;
+        document.addEventListener(
+          "wa-select",
+          (event) => {
+            const item = event.detail.item;
+            const value = "value" in item ? item.value : undefined;
+            if (
+              typeof value === "string" &&
+              ["sort:created", "sort:updated", "sort:people"].includes(value) &&
+              events.length < 16
+            ) {
+              events.push(value);
+            }
+          },
+          { capture: true },
+        );
+      });
       await page.goto(controlUiSessionUrl(suite.server.baseUrl, "agent:main:session-a"));
       await page
         .locator('.sidebar-recent-session[data-session-key="agent:main:session-a"]')
@@ -793,6 +815,13 @@ suite.define(() => {
       await filterAndSort.click();
       await page.getByRole("main").click();
       await expect.poll(() => page.getByRole("menuitemradio", { name: "Created" }).count()).toBe(0);
+    } catch (error) {
+      await captureControlUiE2eFailureDiagnostics(page, {
+        error: error instanceof Error ? error : new Error("Sidebar session sort scenario failed"),
+        label: "sidebar session stability and sort modes",
+        sidebarSortSessionKeys: createdOrder,
+      });
+      throw error;
     } finally {
       await suite.closeBrowserContext(context);
     }

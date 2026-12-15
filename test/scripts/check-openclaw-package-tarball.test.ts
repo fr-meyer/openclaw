@@ -62,12 +62,12 @@ function writeCraftedTarball(
       ...data,
     };
     if (pax) {
-      blocks.push(new Pax({ ...headerData, ...pax }).encode());
+      blocks.push(Buffer.from(new Pax({ ...headerData, ...pax }).encode()));
     }
     const header = new Header(headerData);
     const headerBlock = Buffer.alloc(512);
     if (header.encode(headerBlock) && !pax) {
-      blocks.push(new Pax(headerData).encode());
+      blocks.push(Buffer.from(new Pax(headerData).encode()));
     }
     blocks.push(headerBlock, contents);
     const padding = contents.length % 512;

@@ -113,6 +113,11 @@ describe("runCodexAppServerAttempt configured MCP creator authority", () => {
     expect(mcpMocks.staticCalls).toHaveLength(1);
     expect(mcpMocks.staticCalls[0]).toMatchObject({
       sessionId: `cron-authority:${params.runId}`,
+      nativeCallerScope: {
+        requesterSenderId: params.senderId,
+        agentAccountId: params.agentAccountId,
+        messageChannel: params.messageChannel ?? params.messageProvider,
+      },
       manifestRegistry: params.preparedModelRuntime?.metadataSnapshot.manifestRegistry,
       retireSessionRuntimeAfterDispose: true,
     });

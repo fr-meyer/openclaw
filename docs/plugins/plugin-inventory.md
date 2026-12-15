@@ -50,7 +50,7 @@ Each entry lists the package, distribution route, and description.
 
 ## Core npm package
 
-64 plugins
+66 plugins
 
 - **[a2a](/plugins/reference/a2a)** (`@openclaw/a2a`) - included in OpenClaw. A2A v1.0 Agent-to-Agent protocol channel plugin.
 
@@ -150,6 +150,8 @@ Each entry lists the package, distribution route, and description.
 
 - **[policy](/plugins/reference/policy)** (`@openclaw/policy`) - included in OpenClaw. Adds policy-backed doctor checks for workspace conformance.
 
+- **[pr-lifecycle-taskflow](/plugins/reference/pr-lifecycle-taskflow)** (`@openclaw/pr-lifecycle-taskflow`) - included in OpenClaw. Runs exact-head review, bounded remediation, and explicitly authorized merge workflows through durable OpenClaw TaskFlows.
+
 - **[reef](/plugins/reference/reef)** (`@openclaw/reef`) - included in OpenClaw. Guarded end-to-end encrypted claw channel.
 
 - **[runway](/plugins/reference/runway)** (`@openclaw/runway-provider`) - included in OpenClaw. Adds video generation provider support.
@@ -159,6 +161,8 @@ Each entry lists the package, distribution route, and description.
 - **[session-share](/plugins/reference/session-share)** (`@openclaw/session-share`) - included in OpenClaw. Read-only OpenClaw sessions on paired gateways.
 
 - **[sglang](/plugins/reference/sglang)** (`@openclaw/sglang-provider`) - included in OpenClaw. Adds SGLang model provider support to OpenClaw.
+
+- **[subagent-model-override-guard](/plugins/reference/subagent-model-override-guard)** (`@openclaw/subagent-model-override-guard`) - included in OpenClaw. Policy guard for explicit subagent model overrides.
 
 - **[talk-voice](/plugins/reference/talk-voice)** (`openclaw`) - included in OpenClaw. Manage Talk voice selection (list/set).
 

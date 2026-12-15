@@ -434,6 +434,11 @@ export async function prepareCodexAttemptTools(runtime: CodexAttemptRuntime) {
           sessionId: params.sessionId,
           sessionKey: params.sessionKey,
           agentId: sessionAgentId,
+          nativeCallerScope: {
+            requesterSenderId: params.senderId,
+            agentAccountId: params.agentAccountId,
+            messageChannel: params.messageChannel ?? params.messageProvider,
+          },
           workspaceDir: effectiveWorkspace,
           agentDir: policyContext.agentDir,
           cfg: params.config,
@@ -606,6 +611,11 @@ export async function prepareCodexAttemptTools(runtime: CodexAttemptRuntime) {
               materialized = await materializeStaticMcpToolsForHarnessRun({
                 sessionId: `cron-authority:${params.runId}`,
                 agentId: sessionAgentId,
+                nativeCallerScope: {
+                  requesterSenderId: params.senderId,
+                  agentAccountId: params.agentAccountId,
+                  messageChannel: params.messageChannel ?? params.messageProvider,
+                },
                 workspaceDir: effectiveWorkspace,
                 agentDir: policyContext.agentDir,
                 cfg: params.config,

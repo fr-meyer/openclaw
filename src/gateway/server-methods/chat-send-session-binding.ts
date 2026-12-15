@@ -1,6 +1,7 @@
 import type { ReplySessionBinding } from "../../auto-reply/reply/get-reply.types.js";
 import { createAbortError } from "../../infra/abort-signal.js";
 import { getAgentEventLifecycleGeneration } from "../../infra/agent-events.js";
+import { adoptExecRequestActorSession } from "../../infra/exec-request-context.js";
 import type { SessionWorkAdmissionLease } from "../../sessions/session-lifecycle-admission.js";
 import { isChatAbortControllerEntryAbortable } from "../chat-abort.js";
 import type { ChatAbortControllerEntry } from "../chat-abort.types.js";
@@ -34,6 +35,13 @@ export function bindChatSendPreparedSession(params: {
     ) {
       throw createAbortError("chat session preparation no longer owns its admission");
     }
+    const previousSessionId = sessionBinding.sessionId;
     sessionBinding.sessionId = binding.sessionId;
+    adoptExecRequestActorSession({
+      runId: params.clientRunId,
+      sessionKey: params.sessionKey,
+      previousSessionId,
+      sessionId: binding.sessionId,
+    });
   };
 }

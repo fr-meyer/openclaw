@@ -54,6 +54,7 @@ import {
   runAgentHarnessLifecycleFinalization,
 } from "./lifecycle.js";
 import type { AgentHarnessPolicy } from "./policy.js";
+import type { PreparedNativeSessionRuntime } from "./prepared-native-session-runtime.types.js";
 import {
   buildAgentHarnessSelectionDecision,
   resolveAgentHarnessSelectionDecision,
@@ -184,7 +185,7 @@ export async function runAgentHarnessSettledTurnFinalization(
 
 export async function runAgentHarnessAttempt(
   params: EmbeddedRunAttemptParams,
-  nativeSessionRuntime?: import("../embedded-agent-runner/run/model-setup.js").PreparedNativeSessionRuntime,
+  nativeSessionRuntime?: PreparedNativeSessionRuntime,
 ): Promise<EmbeddedRunAttemptResult> {
   let internalParams = params as EmbeddedRunAttemptParams & {
     systemAgentTool?: SystemAgentToolOptions;

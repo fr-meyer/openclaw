@@ -437,6 +437,69 @@ describe("generate-npm-package-lock", () => {
     });
 
     expect(collectOverrideViolations(lockfile, overrideRules)).toHaveLength(2);
+    const scopedRules = exactOverrideRulesFromOverrides({
+      protobufjs: "8.4.0",
+      "node-domexception": "npm:@nolyfill/domexception@1.0.28",
+      "@openclaw/codex@^0.75.4": {
+        protobufjs: "7.5.9",
+        "node-domexception": "1.0.0",
+      },
+    });
+    expect(collectOverrideViolations(lockfile, scopedRules)).toEqual([]);
+    expect(disableDependencyShrinkwrapOverrideConflictSources(lockfile, scopedRules)).toEqual([]);
+    expect(lockfile.packages["node_modules/@openclaw/codex"]).toHaveProperty("hasShrinkwrap", true);
+    expect(
+      collectOverrideViolations(
+        lockfile,
+        exactOverrideRulesFromOverrides({
+          protobufjs: "7.5.9",
+          "node-domexception": "1.0.0",
+          "@openclaw/codex@^0.75.4": {
+            protobufjs: "8.4.0",
+            "node-domexception": "npm:@nolyfill/domexception@1.0.28",
+          },
+        }),
+      ),
+    ).toHaveLength(2);
+    expect(
+      collectOverrideViolations(
+        lockfile,
+        exactOverrideRulesFromOverrides({
+          protobufjs: "8.4.0",
+          "node-domexception": "npm:@nolyfill/domexception@1.0.28",
+          "@openclaw/codex@>=1.0.0": {
+            protobufjs: "7.5.9",
+            "node-domexception": "1.0.0",
+          },
+        }),
+      ),
+    ).toHaveLength(2);
+    const rootTransitionRules = exactOverrideRulesFromOverrides({
+      protobufjs: "7.5.9",
+      "node-domexception": "1.0.0",
+      "fetch-blob": "4.0.0",
+      "@openclaw/codex@^0.75.4": {
+        "node-domexception": "npm:@nolyfill/domexception@1.0.28",
+      },
+    });
+    expect(collectOverrideViolations(lockfile, rootTransitionRules)).toEqual([]);
+    const rootTransitionViolations = collectOverrideViolations(
+      lockfile,
+      exactOverrideRulesFromOverrides({
+        protobufjs: "7.5.9",
+        "node-domexception": "npm:@nolyfill/domexception@1.0.28",
+        "fetch-blob": "4.0.0",
+        "@openclaw/codex@^0.75.4": {
+          "node-domexception": "1.0.0",
+        },
+      }),
+    );
+    expect(rootTransitionViolations).toHaveLength(1);
+    expect(rootTransitionViolations[0]).toMatchObject({
+      path: "node_modules/@openclaw/codex/node_modules/fetch-blob/node_modules/node-domexception",
+      actualVersion: "1.0.0",
+      expectedVersion: "1.0.28",
+    });
     expect(disableDependencyShrinkwrapOverrideConflictSources(lockfile, overrideRules)).toEqual([
       "node_modules/@openclaw/codex",
     ]);

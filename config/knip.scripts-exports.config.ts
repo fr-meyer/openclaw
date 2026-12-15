@@ -30,6 +30,8 @@ const repositoryToolEntries = [
   "security/opengrep/compile-rules.mjs!",
   "skills/meme-maker/scripts/meme.mjs!",
   "scripts/check-openclaw-package-tarball.mts!",
+  // The Python hosted-image test launches this maintained Node import consumer.
+  "scripts/fork-release/image-layout-probe.mjs!",
 ] as const;
 
 const config = {
@@ -75,6 +77,8 @@ const config = {
         ...repositoryToolEntries,
         ".agents/skills/**/scripts/**/*.{js,mjs,cjs,ts,mts,cts}!",
         "scripts/**/*.{test,spec}.{js,mjs,cjs,ts,mts,cts}!",
+        // Existing standalone node:test cases import inspectLoadedPlugins from image.mjs.
+        "scripts/fork-release/gcp-image-context.node.mjs!",
         "test/**/*.{test,spec}.{js,mjs,cjs,ts,mts,cts}!",
         // CLI subprocess fixtures consume the shared native-report collector.
         "src/cli/cli-process-child.test-helpers.test.ts!",

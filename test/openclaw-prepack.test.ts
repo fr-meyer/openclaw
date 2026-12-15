@@ -478,7 +478,7 @@ describe("prepack lifecycle", () => {
     mkdirSync(extractDir);
     const tarballs = readdirSync(fixture.packDir).filter((name) => name.endsWith(".tgz"));
     expect(tarballs).toHaveLength(1);
-    tar.x({ cwd: extractDir, file: path.join(fixture.packDir, tarballs[0]!), sync: true });
+    tar.extractSync({ cwd: extractDir, file: path.join(fixture.packDir, tarballs[0]!) });
     const readPacked = (name: string) =>
       readFileSync(path.join(extractDir, "package", name), "utf8");
     expect(readPacked("dist/index.js")).toBe(
@@ -579,7 +579,7 @@ describe("collectSourcePackWorkspaceDependencyErrors", () => {
     const filename = Array.isArray(packResult) ? packResult[0]?.filename : packResult.filename;
     expect(filename).toBeTruthy();
     const tarballPath = path.resolve(packDir, path.basename(filename ?? ""));
-    tar.x({ cwd: extractDir, file: tarballPath, sync: true });
+    tar.extractSync({ cwd: extractDir, file: tarballPath });
 
     const packedPackageJson = JSON.parse(
       readFileSync(path.join(extractDir, "package", "package.json"), "utf8"),
@@ -677,7 +677,7 @@ describe("collectSourcePackWorkspaceDependencyErrors", () => {
     if (!tarballName) {
       throw new Error("pnpm pack did not produce the expected tarball");
     }
-    tar.x({ cwd: extractDir, file: path.join(packDir, tarballName), sync: true });
+    tar.extractSync({ cwd: extractDir, file: path.join(packDir, tarballName) });
 
     const packedPackageJson = JSON.parse(
       readFileSync(path.join(extractDir, "package", "package.json"), "utf8"),

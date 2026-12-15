@@ -1,6 +1,7 @@
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
+import { inspect } from "node:util";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import {
   acquireBuildArtifactLock,
@@ -66,7 +67,7 @@ function fixture(noEmit = false, outputRoot = "dist", tempRoots = roots) {
     fs.rmSync(path.join(root, buildInfo), { force: true });
     const startedAt = Date.now();
     const result = spawnSync(native, args, { cwd: root, encoding: "utf8" });
-    expect(result.status, result.stdout + result.stderr).toBe(0);
+    expect(result.status, inspect(result, { depth: 2 })).toBe(0);
     const files = result.stdout
       .split("\n")
       .filter((line) => line.startsWith("TSFILE: "))

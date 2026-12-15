@@ -6,8 +6,10 @@
 import type { ChildProcessWithoutNullStreams } from "node:child_process";
 import { sliceUtf16Safe } from "@openclaw/normalization-core/utf16-slice";
 import type { EventSessionRoutingPolicy } from "../infra/event-session-routing.js";
+import type { ExecRequiredResult } from "../infra/exec-request-context.js";
 import type {
   ManagedRunStdin,
+  ProcessExecutionFacts,
   ProcessRunActivity,
   TerminationReason,
 } from "../process/supervisor/types.js";
@@ -54,7 +56,11 @@ type PendingPollDelivery = {
 };
 
 /** One process record from execution through completed retention. */
+
 export interface ProcessSession {
+  requiredResult?: ExecRequiredResult;
+  /** An admitted source that failed capture must not become an anonymous passive event. */
+  execSourceRequired?: boolean;
   id: string;
   command: string;
   scopeKey?: string;
@@ -78,6 +84,8 @@ export interface ProcessSession {
   child?: ChildProcessWithoutNullStreams;
   /** Retain the exact process producer while backend finalization is pending. */
   processActivity?: ProcessRunActivity;
+  /** Same admitted native launch facts retained through terminal collection. */
+  execution?: ProcessExecutionFacts;
   stdin?: ManagedRunStdin;
   pid?: number;
   startedAt: number;
@@ -140,6 +148,9 @@ export function isProcessSessionIdTaken(id: string): boolean {
 export function addSession(session: ProcessSession) {
   processSessionStartOrders.set(session, nextProcessSessionStartOrder++);
   runningSessions.set(session.id, session);
+  if (session.requiredResult) {
+    session.requiredResult.onDisposition = scheduleSweeper;
+  }
   activeExecSessions.set(session.id, { session, promoted: session.backgrounded });
 }
 
@@ -167,6 +178,18 @@ export function getFinishedSession(id: string) {
 function deleteFinishedSession(id: string): boolean {
   const session = finishedSessions.get(id);
   if (!session) {
+    return false;
+  }
+  if (session.requiredResult?.pending) {
+    finishedSessionOutputChars -= session.aggregated.length;
+    session.aggregated = "";
+    session.tail = "";
+    session.pendingOutput = [];
+    session.pendingStdoutChars = 0;
+    session.pendingStderrChars = 0;
+    session.pendingOutputDropped = true;
+    session.truncated = true;
+    delete session.pendingPollDelivery;
     return false;
   }
   finishedSessions.delete(id);
@@ -351,11 +374,20 @@ export function recordNotifyOnExitRemoval(
 }
 
 /** Acknowledges one completion event without touching unrelated queue entries. */
-export function acknowledgeNotifyOnExit(record: {
-  notifyOnExitRemoval?: NotifyOnExitRemoval;
-  terminalPollObserved?: boolean;
-}): void {
+export function acknowledgeNotifyOnExit(
+  record: {
+    notifyOnExitRemoval?: NotifyOnExitRemoval;
+    terminalPollObserved?: boolean;
+    requiredResult?: ExecRequiredResult;
+  },
+  options: { preserveRequiredResult?: boolean } = {},
+): void {
   record.terminalPollObserved = true;
+  if (!options.preserveRequiredResult) {
+    record.requiredResult?.collect();
+    delete record.requiredResult;
+  }
+  scheduleSweeper();
   const remove = record.notifyOnExitRemoval;
   if (!remove) {
     return;
@@ -386,6 +418,13 @@ export function getActiveBackgroundExecSessionCount(): number {
   return count;
 }
 
+export function waitForExecSession(session: ProcessSession): Promise<void> {
+  const active = activeExecSessions.get(session.id);
+  return active?.session === session
+    ? (active.settled ??= createDeferredCore()).promise
+    : Promise.resolve();
+}
+
 /** Joins registered exec cleanup, including foreground and hidden processes. */
 export async function waitForExecScope(scopeKey: string): Promise<void> {
   while (true) {
@@ -414,7 +453,7 @@ function moveToFinished(session: ProcessSession) {
     delete session.stdin;
   }
 
-  if (!session.backgrounded) {
+  if (!session.backgrounded && !session.requiredResult) {
     return;
   }
   // Keep full completed logs; evict older records rather than silently
@@ -426,15 +465,15 @@ function moveToFinished(session: ProcessSession) {
     Object.assign(session, { endedAt, expiresAt: endedAt + session.cleanupMs }),
   );
   finishedSessionOutputChars += session.aggregated.length;
-  while (
-    finishedSessions.size > MAX_FINISHED_SESSION_COUNT ||
-    (finishedSessions.size > 1 && finishedSessionOutputChars > MAX_FINISHED_SESSION_OUTPUT_CHARS)
-  ) {
-    const oldestSessionId = finishedSessions.keys().next().value;
-    if (oldestSessionId === undefined) {
+  for (const id of finishedSessions.keys()) {
+    if (
+      finishedSessions.size <= MAX_FINISHED_SESSION_COUNT &&
+      (finishedSessions.size <= 1 ||
+        finishedSessionOutputChars <= MAX_FINISHED_SESSION_OUTPUT_CHARS)
+    ) {
       break;
     }
-    deleteFinishedSession(oldestSessionId);
+    deleteFinishedSession(id);
   }
   scheduleSweeper();
 }
@@ -524,7 +563,7 @@ function scheduleSweeper() {
   for (const [id, session] of finishedSessions) {
     if (session.expiresAt <= now) {
       deleteFinishedSession(id);
-    } else {
+    } else if (!session.requiredResult?.pending || session.aggregated.length > 0) {
       nextExpiration = Math.min(nextExpiration, session.expiresAt);
     }
   }

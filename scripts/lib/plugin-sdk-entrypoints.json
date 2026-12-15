@@ -165,6 +165,7 @@
   "test-media-understanding",
   "test-node-mocks",
   "test-state",
+  "test-temp-dir",
   "temp-path",
   "time-runtime",
   "logging-core",

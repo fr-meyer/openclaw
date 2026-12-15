@@ -5,12 +5,32 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { withMockedWindowsPlatform } from "../test-utils/vitest-spies.js";
-import { buildGitHubExecLaunchArgv } from "./github-exec-launch.js";
+import { buildGitHubExecLaunchArgv, buildGitHubStdioLaunchArgv } from "./github-exec-launch.js";
 import { getShellConfig } from "./shell-utils.js";
 
 const roots: string[] = [];
 afterEach(async () => {
   await Promise.all(roots.splice(0).map((root) => fs.rm(root, { recursive: true, force: true })));
+});
+
+it("quotes managed stdio argv and carries only a non-secret credential generation on Windows", () => {
+  const argv = withMockedWindowsPlatform(() =>
+    buildGitHubStdioLaunchArgv(
+      ["node.exe", "server 'quoted'.cjs", "literal $HOME; argument"],
+      "selected profile",
+      "non-secret-generation",
+    ),
+  );
+  expect(argv.slice(0, -1)).toEqual([
+    "powershell.exe",
+    "-NoLogo",
+    "-NoProfile",
+    "-NonInteractive",
+    "-Command",
+  ]);
+  expect(argv.at(-1)).toContain("non-secret-generation");
+  expect(argv.at(-1)).toContain("UTF8Encoding");
+  expect(argv.at(-1)).toContain("literal $HOME; argument");
 });
 
 const powershell = process.platform === "win32" ? getShellConfig().shell : "pwsh";

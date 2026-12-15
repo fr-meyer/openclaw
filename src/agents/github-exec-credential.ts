@@ -33,9 +33,60 @@ async function privateProfileStat(profileDir: string) {
   return stat;
 }
 
-/** Called only inside the local launcher, never by the Gateway or its supervision pipeline. */
-export async function readGitHubExecToken(profileDir: string): Promise<string> {
+/** Non-secret launch generation. File replacement, edits, and permission changes retire it. */
+export async function inspectGitHubExecCredentialGeneration(profileDir: string): Promise<string> {
   try {
+    const profile = await privateProfileStat(profileDir);
+    const hostsPath = path.join(profileDir, "hosts.yml");
+    const hosts = await fs.lstat(hostsPath);
+    if (!hosts.isFile() || hosts.isSymbolicLink() || hosts.nlink !== 1) {
+      throw new Error(GITHUB_EXEC_CREDENTIAL_UNAVAILABLE);
+    }
+    if (process.platform === "win32") {
+      const permissions = await inspectPathPermissions(hostsPath);
+      if (
+        !permissions.ok ||
+        permissions.source !== "windows-acl" ||
+        permissions.ownerTrusted !== true ||
+        permissions.groupReadable ||
+        permissions.worldReadable ||
+        permissions.groupWritable ||
+        permissions.worldWritable
+      ) {
+        throw new Error(GITHUB_EXEC_CREDENTIAL_UNAVAILABLE);
+      }
+    } else if ((hosts.mode & 0o077) !== 0 || hosts.uid !== process.getuid?.()) {
+      throw new Error(GITHUB_EXEC_CREDENTIAL_UNAVAILABLE);
+    }
+    return JSON.stringify([
+      await fs.realpath(profileDir),
+      profile.dev,
+      profile.ino,
+      hosts.dev,
+      hosts.ino,
+      hosts.size,
+      hosts.mtimeMs,
+      hosts.ctimeMs,
+      hosts.mode,
+      hosts.uid,
+    ]);
+  } catch {
+    throw new Error(GITHUB_EXEC_CREDENTIAL_UNAVAILABLE);
+  }
+}
+
+/** Called only inside the local launcher, never by the Gateway or its supervision pipeline. */
+export async function readGitHubExecToken(
+  profileDir: string,
+  expectedGeneration?: string,
+): Promise<string> {
+  try {
+    if (
+      expectedGeneration !== undefined &&
+      (await inspectGitHubExecCredentialGeneration(profileDir)) !== expectedGeneration
+    ) {
+      throw new Error(GITHUB_EXEC_CREDENTIAL_UNAVAILABLE);
+    }
     const profile = await privateProfileStat(profileDir);
     const realProfileDir = await fs.realpath(profileDir);
     const filePath = path.join(profileDir, "hosts.yml");
@@ -69,6 +120,12 @@ export async function readGitHubExecToken(profileDir: string): Promise<string> {
       const token =
         isRecord(host) && typeof host.oauth_token === "string" ? host.oauth_token.trim() : "";
       if (!token || /[\r\n\0]/u.test(token)) {
+        throw new Error(GITHUB_EXEC_CREDENTIAL_UNAVAILABLE);
+      }
+      if (
+        expectedGeneration !== undefined &&
+        (await inspectGitHubExecCredentialGeneration(profileDir)) !== expectedGeneration
+      ) {
         throw new Error(GITHUB_EXEC_CREDENTIAL_UNAVAILABLE);
       }
       return token;

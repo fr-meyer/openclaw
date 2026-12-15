@@ -1,6 +1,7 @@
 // Records structured diagnostics timeline events and spans.
 import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
+import { channel } from "node:diagnostics_channel";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { performance } from "node:perf_hooks";
@@ -80,9 +81,157 @@ type StartedDiagnosticsTimelineSpan = ActiveDiagnosticsTimelineSpan & {
   env: NodeJS.ProcessEnv;
   startedAt: number;
   omitErrorMessage?: boolean;
+  nativeOnly?: true;
 };
 
 const activeDiagnosticsTimelineSpan = new AsyncLocalStorage<ActiveDiagnosticsTimelineSpan>();
+// The existing native worker observer owns storage/capture. No raw timeline is enabled.
+const nativeLifecycleSpans = channel("openclaw.test.gateway-lifecycle");
+const nativeLifecycleSpanLabels = new Set([
+  "config-rpc.server-start",
+  "config-rpc.handle-published",
+  "config-rpc.server-close",
+  "gateway.close-prelude",
+  "gateway.close-prepare",
+  "config.snapshot",
+  "config.auth",
+  "runtime.config",
+  "plugins.bootstrap",
+  "gateway.kernel-state",
+  "gateway.lifecycle",
+  "gateway.core-runtime",
+  "gateway.request-runtime",
+  "gateway.shutdown-runtime-import",
+  "gateway.active-work-import",
+  "gateway.ws-attach",
+  "gateway.ws-imports",
+  "http.listen",
+  "runtime.post-attach",
+  "plugins.runtime-post-bind",
+  "post-attach.log",
+  "post-attach.system-ca",
+  "sidecars.acp.identity-reconcile",
+  "sidecars.acp.runtime-ready",
+  "sidecars.channel-skip",
+  "sidecars.channel-start",
+  "sidecars.channels",
+  "sidecars.chat-metadata",
+  "sidecars.internal-hooks",
+  "sidecars.main-session-recovery",
+  "sidecars.main-session-recovery-load",
+  "sidecars.main-session-recovery-scan",
+  "sidecars.model-auth",
+  "sidecars.model-runtime",
+  "sidecars.plugin-services",
+  "sidecars.reply-runtime",
+  "sidecars.total",
+  "shutdown.connection-dependent-sidecars",
+  "shutdown.received-connection-work",
+  "shutdown.terminal-sessions",
+  "shutdown.gateway-lifetime-sidecars",
+  "shutdown.post-ready-sidecars",
+  "shutdown.gateway_stop-plugin-hooks",
+  "shutdown.gateway-close-prelude",
+  "shutdown.late-sidecar-cleanup",
+  "shutdown.gateway-close",
+  "restart.close.acp-session-manager",
+  "restart.close.bundle-runtimes",
+  "restart.close.channels",
+  "restart.close.config-reloader",
+  "restart.close.gmail-watcher",
+  "restart.close.http-server",
+  "restart.close.plugin-services",
+  "restart.close.reply-drain",
+  "restart.close.session-end-drain",
+  "restart.close.websocket-server",
+]);
+
+function hasNativeLifecycleObserver(): boolean {
+  return Boolean(
+    process.env.OPENCLAW_VITEST_LIFECYCLE_DIRECTORY &&
+    typeof process.send === "function" &&
+    nativeLifecycleSpans.hasSubscribers,
+  );
+}
+
+function observationNumber(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+
+function canObserveNativeSpan(name: string, attributes?: DiagnosticsTimelineAttributes): boolean {
+  const generation = attributes?.fixtureGeneration;
+  return (
+    hasNativeLifecycleObserver() &&
+    nativeLifecycleSpanLabels.has(name) &&
+    observationNumber(generation) &&
+    generation > 0
+  );
+}
+
+function publishNativeLifecycleSpan(event: DiagnosticsTimelineEvent): void {
+  try {
+    if (!hasNativeLifecycleObserver()) {
+      return;
+    }
+    const context = getActiveDiagnosticsTimelineSpan();
+    const attributes = { ...context?.attributes, ...event.attributes };
+    const traceName = event.attributes?.traceName;
+    const owner =
+      typeof traceName === "string" && nativeLifecycleSpanLabels.has(traceName)
+        ? traceName
+        : event.name;
+    if (!canObserveNativeSpan(owner, attributes)) {
+      return;
+    }
+    let status: "begin" | "complete" | "failed" | "mark";
+    switch (event.type) {
+      case "span.start":
+        status = "begin";
+        break;
+      case "span.end":
+        status = "complete";
+        break;
+      case "span.error":
+        status = "failed";
+        break;
+      case "mark":
+        status = "mark";
+        break;
+      default:
+        return;
+    }
+    const numericId = (id?: string) => {
+      const match = /^native-([1-9][0-9]{0,15})$/u.exec(id ?? "");
+      const value = match ? Number(match[1]) : undefined;
+      return observationNumber(value) && value > 0 ? value : undefined;
+    };
+    const spanId = numericId(event.spanId);
+    if (spanId === undefined) {
+      return;
+    }
+    const parentSpanId = numericId(event.parentSpanId ?? context?.spanId);
+    const atMs = Math.floor(performance.now());
+    if (!observationNumber(atMs)) {
+      return;
+    }
+    // Explicit projection only. Never forward attributes, exception text or raw events.
+    nativeLifecycleSpans.publish({
+      kind: "span",
+      owner,
+      event: status,
+      spanId,
+      ...(parentSpanId !== undefined ? { parentSpanId } : {}),
+      generation: attributes.fixtureGeneration,
+      ...(observationNumber(attributes.targetGeneration)
+        ? { targetGeneration: attributes.targetGeneration }
+        : {}),
+      atMs,
+    });
+  } catch {
+    // Observation cannot replace a callback value, error or shutdown owner.
+  }
+}
+
 const timelineWriter = resolveGlobalSingleton(
   Symbol.for("openclaw.diagnosticsTimelineWriter"),
   () => {
@@ -90,6 +239,8 @@ const timelineWriter = resolveGlobalSingleton(
     let scheduledFlush: NodeJS.Immediate | undefined;
     let exiting = false;
     let warnedAboutWrite = false;
+    let observationGeneration = 0;
+    let observationSpanId = 0;
     const createdDirs = new Set<string>();
 
     function append(path: string, content: string): void {
@@ -129,6 +280,8 @@ const timelineWriter = resolveGlobalSingleton(
 
     return {
       flush,
+      nextObservationGeneration: () => ++observationGeneration,
+      nextObservationSpanId: () => ++observationSpanId,
       write(path: string, content: string): void {
         const bytes = Buffer.byteLength(content, "utf8");
         if (
@@ -153,6 +306,43 @@ const timelineWriter = resolveGlobalSingleton(
     };
   },
 );
+
+/** Allocate correlation only under the already-installed native test observer. */
+export function nextDiagnosticsTimelineObservationGeneration(): number {
+  try {
+    return hasNativeLifecycleObserver() ? timelineWriter.nextObservationGeneration() : 0;
+  } catch {
+    return 0;
+  }
+}
+
+/** Native IDs are process-singleton unique; normal diagnostic IDs stay unchanged. */
+export function createDiagnosticsTimelineSpanId(fallback?: string): string {
+  return hasNativeLifecycleObserver()
+    ? `native-${timelineWriter.nextObservationSpanId()}`
+    : (fallback ?? randomUUID());
+}
+
+/** Observe an existing await without wrapping, racing or replacing its callback Promise. */
+export function observeDiagnosticsTimelineSpan(name: string): (failed: boolean) => void {
+  try {
+    const attributes = getActiveDiagnosticsTimelineSpan()?.attributes;
+    if (!canObserveNativeSpan(name, attributes)) {
+      return () => {};
+    }
+    const spanId = createDiagnosticsTimelineSpanId();
+    publishNativeLifecycleSpan({ type: "span.start", name, spanId });
+    return (failed) => {
+      publishNativeLifecycleSpan({
+        type: failed ? "span.error" : "span.end",
+        name,
+        spanId,
+      });
+    };
+  } catch {
+    return () => {};
+  }
+}
 
 /** Makes all previously emitted timeline events visible before reading or closing their files. */
 export function flushDiagnosticsTimeline(): void {
@@ -243,6 +433,7 @@ export function emitDiagnosticsTimelineEvent(
   options: DiagnosticsTimelineOptions = {},
 ): void {
   const env = options.env ?? process.env;
+  publishNativeLifecycleSpan(event);
   if (!isDiagnosticsTimelineEnabled(options)) {
     return;
   }
@@ -293,13 +484,62 @@ export function getActiveDiagnosticsTimelineSpan(): ActiveDiagnosticsTimelineSpa
   return activeDiagnosticsTimelineSpan.getStore();
 }
 
+// Native-only metadata is optional. Failure here precedes the actual callback.
+function startNativeDiagnosticsTimelineSpan(
+  name: string,
+  options: DiagnosticsTimelineSpanOptions,
+  env: NodeJS.ProcessEnv,
+): StartedDiagnosticsTimelineSpan | undefined {
+  try {
+    if (!hasNativeLifecycleObserver()) {
+      return undefined;
+    }
+    const activeSpan = getActiveDiagnosticsTimelineSpan();
+    const inherited = activeSpan?.attributes;
+    const inheritedGeneration = inherited?.fixtureGeneration;
+    const inheritedTarget = inherited?.targetGeneration;
+    const attributes = {
+      ...(observationNumber(inheritedGeneration) ? { fixtureGeneration: inheritedGeneration } : {}),
+      ...(observationNumber(inheritedTarget) ? { targetGeneration: inheritedTarget } : {}),
+      ...options.attributes,
+    };
+    if (!canObserveNativeSpan(name, attributes)) {
+      return undefined;
+    }
+    const phase = options.phase ?? activeSpan?.phase;
+    const parentSpanId = options.parentSpanId ?? activeSpan?.spanId;
+    const span: StartedDiagnosticsTimelineSpan = {
+      name,
+      env,
+      nativeOnly: true,
+      spanId: createDiagnosticsTimelineSpanId(),
+      startedAt: performance.now(),
+      ...(phase ? { phase } : {}),
+      ...(parentSpanId ? { parentSpanId } : {}),
+      attributes,
+    };
+    publishNativeLifecycleSpan({
+      type: "span.start",
+      name: span.name,
+      phase: span.phase,
+      spanId: span.spanId,
+      parentSpanId: span.parentSpanId,
+      attributes: span.attributes,
+    });
+    return span;
+  } catch {
+    // Do not prevent the callback, inspect an exception, or retry an executed callback.
+    return undefined;
+  }
+}
+
 function startDiagnosticsTimelineSpan(
   name: string,
   options: DiagnosticsTimelineSpanOptions,
 ): StartedDiagnosticsTimelineSpan | undefined {
   const env = options.env ?? process.env;
   if (!isDiagnosticsTimelineEnabled({ config: options.config, env })) {
-    return undefined;
+    return startNativeDiagnosticsTimelineSpan(name, options, env);
   }
   const activeSpan = getActiveDiagnosticsTimelineSpan();
   const phase = options.phase ?? activeSpan?.phase;
@@ -346,6 +586,22 @@ function emitFinishedDiagnosticsTimelineSpan(
   span: StartedDiagnosticsTimelineSpan,
   failure?: { error: unknown },
 ): void {
+  if (span.nativeOnly) {
+    try {
+      // Native output needs status only. Never inspect the unknown callback rejection.
+      publishNativeLifecycleSpan({
+        type: failure ? "span.error" : "span.end",
+        name: span.name,
+        phase: span.phase,
+        spanId: span.spanId,
+        parentSpanId: span.parentSpanId,
+        attributes: span.attributes,
+      });
+    } catch {
+      // Terminal metadata cannot replace the actual async/sync callback value or error.
+    }
+    return;
+  }
   emitDiagnosticsTimelineEvent(
     {
       type: failure ? "span.error" : "span.end",

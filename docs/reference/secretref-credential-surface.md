@@ -145,6 +145,8 @@ Source generation fails if a present channel secret-contract artifact cannot loa
 - `plugins.entries.moonshot.config.webSearch.apiKey`
 - `plugins.entries.parallel.config.webSearch.apiKey`
 - `plugins.entries.perplexity.config.webSearch.apiKey`
+- `plugins.entries.pr-lifecycle-taskflow.config.brokerEventSecret`
+- `plugins.entries.pr-lifecycle-taskflow.config.githubWebhookSecret`
 - `plugins.entries.tavily.config.webSearch.apiKey`
 - `plugins.entries.team-reports.config.discord.token`
 - `plugins.entries.team-reports.config.github.token`

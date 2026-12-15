@@ -6,6 +6,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { gunzipSync } from "node:zlib";
 import { MAX_TIMER_TIMEOUT_MS } from "@openclaw/normalization-core/number-coercion";
 import * as tar from "tar";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -1005,24 +1006,57 @@ describe("package-openclaw-for-docker", () => {
       const entryModes = new Map<string, number>();
       const files: Array<{ path: string; size: number; mode: number }> = [];
       const extendedAttributeHeaders: string[] = [];
-      const parser = new tar.Parser({
-        onReadEntry: (entry) => {
+      const bytes = fs.readFileSync(tarball);
+      await tar.list({
+        input: bytes,
+        strict: true,
+        onEntry(entry) {
           const mode = (entry.mode ?? 0) & 0o777;
           entryModes.set(entry.path, mode);
           files.push({ path: entry.path.replace(/^package\//u, ""), size: entry.size, mode });
-          entry.resume();
         },
       });
-      // ReadEntry drops unknown PAX fields, so inspect the raw header keys.
-      parser.on("meta", (metadata: string) => {
-        extendedAttributeHeaders.push(
-          ...(metadata.match(/(?:LIBARCHIVE|SCHILY)\.xattr\.[^=\n]+(?==)/gu) ?? []),
-        );
-      });
-      const parsed = once(parser, "end");
-      const bytes = fs.readFileSync(tarball);
-      parser.end(bytes);
-      await parsed;
+      // EntryData drops unknown PAX keys. Inspect the actual encoded metadata,
+      // not just the fields the material-entry API chooses to expose.
+      const decoded = gunzipSync(bytes);
+      const metaTypes = new Set([
+        "ExtendedHeader",
+        "OldExtendedHeader",
+        "GlobalExtendedHeader",
+        "NextFileHasLongPath",
+        "NextFileHasLongLinkpath",
+      ]);
+      const rawParser = new tar.Parser({ strict: true });
+      let bodyBlocks = 0;
+      let ended = false;
+      const drain = () => {
+        for (let event; (event = rawParser.next()) !== undefined;) {
+          if (event.type === "entry") {
+            bodyBlocks = Math.ceil(event.entry.size / 512);
+          } else if (event.type === "end") {
+            ended = true;
+          }
+        }
+      };
+      for (let offset = 0; offset + 512 <= decoded.length; offset += 512) {
+        if (bodyBlocks > 0) {
+          bodyBlocks -= 1;
+        } else if (!ended) {
+          const header = new tar.Header(decoded, offset);
+          const size = header.size ?? 0;
+          bodyBlocks = Math.ceil(size / 512);
+          if (metaTypes.has(header.type)) {
+            const metadata = decoded.subarray(offset + 512, offset + 512 + size).toString("utf8");
+            extendedAttributeHeaders.push(
+              ...(metadata.match(/(?:LIBARCHIVE|SCHILY)\.xattr\.[^=\n]+(?==)/gu) ?? []),
+            );
+          }
+        }
+        rawParser.push(decoded.subarray(offset, offset + 512));
+        drain();
+      }
+      rawParser.end();
+      drain();
       expect(extendedAttributeHeaders).toEqual([]);
       expect(entryModes.get("package/dist/index.js")).toBe(0o644);
       expect(entryModes.get("package/openclaw.mjs")).toBe(0o755);

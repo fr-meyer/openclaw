@@ -19,6 +19,7 @@ export async function settleExecProcessExit({
   notifyOnExit: (session: ProcessSession, status: "completed" | "failed") => void;
   failureOutcome: (error: unknown) => ExecProcessOutcome;
 }): Promise<ExecProcessOutcome> {
+  session.requiredResult?.markProcessSettled();
   let finalOutcome = outcome;
   // Task and notification failures do not change the observed process exit.
   const {

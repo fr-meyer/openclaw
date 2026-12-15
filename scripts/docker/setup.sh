@@ -9,7 +9,9 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 source "$ROOT_DIR/scripts/lib/docker-build.sh"
 source "$ROOT_DIR/scripts/lib/build-metadata.sh"
 source "$ROOT_DIR/scripts/lib/host-timeout.sh"
-COMPOSE_FILE="$ROOT_DIR/docker-compose.yml"
+source "$ROOT_DIR/scripts/docker/protected-runtime.sh"
+protected_runtime_load "$ROOT_DIR/.env"
+BASE_COMPOSE_FILE="$ROOT_DIR/docker-compose.yml"
 EXTRA_COMPOSE_FILE="$ROOT_DIR/docker-compose.extra.yml"
 IMAGE_NAME="${OPENCLAW_IMAGE:-openclaw:local}"
 EXTRA_MOUNTS="${OPENCLAW_EXTRA_MOUNTS:-}"
@@ -77,6 +79,9 @@ is_truthy_value() {
     *) return 1 ;;
   esac
 }
+
+# Use the same truth owner as sandbox selection, before any Docker side effect.
+protected_runtime_validate
 
 read_config_gateway_token() {
   local config_path="$OPENCLAW_CONFIG_DIR/openclaw.json"
@@ -592,7 +597,7 @@ PY
 fi
 export OPENCLAW_GATEWAY_TOKEN
 
-COMPOSE_FILES=("$COMPOSE_FILE")
+COMPOSE_FILES=("$BASE_COMPOSE_FILE")
 COMPOSE_ARGS=()
 
 write_extra_compose() {
@@ -685,6 +690,7 @@ if [[ -n "$HOME_VOLUME_NAME" || ${#VALID_MOUNTS[@]} -gt 0 ]]; then
   fi
   COMPOSE_FILES+=("$EXTRA_COMPOSE_FILE")
 fi
+protected_runtime_compose "$ROOT_DIR"
 for compose_file in "${COMPOSE_FILES[@]}"; do
   COMPOSE_ARGS+=("-f" "$compose_file")
 done
@@ -734,43 +740,10 @@ upsert_env() {
   mv "$tmp" "$file"
 }
 
-upsert_env "$ENV_FILE" \
-  OPENCLAW_CONFIG_DIR \
-  OPENCLAW_WORKSPACE_DIR \
-  OPENCLAW_AUTH_PROFILE_SECRET_DIR \
-  OPENCLAW_GATEWAY_PORT \
-  OPENCLAW_BRIDGE_PORT \
-  OPENCLAW_GATEWAY_BIND \
-  OPENCLAW_DISABLE_BONJOUR \
-  OPENCLAW_GATEWAY_TOKEN \
-  OPENCLAW_IMAGE \
-  OPENCLAW_EXTRA_MOUNTS \
-  OPENCLAW_HOME_VOLUME \
-  OPENCLAW_IMAGE_APT_PACKAGES \
-  OPENCLAW_IMAGE_PIP_PACKAGES \
-  OPENCLAW_EXTENSIONS \
-  OPENCLAW_DOCKER_BUILD_NODE_OPTIONS \
-  OPENCLAW_DOCKER_BUILD_TSDOWN_MAX_OLD_SPACE_MB \
-  OPENCLAW_DOCKER_BUILD_SKIP_DTS \
-  OPENCLAW_INSTALL_BROWSER \
-  OPENCLAW_SANDBOX \
-  OPENCLAW_DOCKER_SOCKET \
-  DOCKER_GID \
-  OPENCLAW_INSTALL_DOCKER_CLI \
-  OPENCLAW_ALLOW_INSECURE_PRIVATE_WS \
-  OPENCLAW_TZ \
-  OTEL_EXPORTER_OTLP_ENDPOINT \
-  OTEL_EXPORTER_OTLP_TRACES_ENDPOINT \
-  OTEL_EXPORTER_OTLP_METRICS_ENDPOINT \
-  OTEL_EXPORTER_OTLP_LOGS_ENDPOINT \
-  OTEL_EXPORTER_OTLP_PROTOCOL \
-  OTEL_EXPORTER_OTLP_TRACES_PROTOCOL \
-  OTEL_EXPORTER_OTLP_METRICS_PROTOCOL \
-  OTEL_EXPORTER_OTLP_LOGS_PROTOCOL \
-  OTEL_SERVICE_NAME \
-  OTEL_SEMCONV_STABILITY_OPT_IN \
-  OPENCLAW_OTEL_PRELOADED \
-  OPENCLAW_SKIP_ONBOARDING
+upsert_env "$ENV_FILE" "${OPENCLAW_DOCKER_SETUP_ENV_KEYS[@]}"
+if [[ -n "$OPENCLAW_PROTECTED_SETUP_MANAGED" ]]; then
+  upsert_env "$ENV_FILE" "${OPENCLAW_PROTECTED_SETUP_KEYS[@]}" COMPOSE_FILE
+fi
 
 if [[ -n "$OFFLINE_MODE" ]]; then
   require_local_docker_image "$IMAGE_NAME"
@@ -783,8 +756,18 @@ elif [[ "$IMAGE_NAME" == "openclaw:local" ]]; then
   if [[ "$BUILD_GIT_COMMIT" =~ ^[0-9a-fA-F]{40}$ ]]; then
     PROVENANCE_BUILD_ARGS+=(--build-arg "GIT_COMMIT=${BUILD_GIT_COMMIT}")
   fi
+  if [[ "${OPENCLAW_INSTALL_PROTECTED_TOOLS:-}" == 1 ]]; then
+    [[ -n "${OPENCLAW_PROTECTED_TOOLS_ARCHIVE:-}" ]] || fail "Set OPENCLAW_PROTECTED_TOOLS_ARCHIVE for a local image build"
+    require_cmd python3
+    python3 -I -S -B "$ROOT_DIR/scripts/docker/install-protected-tools.py" stage \
+      --archive "$OPENCLAW_PROTECTED_TOOLS_ARCHIVE" \
+      --sha256 "$OPENCLAW_PROTECTED_TOOLS_ARCHIVE_SHA256" \
+      --destination "$ROOT_DIR/scripts/docker/protected-runtime-assets/composefs-tools.tar"
+  fi
   run_docker_build \
     "${PROVENANCE_BUILD_ARGS[@]}" \
+    --build-arg "OPENCLAW_INSTALL_PROTECTED_TOOLS=${OPENCLAW_INSTALL_PROTECTED_TOOLS:-0}" \
+    --build-arg "OPENCLAW_PROTECTED_TOOLS_ARCHIVE_SHA256=${OPENCLAW_PROTECTED_TOOLS_ARCHIVE_SHA256:-}" \
     --build-arg "OPENCLAW_IMAGE_APT_PACKAGES=${OPENCLAW_IMAGE_APT_PACKAGES}" \
     --build-arg "OPENCLAW_IMAGE_PIP_PACKAGES=${OPENCLAW_IMAGE_PIP_PACKAGES}" \
     --build-arg "OPENCLAW_EXTENSIONS=${OPENCLAW_EXTENSIONS}" \
@@ -992,6 +975,14 @@ else
   if [[ -f "$ROOT_DIR/docker-compose.sandbox.yml" ]]; then
     rm -f "$ROOT_DIR/docker-compose.sandbox.yml"
   fi
+fi
+
+# When all protected opt-ins are disabled, the existing sandbox owner may be
+# selected again. Persist only its successful final decision, never a failed
+# socket overlay, so plain Compose recreates use the same resolved file set.
+if [[ -n "$OPENCLAW_PROTECTED_SETUP_MANAGED" && "${sandbox_config_ok:-false}" == true ]]; then
+  export COMPOSE_FILE="${COMPOSE_FILE}:docker-compose.sandbox.yml"
+  upsert_env "$ENV_FILE" COMPOSE_FILE
 fi
 
 echo ""

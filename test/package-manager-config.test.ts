@@ -117,17 +117,16 @@ describe("package manager build policy", () => {
   });
 
   it("pins forked transitive dependencies with parent-scoped npm-lock overrides", () => {
-    const tarVersion = (readJson("package.json") as RootPackageJson).dependencies.tar;
     const overrides = readNpmLockOverrides(
       {
-        dependencies: { minipass: "3.3.6", tar: tarVersion },
+        dependencies: { "fs-minipass": "3.0.3", "minipass-flush": "1.0.7" },
       },
       process.cwd(),
     );
 
-    expect(overrides.yallist).toBeUndefined();
-    expect(overrides["minipass@3.3.6"]).toMatchObject({ yallist: "4.0.0" });
-    expect(overrides[`tar@${tarVersion}`]).toMatchObject({ yallist: "5.0.0" });
+    expect(overrides.minipass).toBeUndefined();
+    expect(overrides["fs-minipass@3.0.3"]).toMatchObject({ minipass: "7.1.3" });
+    expect(overrides["minipass-flush@1.0.7"]).toMatchObject({ minipass: "3.3.6" });
   });
 
   it("merges exact npm-lock pins with nested lock-derived pins", () => {

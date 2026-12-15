@@ -87,6 +87,14 @@ export function createSessionMcpRuntimeManagerInstall(
     params: RuntimeEntryParams,
   ): Promise<SessionMcpRuntime> => {
     const config = loadSessionMcpConfig({ ...params, logDiagnostics: false });
+    if (
+      config.managedGitHubScopeKey !== undefined &&
+      store.managedCleanupRefusals.has(params.runtimeKey)
+    ) {
+      throw new Error(
+        "MCP managed identity admission refused: prior cleanup could not confirm closure",
+      );
+    }
     const nextFingerprint = requesterRuntimeFingerprint(
       config.fingerprint,
       params.requesterConnect,
@@ -98,7 +106,12 @@ export function createSessionMcpRuntimeManagerInstall(
       !params.connectionOverrides ||
       store.connectionMetaByRuntimeKey.get(runtimeKey)?.connectionHash ===
         hashMcpResolvedConnections(params.connectionOverrides);
-    if (existing && connectionMatches && matchesRuntime(existing, params, nextFingerprint)) {
+    if (
+      existing &&
+      connectionMatches &&
+      existing.managedGitHubScopeKey === config.managedGitHubScopeKey &&
+      matchesRuntime(existing, params, nextFingerprint)
+    ) {
       reconcileReusableRetirement(params, existing);
       existing.markUsed();
       return existing;
@@ -121,7 +134,7 @@ export function createSessionMcpRuntimeManagerInstall(
         store.runtimesBySessionId.set(runtimeKey, runtime);
       }
       if (existing) {
-        previousCleanup = lifecycle.disposeRuntime(existing, false);
+        previousCleanup = lifecycle.disposeRuntime(runtimeKey, existing, false);
         await previousCleanup;
       }
       runtime ??= await store.createRuntime({
@@ -129,6 +142,9 @@ export function createSessionMcpRuntimeManagerInstall(
         configFingerprint: nextFingerprint,
       });
       store.runtimeSlots.set(runtime, slot);
+      if (config.managedGitHubScopeKey !== undefined) {
+        store.managedRuntimeOwners.add(runtime);
+      }
       store.runtimesBySessionId.set(runtimeKey, runtime);
       let publication = configReloadAtAdmission;
       // Keep explicit run snapshots, but fence any publish crossed by acquisition.
@@ -151,8 +167,8 @@ export function createSessionMcpRuntimeManagerInstall(
       store.runtimesBySessionId.delete(runtimeKey);
       // A transferred slot covers both owners until every cleanup is confirmed.
       const cleanup = await Promise.allSettled([
-        previousCleanup ?? (existing && lifecycle.disposeRuntime(existing, false)),
-        runtime && lifecycle.disposeRuntime(runtime, false),
+        previousCleanup ?? (existing && lifecycle.disposeRuntime(runtimeKey, existing, false)),
+        runtime && lifecycle.disposeRuntime(runtimeKey, runtime, false),
       ]);
       const failed = cleanup.find((result) => result.status === "rejected");
       if (failed) {

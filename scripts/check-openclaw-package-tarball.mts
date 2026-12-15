@@ -7,7 +7,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
-import { extract as extractTar, list as listTar, type ReadEntry } from "tar";
+import { finished, pipeline } from "node:stream/promises";
+import { EntryData, extract as extractTar, Header, Parser, zlibCodecs } from "tar";
 import { coerceErrorMessage } from "./lib/error-format.mts";
 import { collectNpmPackInventory, compareNpmPackInventory } from "./lib/npm-pack-inventory.mts";
 import { assertNpmShrinkwrapDependencies } from "./lib/npm-shrinkwrap-dependencies.mjs";
@@ -213,16 +214,31 @@ function runPhase<Result>(label: string, action: () => Result): Result {
   }
 }
 
+async function runAsyncPhase<Result>(
+  label: string,
+  action: () => Promise<Result>,
+): Promise<Result> {
+  const startedAt = performance.now();
+  try {
+    return await action();
+  } finally {
+    if (phaseTimingsEnabled) {
+      const durationMs = Math.round(performance.now() - startedAt);
+      console.error(`check-openclaw-package-tarball: ${label} completed in ${durationMs}ms`);
+    }
+  }
+}
+
 type MaterialTarEntry = {
   kind: "directory" | "file";
   path: string;
 };
 
-function isRegularTarEntry(entry: ReadEntry): boolean {
+function isRegularTarEntry(entry: EntryData): boolean {
   return entry.type === "File" || entry.type === "OldFile" || entry.type === "ContiguousFile";
 }
 
-function canonicalMaterialPath(entry: ReadEntry, errors: string[]): string | null {
+function canonicalMaterialPath(entry: EntryData, errors: string[]): string | null {
   const rawPath = entry.header.path ?? "";
   const parseParts = (candidate: string): string[] | null => {
     const parts = candidate.split("/");
@@ -271,13 +287,13 @@ function portableExtractionPathKey(value: string): string {
     .toLowerCase();
 }
 
-function scanTarball(archivePath: string): {
+async function scanTarball(archivePath: string): Promise<{
   entries: string[];
   files: string[];
-} {
+}> {
   const errors: string[] = [];
   const materialEntries: MaterialTarEntry[] = [];
-  const inspectEntry = (entry: ReadEntry) => {
+  const inspectEntry = (entry: EntryData) => {
     const rawPath = entry.header.path ?? entry.path;
     const isFile = isRegularTarEntry(entry);
     if ((!isFile && entry.type !== "Directory") || Boolean(entry.linkpath)) {
@@ -301,33 +317,126 @@ function scanTarball(archivePath: string): {
     });
   };
 
-  runPhase("tar preflight", () => {
-    let parseError: Error | undefined;
-    const parser = listTar({ sync: true, strict: true, onReadEntry: inspectEntry });
-    parser.on("ignoredEntry", inspectEntry);
-    parser.on("error", (error: Error) => {
-      parseError ??= error;
-    });
-    const input = fs.openSync(archivePath, "r");
-    const chunk = Buffer.allocUnsafe(64 * 1024);
+  const started = performance.now();
+  const input = fs.createReadStream(archivePath, { highWaterMark: 64 * 1024 });
+  const parser = new Parser({ strict: true });
+  const metaTypes = new Set([
+    "ExtendedHeader",
+    "OldExtendedHeader",
+    "GlobalExtendedHeader",
+    "NextFileHasLongPath",
+    "NextFileHasLongLinkpath",
+  ]);
+  let bodyBlocks = 0;
+  let ended = false;
+  let compressedBytes = 0;
+  let expandedBytes = 0;
+  let tail = Buffer.alloc(0);
+  const drain = () => {
+    for (let event; (event = parser.next()) !== undefined;) {
+      if (event.type === "entry") {
+        // PAX may override a material header's raw size. The tar parser,
+        // not this block observer, decides its actual body boundary.
+        bodyBlocks = Math.ceil(event.entry.size / 512);
+        inspectEntry(event.entry);
+      } else if (event.type === "end") {
+        ended = true;
+      }
+    }
+  };
+  const pushBlock = (block: Buffer) => {
+    if (bodyBlocks > 0) {
+      bodyBlocks -= 1;
+    } else if (!ended) {
+      const header = new Header(block);
+      bodyBlocks = Math.ceil((header.size ?? 0) / 512);
+      if (metaTypes.has(header.type) && (header.size ?? 0) > parser.maxMetaEntrySize) {
+        // tar7 emitted ignoredEntry for oversized metadata. tar8 skips it
+        // without an entry event. Preserve the old unsupported-type check
+        // before allowing the parser to skip the declared metadata body.
+        inspectEntry(new EntryData(header));
+      }
+    }
+    parser.push(block);
+    drain();
+  };
+  const consume = async (source: AsyncIterable<Uint8Array>, compressed: boolean) => {
+    for await (const chunk of source) {
+      expandedBytes += chunk.byteLength;
+      if (compressed && expandedBytes / compressedBytes > 1000) {
+        throw new Error("max decompression ratio exceeded: greater than 1000");
+      }
+      const bytes = tail.length ? Buffer.concat([tail, chunk]) : Buffer.from(chunk);
+      let offset = 0;
+      for (; offset + 512 <= bytes.length; offset += 512) {
+        pushBlock(bytes.subarray(offset, offset + 512));
+      }
+      tail = Buffer.from(bytes.subarray(offset));
+    }
+    if (tail.length) {
+      parser.push(tail);
+      drain();
+    }
+    parser.end();
+    drain();
+  };
+  try {
+    // The former no-file parser detected gzip/zstd by magic, not Brotli by
+    // filename. Use those same supported codecs and retain plain tar input.
+    const fd = fs.openSync(archivePath, "r");
+    const prefix = Buffer.alloc(4);
+    let prefixBytes = 0;
     try {
-      let bytesRead = 0;
-      while ((bytesRead = fs.readSync(input, chunk, 0, chunk.length, null)) > 0) {
-        parser.write(chunk.subarray(0, bytesRead));
-        if (parseError) {
+      while (prefixBytes < prefix.length) {
+        const count = fs.readSync(fd, prefix, prefixBytes, prefix.length - prefixBytes, null);
+        if (count === 0) {
           break;
         }
-      }
-      if (!parseError) {
-        parser.end();
+        prefixBytes += count;
       }
     } finally {
-      fs.closeSync(input);
+      fs.closeSync(fd);
     }
-    if (parseError) {
-      throw parseError;
+    const codec = zlibCodecs().find((candidate) =>
+      candidate.detect(prefix.subarray(0, prefixBytes)),
+    );
+    if (!codec) {
+      await consume(input, false);
+    } else {
+      const decoder = codec.decompress();
+      const controller = new AbortController();
+      const countedInput = async function* () {
+        for await (const chunk of input) {
+          compressedBytes += chunk.byteLength;
+          yield chunk;
+        }
+      };
+      const jobs: Promise<unknown>[] = [];
+      try {
+        jobs.push(pipeline(countedInput(), decoder.writable, { signal: controller.signal }));
+        jobs.push(
+          pipeline(decoder.readable, async (source) => consume(source, true), {
+            signal: controller.signal,
+          }),
+        );
+        await Promise.all(jobs);
+      } catch (error) {
+        // The first failure owns the result. Abort the peer and observe
+        // both completions before releasing the snapshot or its decoder.
+        controller.abort(error);
+        await Promise.allSettled(jobs);
+        throw error;
+      }
     }
-  });
+  } finally {
+    input.destroy();
+    await finished(input, { cleanup: true }).catch(() => {});
+    if (phaseTimingsEnabled) {
+      console.error(
+        `check-openclaw-package-tarball: tar preflight completed in ${Math.round(performance.now() - started)}ms`,
+      );
+    }
+  }
 
   const exactPaths = new Map<string, MaterialTarEntry>();
   const portablePaths = new Map<string, MaterialTarEntry>();
@@ -402,15 +511,14 @@ try {
   fs.chmodSync(archiveRoot, 0o700);
   fs.copyFileSync(tarball, archiveSnapshot, fs.constants.COPYFILE_EXCL);
   fs.chmodSync(archiveSnapshot, 0o400);
-  ({ entries: normalized, files: tarFileEntries } = scanTarball(archiveSnapshot));
+  ({ entries: normalized, files: tarFileEntries } = await scanTarball(archiveSnapshot));
   fs.mkdirSync(extractDir);
-  runPhase("tar extract", () =>
+  await runAsyncPhase("tar extract", () =>
     extractTar({
       cwd: extractDir,
       file: archiveSnapshot,
       preserveOwner: false,
       strict: true,
-      sync: true,
     }),
   );
 } catch (error) {

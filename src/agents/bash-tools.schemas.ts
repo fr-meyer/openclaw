@@ -27,7 +27,7 @@ export const execSchema = Type.Object({
   command: Type.String({ description: "Shell command." }),
   workdir: Type.Optional(
     Type.String({
-      description: "Omit/empty string: default; whitespace-only invalid.",
+      description: "empty string=default; no whitespace-only.",
     }),
   ),
   env: Type.Optional(
@@ -37,47 +37,57 @@ export const execSchema = Type.Object({
   ),
   yieldMs: Type.Optional(
     Type.Number({
-      description: "Milliseconds before backgrounding; default 10000.",
+      description: "Milliseconds to yield; default10000.",
+    }),
+  ),
+  awaitResults: Type.Optional(
+    Type.Boolean({
+      description: "Terminal required; no deadline: poll after yield. No services.",
     }),
   ),
   background: Type.Optional(
     Type.Boolean({
-      description: "Background now; timeoutSeconds applies.",
+      description: "Service; timeout applies.",
     }),
   ),
   timeoutSeconds: Type.Optional(
     Type.Number({
-      description: "Process lifetime in seconds; 0 disables.",
+      description: "Lifetime seconds;0 disables.",
+    }),
+  ),
+  stdin: Type.Optional(
+    optionalStringEnum(["closed", "pipe"] as const, {
+      description:
+        "Host child: closed(default)/pipe(writable). Pipe needs process+native tree cleanup; no PTY/node/sandbox.",
     }),
   ),
   pty: Type.Optional(
     Type.Boolean({
-      description: "PTY for TTY-required CLIs/coding agents.",
+      description: "PTY for TTYs.",
     }),
   ),
   elevated: Type.Optional(
     Type.Boolean({
-      description: "Host elevation if allowed.",
+      description: "Elevate if allowed.",
     }),
   ),
   host: optionalStringEnum(EXEC_TOOL_HOST_VALUES, {
-    description: "Omit/auto: inherit configured host.",
+    description: "auto=default.",
   }),
   ask: Type.Optional(
     Type.String({
-      description:
-        "Requests stricter approvals under tools.exec.mode and host policy; channel-origin calls cannot override host ask=off.",
+      description: "Tightens tools.exec.mode/host policy; channel-origin obeys ask=off.",
     }),
   ),
   node: Type.Optional(
     Type.String({
-      description: "Node id/name for host=node.",
+      description: "id/name;host=node.",
     }),
   ),
 });
 
 /** Exec parameters when no process-control continuation is authorized. */
-export const execCompletionSchema = Type.Omit(execSchema, ["yieldMs", "background"]);
+export const execCompletionSchema = Type.Omit(execSchema, ["yieldMs", "background", "stdin"]);
 
 /** Parameters exposed by node-only exec surfaces. */
 export const nodeExecSchema = Type.Object({

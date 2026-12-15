@@ -116,7 +116,7 @@ beforeEach(() => {
 });
 
 describe("materializeStaticMcpToolsForHarnessRunCore", () => {
-  it("materializes static tools without carrying requester identity and applies the stored cap", async () => {
+  it("carries native caller isolation without connection requester grants and applies the stored cap", async () => {
     const runtime = makeRuntime({ sessionId: "scheduled", requesterSenderId: "unused" });
     delete runtime.requesterScope;
     runtime.peekCatalog()!.servers["user-mail"]!.codexApprovalMode = "approve";
@@ -128,6 +128,11 @@ describe("materializeStaticMcpToolsForHarnessRunCore", () => {
     const result = await materializeStaticMcpToolsForHarnessRunCore({
       sessionId: "scheduled",
       workspaceDir: "/workspace",
+      nativeCallerScope: {
+        requesterSenderId: "caller-a",
+        agentAccountId: "account",
+        messageChannel: "webchat",
+      },
       toolsAllow: ["user-mail__inbox"],
     });
 
@@ -138,6 +143,16 @@ describe("materializeStaticMcpToolsForHarnessRunCore", () => {
         messageChannel: expect.anything(),
       }),
     );
+    expect(mocks.acquireSessionMcpRuntime).toHaveBeenCalledWith(
+      expect.objectContaining({
+        nativeCallerScope: {
+          requesterSenderId: "caller-a",
+          agentAccountId: "account",
+          messageChannel: "webchat",
+        },
+      }),
+    );
+    expect(mocks.acquireRequesterScopedMcpRuntime).not.toHaveBeenCalled();
     expect(result?.tools.map((tool) => tool.name)).toEqual(["user-mail__inbox"]);
     await result?.dispose();
   });

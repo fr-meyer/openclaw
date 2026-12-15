@@ -49,6 +49,7 @@ import {
   createCompactionNoticePayload,
   shouldNotifyUserAboutCompaction,
 } from "./compaction-notice.js";
+import { captureNativeExecFollowupSource } from "./exec-followup-dispatch.js";
 import { createFollowupRunner } from "./followup-runner.js";
 import { REPLY_RUN_STILL_SHUTTING_DOWN_TEXT } from "./get-reply-run-queue.js";
 import { resolveOriginMessageProvider } from "./origin-routing.js";
@@ -319,18 +320,21 @@ export async function runReplyAgent(
     }
   };
 
-  const queuedRunFollowupTurn = createFollowupRunner({
-    resolveGatewayContext,
-    opts,
-    typing,
-    typingMode,
-    sessionEntry: activeSessionEntry,
-    sessionStore: activeSessionStore,
-    sessionKey,
-    storePath,
-    defaultModel,
-    toolProgressDetail,
-  });
+  const queuedRunFollowupTurn = createFollowupRunner(
+    {
+      resolveGatewayContext,
+      opts,
+      typing,
+      typingMode,
+      sessionEntry: activeSessionEntry,
+      sessionStore: activeSessionStore,
+      sessionKey,
+      storePath,
+      defaultModel,
+      toolProgressDetail,
+    },
+    captureNativeExecFollowupSource,
+  );
 
   if (messageInjectionDisposition === "accepted") {
     if (replyOperationRunState) {

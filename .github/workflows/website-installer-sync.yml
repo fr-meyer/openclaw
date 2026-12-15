@@ -2,6 +2,7 @@ name: Website Installer Sync
 
 on:
   pull_request:
+    branches: [main]
     paths:
       - scripts/install.sh
       - scripts/install-cli.sh

@@ -25,6 +25,7 @@ import {
   SUBAGENT_ENDED_REASON_KILLED,
 } from "./subagent-lifecycle-events.js";
 import { shouldSuppressSubagentRecoverySessionEffects } from "./subagent-recovery-state.js";
+import type { SubagentRegistryWriteOptions } from "./subagent-registry-persistence.js";
 import { markSubagentRunPausedAfterYield } from "./subagent-registry-run-pause.js";
 import type { SubagentCompletionRequest, SubagentRunRecord } from "./subagent-registry.types.js";
 import { compareSubagentRunGeneration } from "./subagent-run-generation.js";
@@ -136,7 +137,7 @@ export type SubagentManagerOptions = {
   persistOrThrow(...runIds: string[]): void;
   persistAsyncOrThrow(
     context: OpenClawStateWorkerContext,
-    callbacks: { assertCurrent: () => void; onCommitted?: () => void },
+    callbacks: Omit<SubagentRegistryWriteOptions, "context"> & { assertCurrent: () => void },
     ...runIds: string[]
   ): Promise<void>;
   callGateway: typeof callGateway;

@@ -36,6 +36,17 @@ afterAll(() => {
 });
 
 describe("file-transfer plugin entry", () => {
+  it("declares the exact policy-only dynamic-read prefixes on the plugin export", () => {
+    expect(pluginEntry.reload).toEqual({
+      noopPrefixes: [
+        "plugins.entries.file-transfer.config.policyVersion",
+        "plugins.entries.file-transfer.config.nodes",
+        "plugins.entries.file-transfer.config.literalGrants",
+        "plugins.entries.file-transfer.config.pendingReapprovals",
+      ],
+    });
+  });
+
   it("registers static command and tool descriptors without importing runtime handlers", () => {
     const registerNodeHostCommand = vi.fn();
     const registerNodeInvokePolicy = vi.fn();

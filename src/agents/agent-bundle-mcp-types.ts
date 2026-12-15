@@ -115,6 +115,13 @@ export type McpRequestOptions = {
   failureBackoff?: "track" | "ignore";
 };
 
+/** Trusted caller facts for native static identity isolation, never a connection resolver grant. */
+export type SessionMcpNativeCallerScope = {
+  requesterSenderId?: string | null;
+  agentAccountId?: string | null;
+  messageChannel?: string | null;
+};
+
 /** Trusted requester identity used to scope per-user MCP connections. */
 export type SessionMcpRequesterScope = {
   requesterSenderId: string;
@@ -129,6 +136,8 @@ export type SessionMcpRuntime = {
   workspaceDir: string;
   agentDir?: string;
   configFingerprint: string;
+  /** Non-secret managed stdio caller scope, separate from catalog/configuration identity. */
+  managedGitHubScopeKey?: string;
   /** Present when this runtime is keyed by requester-scoped connection identity. */
   requesterScope?: SessionMcpRequesterScope;
   requesterConnect?: RequesterMcpConnect;
@@ -193,11 +202,14 @@ export type RequesterScopedMcpRuntimeHandle = SessionMcpRuntimeLease & {
 export type SessionMcpRuntimeManager = {
   acquire: (params: {
     sessionId: string;
+    agentId?: string;
     sessionKey?: string;
     workspaceDir: string;
     agentDir?: string;
     cfg?: OpenClawConfig;
     manifestRegistry?: Pick<PluginManifestRegistry, "plugins">;
+    /** Static caller identity only; does not enable requester-scoped connection resolution. */
+    nativeCallerScope?: SessionMcpNativeCallerScope;
     /** Trusted sender id; required to materialize requester-scoped MCP servers. */
     requesterSenderId?: string | null;
     agentAccountId?: string | null;

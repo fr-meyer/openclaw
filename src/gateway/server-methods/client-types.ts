@@ -7,6 +7,7 @@ import type { RuntimeContextFragment } from "../../agents/internal-runtime-conte
 import type { TranscriptSenderIdentity } from "../../chat/sender-identity.js";
 import type { PluginSubagentRequesterContext } from "../../plugins/runtime/subagent-requester-context.js";
 import type { RuntimePluginToolGrant } from "../../plugins/runtime/tool-grant.js";
+import type { ManagedFlowNativeLaunchAuthority } from "../../tasks/managed-task-flow-kill-claim.worker.js";
 import type { AgentRuntimeIdentity } from "../agent-runtime-identity-token.js";
 import type { AuthenticatedGitHubIdentitySync } from "../github-user-identity.types.js";
 import type { GatewayOperatorAccessAuthority } from "../operator-access-policy.types.js";
@@ -21,6 +22,7 @@ import type { TrustedSessionCreation } from "./session-creation-provenance.js";
 /** Trusted in-process spawn control plane that already owns this run's task row.
     Gateway CLI tracking only covers runs nobody else records, so a marked run
     must never get a second row. */
+
 export type GatewayAgentRunTaskOwner = "plugin_subagent" | "native_subagent";
 
 /** Caller identity captured by a built-in agent tool before trusted in-process dispatch. */
@@ -107,6 +109,8 @@ export type GatewayClient = {
     agentRunTracking?: GatewayAgentRunTaskOwner;
     /** Host-captured requester lineage for opt-in plugin subagent completion delivery. */
     pluginSubagentRequester?: PluginSubagentRequesterContext;
+    /** Original in-process TaskFlow authority, never admitted from wire fields. */
+    managedFlowLaunch?: ManagedFlowNativeLaunchAuthority;
     /** Host-owned exact media set for a scoped automatic recovery delivery. */
     internalDeliveryMediaUrls?: string[];
     runtimeContextFragments?: RuntimeContextFragment[];

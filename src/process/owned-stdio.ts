@@ -14,6 +14,8 @@ export async function createOwnedStdioProcess(params: {
   cwd?: string;
   env?: NodeJS.ProcessEnv;
   exactEnv?: true;
+  /** Revalidate the caller's live selection at the existing process admission boundary. */
+  assertCurrent?: () => void;
   /** Preserve the configured Windows wrapper's shipped Node shell launch contract. */
   windowsShell?: true;
   abortSignal?: AbortSignal;

@@ -427,11 +427,14 @@ describe("shared proof capture", () => {
         on: pageEvents.on.bind(pageEvents),
         context: () => ({ browser: () => ({ isConnected: () => true }) }),
         frames: () => [rootFrame, outerFrame, innerFrame],
-        evaluate: async (read: () => unknown) => {
+        evaluate: async <Argument, ReturnValue>(
+          read: (argument: Argument) => ReturnValue,
+          evaluateArgument: Argument,
+        ) => {
           if (failure === "evaluation") {
             throw new Error("private-evaluation-error");
           }
-          return read();
+          return read(evaluateArgument);
         },
         isClosed: () => false,
         url: () => "http://127.0.0.1/chat",
