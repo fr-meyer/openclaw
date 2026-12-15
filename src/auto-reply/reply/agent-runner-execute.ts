@@ -22,6 +22,8 @@ import { finalizeReplyAgentRun } from "./agent-runner-result.js";
 import type { FinalizeReplyAgentRunInput } from "./agent-runner-result.types.js";
 import { buildThreadingToolContext } from "./agent-runner-utils.js";
 import type { CompactionNoticePhase } from "./compaction-notice.js";
+import { captureNativeExecFollowupSource } from "./exec-followup-dispatch.js";
+import { withExecFollowupSource } from "./exec-followup-source.js";
 import { createFollowupRunner } from "./followup-runner.js";
 import {
   buildRecoverablePendingFinalDeliveryText,
@@ -29,8 +31,7 @@ import {
 } from "./pending-final-delivery.js";
 import { isReplyOperationSuperseded } from "./reply-operation-abort.js";
 import { recordReplyOperationAgentTurn } from "./reply-operation-run-state.js";
-import type { ReplyOperation } from "./reply-run-registry.js";
-import { replyRunRegistry } from "./reply-run-registry.js";
+import { type ReplyOperation, replyRunRegistry } from "./reply-run-registry.js";
 import { createReplyRestartRecoveryClaimController } from "./restart-recovery-claim.js";
 type ExecutePreparedReplyAgentRunInput = Omit<
   FinalizeReplyAgentRunInput,
@@ -171,18 +172,21 @@ export async function executePreparedReplyAgentRun(
   const preflightCompactionApplied =
     (activeSessionEntry?.compactionCount ?? 0) > prePreflightCompactionCount;
 
-  const runFollowupTurn = createFollowupRunner({
-    resolveGatewayContext: getGatewayContextResolver(replyOperation),
-    opts,
-    typing,
-    typingMode,
-    sessionEntry: activeSessionEntry,
-    sessionStore: activeSessionStore,
-    sessionKey,
-    storePath,
-    defaultModel,
-    toolProgressDetail,
-  });
+  const runFollowupTurn = createFollowupRunner(
+    {
+      resolveGatewayContext: getGatewayContextResolver(replyOperation),
+      opts,
+      typing,
+      typingMode,
+      sessionEntry: activeSessionEntry,
+      sessionStore: activeSessionStore,
+      sessionKey,
+      storePath,
+      defaultModel,
+      toolProgressDetail,
+    },
+    captureNativeExecFollowupSource,
+  );
   setRunFollowupTurn(runFollowupTurn);
 
   replyOperation.setPhase("running");
@@ -264,11 +268,28 @@ export async function executePreparedReplyAgentRun(
     },
     () =>
       traceAgentPhase("reply.run_agent_turn", () =>
-        executeAgentTurn({
-          ...context,
-          resolveVisibleReplyDelivery: input.resolveVisibleReplyDelivery,
-          replyThreading: replyThreadingOverride ?? sessionCtx.ReplyThreading,
-        }),
+        withExecFollowupSource(
+          followupRun,
+          {
+            resolveGatewayContext: getGatewayContextResolver(replyOperation),
+            opts,
+            typing,
+            typingMode,
+            sessionEntry: activeSessionEntry,
+            sessionStore: activeSessionStore,
+            sessionKey,
+            storePath,
+            defaultModel,
+            toolProgressDetail,
+          },
+          captureNativeExecFollowupSource,
+          () =>
+            executeAgentTurn({
+              ...context,
+              resolveVisibleReplyDelivery: input.resolveVisibleReplyDelivery,
+              replyThreading: replyThreadingOverride ?? sessionCtx.ReplyThreading,
+            }),
+        ),
       ),
   );
   const operationSuperseded = isReplyOperationSuperseded(replyOperation);

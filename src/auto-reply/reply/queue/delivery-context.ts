@@ -6,6 +6,7 @@ import { combineChannelAdmissionEvidence } from "../../../channels/message-acces
 import { channelRouteDedupeKey } from "../../../plugin-sdk/channel-route.js";
 import { resolveGlobalSingleton } from "../../../shared/global-singleton.js";
 import { normalizeMessageChannel } from "../../../utils/message-channel.js";
+import { carryExecFollowupMetadata } from "../exec-followup-metadata.js";
 import {
   resolveReplyOperatorAuthorityKey,
   resolveReplyScreenToolTarget,
@@ -259,7 +260,7 @@ export function collectRuntimeMetadata(
         .map((selection) => [selection.path, selection] as const),
     ).values(),
   ];
-  return {
+  return carryExecFollowupMetadata(items, {
     operatorAuthority: authoritySource?.operatorAuthority,
     ...(items.length > 0 && items.every((item) => item.personalBootstrapEligible === true)
       ? { personalBootstrapEligible: true }
@@ -280,11 +281,11 @@ export function collectRuntimeMetadata(
     turnAdoptionLifecycle: items.length === 1 ? items[0]?.turnAdoptionLifecycle : undefined,
     replyOperationRunStates: items.flatMap((item) => item.replyOperationRunStates ?? []),
     queuedFollowupReplyDisposition: items.at(-1)?.queuedFollowupReplyDisposition,
-  };
+  });
 }
 
 export function createOverflowSummaryRetrySource(source: FollowupRun): FollowupRun {
-  return {
+  return carryExecFollowupMetadata([source], {
     prompt: source.prompt,
     admissionSessionId: source.admissionSessionId,
     operatorAuthority: source.operatorAuthority,
@@ -318,5 +319,5 @@ export function createOverflowSummaryRetrySource(source: FollowupRun): FollowupR
       ? { currentInboundEventKind: "room_event" }
       : {}),
     run: source.run,
-  };
+  });
 }

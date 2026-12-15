@@ -265,3 +265,27 @@ Paste literal text:
 
 - [Exec tool](/tools/exec)
 - [Exec approvals](/tools/exec-approvals)
+
+### Explicit non-PTY input
+
+The gateway exec tool accepts `stdin: "pipe"` to keep a non-PTY child input pipe
+open for the existing process tool. Omitting `stdin` (or selecting `"closed"`)
+retains closed child stdin by default. An explicit stdin selection cannot be
+combined with `pty: true`; ordinary PTY calls without `stdin` are unchanged.
+The option requires process continuation and is not available on node, sandbox,
+or completion-only surfaces. Existing command, cwd, environment, approval,
+caller, timeout, output limits, cancellation and cleanup policies still apply.
+
+The supervisor must find an existing normal scope owner requiring native
+process-tree cleanup before it launches this child. A missing owner, an
+external backend, or a different mode is refused, not replaced by a fake owner
+or a forced PTY fallback. Native cleanup failures remain failures; launch
+admission is not proof of final descendant extinction.
+
+After successful native readiness, the same run's mode, stdin mode, handle, PID,
+and actual cleanup-owner admission are returned as `execution` facts. Exec
+publishes these facts in visible tool text as well as structured details, so a
+text-only native facade does not hide them. Existing process poll/log running
+and terminal details retain the same facts. The stdin-writable/idle hint alone does not prove
+transport mode or ownership. No process-input protocol freshness deadline is
+renewed by reading these facts.

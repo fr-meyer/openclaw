@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ProgressCard } from "../../../packages/gateway-protocol/src/index.js";
+import { captureNativeExecFollowupSource } from "../../auto-reply/reply/exec-followup-dispatch.js";
 import { createFollowupRunner } from "../../auto-reply/reply/followup-runner.js";
 import type {
   AdmittedFollowupTurn,
@@ -137,20 +138,23 @@ function fixture(options: { parkSteer?: boolean } = {}) {
       parked?: ReturnType<typeof parkSteerCandidate>;
     }
   >();
-  const runFollowup = createFollowupRunner({
-    defaultModel: "test",
-    typingMode: "never",
-    typing: {
-      onReplyStart: async () => {},
-      startTypingLoop: async () => {},
-      startTypingOnText: async () => {},
-      refreshTypingTtl: () => {},
-      isActive: () => false,
-      markRunComplete: () => {},
-      markDispatchIdle: () => {},
-      cleanup: () => {},
+  const runFollowup = createFollowupRunner(
+    {
+      defaultModel: "test",
+      typingMode: "never",
+      typing: {
+        onReplyStart: async () => {},
+        startTypingLoop: async () => {},
+        startTypingOnText: async () => {},
+        refreshTypingTtl: () => {},
+        isActive: () => false,
+        markRunComplete: () => {},
+        markDispatchIdle: () => {},
+        cleanup: () => {},
+      },
     },
-  });
+    captureNativeExecFollowupSource,
+  );
   // This bounded admission adapter replays the real Gateway dedupe map. It does
   // not implement queued completion: only the real runner/lifecycle may do that.
   mocks.send.mockImplementation(async (request) => {

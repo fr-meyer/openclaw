@@ -5,6 +5,7 @@
  */
 import { isRecord } from "@openclaw/normalization-core/record-coerce";
 import { normalizeStringEntries } from "@openclaw/normalization-core/string-normalization";
+import { captureExecFollowupSource } from "../auto-reply/reply/exec-followup-source.js";
 import {
   buildCronExecOperationBinding,
   consumeCronStandingGrant,
@@ -48,6 +49,7 @@ import {
   resolveExecAutoReviewDecision,
   type ExecAutoReviewDecision,
 } from "../infra/exec-auto-review.js";
+import { withExecRequestOwners, readExecSourceToolCeiling } from "../infra/exec-request-context.js";
 import { hasPosixShellStartupBeforeInlineCommand } from "../infra/exec-wrapper-resolution.js";
 import {
   prepareSystemRunMutableFileBinding,
@@ -1315,7 +1317,19 @@ export async function processGatewayAllowlist(
 
     // Keep the original run and its delivery callback until approval resolves.
     // Only callers with an explicit follow-up owner may detach this work.
-    if (unavailableReason === null && params.approvalFollowupMode === undefined) {
+    const mustStayInline =
+      params.requireInlineApproval === true || params.stdinMode === "pipe-open";
+    if (mustStayInline && unavailableReason !== null) {
+      // The approval record may already exist, but no continuation is installed.
+      // Reject here before creating a deferred waiter; no hidden launch is possible.
+      throw new Error(
+        "This exec request requires same-invocation approval and cannot launch through deferred approval on this surface; no process was started.",
+      );
+    }
+    if (
+      mustStayInline ||
+      (unavailableReason === null && params.approvalFollowupMode === undefined)
+    ) {
       if (params.runId) {
         emitAgentEvent({
           runId: params.runId,
@@ -1391,6 +1405,32 @@ export async function processGatewayAllowlist(
       turnSourceThreadId: params.turnSourceThreadId,
       direct: params.approvalFollowupMode === "direct",
     });
+    if (params.stdinMode === "pipe-open") {
+      throw new Error(
+        "exec stdin=pipe cannot launch through deferred approval without a same-invocation writable handle; no process was started.",
+      );
+    }
+    const completionSource = await (params.captureCompletionSource ?? captureExecFollowupSource)(
+      params.notifySessionKey ?? params.sessionKey,
+      readExecSourceToolCeiling(params.requestOwners),
+      params.requestOwners,
+    );
+    params.captureCompletionSource = undefined;
+    let completionTransferred = false;
+    const deliverApprovalCompletion = async (text: string) => {
+      if (!completionSource) {
+        // Preserve existing direct/completion-only surfaces; ordinary source-owned
+        // approval results use the actual native queue and its terminal receipt.
+        await sendExecApprovalFollowupResult(followupTarget, text);
+        return;
+      }
+      const receipt = completionSource.enqueue(
+        text,
+        withExecRequestOwners({}, params.requestOwners),
+      );
+      completionTransferred = true;
+      await receipt.settled;
+    };
     const denyApprovalStateWriteFailure = async () => {
       emitApprovalEvent({
         action: "exec.approval.denied",
@@ -1398,15 +1438,13 @@ export async function processGatewayAllowlist(
         severity: "high",
         reason: "approval-state-write-failed",
       });
-      await sendExecApprovalFollowupResult(
-        followupTarget,
+      await deliverApprovalCompletion(
         `Exec denied (gateway id=${approvalId}, approval-state-write-failed): ${params.command}`,
       );
     };
     const sendApprovalRequestFailedFollowup = async () => {
       if (!params.signal?.aborted) {
-        await sendExecApprovalFollowupResult(
-          followupTarget,
+        await deliverApprovalCompletion(
           `Exec denied (gateway id=${approvalId}, approval-request-failed): ${params.command}`,
         );
       }
@@ -1426,8 +1464,7 @@ export async function processGatewayAllowlist(
       }
 
       if (approvalDecision.deniedReason) {
-        await sendExecApprovalFollowupResult(
-          followupTarget,
+        await deliverApprovalCompletion(
           `Exec denied (gateway id=${approvalId}, ${approvalDecision.deniedReason}): ${params.command}`,
         );
         return;
@@ -1477,40 +1514,44 @@ export async function processGatewayAllowlist(
           const finalBindingDeniedError = new Error("gateway approval changed before spawn");
           try {
             gatewayInvocationStarted = true;
-            run = await runExecProcess({
-              command: params.command,
-              execCommand: approvalDecision.execCommandOverride,
-              workdir: params.workdir,
-              env: params.env,
-              secretEgressBindings: params.secretEgressBindings,
-              githubProfileDir: params.githubProfileDir,
-              pathPrepend: params.pathPrepend,
-              sandbox: undefined,
-              containerWorkdir: null,
-              usePty: params.pty,
-              warnings: params.warnings,
-              maxOutput: params.maxOutput,
-              pendingMaxOutput: params.pendingMaxOutput,
-              cleanupMs,
-              notifyOnExit: false,
-              notifyOnExitEmptySuccess: false,
-              scopeKey: params.scopeKey,
-              sessionKey: params.notifySessionKey ?? params.sessionKey,
-              timeoutSec: effectiveTimeout,
-              startupSignal: params.signal,
-              assertCurrent,
-              beforeSpawn: async () => {
-                finalBindingDenied = await resolveGatewayExecApprovalDrift({
-                  binding: approvalMutableFileBinding,
-                  cwdSnapshot: approvedCwdSnapshot,
-                  cwd: params.workdir,
-                });
-                if (finalBindingDenied) {
-                  throw finalBindingDeniedError;
-                }
-                return undefined;
-              },
-            });
+            const launch = () =>
+              runExecProcess({
+                command: params.command,
+                execCommand: approvalDecision.execCommandOverride,
+                workdir: params.workdir,
+                env: params.env,
+                secretEgressBindings: params.secretEgressBindings,
+                githubProfileDir: params.githubProfileDir,
+                pathPrepend: params.pathPrepend,
+                sandbox: undefined,
+                containerWorkdir: null,
+                usePty: params.pty,
+                warnings: params.warnings,
+                maxOutput: params.maxOutput,
+                pendingMaxOutput: params.pendingMaxOutput,
+                cleanupMs,
+                notifyOnExit: false,
+                notifyOnExitEmptySuccess: false,
+                scopeKey: params.scopeKey,
+                sessionKey: params.notifySessionKey ?? params.sessionKey,
+                timeoutSec: effectiveTimeout,
+                startupSignal: params.signal,
+                requestOwners: params.requestOwners,
+                captureCompletionSource: params.captureCompletionSource,
+                assertCurrent,
+                beforeSpawn: async () => {
+                  finalBindingDenied = await resolveGatewayExecApprovalDrift({
+                    binding: approvalMutableFileBinding,
+                    cwdSnapshot: approvedCwdSnapshot,
+                    cwd: params.workdir,
+                  });
+                  if (finalBindingDenied) {
+                    throw finalBindingDeniedError;
+                  }
+                  return undefined;
+                },
+              });
+            run = await (completionSource ? completionSource.run(launch) : launch());
           } catch (error) {
             if (params.signal?.aborted) {
               return { status: "run-aborted" as const };
@@ -1531,8 +1572,7 @@ export async function processGatewayAllowlist(
           error instanceof GatewayDrainingError ||
           (error instanceof Error && error.message === "gateway is draining for restart")
         ) {
-          await sendExecApprovalFollowupResult(
-            followupTarget,
+          await deliverApprovalCompletion(
             `Exec denied (gateway id=${approvalId}, gateway-draining): ${params.command}`,
           );
           return;
@@ -1551,12 +1591,11 @@ export async function processGatewayAllowlist(
         return;
       }
       if (admitted.status === "operand-drift") {
-        await sendExecApprovalFollowupResult(followupTarget, admitted.message);
+        await deliverApprovalCompletion(admitted.message);
         return;
       }
       if (admitted.status === "spawn-failed") {
-        await sendExecApprovalFollowupResult(
-          followupTarget,
+        await deliverApprovalCompletion(
           `Exec denied (gateway id=${approvalId}, spawn-failed): ${params.command}`,
         );
         return;
@@ -1583,7 +1622,7 @@ export async function processGatewayAllowlist(
         trigger: params.trigger,
         approvalFollowupText,
       });
-      await sendExecApprovalFollowupResult(followupTarget, summary);
+      await deliverApprovalCompletion(summary);
     })()
       .catch(async (): Promise<void> => {
         // Once dispatch starts, a delivery failure cannot mean execution was denied.
@@ -1592,7 +1631,12 @@ export async function processGatewayAllowlist(
         }
         await sendApprovalRequestFailedFollowup();
       })
-      .catch(() => undefined);
+      .catch(() => undefined)
+      .finally(() => {
+        if (!completionTransferred) {
+          completionSource?.release();
+        }
+      });
 
     return {
       pendingResult: buildExecApprovalPendingToolResult({

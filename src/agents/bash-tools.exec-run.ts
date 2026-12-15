@@ -2,6 +2,7 @@
  * Exec tool policy, host dispatch, and process lifecycle pipeline.
  */
 import { normalizeOptionalString } from "@openclaw/normalization-core/string-coerce";
+import { bindExecFollowupSource } from "../auto-reply/reply/exec-followup-source.js";
 import { resolveStateDir } from "../config/paths.js";
 import { createAbortError } from "../infra/abort-signal.js";
 import {
@@ -18,6 +19,7 @@ import {
   rejectUnsafeExecControlShellCommand,
   rejectUnsafeExecLiveStateSqliteShellCommand,
 } from "../infra/exec-control-command-guard.js";
+import { captureExecRequestOwners, execRequestAbortSignal } from "../infra/exec-request-context.js";
 import { resolveExecSafeBinRuntimePolicy } from "../infra/exec-safe-bin-runtime-policy.js";
 import { logInfo } from "../logger.js";
 import { parseAgentSessionKey, resolveAgentIdFromSessionKey } from "../routing/session-key.js";
@@ -73,6 +75,7 @@ import {
   createExecToolExecutionTimeoutResolver,
   resolveExecDefaultTimeoutSec,
 } from "./exec-tool-timeout.js";
+import type { AgentToolResult } from "./runtime/index.js";
 import { resolveStoredSubagentCapabilities } from "./subagents/spawn/subagent-capabilities.js";
 import { EXEC_TOOL_DISPLAY_SUMMARY } from "./tool-description-presets.js";
 import type { AgentToolWithMeta } from "./tools/common.js";
@@ -113,6 +116,11 @@ export function createExecTool(
   const allowBackground =
     defaults?.processToolAvailabilityRef?.value ?? defaults?.allowBackground ?? true;
   const defaultTimeoutSec = resolveExecDefaultTimeoutSec(defaults?.timeoutSec);
+  const boundRequestOwners = captureExecRequestOwners({
+    runId: defaults?.runId,
+    sessionId: defaults?.sessionId,
+  });
+  const captureCompletionSource = bindExecFollowupSource();
   const defaultPathPrepend = normalizePathPrepend(defaults?.pathPrepend);
   const {
     safeBins,
@@ -189,7 +197,9 @@ export function createExecTool(
     getExecutionTimeoutMs: createExecToolExecutionTimeoutResolver(defaults),
     prepareBeforeToolCallParams: requestPreparation.prepareBeforeToolCallParams,
     finalizeBeforeToolCallParams: requestPreparation.finalizeBeforeToolCallParams,
-    execute: async (toolCallId, args, signal, onUpdate) => {
+    execute: async (toolCallId, args, callerSignal, onUpdate) => {
+      const requestOwners = boundRequestOwners;
+      const signal = execRequestAbortSignal(requestOwners, callerSignal);
       signal?.throwIfAborted();
       const assertSourceActive = captureAgentToolSourceExecutionGuard(signal);
       assertSupportedExecParams(args);
@@ -342,6 +352,9 @@ export function createExecTool(
       const autoReview = modePolicy.autoReview && ask === modePolicy.ask && !bypassApprovals;
 
       const sandbox = host === "sandbox" ? defaults?.sandbox : undefined;
+      if (params.stdin === "pipe" && (host !== "gateway" || !allowBackground)) {
+        throw new Error("exec stdin=pipe requires host=gateway and process continuation");
+      }
       if (target.selectedTarget === "sandbox" && !sandbox) {
         throw new Error(
           [
@@ -538,7 +551,10 @@ export function createExecTool(
             maxOutput: DEFAULT_MAX_OUTPUT,
             pendingMaxOutput: DEFAULT_PENDING_MAX_OUTPUT,
             cleanupMs,
+            captureCompletionSource,
+            requestOwners: params.background === true ? undefined : requestOwners,
             processContinuationAvailable: allowBackground,
+            stdinMode: params.stdin === "pipe" ? "pipe-open" : undefined,
             trustedSafeBinDirs,
           });
           const immediateResult = gatewayResult.pendingResult ?? gatewayResult.deniedResult;
@@ -581,6 +597,7 @@ export function createExecTool(
           sandbox,
           containerWorkdir,
           usePty,
+          stdinMode: params.stdin === "pipe" ? "pipe-open" : undefined,
           warnings,
           maxOutput: DEFAULT_MAX_OUTPUT,
           pendingMaxOutput: DEFAULT_PENDING_MAX_OUTPUT,
@@ -595,6 +612,8 @@ export function createExecTool(
           timeoutSec: effectiveTimeout,
           processContinuationAvailable: allowBackground,
           startupSignal: signal,
+          captureCompletionSource,
+          requestOwners: params.background === true ? undefined : requestOwners,
           onUpdate,
           beforeSpawn: gatewayApproval?.revalidateBeforeExecution,
           assertCurrent: gatewayApproval?.assertCurrent,
@@ -698,7 +717,7 @@ export function createExecTool(
         if (toolAborted) {
           throw createAbortError("Tool execution was aborted", { cause: signal?.reason });
         }
-        return attachExecApprovalReview(
+        const toolResult: AgentToolResult<ExecToolDetails> =
           completed.status === "settled"
             ? buildExecForegroundResult({
                 outcome: completed.outcome,
@@ -726,9 +745,18 @@ export function createExecTool(
                   // Structured callers receive details without the visible content.
                   followUp: BACKGROUND_EXEC_FOLLOW_UP,
                 },
-              },
-          approvalReview,
-        );
+              };
+        if (run.session.execution) {
+          toolResult.content = [
+            {
+              type: "text",
+              text: `Process execution: ${JSON.stringify(run.session.execution)}`,
+            },
+            ...toolResult.content,
+          ];
+          toolResult.details = { ...toolResult.details, execution: run.session.execution };
+        }
+        return attachExecApprovalReview(toolResult, approvalReview);
       } catch (error) {
         if (toolAborted) {
           throw createAbortError("Tool execution was aborted", { cause: signal?.reason });

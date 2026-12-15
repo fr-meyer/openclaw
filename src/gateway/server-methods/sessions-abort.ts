@@ -30,6 +30,10 @@ import {
   assertAgentRunLifecycleGenerationCurrent,
   getAgentEventLifecycleGeneration,
 } from "../../infra/agent-events.js";
+import {
+  activeExecRequestOwners,
+  execRequestGatewayIdentity,
+} from "../../infra/exec-request-context.js";
 import { normalizeAgentId, parseAgentSessionKey } from "../../routing/session-key.js";
 import { captureAgentJobSession, setGatewayDedupeEntry } from "../agent-turn/agent-job.js";
 import { waitForChatAbortTerminalPersistence } from "../chat-abort-lifecycle-internal.js";
@@ -167,6 +171,15 @@ export const sessionAbortHandlers: GatewayRequestHandlers = {
     const workerRunTarget = requestedRunId
       ? resolveWorkerInferenceTarget(context.workerEnvironmentService, requestedRunId)
       : undefined;
+    const retainedRunIdentity = requestedRunId
+      ? activeExecRequestOwners(
+          {
+            runId: requestedRunId,
+            gatewayIdentity: execRequestGatewayIdentity(context.chatAbortControllers),
+          },
+          () => true,
+        )[0]?.identity
+      : undefined;
     const embeddedRun = requestedRunId
       ? resolveActiveEmbeddedRunOwnerByRunId(requestedRunId)
       : undefined;
@@ -193,6 +206,7 @@ export const sessionAbortHandlers: GatewayRequestHandlers = {
     let inferredRunAgentId =
       requestedParamAgentId ??
       activeRunAgentId ??
+      retainedRunIdentity?.agentId ??
       requestedKeyAgentId ??
       workerRunTarget?.agentId ??
       resolveSessionKeyAgentId(activeRunSessionKey, cfg) ??
@@ -223,6 +237,7 @@ export const sessionAbortHandlers: GatewayRequestHandlers = {
     const keyCandidate =
       scopedRequestedKey ??
       scopedActiveRunSessionKey ??
+      retainedRunIdentity?.sessionKey ??
       (requestedRunId
         ? resolveSessionKeyForRun(
             requestedRunId,
@@ -265,7 +280,10 @@ export const sessionAbortHandlers: GatewayRequestHandlers = {
             defaultAgentId: stableTargetOwner,
           }) === normalizeAgentId(targetAgentId)) ||
         (embeddedRun !== undefined &&
-          resolveSessionKeyAgentId(embeddedRunSessionKey, cfg) === normalizeAgentId(targetAgentId))
+          resolveSessionKeyAgentId(embeddedRunSessionKey, cfg) ===
+            normalizeAgentId(targetAgentId)) ||
+        (retainedRunIdentity?.sessionKey === key &&
+          retainedRunIdentity.agentId === normalizeAgentId(targetAgentId))
       : [...context.chatAbortControllers.values()].some(
           (entry) =>
             entry.controlUiVisible !== false &&
