@@ -24,6 +24,7 @@ import {
   retainExecRequestProcess,
   withExecRequestOwners,
   type ExecRequestOwner,
+  type ExecRequiredResult,
 } from "../infra/exec-request-context.js";
 import { requestHeartbeat } from "../infra/heartbeat-wake.js";
 import { findPathKey, mergePathPrepend } from "../infra/path-prepend.js";
@@ -221,6 +222,7 @@ function maybeNotifyOnExit(session: ProcessSession, status: "completed" | "faile
     status === "completed" &&
     session.exitCode === 0 &&
     !output &&
+    !session.requiredResult?.pending &&
     session.notifyOnExitEmptySuccess !== true
   ) {
     return;
@@ -495,6 +497,7 @@ export async function runExecProcess({
   // Used to sanitize safeBins execution while preserving the original user input.
   captureCompletionSource?: ReturnType<typeof bindExecFollowupSource>;
   requestOwners?: readonly ExecRequestOwner[];
+  requiredResult?: ExecRequiredResult;
   execCommand?: string;
   workdir: string;
   env: Record<string, string>;
@@ -556,6 +559,7 @@ export async function runExecProcess({
 
   const session: ProcessSession = {
     id: sessionId,
+    requiredResult: opts.requiredResult,
     command: opts.command,
     scopeKey: opts.scopeKey,
     sessionKey: opts.sessionKey,
@@ -582,9 +586,27 @@ export async function runExecProcess({
     backgrounded: false,
     cursorKeyMode: opts.usePty ? "unknown" : "normal",
   };
+  if (opts.requiredResult) {
+    opts.requiredResult.sessionId = sessionId;
+  }
   Object.assign(session, withExecRequestOwners({}, opts.requestOwners));
   withoutGatewayToolCallerIdentity(() => addSession(session));
   retainExecRequestProcess(opts.requestOwners, waitForExecSession(session));
+  const requiredResult = opts.requiredResult;
+  const previousRequiredDisposition = requiredResult?.onDisposition;
+  const onRequiredDisposition = () => {
+    try {
+      previousRequiredDisposition?.();
+    } finally {
+      if (requiredResult?.disposition === "abandoned" && requiredResult.running) {
+        session.cancellationRequested = true;
+        supervisor.cancel(sessionId, "manual-cancel");
+      }
+    }
+  };
+  if (requiredResult) {
+    requiredResult.onDisposition = onRequiredDisposition;
+  }
 
   // Foreground delivery keeps its caller context only until yield, abort, or exit.
   // Clearing the callback also releases the completed turn's captured authority.
@@ -808,6 +830,7 @@ export async function runExecProcess({
     const assertHostPolicyCurrent = assertPolicyCurrent;
     const assertCurrent = () => {
       requestSignal?.throwIfAborted();
+      requiredResult?.assertCurrent();
       assertSourceCurrent?.();
       assertOperatorCurrent?.();
       assertRuntimeCurrent?.();
@@ -921,6 +944,9 @@ export async function runExecProcess({
       }),
     ).finally(() => {
       releaseExecExitSource(session);
+      if (requiredResult?.onDisposition === onRequiredDisposition) {
+        requiredResult.onDisposition = previousRequiredDisposition;
+      }
       requestSignal?.removeEventListener("abort", onRequestStopped);
       onSettledBeforeNotify = undefined;
       onActivity = undefined;
@@ -985,6 +1011,9 @@ export async function runExecProcess({
       return finalOutcome;
     } finally {
       releaseExecExitSource(session);
+      if (requiredResult?.onDisposition === onRequiredDisposition) {
+        requiredResult.onDisposition = previousRequiredDisposition;
+      }
       requestSignal?.removeEventListener("abort", onRequestStopped);
       onSettledBeforeNotify = undefined;
       onActivity = undefined;

@@ -531,7 +531,7 @@ export function createProcessTool(
           const output = runtime
             ? text + buildInputWaitHint(runtime)
             : appendExecTimeoutRetryGuidance(text, record.exitReason);
-          return textResult(output, {
+          const result = textResult(output, {
             ...(runtime
               ? {
                   status: record.exited ? "completed" : "running",
@@ -547,6 +547,12 @@ export function createProcessTool(
             totalChars,
             truncated: record.truncated,
           });
+          return scopedFinished
+            ? attachInternalToolResultAcknowledgement(result, () => {
+                // Reading a log acknowledges the notice, not the required terminal result.
+                acknowledgeNotifyOnExit(scopedFinished, { preserveRequiredResult: true });
+              })
+            : result;
         }
 
         case "write": {
@@ -635,6 +641,11 @@ export function createProcessTool(
         }
 
         case "clear": {
+          if (scopedFinished?.requiredResult?.pending) {
+            return failText(
+              "Collect the required terminal result with process poll before removal.",
+            );
+          }
           if (scopedFinished) {
             resetPollRetrySuggestion(params.sessionId);
             deleteSession(params.sessionId);
@@ -644,6 +655,11 @@ export function createProcessTool(
         }
 
         case "remove": {
+          if (scopedSession?.requiredResult?.pending || scopedFinished?.requiredResult?.pending) {
+            return failText(
+              "Collect the required terminal result with process poll before removal.",
+            );
+          }
           if (scopedSession) {
             if (!scopedSession.backgrounded) {
               return failText(`Session ${params.sessionId} is not backgrounded.`);
