@@ -147,11 +147,11 @@ launcher into `~/.openclaw/bin` automatically puts it on the image's `PATH`.
 For a small set of paths, use existing `OPENCLAW_EXTRA_MOUNTS`, not a new launcher
 service or a global `PATH` change:
 
-| Existing tool path | What needs preserving |
-| --- | --- |
-| `/home/node/.local/bin` | App-installed launcher aliases and their separately retained targets. |
-| `/home/node/.vibe-kanban/bin` | Versioned executable cache, not the app's private databases or all its state. |
-| Selected Codex home | Private native runtime state, only if this deployment actually uses that home. |
+| Existing tool path            | What needs preserving                                                          |
+| ----------------------------- | ------------------------------------------------------------------------------ |
+| `/home/node/.local/bin`       | App-installed launcher aliases and their separately retained targets.          |
+| `/home/node/.vibe-kanban/bin` | Versioned executable cache, not the app's private databases or all its state.  |
+| Selected Codex home           | Private native runtime state, only if this deployment actually uses that home. |
 
 These shell inputs must identify prepared private persistent host directories.
 The complete current extra-mount list must already be exported, even if empty;
