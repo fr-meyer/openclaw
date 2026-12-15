@@ -259,7 +259,50 @@ if printf '%s\\n' "$smoke_output" | grep -q "Missing workspace template:"; then 
 if [ "$smoke_status" -ne 0 ]; then echo "Agent exited $smoke_status after workspace bootstrap (provider credentials are intentionally absent)."; fi
 `;
 
-function smokeImage(directory, architecture, variant, configDigest) {
+function dockerSmokeScript(variant) {
+  return variant === "browser"
+    ? String.raw`set -eu; browser="$(find /home/node/.cache/ms-playwright -maxdepth 5 -type f \( -name chrome -o -name chromium -o -name chrome-headless-shell \) -print | head -1)"; test -n "$browser"; "$browser" --version`
+    : WORKSPACE_SMOKE;
+}
+
+const FORK_WORKSPACE_SMOKE = String.raw`
+set -eu
+umask 077
+scratch="$(mktemp -d /tmp/openclaw-fork-smoke.XXXXXXXX)"
+trap 'rm -rf "$scratch"' EXIT
+mkdir "$scratch/home" "$scratch/state" "$scratch/workspace"
+workspace="$scratch/workspace"
+config="$scratch/state/openclaw.json"
+node_bin="$(command -v node)"
+cd "$scratch"
+env -i PATH=/usr/local/bin:/usr/bin:/bin HOME="$scratch/home" USERPROFILE="$scratch/home" OPENCLAW_HOME="$scratch/home" \
+  OPENCLAW_STATE_DIR="$scratch/state" OPENCLAW_CONFIG_PATH="$config" OPENCLAW_NO_ONBOARD=1 OPENCLAW_SUPPRESS_NOTES=1 \
+  OPENCLAW_DISABLE_BUNDLED_PLUGINS=1 OPENCLAW_DISABLE_BUNDLED_ENTRY_SOURCE_FALLBACK=1 AWS_EC2_METADATA_DISABLED=true \
+  "$node_bin" /app/openclaw.mjs setup --baseline --workspace "$workspace" --json >"$scratch/setup.json"
+env -i PATH=/usr/local/bin:/usr/bin:/bin "$node_bin" -e '
+  const fs = require("node:fs");
+  const path = require("node:path");
+  const [receipt, workspace, config] = process.argv.slice(1);
+  const result = JSON.parse(fs.readFileSync(receipt, "utf8"));
+  const state = path.dirname(config);
+  const sessions = typeof result.sessionsDir === "string" && path.relative(state, result.sessionsDir);
+  const agents = fs.lstatSync(path.join(workspace, "AGENTS.md"));
+  if (result.ok !== true || result.workspaceDir !== workspace || result.configPath !== config
+      || !fs.lstatSync(config).isFile() || !sessions || path.isAbsolute(sessions)
+      || sessions === ".." || sessions.startsWith(".." + path.sep)
+      || !fs.lstatSync(result.sessionsDir).isDirectory() || !agents.isFile() || agents.size === 0) {
+    throw new Error("Fork workspace smoke did not prove fresh baseline setup.");
+  }
+' "$scratch/setup.json" "$workspace" "$config"
+`;
+
+function forkDockerSmokeScript(variant) {
+  return variant === "browser"
+    ? FORK_WORKSPACE_SMOKE + "\n" + dockerSmokeScript(variant)
+    : FORK_WORKSPACE_SMOKE;
+}
+
+function copyDockerSmokeImage(directory, architecture, variant, timeout = 600_000) {
   const image = `openclaw-release-smoke:${architecture}-${variant}`;
   // Only the smoke copy enters Docker's single-image store. The OCI artifact
   // retains the original index, SBOM, and provenance for digest-preserving promotion.
@@ -274,20 +317,126 @@ function smokeImage(directory, architecture, variant, configDigest) {
       `oci:${directory}`,
       `docker-daemon:${image}`,
     ],
-    { timeout: 600_000, stdio: "inherit" },
+    { timeout, stdio: "inherit" },
   );
+  return image;
+}
+
+function smokeImage(directory, architecture, variant, configDigest) {
+  const image = copyDockerSmokeImage(directory, architecture, variant);
   requireValue(
     run("docker", ["image", "inspect", "--format", "{{.Id}}", image]).trim() === configDigest,
     "Smoke image does not match the prepared OCI image.",
   );
-  const script =
-    variant === "browser"
-      ? String.raw`set -eu; browser="$(find /home/node/.cache/ms-playwright -maxdepth 5 -type f \( -name chrome -o -name chromium -o -name chrome-headless-shell \) -print | head -1)"; test -n "$browser"; "$browser" --version`
-      : WORKSPACE_SMOKE;
-  run("docker", ["run", "--rm", "--entrypoint", "/bin/sh", image, "-lc", script], {
-    timeout: 120_000,
-    stdio: "inherit",
-  });
+  run(
+    "docker",
+    ["run", "--rm", "--entrypoint", "/bin/sh", image, "-lc", dockerSmokeScript(variant)],
+    {
+      timeout: 120_000,
+      stdio: "inherit",
+    },
+  );
+}
+
+/** Run a fork smoke in an owned, isolated container after verified OCI admission. */
+export function smokeDockerReleaseImage(
+  directory,
+  architecture,
+  variant,
+  configDigest,
+  options = {},
+) {
+  const { isolation, transport = "skopeo", loadedIndexDigest, beforeCopy, beforeNative } = options;
+  requireValue(isolation === "secretless", "Fork smoke requires secretless isolation.");
+  requireValue(ARCHITECTURES.includes(architecture), "Unsupported smoke architecture.");
+  requireValue(["default", "browser"].includes(variant), "Unsupported smoke variant.");
+  requireValue(["skopeo", "loaded"].includes(transport), "Unsupported Docker smoke transport.");
+  requireValue(
+    typeof configDigest === "string" && DIGEST.test(configDigest),
+    "Missing exact smoke config digest.",
+  );
+  requireValue(
+    transport === "loaded"
+      ? typeof loadedIndexDigest === "string" && DIGEST.test(loadedIndexDigest)
+      : loadedIndexDigest === undefined,
+    "Loaded smoke requires its exact verified index digest.",
+  );
+  requireValue(
+    beforeNative === undefined || typeof beforeNative === "function",
+    "Unsupported pre-smoke admission hook.",
+  );
+  requireValue(
+    beforeCopy === undefined || (transport === "skopeo" && typeof beforeCopy === "function"),
+    "Unsupported pre-copy admission hook.",
+  );
+
+  // Use the verified index and architecture with the containerd loaded-image
+  // transport; for the single-image copy, execute its immutable config ID.
+  const loaded = transport === "loaded";
+  const imageReference = loaded ? loadedIndexDigest : configDigest;
+  let copyTimeout = 600_000;
+  if (beforeCopy) {
+    const deadline = beforeCopy();
+    const remaining = Number.isSafeInteger(deadline) ? deadline - Date.now() : 0;
+    requireValue(remaining > 0, "Docker smoke copy admission expired or was invalid.");
+    copyTimeout = Math.min(copyTimeout, remaining);
+  }
+  const identityTarget = loaded
+    ? imageReference
+    : copyDockerSmokeImage(directory, architecture, variant, copyTimeout);
+  const platform = loaded ? ["--platform", "linux/" + architecture] : [];
+  requireValue(
+    run("docker", ["image", "inspect", "--format", "{{.Id}}", identityTarget]).trim() ===
+      imageReference,
+    "Smoke image does not match the prepared OCI image.",
+  );
+  if (beforeNative) {
+    const admission = beforeNative();
+    requireValue(
+      typeof admission?.then !== "function",
+      "Docker smoke admission hook must complete synchronously.",
+    );
+  }
+  const container = run("docker", [
+    "create",
+    ...platform,
+    "--network",
+    "none",
+    "--read-only",
+    "--cap-drop",
+    "ALL",
+    "--security-opt",
+    "no-new-privileges",
+    "--pids-limit",
+    "128",
+    "--memory",
+    "2g",
+    "--cpus",
+    "1",
+    "--tmpfs",
+    "/tmp:rw,nosuid,nodev,size=536870912",
+    "--entrypoint",
+    "/bin/sh",
+    imageReference,
+    "-c",
+    forkDockerSmokeScript(variant),
+  ]).trim();
+  requireValue(/^[0-9a-f]{64}$/u.test(container), "Invalid owned smoke container identity.");
+  try {
+    run("docker", ["start", "--attach", container], { timeout: 120_000, stdio: "inherit" });
+    requireValue(
+      run("docker", [
+        "inspect",
+        "--format",
+        "{{.State.Running}} {{.State.ExitCode}}",
+        container,
+      ]).trim() === "false 0",
+      "Native smoke did not complete successfully.",
+    );
+  } finally {
+    run("docker", ["rm", "--force", container], { timeout: 30_000 });
+  }
+  return { imageReference };
 }
 
 function releaseContext(env) {

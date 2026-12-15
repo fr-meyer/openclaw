@@ -1,0 +1,137 @@
+name: PR51 V2 isolated synthetic Skopeo proof
+on:
+  push:
+    branches: [proof/pr51-fork-smoke-v2-synthetic-dec15]
+    paths: [.github/workflows/pr51-fork-smoke-v2-synthetic-proof.yml]
+
+permissions:
+  contents: read
+cache-mode: none
+
+jobs:
+  synthetic:
+    if: github.repository == 'fr-meyer/openclaw' && github.ref == 'refs/heads/proof/pr51-fork-smoke-v2-synthetic-dec15' && github.event.before == '53766f656aed6e5daa99ff6b9d853458e7ba09e4' && github.run_attempt == 1 && !github.event.deleted
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Prove exact tooling and available runner tools
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git show -s --format=%P HEAD)" = '53766f656aed6e5daa99ff6b9d853458e7ba09e4'
+          expected="$(printf '%s\n' '.github/workflows/pr51-fork-smoke-v2-synthetic-proof.yml' 'scripts/docker-release-artifacts.mjs' 'scripts/fork-release/image.mjs')"
+          test "$(git diff --name-only HEAD^ HEAD)" = "$expected"
+          test "$(git rev-parse HEAD:scripts/docker-release-artifacts.mjs)" = 819f308d52a233dd23329cb685837e11b23dd0f6
+          test "$(git rev-parse HEAD:scripts/fork-release/image.mjs)" = 42a18437a54bed0d1fe88a473b0c77115f3b26b3
+          test -z "$(git status --porcelain)"
+          command -v skopeo >/dev/null || (sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends skopeo)
+          docker version
+          skopeo --version
+          node --version
+      - name: Make isolated synthetic OCI fixtures and test the actual adapter
+        env:
+          FIXTURE_DIGEST: sha256:987aaf3d2df4ec9686fff519d7a4f88b30843b1eed8576c14a045db49fcced96
+          BUILDKIT_DIGEST: sha256:2be0a5be7ae3cd9268f6836782e9690cce7bc4124142f7700f1641af5ccca8de
+        run: |
+          set -euo pipefail
+          fixture="$(mktemp -d "$RUNNER_TEMP/fork-smoke.XXXXXX")"
+          builder="fork-smoke-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          trap 'docker image rm openclaw-release-smoke:amd64-default >/dev/null 2>&1 || true; docker buildx rm "$builder" >/dev/null 2>&1 || true; rm -rf -- "$fixture"' EXIT
+          docker buildx create --name "$builder" --driver docker-container --driver-opt "image=docker.io/moby/buildkit@$BUILDKIT_DIGEST,memory=1g,cpu-quota=100000"
+          cat >"$fixture/Dockerfile" <<'DOCKER'
+          ARG BASE
+          FROM ${BASE}
+          ARG SCENARIO
+          ENV SYNTHETIC_IMAGE_ENV_SENTINEL=should_not_reach_cli
+          COPY fixture.mjs /app/openclaw.mjs
+          RUN printf '%s' "$SCENARIO" >/scenario
+          USER node
+          DOCKER
+          cat >"$fixture/fixture.mjs" <<'JS'
+          import assert from 'node:assert/strict';
+          import fs from 'node:fs';
+          import path from 'node:path';
+          const actual = process.argv.slice(2);
+          const workspace = actual[3];
+          assert.deepEqual(actual, ['setup', '--baseline', '--workspace', workspace, '--json']);
+          assert.equal(process.env.SYNTHETIC_IMAGE_ENV_SENTINEL, undefined);
+          assert.equal(process.getuid() === 0, false);
+          assert.equal(fs.readFileSync('/sys/class/net/lo/operstate', 'utf8').length > 0, true);
+          assert.deepEqual(fs.readdirSync('/sys/class/net'), ['lo']);
+          assert.throws(() => fs.writeFileSync('/home/node/rootfs-writable', 'x'), { code: 'EROFS' });
+          const config = process.env.OPENCLAW_CONFIG_PATH;
+          const state = process.env.OPENCLAW_STATE_DIR;
+          const sessionsDir = path.join(state, 'sessions');
+          assert(workspace.startsWith('/tmp/openclaw-fork-smoke.'));
+          assert.equal(path.dirname(config), state);
+          fs.writeFileSync(config, '{}');
+          fs.mkdirSync(sessionsDir);
+          const scenario = fs.readFileSync('/scenario', 'utf8');
+          if (scenario !== 'missing-template') fs.writeFileSync(path.join(workspace, 'AGENTS.md'), '# Synthetic');
+          process.stdout.write(JSON.stringify({ok: true, workspaceDir: workspace, configPath: config, sessionsDir}));
+          if (scenario === 'generic-nonzero') process.exitCode = 17;
+          JS
+          for scenario in valid missing-template generic-nonzero; do
+            docker buildx build --builder "$builder" --platform linux/amd64 --network none --no-cache --provenance=false --sbom=false \
+              --build-arg "BASE=docker.io/library/node:24-bookworm-slim@$FIXTURE_DIGEST" --build-arg "SCENARIO=$scenario" \
+              --output "type=oci,dest=$fixture/$scenario,tar=false" "$fixture"
+          done
+          before="$(docker ps -aq --no-trunc | sort)"
+          export PROOF_FIXTURES="$fixture"
+          node --input-type=module <<'JS'
+          import assert from 'node:assert/strict';
+          import { createHash } from 'node:crypto';
+          import fs from 'node:fs';
+          import path from 'node:path';
+          import { smokeDockerReleaseImage } from './scripts/docker-release-artifacts.mjs';
+          const root = process.env.PROOF_FIXTURES;
+          function fixture(name) {
+            const directory = path.join(root, name);
+            function blob({ digest, size }) {
+              assert.match(digest, /^sha256:[0-9a-f]{64}$/);
+              const b = fs.readFileSync(path.join(directory, 'blobs', 'sha256', digest.slice(7)));
+              assert.equal('sha256:' + createHash('sha256').update(b).digest('hex'), digest);
+              assert.equal(b.length, size);
+              return b;
+            }
+            const index = JSON.parse(fs.readFileSync(path.join(directory, 'index.json')));
+            assert.equal(index.manifests.length, 1);
+            const manifest = JSON.parse(blob(index.manifests[0]));
+            const config = JSON.parse(blob(manifest.config));
+            assert.equal(config.architecture, 'amd64');
+            assert.equal(config.os, 'linux');
+            for (const layer of manifest.layers) blob(layer);
+            return { directory, configDigest: manifest.config.digest };
+          }
+          const valid = fixture('valid');
+          const isolated = { isolation: 'secretless' };
+          const call = (o, options = isolated) => smokeDockerReleaseImage(o.directory, 'amd64', 'default', o.configDigest, options);
+          const sequence = [];
+          assert.equal(call(valid, {
+            ...isolated,
+            beforeCopy: () => (sequence.push('copy'), Date.now() + 60_000),
+            beforeNative: () => sequence.push('native'),
+          }).imageReference, valid.configDigest);
+          assert.deepEqual(sequence, ['copy', 'native']);
+          assert.throws(() => call(valid, {...isolated, beforeCopy: () => Date.now() - 1}), /copy admission expired/);
+          assert.throws(() => call({...valid, configDigest: 'sha256:' + '0'.repeat(64)}), /does not match/);
+          for (const name of ['missing-template', 'generic-nonzero']) {
+            let reachedNative = false;
+            assert.throws(
+              () => call(fixture(name), { ...isolated, beforeNative: () => { reachedNative = true; } }),
+              /Command failed: docker start|Native smoke did not complete successfully/,
+            );
+            assert(reachedNative, name + ' did not reach native smoke');
+          }
+          console.log('Synthetic smoke: success, missing-template, generic exit, digest mismatch, expiry all distinguished.');
+          JS
+          test "$before" = "$(docker ps -aq --no-trunc | sort)"
+          echo 'Synthetic Skopeo adapter proof only. No loaded path or old product image was tested.' >>"$GITHUB_STEP_SUMMARY"

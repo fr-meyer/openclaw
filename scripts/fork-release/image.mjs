@@ -1278,7 +1278,19 @@ function nativeRetainedCheck({
       isolation: "secretless",
       ...(plan.smokeTransport === "loaded"
         ? { transport: "loaded", loadedIndexDigest: context.indexDigest }
-        : {}),
+        : {
+            beforeCopy: () => {
+              // Recheck the already-recorded import admission at point of use.
+              // Bound the copy without adding a new receipt stage.
+              const { value } = resourceRecord(plan, context, resources.current);
+              const at = nowUtc();
+              need(
+                value.checkedAt <= at && at < value.expiresAt,
+                "retained.resource_admission_refused",
+              );
+              return Date.parse(value.expiresAt);
+            },
+          }),
       beforeNative: () => freshResourceBoundary(resources, "workspace"),
     },
   );
