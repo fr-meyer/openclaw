@@ -374,14 +374,19 @@ export function recordNotifyOnExitRemoval(
 }
 
 /** Acknowledges one completion event without touching unrelated queue entries. */
-export function acknowledgeNotifyOnExit(record: {
-  notifyOnExitRemoval?: NotifyOnExitRemoval;
-  terminalPollObserved?: boolean;
-  requiredResult?: ExecRequiredResult;
-}): void {
+export function acknowledgeNotifyOnExit(
+  record: {
+    notifyOnExitRemoval?: NotifyOnExitRemoval;
+    terminalPollObserved?: boolean;
+    requiredResult?: ExecRequiredResult;
+  },
+  options: { preserveRequiredResult?: boolean } = {},
+): void {
   record.terminalPollObserved = true;
-  record.requiredResult?.collect();
-  delete record.requiredResult;
+  if (!options.preserveRequiredResult) {
+    record.requiredResult?.collect();
+    delete record.requiredResult;
+  }
   scheduleSweeper();
   const remove = record.notifyOnExitRemoval;
   if (!remove) {

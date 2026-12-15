@@ -548,9 +548,10 @@ export function createProcessTool(
             truncated: record.truncated,
           });
           return scopedFinished
-            ? attachInternalToolResultAcknowledgement(result, () =>
-                acknowledgeNotifyOnExit(scopedFinished),
-              )
+            ? attachInternalToolResultAcknowledgement(result, () => {
+                // Reading a log acknowledges the notice, not the required terminal result.
+                acknowledgeNotifyOnExit(scopedFinished, { preserveRequiredResult: true });
+              })
             : result;
         }
 

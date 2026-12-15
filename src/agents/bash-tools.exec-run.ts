@@ -750,6 +750,9 @@ export function createExecTool(
         if (toolAborted) {
           throw createAbortError("Tool execution was aborted", { cause: signal?.reason });
         }
+        const followUp = requiredResult
+          ? `${BACKGROUND_EXEC_FOLLOW_UP} Terminal collection with process poll is required before task completion.`
+          : BACKGROUND_EXEC_FOLLOW_UP;
         const toolResult: AgentToolResult<ExecToolDetails> =
           completed.status === "settled"
             ? buildExecForegroundResult({
@@ -765,7 +768,7 @@ export function createExecTool(
                     type: "text",
                     text: `${getWarningText()}Command still running (session ${run.session.id}, pid ${
                       run.session.pid ?? "n/a"
-                    }). ${BACKGROUND_EXEC_FOLLOW_UP}`,
+                    }). ${followUp}`,
                   },
                 ],
                 details: {
@@ -776,7 +779,7 @@ export function createExecTool(
                   cwd: run.session.cwd,
                   tail: run.session.tail,
                   // Structured callers receive details without the visible content.
-                  followUp: BACKGROUND_EXEC_FOLLOW_UP,
+                  followUp,
                 },
               };
         if (run.session.execution) {
