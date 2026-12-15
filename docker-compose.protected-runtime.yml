@@ -1,0 +1,9 @@
+# Opt-in only. Setup persists selection in .env/COMPOSE_FILE; never loaded by default.
+# This requests device exposure, NOT permission to mount, reboot or admit a runtime.
+services:
+  openclaw-gateway:
+    privileged: false
+    cap_drop:
+      - SYS_ADMIN
+    devices:
+      - "${OPENCLAW_PROTECTED_LOOP_DEVICE:?Select one independently approved loop device}:${OPENCLAW_PROTECTED_LOOP_DEVICE:?Select one independently approved loop device}:r"
