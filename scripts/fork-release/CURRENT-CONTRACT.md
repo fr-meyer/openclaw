@@ -1,5 +1,11 @@
 # Current tooling integration contract
 
+> **Native fork image smoke held:** static layout inspection, origin capture and
+> verification of existing receipts stay available. New `seal`, `seal-gcp` and
+> `qualify-retained-*` operations refuse before native execution or producing a
+> qualification receipt. They cannot be used to claim an image is qualified.
+> This hold does not change the canonical Docker workflow or enable custom CI.
+
 Repository: `fr-meyer/openclaw`, ID `1309456040` only.
 This integration is **source preparation, not completed CI, review, release or
 production qualification**. No historic fork workflow/action/reviewer is enabled.

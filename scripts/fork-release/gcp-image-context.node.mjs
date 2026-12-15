@@ -7,6 +7,7 @@ import {
   mkdtempSync,
   mkdirSync,
   readFileSync,
+  readdirSync,
   rmSync,
   statSync,
   writeFileSync,
@@ -15,7 +16,6 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { smokeDockerReleaseImage } from "../docker-release-artifacts.mjs";
 import {
   assertCleanSourceCheckout,
   readGcpExecution,
@@ -27,7 +27,7 @@ import { inspectLoadedPlugins } from "./image.mjs";
 const hash = (bytes) => createHash("sha256").update(bytes).digest("hex");
 const digest = `sha256:${"a".repeat(64)}`;
 
-void test("seal entry refuses dirty tracked and untracked source before reading working metadata", () => {
+void test("source custody still refuses dirty tracked and untracked source", () => {
   const root = mkdtempSync(join(tmpdir(), "fork-image-source-"));
   const source = join(root, "source");
   mkdirSync(source);
@@ -36,32 +36,10 @@ void test("seal entry refuses dirty tracked and untracked source before reading 
       encoding: "utf8",
       env: { ...process.env, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" },
     });
-  const image = fileURLToPath(new URL("./image.mjs", import.meta.url));
-  const manifest = fileURLToPath(new URL("./manifest.json", import.meta.url));
-  const inventory = fileURLToPath(new URL("./patch-inventory.json", import.meta.url));
-  const output = join(root, "must-not-exist.json");
   const packagePath = join(source, "package.json");
   const original = '{"version":"2026.10.5"}\n';
-  const refuse = () => {
-    const result = spawnSync(
-      process.execPath,
-      [
-        image,
-        "seal-gcp",
-        manifest,
-        inventory,
-        source,
-        join(root, "missing-oci"),
-        digest,
-        output,
-        join(root, "missing-execution.json"),
-      ],
-      { encoding: "utf8" },
-    );
-    assert.notEqual(result.status, 0);
-    assert.match(result.stderr, /Image sealing requires a clean source checkout/u);
-    assert.equal(existsSync(output), false);
-  };
+  const refuse = () =>
+    assert.throws(() => assertCleanSourceCheckout(source), /requires a clean source checkout/u);
   try {
     git("init", "-q");
     writeFileSync(packagePath, original);
@@ -137,7 +115,7 @@ function fixture() {
   return { root, evidence, expected, execution, path, save };
 }
 
-void test("GCP seal binds private execution and emits no cloud identifiers", () => {
+void test("GCP producer evidence binds private execution and emits no cloud identifiers", () => {
   const f = fixture();
   try {
     const { producer, builtAt } = readGcpExecution(f.path, f.expected);
@@ -159,7 +137,7 @@ void test("GCP seal binds private execution and emits no cloud identifiers", () 
   }
 });
 
-void test("GCP seal refuses changed bindings, incomplete runs and writable evidence", () => {
+void test("GCP producer evidence refuses changed bindings, incomplete runs and writable evidence", () => {
   const f = fixture();
   try {
     for (const key of [
@@ -207,145 +185,54 @@ void test("producer kinds remain distinct and refuse extra fields", () => {
   );
 });
 
-void test("native smoke retains its flow under bounded no-network Docker execution", () => {
-  const root = mkdtempSync(join(tmpdir(), "fork-image-smoke-"));
-  const capture = join(root, "calls.jsonl");
-  const previous = Object.fromEntries(
-    ["PATH", "SMOKE_CAPTURE", "SMOKE_DIGEST", "SMOKE_FAIL_START"].map((key) => [
-      key,
-      process.env[key],
-    ]),
-  );
-  const fake = `#!${process.execPath}
-import { appendFileSync } from "node:fs";
-import { basename } from "node:path";
-const command = basename(process.argv[1]);
-const args = process.argv.slice(2);
-appendFileSync(process.env.SMOKE_CAPTURE, JSON.stringify({ command, args }) + "\\n");
-if (command === "docker" && args[0] === "image") console.log(process.env.SMOKE_DIGEST);
-if (command === "docker" && args[0] === "create") console.log("1".repeat(64));
-if (command === "docker" && args[0] === "inspect") console.log("false 0");
-if (command === "docker" && args[0] === "start" && process.env.SMOKE_FAIL_START === "1") process.exit(17);
-`;
+// The old fake-positive native smoke cases are archived at their exact
+// source revision, not used as live support or acceptance for these commands.
+void test("new fork smoke and qualification are held without children or output files", () => {
+  const root = mkdtempSync(join(tmpdir(), "fork-image-held-"));
+  const image = fileURLToPath(new URL("./image.mjs", import.meta.url));
+  const missing = join(root, "missing-input");
+  const output = join(root, "must-not-exist");
+  // The Node executable is absolute, but no Git, Python, Docker or Skopeo is on PATH.
+  const run = (...args) =>
+    spawnSync(process.execPath, [image, ...args], { env: { PATH: root }, encoding: "utf8" });
   try {
-    for (const command of ["docker", "skopeo"]) {
-      writeFileSync(join(root, command), fake, { mode: 0o700 });
+    for (const command of ["seal", "seal-gcp"]) {
+      const result = run(command, missing, missing, missing, missing, digest, output);
+      assert.equal(result.status, 1);
+      assert.equal(result.stderr.trim(), "fork.native_smoke_unsupported");
+      assert.equal(result.stdout, "");
     }
-    process.env.PATH = `${root}:${previous.PATH}`;
-    process.env.SMOKE_CAPTURE = capture;
-    process.env.SMOKE_DIGEST = digest;
-    smokeDockerReleaseImage("/synthetic/oci", "amd64", "default", digest, {
-      isolation: "secretless",
-    });
-    const calls = readFileSync(capture, "utf8")
-      .trim()
-      .split("\n")
-      .map((line) => JSON.parse(line));
-    assert.deepEqual(
-      calls.map((call) => call.command),
-      ["skopeo", "docker", "docker", "docker", "docker", "docker"],
-    );
-    const run = calls[2].args;
-    assert.equal(run[0], "create");
-    assert.ok(run.includes("--read-only"));
-    for (const [flag, value] of [
-      ["--network", "none"],
-      ["--cap-drop", "ALL"],
-      ["--security-opt", "no-new-privileges"],
-      ["--pids-limit", "128"],
-      ["--memory", "2g"],
-      ["--cpus", "1"],
-      ["--tmpfs", "/tmp:rw,nosuid,nodev,size=536870912"],
-    ]) {
-      assert.equal(run[run.indexOf(flag) + 1], value);
+    for (const kind of ["gcp", "hosted"]) {
+      const result = run(`qualify-retained-${kind}`, missing, output);
+      assert.equal(result.status, 1, result.stderr);
+      assert.deepEqual(JSON.parse(result.stdout), {
+        schema: `openclaw.retained-${kind}-diagnostics.v1`,
+        status: "failed",
+        qualified: false,
+        productionAuthorized: false,
+        privacy: "blocked",
+        static: "blocked",
+        native: "blocked",
+        reason: "fork.native_smoke_unsupported",
+      });
     }
-    assert.equal(run[run.indexOf("--entrypoint") + 2], digest);
-    assert.match(run.at(-1), /workspace bootstrap smoke/u);
-    assert.match(run.at(-1), /Missing workspace template:/u);
-    assert.deepEqual(calls.at(-1).args, ["rm", "--force", "1".repeat(64)]);
-
-    writeFileSync(capture, "");
-    smokeDockerReleaseImage("/synthetic/oci", "amd64", "default", digest, {
-      isolation: "secretless",
-      transport: "loaded",
-    });
-    const loaded = readFileSync(capture, "utf8")
-      .trim()
-      .split("\n")
-      .map((line) => JSON.parse(line));
-    assert.equal(
-      loaded.some((call) => call.command === "skopeo"),
-      false,
-    );
-    assert.equal(loaded[0].args.at(-1), digest);
-
-    writeFileSync(capture, "");
-    process.env.SMOKE_DIGEST = `sha256:${"b".repeat(64)}`;
-    assert.throws(
-      () =>
-        smokeDockerReleaseImage("/synthetic/oci", "amd64", "default", digest, {
-          isolation: "secretless",
-          transport: "loaded",
-        }),
-      /does not match the prepared OCI image/u,
-    );
-    const mismatch = readFileSync(capture, "utf8")
-      .trim()
-      .split("\n")
-      .map((line) => JSON.parse(line));
-    assert.equal(mismatch.length, 1);
-    assert.equal(mismatch[0].args[0], "image");
-
-    process.env.SMOKE_DIGEST = digest;
-    process.env.SMOKE_FAIL_START = "1";
-    writeFileSync(capture, "");
-    assert.throws(() =>
-      smokeDockerReleaseImage("/synthetic/oci", "amd64", "default", digest, {
-        isolation: "secretless",
-        transport: "loaded",
-      }),
-    );
-    const failure = readFileSync(capture, "utf8")
-      .trim()
-      .split("\n")
-      .map((line) => JSON.parse(line));
-    assert.deepEqual(failure.at(-1).args, ["rm", "--force", "1".repeat(64)]);
+    assert.deepEqual(readdirSync(root), []);
+    const verify = run("verify", missing, missing, missing, missing);
+    assert.equal(verify.status, 1);
+    assert.match(verify.stderr, /ENOENT/u);
+    assert.doesNotMatch(verify.stderr, /fork\.native_smoke_unsupported/u);
+    const staticLayout = run("inspect-layout");
+    assert.equal(staticLayout.status, 1);
+    const report = JSON.parse(staticLayout.stdout);
+    assert.equal(report.reason, "static.arguments_refused");
+    assert.equal(report.nativeExecuted, false);
+    assert.equal(report.productionAuthorized, false);
   } finally {
-    for (const [key, value] of Object.entries(previous)) {
-      if (value === undefined) {
-        delete process.env[key];
-      } else {
-        process.env[key] = value;
-      }
-    }
-    rmSync(root, { recursive: true });
+    rmSync(root, { recursive: true, force: true });
   }
 });
 
-void test("loaded index smoke requires an exact digest and the explicit loaded transport", () => {
-  for (const options of [
-    { loadedIndexDigest: digest },
-    { transport: "skopeo", loadedIndexDigest: digest },
-    { transport: "loaded", loadedIndexDigest: "openclaw:mutable" },
-    { transport: "loaded", loadedIndexDigest: [digest] },
-    { transport: "loaded", loadedIndexDigest: null },
-  ]) {
-    assert.throws(
-      () => smokeDockerReleaseImage("/synthetic/oci", "amd64", "default", digest, options),
-      /Loaded smoke index requires loaded transport and an exact digest/u,
-    );
-  }
-  assert.throws(
-    () =>
-      smokeDockerReleaseImage("/synthetic/oci", "unknown", "default", digest, {
-        transport: "loaded",
-        loadedIndexDigest: digest,
-      }),
-    /Unsupported loaded smoke platform/u,
-  );
-});
-
-void test("loaded OCI index remains immutable through smoke and platform-pinned plugin inspection", () => {
+void test("isolated plugin inspector preserves explicit digest, synthetic runtime proof, and owned cleanup", () => {
   const root = mkdtempSync(join(tmpdir(), "fork-index-smoke-"));
   const capture = join(root, "calls.jsonl");
   const verifierCapture = join(root, "verifiers.jsonl");
@@ -359,7 +246,6 @@ void test("loaded OCI index remains immutable through smoke and platform-pinned 
       "PATH",
       "TMPDIR",
       "SMOKE_CAPTURE",
-      "SMOKE_DIGEST",
       "SMOKE_FAIL_START",
       "SMOKE_VERIFIER_CAPTURE",
       "SMOKE_PLUGIN_FAILURE",
@@ -372,7 +258,6 @@ import { appendFileSync, readFileSync, statSync } from "node:fs";
 import { dirname } from "node:path";
 const args = process.argv.slice(2);
 appendFileSync(process.env.SMOKE_CAPTURE, JSON.stringify(args) + "\\n");
-if (args[0] === "image") console.log(process.env.SMOKE_DIGEST);
 if (args[0] === "create" && args.includes("/tmp/verify-image-plugins.mjs")) {
   const mount = args[args.indexOf("--mount") + 1];
   const prefix = "type=bind,source=";
@@ -413,40 +298,21 @@ if (args[0] === "start" && process.env.SMOKE_FAIL_START === "1") process.exit(17
     assert.equal(statSync(verifierSource).mode & 0o777, sourceMode);
     assert.equal(readFileSync(unrelated, "utf8"), "preserved");
   };
-  const options = {
-    isolation: "secretless",
-    transport: "loaded",
-    loadedIndexDigest: indexDigest,
-  };
   try {
     writeFileSync(join(root, "docker"), fake, { mode: 0o700 });
     writeFileSync(unrelated, "preserved");
-    process.env.PATH = `${root}:${previous.PATH}`;
+    process.env.PATH = root;
     process.env.TMPDIR = root;
     process.env.SMOKE_VERIFIER_CAPTURE = verifierCapture;
     delete process.env.SMOKE_PLUGIN_FAILURE;
     delete process.env.SMOKE_RUNTIME_PROOF;
     process.env.SMOKE_CAPTURE = capture;
-    process.env.SMOKE_DIGEST = indexDigest;
     delete process.env.SMOKE_FAIL_START;
-    const smoke = smokeDockerReleaseImage("/synthetic/oci", "amd64", "default", digest, options);
-    assert.equal(smoke.imageReference, indexDigest);
-    const observed = calls();
-    assert.deepEqual(observed[0], ["image", "inspect", "--format", "{{.Id}}", indexDigest]);
-    const create = observed[1];
-    assert.equal(create[0], "create");
-    assert.equal(create[create.indexOf("--platform") + 1], "linux/amd64");
-    assert.equal(create[create.indexOf("--entrypoint") + 2], indexDigest);
-    assert.equal(create[create.indexOf("--network") + 1], "none");
-    assert.ok(create.includes("--read-only"));
-    assert.ok(!create.includes(digest));
-    assert.deepEqual(observed.at(-1), ["rm", "--force", "2".repeat(64)]);
-
     assert.deepEqual(
       inspectLoadedPlugins(
         { image: { architecture: "amd64", extensions: "codex,workboard" } },
         "2026.10.5",
-        smoke.imageReference,
+        indexDigest,
         "0.160.0",
       ),
       [],
@@ -455,6 +321,7 @@ if (args[0] === "start" && process.env.SMOKE_FAIL_START === "1") process.exit(17
       (args) => args[0] === "create" && args.includes("/tmp/verify-image-plugins.mjs"),
     );
     assert.equal(plugins[0], "create");
+    assert.equal(plugins[plugins.indexOf("--pull") + 1], "never");
     assert.equal(plugins[plugins.indexOf("--platform") + 1], "linux/amd64");
     assert.equal(plugins[plugins.indexOf("--entrypoint") + 2], indexDigest);
     assert.equal(plugins[plugins.indexOf("--network") + 1], "none");
@@ -569,21 +436,6 @@ if (args[0] === "start" && process.env.SMOKE_FAIL_START === "1") process.exit(17
     }
     delete process.env.SMOKE_PLUGIN_FAILURE;
 
-    writeFileSync(capture, "");
-    process.env.SMOKE_DIGEST = digest;
-    assert.throws(
-      () => smokeDockerReleaseImage("/synthetic/oci", "amd64", "default", digest, options),
-      /does not match the prepared OCI image/u,
-    );
-    assert.deepEqual(calls(), [["image", "inspect", "--format", "{{.Id}}", indexDigest]]);
-
-    writeFileSync(capture, "");
-    process.env.SMOKE_DIGEST = indexDigest;
-    process.env.SMOKE_FAIL_START = "1";
-    assert.throws(() =>
-      smokeDockerReleaseImage("/synthetic/oci", "amd64", "default", digest, options),
-    );
-    assert.deepEqual(calls().at(-1), ["rm", "--force", "2".repeat(64)]);
   } finally {
     for (const [key, value] of Object.entries(previous)) {
       if (value === undefined) {

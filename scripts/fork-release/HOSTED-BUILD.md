@@ -3,6 +3,11 @@
 > [CURRENT-CONTRACT.md](CURRENT-CONTRACT.md). Do not revive the absent fork
 > workflow/action or use this historical version target as a landing decision.
 
+> **Availability:** the fork image verifier can inspect a static layout or
+> verify an existing receipt. Commands below that would create a fresh native
+> fork seal or retained qualification are historical procedures and currently
+> refuse. Do not enable a workflow or substitute a weaker smoke test.
+
 # Hosted image build and retained-image qualification
 
 ## Source307 Workboard successor preparation

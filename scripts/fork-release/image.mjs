@@ -22,10 +22,7 @@ import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
-import {
-  verifyDockerReleaseLayout,
-  smokeDockerReleaseImage,
-} from "../docker-release-artifacts.mjs";
+import { verifyDockerReleaseLayout } from "../docker-release-artifacts.mjs";
 import { isDirectRunUrl } from "../lib/direct-run.mjs";
 import {
   assertCleanSourceCheckout,
@@ -37,6 +34,15 @@ import { readRuntimeExpectations, validateImageRuntimeProof } from "./verify-ima
 
 const SHA = /^[0-9a-f]{40}$/u;
 const DIGEST = /^sha256:[0-9a-f]{64}$/u;
+const NATIVE_SMOKE_HOLD = "fork.native_smoke_unsupported";
+
+// No fork proof can be sealed until the selected image and a fresh
+// start-time resource admission can be independently bound. Keep the
+// canonical Docker owner's smoke behavior out of this unavailable path.
+/** @returns {{imageReference: string}} */
+function refuseForkNativeSmoke() {
+  throw new Error(NATIVE_SMOKE_HOLD);
+}
 
 function need(value, message) {
   if (!value) {
@@ -225,15 +231,88 @@ export async function verifyImageLayout({ manifest, receipt, ociDir }) {
   }
   // Legacy hosted v2 receipts without this marker retain their original local-
   // context verification. They do not qualify for the new hosted export gate.
-  return verifyDockerReleaseLayout({
+  const image = await verifyDockerReleaseLayout({
     directory: ociDir,
     architecture: manifest.image.architecture,
     sourceSha: manifest.source.commit,
-    sourceRepository,
     version: receipt.version,
     builtAt: receipt.builtAt,
     expectedDigest: receipt.indexDigest,
   });
+  if (sourceRepository !== undefined) {
+    verifyForkBoundProvenance(ociDir, image, manifest);
+  }
+  return image;
+}
+
+function verifyForkBoundProvenance(ociDir, image, manifest) {
+  // The native verifier owns the overall OCI closure and platform/digest
+  // checks, but not the fork's Git source relationship. Re-read only the
+  // selected, hashed provenance metadata with the bounded static reader.
+  const provenance = "https://slsa.dev/provenance/v1";
+  const requiredSource = "Image provenance does not bind the pinned repository and commit";
+  need(
+    manifest.repository === "fr-meyer/openclaw" && SHA.test(manifest.source.commit),
+    requiredSource,
+  );
+  function metadata(digest) {
+    need(DIGEST.test(digest), "Invalid fork provenance descriptor");
+    const record = diagnosticJson(join(ociDir, "blobs", "sha256", digest.slice(7)));
+    need(`sha256:${record.sha256}` === digest, "OCI provenance blob digest mismatch");
+    return record.value;
+  }
+  const index = metadata(image.indexDigest);
+  need(
+    Array.isArray(index.manifests) && index.manifests.length <= 32,
+    "Invalid fork provenance index",
+  );
+  const selected = index.manifests.filter(
+    (entry) =>
+      entry?.platform?.os === "linux" &&
+      entry.platform.architecture === manifest.image.architecture,
+  );
+  need(
+    selected.length === 1 && selected[0].digest === image.imageDigest,
+    "Image provenance does not bind the selected image manifest",
+  );
+  const attestations = index.manifests.filter(
+    (entry) =>
+      entry?.annotations?.["vnd.docker.reference.type"] === "attestation-manifest" &&
+      entry.annotations["vnd.docker.reference.digest"] === image.imageDigest,
+  );
+  const layers = attestations.flatMap((entry) => {
+    const attestation = metadata(entry.digest);
+    need(
+      Array.isArray(attestation.layers) && attestation.layers.length <= 32,
+      "Invalid fork attestation",
+    );
+    return attestation.layers.filter(
+      (layer) => layer?.annotations?.["in-toto.io/predicate-type"] === provenance,
+    );
+  });
+  need(layers.length === 1 && layers[0].mediaType === "application/vnd.in-toto+json", requiredSource);
+  const statement = metadata(layers[0].digest);
+  need(
+    statement?._type === "https://in-toto.io/Statement/v1" &&
+      statement.predicateType === provenance,
+    requiredSource,
+  );
+  need(
+    Array.isArray(statement.subject) &&
+      statement.subject.length === 1 &&
+      statement.subject[0]?.digest?.sha256 === image.imageDigest.slice(7),
+    "Image provenance does not bind the selected image manifest",
+  );
+  const sourceSha = manifest.source.commit;
+  const sourceUri = `https://github.com/${manifest.repository}.git#${sourceSha}`;
+  const matches = (source) => source?.uri === sourceUri && source.digest?.sha1 === sourceSha;
+  const definition = statement.predicate?.buildDefinition;
+  need(
+    matches(definition?.externalParameters?.configSource) &&
+      Array.isArray(definition?.resolvedDependencies) &&
+      definition.resolvedDependencies.some(matches),
+    requiredSource,
+  );
 }
 
 function diagnosticJson(path) {
@@ -1260,28 +1339,8 @@ function originalResources(plan, context, kind = "gcp") {
   );
 }
 
-function nativeRetainedCheck({
-  manifest,
-  context,
-  origin,
-  runtimeExpected,
-  codexVersion,
-  plan,
-  resources,
-}) {
-  const smoke = smokeDockerReleaseImage(
-    plan.ociDir,
-    context.architecture,
-    "default",
-    origin.configDigest,
-    {
-      isolation: "secretless",
-      ...(plan.smokeTransport === "loaded"
-        ? { transport: "loaded", loadedIndexDigest: context.indexDigest }
-        : {}),
-      beforeNative: () => freshResourceBoundary(resources, "workspace"),
-    },
-  );
+function nativeRetainedCheck({ manifest, context, runtimeExpected, codexVersion, resources }) {
+  const smoke = refuseForkNativeSmoke();
   return inspectLoadedPlugins(
     manifest,
     context.version,
@@ -1326,7 +1385,7 @@ function validateRetainedRuntime(native, expected, manifest, codexVersion) {
 }
 
 async function qualifyRetained(planPath, outputDir, kind) {
-  let phase = "retained.input_refused",
+  let phase = NATIVE_SMOKE_HOLD,
     outputReady = false;
   const diagnostics = {
     schema: `openclaw.retained-${kind}-diagnostics.v1`,
@@ -1339,6 +1398,10 @@ async function qualifyRetained(planPath, outputDir, kind) {
     reason: phase,
   };
   try {
+    // Refuse before consuming the plan, consulting the host or writing any
+    // nominal qualification, diagnostic or attempt marker to the supplied path.
+    refuseForkNativeSmoke();
+    phase = "retained.input_refused";
     const plan = retainedPlan(planPath, true, kind);
     privateOwned(outputDir, true);
     separate(outputDir, plan.sourceDir);
@@ -1974,13 +2037,16 @@ async function main() {
   ] = process.argv.slice(2);
   need(
     ["seal", "seal-gcp", "verify"].includes(command),
-    "Usage: image.mjs seal MANIFEST INVENTORY SOURCE OCI DIGEST OUTPUT | seal-gcp MANIFEST INVENTORY SOURCE OCI DIGEST OUTPUT PRIVATE_EXECUTION [skopeo|loaded] | verify MANIFEST INVENTORY RECEIPT OCI",
+    "Usage: image.mjs verify MANIFEST INVENTORY RECEIPT OCI (native seal commands are unavailable)",
   );
   need(
     smokeTransport === undefined ||
       (command === "seal-gcp" && ["skopeo", "loaded"].includes(smokeTransport)),
     "Invalid explicit smoke transport",
   );
+  if (command !== "verify") {
+    refuseForkNativeSmoke();
+  }
   const manifest = validateManifest(manifestPath);
   const preflightPath = fileURLToPath(new URL("preflight.py", import.meta.url));
   const preflightArgs = ["--manifest", manifestPath, "--inventory", inventoryPath];
@@ -2197,17 +2263,7 @@ async function main() {
     ...(manifest.review ? { review: { ...manifest.review, headSha: reviewHead } } : {}),
   };
   const image = await verifyImageLayout({ manifest, receipt, ociDir });
-  const smoke = smokeDockerReleaseImage(
-    ociDir,
-    receipt.architecture,
-    "default",
-    image.configDigest,
-    {
-      isolation: "secretless",
-      transport: smokeTransport,
-      ...(smokeTransport === "loaded" ? { loadedIndexDigest: image.indexDigest } : {}),
-    },
-  );
+  const smoke = refuseForkNativeSmoke();
   const inspected = inspectLoadedPlugins(
     manifest,
     version,

@@ -617,114 +617,59 @@ syncBuiltinESMExports();
         self.assertNotIn(str(self.root), result.stdout)
         return result, json.loads(result.stdout)
 
-    def test_original_capture_and_reinspection_preserve_producer_and_release_handoff(self):
+    def assert_native_hold(self, kind, plan=None, output=None):
+        # A valid plan must not admit work, and even missing inputs must
+        # report the same hold rather than being opened.
+        target = output or self.output
+        baseline = sorted(target.iterdir()) if target.exists() else None
+        result, report = self.run_owner(f"qualify-retained-{kind}", plan=plan, output=target)
+        self.assertEqual(result.returncode, 1, report)
+        self.assertEqual(report, {
+            "schema": f"openclaw.retained-{kind}-diagnostics.v1",
+            "status": "failed",
+            "qualified": False,
+            "productionAuthorized": False,
+            "privacy": "blocked",
+            "static": "blocked",
+            "native": "blocked",
+            "reason": "fork.native_smoke_unsupported",
+        })
+        self.assertFalse(self.native_log.exists())
+        self.assertEqual(sorted(target.iterdir()) if target.exists() else None, baseline)
+
+    def test_original_capture_preserves_producer_without_native_or_qualification(self):
         capture = self.state / "captured.json"
         result, context = self.run_owner("capture-retained-gcp-origin", self.base_path, capture)
         self.assertEqual(result.returncode, 0, context)
-        self.assertFalse(self.native_log.exists())
         self.assertEqual(context["producer"]["toolingSha"], "c" * 40)
         self.assertEqual(context["executionSha256"], self.digest(self.execution))
-        result, report = self.run_owner()
-        self.assertEqual(result.returncode, 0, report)
-        self.assertTrue(report["qualified"])
-        receipt = self.output / "receipt.json"
-        value = json.loads(receipt.read_text())
-        self.assertEqual(value["builtAt"], BUILT_AT)
-        self.assertEqual(value["producer"], context["producer"])
-        self.assertEqual(value["reinspection"]["inspectionToolingSha"], self.tooling)
-        self.assertNotEqual(value["producer"]["toolingSha"], self.tooling)
-        calls = self.native_log.read_bytes()
-        self.env["RETAINED_CLOCK_OFFSET_MS"] = "600000"
-        verified, proof = self.run_owner("verify-retained-gcp", output=receipt)
-        self.assertEqual(verified.returncode, 0, proof)
-        self.assertEqual(self.native_log.read_bytes(), calls, "Verification re-executed native code")
-        import release
-        self.assertEqual(release.receipt_at(receipt, json.loads(self.manifest.read_text()),
-                                           self.digest(self.manifest), self.digest(self.inventory)), value)
-        with self.assertRaises(Exception):
-            release.receipt_at(self.output / "native.json", json.loads(self.manifest.read_text()),
-                               self.digest(self.manifest), self.digest(self.inventory))
-        # Completed verification is historical: resource freshness is checked at
-        # recorded guard times, not made into a new host admission claim.
-        self.assertFalse(proof["productionAuthorized"])
+        self.assertEqual(context["builtAt"], BUILT_AT)
+        self.assertNotEqual(context["producer"]["toolingSha"], self.tooling)
+        self.assertFalse(context["qualified"])
+        self.assertFalse(context["productionAuthorized"])
+        self.assertFalse(self.native_log.exists())
+        self.assertEqual(list(self.output.iterdir()), [])
 
-    def test_explicit_loaded_transport_uses_index_without_skopeo_and_binds_mode(self):
-        self.base["smokeTransport"] = "loaded"
-        self.private_json(self.base_path, self.base)
-        self.set_privacy()
-        index = self.resource["indexDigest"]
-        self.env["RETAINED_INSPECT_DIGEST"] = index
-        result, report = self.run_owner()
-        self.assertEqual(result.returncode, 0, report)
-        calls = self.native_log.read_bytes()
-        entries = [json.loads(line) for line in calls.splitlines()]
-        self.assertFalse(any(entry["command"] == "skopeo" for entry in entries))
-        inspected = next(entry for entry in entries if entry["args"][:2] == ["image", "inspect"])
-        self.assertEqual(inspected["args"][-1], index)
-        for entry in entries:
-            if entry["args"][0] == "create":
-                self.assertIn(index, entry["args"])
-                platform = entry["args"].index("--platform")
-                self.assertEqual(entry["args"][platform + 1], "linux/amd64")
-        admission = json.loads((self.output / "admission.json").read_text())
-        capture = json.loads((self.output / "native-execution.json").read_text())
-        self.assertEqual(admission["smokeTransport"], "loaded")
-        self.assertEqual(capture["smokeTransport"], "loaded")
-        result, verified = self.run_owner("verify-retained-gcp", output=self.output / "receipt.json")
-        self.assertEqual(result.returncode, 0, verified)
-        self.assertEqual(self.native_log.read_bytes(), calls)
-        del self.plan["smokeTransport"]
-        self.private_json(self.plan_path, self.plan)
-        result, _ = self.run_owner("verify-retained-gcp", output=self.output / "receipt.json")
-        self.assertNotEqual(result.returncode, 0, "Loaded evidence was relabeled as default Skopeo")
-        self.assertEqual(self.native_log.read_bytes(), calls)
-
-    def test_loaded_transport_rejects_config_digest_as_index_before_native_start(self):
+    def test_new_gcp_qualification_is_held_for_valid_and_missing_paths(self):
+        self.assert_native_hold("gcp")
         self.base["smokeTransport"] = "loaded"
         self.set_privacy()
-        result, report = self.run_owner()
-        self.assertEqual(result.returncode, 1)
-        self.assertEqual(report["privacy"], "passed", report)
-        self.assertEqual(report["static"], "passed", report)
-        calls = [json.loads(line) for line in self.native_log.read_text().splitlines()]
-        self.assertTrue(calls)
-        self.assertFalse(any(entry["command"] == "skopeo" or entry["args"][0] in ("create", "start", "run")
-                             for entry in calls))
-        self.assertFalse((self.output / "receipt.json").exists())
+        self.assert_native_hold("gcp")
+        self.assert_native_hold(
+            "gcp", plan=self.state / "missing-plan.json", output=self.state / "must-not-be-created",
+        )
 
-    def test_optional_transport_rejects_every_value_except_loaded(self):
+    def test_capture_keeps_the_optional_transport_field_closed(self):
         for index, value in enumerate((None, False, "skopeo", "auto")):
             with self.subTest(value=value):
-                self.base["smokeTransport"] = value
-                self.set_privacy()
-                target = self.state / ("transport-" + str(index))
-                target.mkdir(mode=0o700)
-                result, report = self.run_owner(output=target)
-                self.assertEqual(result.returncode, 1)
+                self.private_json(self.base_path, {**self.base, "smokeTransport": value})
+                output = self.state / f"bad-transport-{index}.json"
+                result, report = self.run_owner("capture-retained-gcp-origin", self.base_path, output)
+                self.assertEqual(result.returncode, 1, report)
+                self.assertEqual(report["reason"], "retained.input_refused")
                 self.assertFalse(report["qualified"])
+                self.assertFalse(output.exists())
                 self.assertFalse(self.native_log.exists())
-
-    def test_findings_still_collect_static_without_native_or_admission(self):
-        scan = json.loads(self.privacy.read_text())
-        self.set_privacy(status="failed", findings=[{"rule": "synthetic"}],
-                         findingSummary={**scan["findingSummary"], "total": 1})
-        result, report = self.run_owner()
-        self.assertEqual(result.returncode, 1)
-        self.assertEqual(report["static"], "passed", report)
-        self.assertEqual(report["privacy"], "failed")
-        self.assertEqual(report["native"], "blocked")
-        self.assertTrue((self.output / "static.json").exists())
-        self.assertFalse(self.native_log.exists())
-        for name in ("native-attempt.json", "receipt.json", "admission.json"):
-            self.assertFalse((self.output / name).exists(), name)
-
-    def test_incomplete_privacy_blocks_static_and_native(self):
-        self.set_privacy(inspectionComplete=False)
-        result, report = self.run_owner()
-        self.assertEqual(result.returncode, 1)
-        self.assertEqual(report["static"], "blocked")
-        self.assertFalse(self.native_log.exists())
-        self.assertFalse((self.output / "receipt.json").exists())
 
     def test_wrong_original_pin_or_log_is_refused_without_native(self):
         for mutation in ("tooling", "execution", "log", "source"):
@@ -742,166 +687,9 @@ syncBuiltinESMExports();
                 (self.build / "build.log").write_text("synthetic completed build\n")
                 if (self.source / "untracked").exists(): (self.source / "untracked").unlink()
 
-    def test_stale_resource_after_static_blocks_native(self):
-        self.resource.update(checkedAt="2026-10-23T10:01:00Z", expiresAt="2026-10-23T10:02:00Z")
-        self.private_json(self.resource_path, self.resource)
-        self.set_privacy()
-        result, report = self.run_owner()
-        self.assertEqual(result.returncode, 1)
-        self.assertEqual(report["static"], "passed", report)
-        self.assertEqual(report["privacy"], "passed")
-        self.assertFalse(self.native_log.exists())
-        self.assertFalse((self.output / "native-attempt.json").exists())
-
-    def test_native_failure_marks_uncertainty_and_cannot_rerun(self):
-        self.env["RETAINED_NATIVE_FAIL"] = "yes"
-        result, report = self.run_owner()
-        self.assertEqual(result.returncode, 1)
-        self.assertTrue((self.output / "native-attempt.json").exists(), report)
-        calls = self.native_log.read_bytes()
-        self.assertFalse((self.output / "receipt.json").exists())
-        self.assertFalse((self.output / "admission.json").exists())
-        result, report = self.run_owner()
-        self.assertEqual(result.returncode, 1)
-        self.assertEqual(self.native_log.read_bytes(), calls)
-
-    def test_import_expiry_consumes_fresh_owner_response_without_reimport_and_verifies_history(self):
-        self.env.update(RETAINED_IMPORT_ELAPSED_MS="301000", RETAINED_RESOURCE_RESPONSE="fresh")
-        result, report = self.run_owner()
-        self.assertEqual(result.returncode, 0, report)
-        calls = self.native_log.read_bytes()
-        entries = [json.loads(line) for line in calls.splitlines()]
-        self.assertEqual(sum(entry["command"] == "skopeo" for entry in entries), 1)
-        admission = json.loads((self.output / "admission.json").read_text())
-        self.assertEqual(len(admission["resourceRefreshes"]), 1)
-        self.assertEqual([entry["refreshSequence"] for entry in admission["resourceChecks"]], [0, 1, 1])
-        request = json.loads((self.output / "resource-refresh/01-request.json").read_text())
-        self.assertEqual(request["boundary"], "workspace")
-        self.assertEqual(request["originalOperationId"], "d" * 32)
-        self.assertEqual(request["qualificationId"], admission["qualificationId"])
-        capture = json.loads((self.output / "native-execution.json").read_text())
-        self.assertEqual(capture["resourceAdmissionSha256"], admission["resourceRefreshes"][0]["resourceAdmissionSha256"])
-        self.assertNotEqual(capture["resourceAdmissionSha256"], self.plan["resourceAdmissionSha256"])
-        self.env["RETAINED_CLOCK_OFFSET_MS"] = "900000"
-        result, verified = self.run_owner("verify-retained-gcp", output=self.output / "receipt.json")
-        self.assertEqual(result.returncode, 0, verified)
-        self.assertEqual(self.native_log.read_bytes(), calls)
-        (self.output / "resource-refresh/01-response.json").write_text("{}")
-        result, verified = self.run_owner("verify-retained-gcp", output=self.output / "receipt.json")
-        self.assertNotEqual(result.returncode, 0)
-        self.assertEqual(self.native_log.read_bytes(), calls)
-
-    def test_static_expiry_consumes_fresh_owner_response_before_single_import(self):
-        self.env.update(RETAINED_STATIC_ELAPSED_MS="301000", RETAINED_RESOURCE_RESPONSE="fresh")
-        result, report = self.run_owner()
-        self.assertEqual(result.returncode, 0, report)
-        request = json.loads((self.output / "resource-refresh/01-request.json").read_text())
-        self.assertEqual(request["boundary"], "import")
-        calls = [json.loads(line) for line in self.native_log.read_text().splitlines()]
-        self.assertEqual(sum(entry["command"] == "skopeo" for entry in calls), 1)
-        self.assertEqual(len(json.loads((self.output / "admission.json").read_text())["resourceRefreshes"]), 1)
-
-    def test_wrong_stale_hash_or_replayed_refresh_never_starts_native(self):
-        self.env["RETAINED_IMPORT_ELAPSED_MS"] = "301000"
-        for index, mode in enumerate(("wrong-source", "stale", "wrong-hash", "replayed", "wrong-request")):
-            with self.subTest(mode=mode):
-                self.env["RETAINED_RESOURCE_RESPONSE"] = mode
-                target = self.state / ("refresh-" + str(index))
-                target.mkdir(mode=0o700)
-                result, report = self.run_owner(output=target)
-                self.assertEqual(result.returncode, 1, report)
-                calls = [json.loads(line) for line in self.native_log.read_text().splitlines()]
-                self.assertFalse(any(entry["command"] == "docker" and entry["args"][0] in ("start", "run")
-                                     for entry in calls))
-                self.assertEqual(sum(entry["command"] == "skopeo" for entry in calls), index + 1)
-                self.assertFalse((target / "receipt.json").exists())
-                self.assertFalse((target / "admission.json").exists())
-    def test_import_outliving_admission_never_starts_native_and_cleans_owned_container(self):
-        self.env["RETAINED_IMPORT_ELAPSED_MS"] = "301000"
-        result, report = self.run_owner()
-        self.assertEqual(result.returncode, 1)
-        self.assertEqual(report["static"], "passed", report)
-        calls = [json.loads(line) for line in self.native_log.read_text().splitlines()]
-        self.assertEqual(calls[0]["command"], "skopeo")
-        self.assertFalse(any(entry["command"] == "docker" and entry["args"][0] in ("start", "run")
-                             for entry in calls), "Native execution occurred after admission expiry")
-        self.assertEqual(calls[-1], {"command": "docker", "args": ["rm", "--force", "a" * 64]})
-        self.assertFalse((self.output / "receipt.json").exists())
-        self.assertFalse((self.output / "admission.json").exists())
-        self.assertEqual(json.loads((self.state / "wait-metrics.json").read_text())["elapsedMs"], 60000)
-
-    def test_failed_admission_persistence_cannot_publish_consumable_native_facts(self):
-        self.env["RETAINED_FAIL_ADMISSION"] = "yes"
-        result, report = self.run_owner()
-        self.assertEqual(result.returncode, 1)
-        facts = json.loads((self.output / "native.json").read_text())
-        self.assertEqual(facts["schema"], "openclaw.retained-native-facts.v1")
-        self.assertFalse(facts["promotable"])
-        self.assertFalse((self.output / "receipt.json").exists())
-        self.assertFalse((self.output / "admission.json").exists())
-
-    def test_plugin_create_outliving_admission_never_starts_plugin_and_cleans_owned_container(self):
-        self.env["RETAINED_PLUGIN_CREATE_ELAPSED_MS"] = "301000"
-        result, report = self.run_owner()
-        self.assertEqual(result.returncode, 1)
-        calls = [json.loads(line) for line in self.native_log.read_text().splitlines()]
-        starts = [entry["args"][-1] for entry in calls if entry["command"] == "docker" and entry["args"][0] == "start"]
-        self.assertEqual(starts, ["a" * 64])
-        self.assertEqual(calls[-1], {"command": "docker", "args": ["rm", "--force", "b" * 64]})
-        self.assertFalse((self.output / "receipt.json").exists())
-
-    def test_resource_pin_identity_lifetime_and_unknown_checks_fail_closed(self):
-        for index, change in enumerate(({"sourceSha": OTHER}, {"indexDigest": "sha256:" + "f" * 64},
-                                        {"inspectionToolingSha": OTHER},
-                                        {"expiresAt": "2099-01-01T00:00:00Z"},
-                                        {"checks": {**self.resource["checks"], "extra": "passed"}})):
-            with self.subTest(change=change):
-                self.private_json(self.resource_path, {**self.resource, **change})
-                self.set_privacy()
-                target = self.state / ("resource-case-" + str(index))
-                target.mkdir(mode=0o700)
-                result, report = self.run_owner(output=target)
-                self.assertEqual(result.returncode, 1)
-                self.assertEqual(report["privacy"], "passed", report)
-                self.assertEqual(report["static"], "passed", report)
-                self.assertFalse(self.native_log.exists())
-
-
-    def test_verification_rejects_changed_evidence_and_missing_commit_record(self):
-        result, report = self.run_owner()
-        self.assertEqual(result.returncode, 0, report)
-        calls = self.native_log.read_bytes()
-        for name in ("admission.json", "native-attempt.json", "native-execution.json", "native.json", "static.json"):
-            with self.subTest(name=name):
-                path = self.output / name
-                original = path.read_bytes()
-                path.write_text("{}")
-                result, report = self.run_owner("verify-retained-gcp", output=self.output / "receipt.json")
-                self.assertEqual(result.returncode, 1, report)
-                path.write_bytes(original)
-        self.assertEqual(self.native_log.read_bytes(), calls)
-
-    def test_verification_rejects_orphans_and_unbound_root_metadata_changes(self):
-        result, report = self.run_owner()
-        self.assertEqual(result.returncode, 0, report)
-        calls = self.native_log.read_bytes()
-        for relative in ("unexpected-file", "blobs/sha256/" + "f" * 64, "index.json", "oci-layout"):
-            with self.subTest(relative=relative):
-                path = self.oci / relative
-                original = path.read_bytes() if path.exists() else None
-                if original is None:
-                    path.write_text("unexpected")
-                else:
-                    value = json.loads(original)
-                    value["unboundMetadata"] = "public changed metadata"
-                    path.write_text(json.dumps(value))
-                result, report = self.run_owner("verify-retained-gcp", output=self.output / "receipt.json")
-                self.assertEqual(result.returncode, 1, report)
-                if original is None:
-                    path.unlink()
-                else:
-                    path.write_bytes(original)
-        self.assertEqual(self.native_log.read_bytes(), calls)
+    # Fresh qualification's unavailable transport, refresh and post-admission
+    # lifecycle cases remain archived at the exact pre-hold revision. Historical
+    # receipt integrity is tested with independently prepared prior receipts.
 
 
 if __name__ == "__main__":
