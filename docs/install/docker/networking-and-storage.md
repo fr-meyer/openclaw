@@ -51,17 +51,25 @@ export OPENCLAW_HOME_VOLUME="openclaw_home"
 ./scripts/docker/setup.sh
 ```
 
-For an existing install, stop the stack and reload the current `.env` values first — the setup script always rewrites `.env` from the current shell and defaults, it doesn't read the file on its own:
+For an existing install, preserve the current approved image, complete mount
+list, ports and Compose selection. Setup versions with saved-input restore reuse
+saved values unless explicitly overridden; older checkouts require those settings
+to be re-exported. Do not source an unreviewed `.env` as a shell script.
+
+A new home volume does **not** import the old container's writable-layer files.
+Prepare the private backing through the application's supported installer or an
+approved consistent migration before replacing the container. An empty bind can
+hide existing tools or credentials. Keep the separate state, workspace and
+legacy auth-profile mounts at their existing destinations.
 
 ```bash
-set -a
-. ./.env
-set +a
-export OPENCLAW_HOME_VOLUME="${OPENCLAW_HOME_VOLUME:-openclaw_home}"
+# After the backing and all current deployment settings are prepared:
+: "${OPENCLAW_HOME_VOLUME:?set the approved home volume or bind path}"
 ./scripts/docker/setup.sh
 ```
 
-If `.env` contains values your shell can't source, re-export what you rely on manually first (`OPENCLAW_IMAGE`, ports, bind mode, custom paths, `OPENCLAW_EXTRA_MOUNTS`, sandbox, skip-onboarding). The generated overlay mounts the home volume for both `openclaw-gateway` and `openclaw-cli`; run the remaining commands with that overlay (and `docker-compose.override.yml` first, if you use one):
+The generated overlay mounts the selected home for gateway and CLI. Keep the
+complete existing Compose file set and override order for subsequent commands.
 
 ```bash
 docker compose -f docker-compose.yml -f docker-compose.extra.yml run --rm \
@@ -128,3 +136,67 @@ Installed downloadable plugins store package state under the mounted OpenClaw ho
 For full VM persistence details, see [Docker VM Runtime - What persists where](/install/docker-vm-runtime#what-persists-where).
 
 **Disk growth hotspots:** `media/`, per-agent SQLite databases, legacy session JSONL transcripts, the shared SQLite state database, installed plugin package roots, and rolling file logs under `/tmp/openclaw/`.
+
+### Other native tools and private runtime homes
+
+State/workspace mounts do not persist arbitrary files elsewhere under
+`/home/node`. A `~/.local/bin` alias is separate from its target: preserving the
+target under `~/.openclaw` does not preserve the alias. Do not assume moving a
+launcher into `~/.openclaw/bin` automatically puts it on the image's `PATH`.
+
+For a small set of paths, use existing `OPENCLAW_EXTRA_MOUNTS`, not a new launcher
+service or a global `PATH` change:
+
+| Existing tool path            | What needs preserving                                                          |
+| ----------------------------- | ------------------------------------------------------------------------------ |
+| `/home/node/.local/bin`       | App-installed launcher aliases and their separately retained targets.          |
+| `/home/node/.vibe-kanban/bin` | Versioned executable cache, not the app's private databases or all its state.  |
+| Selected Codex home           | Private native runtime state, only if this deployment actually uses that home. |
+
+These shell inputs must identify prepared private persistent host directories.
+The complete current extra-mount list must already be exported, even if empty;
+do not discard existing mounts. Source names cannot contain commas, colons or
+control characters under the existing comma-separated mount grammar.
+
+```bash
+: "${OPENCLAW_EXTRA_MOUNTS?export the complete current extra-mount list, empty if none}"
+: "${TOOL_LAUNCHER_HOST_DIR:?set the prepared persistent launcher directory}"
+: "${VIBE_BIN_CACHE_HOST_DIR:?set the prepared persistent executable-cache directory}"
+export OPENCLAW_EXTRA_MOUNTS="${OPENCLAW_EXTRA_MOUNTS:+${OPENCLAW_EXTRA_MOUNTS},}${TOOL_LAUNCHER_HOST_DIR}:/home/node/.local/bin:rw,${VIBE_BIN_CACHE_HOST_DIR}:/home/node/.vibe-kanban/bin:rw"
+```
+
+Keep private launcher targets and runtime/data paths in the private deployment,
+not in source. Cache persistence does not replace the application's existing
+version, architecture and integrity checks or required image packages. Prepare
+permissions for the image user. Apply only through the approved setup/recreate
+flow with the existing image, full settings and Compose selection. This fragment
+neither installs tools nor migrates a live writable layer.
+
+For Codex, keep the **already selected** home and scope. The native CLI resolver
+uses `CODEX_HOME` or the OS user's `~/.codex`; relocating OpenClaw state does not
+automatically relocate that external CLI home. Agent-scoped Codex homes may
+already be inside persistent OpenClaw state. Do not change `homeScope` or share
+user credentials merely to solve persistence. See
+[Codex home scope](/plugins/codex-harness-reference/app-server-transport).
+
+Only if the default user-scoped container home is actually used:
+
+```bash
+: "${CODEX_USER_HOME_HOST_DIR:?set the prepared private Codex home backing}"
+export OPENCLAW_EXTRA_MOUNTS="${OPENCLAW_EXTRA_MOUNTS:+${OPENCLAW_EXTRA_MOUNTS},}${CODEX_USER_HOME_HOST_DIR}:/home/node/.codex:rw"
+```
+
+For a custom `CODEX_HOME`, preserve its actual container destination instead.
+A host `.env` variable is not automatically forwarded into the container. Never
+commit Codex credentials, sessions or private state.
+
+If the deployment uses the legacy OpenClaw auth-profile key directory, preserve
+its existing private `OPENCLAW_AUTH_PROFILE_SECRET_DIR` backing. Base Compose
+already maps it to `/home/node/.config/openclaw` for gateway and CLI: do not add a
+duplicate mount or assume an unused directory contains credentials. This is not
+Codex's home or every OAuth backend. See
+[secrets and storage](/gateway/security/secrets-and-storage).
+
+`OPENCLAW_HOME_VOLUME` is an existing broader alternative covering these paths
+under the selected home, while retaining the nested mounts. It still needs an
+approved migration; an empty volume is not a preservation step.

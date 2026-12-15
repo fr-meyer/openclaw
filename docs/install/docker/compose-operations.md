@@ -168,7 +168,17 @@ does not reveal the full token.
 
 Runtime images contain production Node.js dependencies only. Release builds pin the base image by digest and apply current Debian security updates with `apt-get dist-upgrade`; the `-browser` variant installs the Chromium version pinned by its Playwright release.
 
-Scanner totals can include Debian findings that the distribution marks `wont-fix`. To rebuild locally against current base and package metadata, run `docker build --pull -t openclaw:local .`.
+Scanner totals can include Debian findings that the distribution marks `wont-fix`. To rebuild locally against current base and package metadata without protected tools, run `docker build --pull -t openclaw:local .`.
+
+If `OPENCLAW_INSTALL_PROTECTED_TOOLS=1`, use the
+[protected runtime setup/archive-staging route](/install/docker#protected-external-runtimes-linux-opt-in)
+instead. Bare `docker build` does not read saved `.env` values or Compose build
+arguments and otherwise defaults these tools off. For a manual `--pull` build
+after setup has staged the approved archive, explicitly export its independently
+recorded hash and add both `--build-arg OPENCLAW_INSTALL_PROTECTED_TOOLS=1` and
+`--build-arg "OPENCLAW_PROTECTED_TOOLS_ARCHIVE_SHA256=${OPENCLAW_PROTECTED_TOOLS_ARCHIVE_SHA256}"`
+to that build command. Keep the saved `COMPOSE_FILE` selection and all existing
+operator, extra-mount and protected-runtime overlays when recreating containers.
 
 ## Weekly image refreshes
 

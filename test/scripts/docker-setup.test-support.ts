@@ -174,6 +174,14 @@ export async function createDockerSetupSandbox(): Promise<DockerSetupSandbox> {
   await mkdir(join(rootDir, "scripts", "lib"), { recursive: true });
   await copyFile(join(repoRoot, "scripts", "docker", "setup.sh"), scriptPath);
   await copyFile(
+    join(repoRoot, "scripts", "docker", "protected-runtime.sh"),
+    join(rootDir, "scripts", "docker", "protected-runtime.sh"),
+  );
+  await copyFile(
+    join(repoRoot, "docker-compose.protected-runtime.yml"),
+    join(rootDir, "docker-compose.protected-runtime.yml"),
+  );
+  await copyFile(
     join(repoRoot, "scripts", "lib", "docker-build.sh"),
     join(rootDir, "scripts", "lib", "docker-build.sh"),
   );

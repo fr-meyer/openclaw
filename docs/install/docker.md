@@ -202,6 +202,17 @@ See [`openclaw channels`](/cli/channels) for credential-flag alternatives and ot
 
 ### Manual flow
 
+If `OPENCLAW_INSTALL_PROTECTED_TOOLS=1`, follow the
+[protected runtime setup/archive-staging route](/install/docker#protected-external-runtimes-linux-opt-in)
+instead of the bare build below. Bare `docker build` does not read saved `.env`
+values or Compose build arguments and otherwise defaults these tools off. For a
+manual build after setup has staged the approved archive, explicitly export its
+independently recorded hash and add both `--build-arg OPENCLAW_INSTALL_PROTECTED_TOOLS=1`
+and `--build-arg "OPENCLAW_PROTECTED_TOOLS_ARCHIVE_SHA256=${OPENCLAW_PROTECTED_TOOLS_ARCHIVE_SHA256}"`
+to the build command. Keep the saved `COMPOSE_FILE` selection, including all
+operator, extra-mount and protected-runtime overlays, for every Compose command
+below; do not replace it with only the base file.
+
 ```bash
 BUILD_GIT_COMMIT="$(git rev-parse HEAD)"
 BUILD_TIMESTAMP="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
@@ -397,6 +408,114 @@ Authenticated deep health snapshot:
 ```bash
 docker compose exec openclaw-gateway sh -lc 'node dist/index.js gateway health --token "$OPENCLAW_GATEWAY_TOKEN"'
 ```
+
+### Protected external runtimes (Linux, opt-in)
+
+Some external native runtimes need a durable Python installation, immutable
+artifacts and separately administered kernel mounts. OpenClaw does not install
+that product, relocate its credentials or provide its runtime admission. The
+Bookworm image already includes Python3 (Python3.11); retain a compatible image
+interpreter/stdlib when reusing an existing external venv. A persistent venv can
+still depend on an image executable through its interpreter symlink.
+
+Keep the runtime, its existing absolute console-script/import paths, SDK
+dependency site and artifacts on the existing durable home/state mount or
+explicit `OPENCLAW_EXTRA_MOUNTS`. Preserve container-side paths; do not copy a
+private product, dependency tree, authority record or credentials into this repo
+or image. Root-controlled independent authority must not become writable state
+in a user-owned workspace volume.
+
+**Optional userspace tools.** For native composefs preparation inside the
+container, the image can include the exact previously qualified Linux/amd64
+static composefs1.0.8 tools. This is a pinned local-artifact route, not a download
+or a reconstruction of their build recipe. Obtain an operator-owned uncompressed
+tar of the existing qualified prefix: the three executables and all upstream
+licenses/public source provenance (see `scripts/docker/protected-runtime-assets/README.md`).
+The validator requires an accepted-name license/provenance entry, not a complete
+license audit. The operator must verify all required notices and provenance.
+An enabled clean checkout build also requires this external archive: Git alone
+is not sufficient. Retain it with its immutable storage locator, independent hash,
+licenses and build provenance in an operator-owned durable artifact store; restore
+the same approved file on each build host. The asset README describes the
+retrieval/staging contract. No archive endpoint or source-rebuild route is supplied.
+Set these nonsecret build inputs before the supported setup command:
+
+```sh
+export OPENCLAW_INSTALL_PROTECTED_TOOLS=1
+export OPENCLAW_PROTECTED_TOOLS_ARCHIVE=/absolute/path/to/approved-tools.tar
+export OPENCLAW_PROTECTED_TOOLS_ARCHIVE_SHA256="<independently-recorded-sha256>"
+./scripts/docker/setup.sh
+```
+
+Setup validates/stages the archive; the image independently checks the archive,
+three executable pins and static ELF architecture before installing root-owned
+files at `/opt/openclaw/protected-runtime-tools`. Use that real prefix in the
+external runtime's existing trusted-tool descriptor; it is not a runtime approval
+and is not added to default PATH. The archive is ignored by Git and copied
+only into disposable build stages, not retained as a runtime layer. ARM64, unqualified binaries,
+links/special files, unexpected payload files and missing licenses are refused.
+For manual source builds, stage with setup first and pass the same two build args;
+Compose's build arguments also consume the saved values. A prebuilt image must
+already contain the requested tools; setup does not inject them into a running
+container. No compiler/private OpenSSL tree is added to the final image.
+
+Do not conflate tools with kernel features: `fsverity`/`libfsverity` and
+`erofs-utils` are separate admin/build utilities. A runtime may measure verity
+with `fcntl.ioctl` and mount through libc without invoking those CLIs.
+`mkcomposefs` is used by preparation; a host-installed binary is not automatically
+visible inside the Gateway filesystem. Existing `OPENCLAW_IMAGE_APT_PACKAGES` is
+still available for other actual image dependencies; it does not substitute a
+distro tool for the pinned artifacts or activate a host filesystem feature.
+
+**One read-only loop mapping, separately enabled.** Only after the responsible
+operator has authorized that deployment's device exposure:
+
+```sh
+export OPENCLAW_PROTECTED_RUNTIME=1
+export OPENCLAW_PROTECTED_LOOP_DEVICE=/dev/loopN # replace N with the approved selector
+./scripts/docker/setup.sh
+```
+
+Setup validates one `/dev/loop` numeric path and includes the versioned
+`docker-compose.protected-runtime.yml` overlay. It maps only that same path with
+`r` permission to the Gateway, explicitly drops SYS_ADMIN, and does not map
+loop-control, add privileges or mount anything. This profile cannot be combined
+with the Docker-socket sandbox. Do not add privileged, SYS_ADMIN/ALL capabilities,
+wildcard devices or Docker-socket overrides. The selector/configuration is not
+proof of device identity, UNIX access permissions, custody or runtime admission.
+Arbitrary manual overrides are not a protected-runtime security boundary.
+
+**Persistence and updates.** These opt-ins are disabled by default. Once
+configured, setup reloads its literal saved deployment settings from `.env`;
+explicit shell values (including empty ones) win. The existing nonsecret mount,
+image/build and port settings are preserved; token resolution remains with its
+existing owner. The supported generated Compose list is saved as `COMPOSE_FILE`,
+including extra mounts and operator overrides, so ordinary `docker compose pull`
+and `docker compose up -d --force-recreate` do not silently omit the profile.
+Rerunning setup uses the same list/settings. Do not replace it with a fixed
+`-f docker-compose.yml` command or hand-edit a generated extra-mount file.
+Use setup for source rebuilds so an approved archive is staged again as needed.
+Set `OPENCLAW_PROTECTED_RUNTIME=0` and rerun setup to remove the profile and clear
+its device selector; set `OPENCLAW_INSTALL_PROTECTED_TOOLS=0` for a subsequent
+image build without these tools. No volume/runtime artifact is deleted.
+
+**Maintenance still required.** The running kernel, fs-verity backing-filesystem
+feature, EROFS and strict-verity overlay support belong to the host, not Docker
+apt packages. An existing native host-admin procedure may enter the exact
+Gateway mount namespace **and filesystem root** (`nsenter -m --root`); do not give
+the Gateway SYS_ADMIN or add a monitor, controller, sidecar or Docker socket.
+After recreate/reboot, independently reselect/approve the device and use that
+runtime's supported re-provision/admission procedure before protected use. Old
+boot/namespace/device-bound receipts, mounts and readiness PASS do not transfer.
+Do not assume a persisted selector still refers to the same backing object.
+
+Image/config changes never authorize live device exposure, mounts, kernel
+changes or reboot. Schedule those under the existing separate host maintenance,
+preconditions and rollback plan. Until approved, leave the mapping disabled.
+Rollback selects the previous known image and Compose configuration, preserves
+all durable data/audit records, and requires the existing native cleanup/admission
+procedure for any live mounts; do not delete the last recovery copy or claim a
+protected-path PASS from this Docker configuration alone.
 
 ## Detailed topics
 
