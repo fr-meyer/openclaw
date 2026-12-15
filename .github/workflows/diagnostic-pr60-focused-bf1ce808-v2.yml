@@ -1,0 +1,69 @@
+name: One-off PR 60 verified regression
+on:
+  push:
+    branches: ['diagnostic/pr60-focused-bf1ce808-v2-20261215']
+    paths: ['.github/workflows/diagnostic-pr60-focused-bf1ce808-v2.yml']
+permissions:
+  contents: read
+concurrency:
+  group: pr60-focused-bf1ce808-v2-20261215
+  cancel-in-progress: false
+jobs:
+  focused-regression:
+    if: github.repository == 'fr-meyer/openclaw' && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify exact source then remove the workflow overlay
+        shell: bash
+        run: |
+          set -euo pipefail
+          base=bf1ce808d9556b692fb86b015c0be571e85d7adb
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-list --parents -n 1 HEAD)" = "$GITHUB_SHA $base"
+          test "$(git diff --name-only "$base" HEAD)" = ".github/workflows/diagnostic-pr60-focused-bf1ce808-v2.yml"
+          git checkout --detach "$base"
+          test "$(git rev-parse HEAD:src/agents/bash-tools.exec-background-followup.test.ts)" = 539ac31e064efeb601063b6c9fdcc96dcad0e797
+          printf 'test source: %s\n' "$(git rev-parse HEAD)"
+      - uses: ./.github/actions/setup-node-env
+        with:
+          node-version: "24.21.0"
+          cache-mode: "off"
+          install-bun: "false"
+          frozen-lockfile: "true"
+      - name: Run and verify the one regression file (zero tests fails)
+        shell: bash
+        run: |
+          set -euo pipefail
+          proof="$RUNNER_TEMP/pr60-vitest.json"
+          env -i PATH="$PATH" HOME="$RUNNER_TEMP" TMPDIR="$RUNNER_TEMP" CI=true \
+            timeout 180s node node_modules/vitest/vitest.mjs run \
+              --config test/vitest/vitest.infra.config.ts --maxWorkers=1 \
+              --passWithNoTests=false --reporter=json --outputFile="$proof" \
+              src/agents/bash-tools.exec-background-followup.test.ts
+          node --input-type=commonjs - "$proof" <<'NODE'
+          const fs = require("node:fs");
+          const assert = require("node:assert/strict");
+          const result = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
+          const file = "src/agents/bash-tools.exec-background-followup.test.ts";
+          const expected = ["explains mandatory terminal collection in a required running response","refuses successful turn return with a delivered running handle still uncollected","the same exec turn can finish after terminal poll is delivered","acknowledged terminal log is not the required terminal poll"];
+          assert.equal(result.success, true);
+          assert.equal(result.numFailedTests, 0);
+          assert.ok(result.numPassedTests >= expected.length);
+          assert.equal(result.testResults.length, 1);
+          const suite = result.testResults[0];
+          assert.ok(suite.name === file || suite.name.endsWith("/" + file), "Unexpected test file");
+          for (const name of expected) {
+            const outcomes = suite.assertionResults.filter((test) => test.title === name);
+            assert.equal(outcomes.length, 1, "Expected exactly one named case: " + name);
+            assert.equal(outcomes[0].status, "passed", name);
+            console.log("PASS: " + name);
+          }
+          console.log("FOCUSED_RECEIPT file=" + file + " suites=1 passed=" + result.numPassedTests + " expected_cases=4");
+          NODE
+          test -z "$(git status --porcelain --untracked-files=no)"
