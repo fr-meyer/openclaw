@@ -1,0 +1,74 @@
+name: PR 60 required-exec custody baseline
+
+on:
+  push:
+    branches:
+      - diagnostic/pr60-required-custody-19ab3f7
+    paths:
+      - .github/workflows/diagnostic-pr60-required-custody.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: diagnostic-pr60-required-custody-19ab3f7
+  cancel-in-progress: false
+
+jobs:
+  required-exec-custody:
+    if: github.repository == 'fr-meyer/openclaw' && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - name: Check out the immutable diagnostic commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Verify synthetic baseline, test blob, and exact scope
+        shell: bash
+        env:
+          GIT_TERMINAL_PROMPT: "0"
+        run: |
+          set -euo pipefail
+          synthetic=19ab3f7e08cf01f88ee34c27e2abc7a6deb3b653
+          base=db194b869cd43b84f75fb7473d56ad6fbb23536e
+          head=8e982229510214422e45b1b5b1fc62923087e91a
+          test_file=src/agents/bash-tools.exec-background-followup.test.ts
+          workflow=.github/workflows/diagnostic-pr60-required-custody.yml
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-list --parents -n 1 HEAD)" = "$GITHUB_SHA $synthetic"
+          parents="$(git cat-file -p "$synthetic" | awk 'BEGIN { header = 1 } NF == 0 { header = 0 } header && $1 == "parent" { print $2 }')"
+          test "$parents" = "$(printf '%s\n%s' "$base" "$head")"
+          test "$(git rev-parse "$synthetic:$test_file")" = f634ffde1fcf5efd476780ae6de9cbe069a82deb
+          test "$(git rev-parse "$GITHUB_SHA:$test_file")" = 539ac31e064efeb601063b6c9fdcc96dcad0e797
+          changes="$(git diff --name-only "$synthetic" "$GITHUB_SHA")"
+          test "$changes" = "$(printf '%s\n%s' "$workflow" "$test_file")"
+          refs="$(git ls-remote --exit-code origin refs/heads/main refs/pull/65/head refs/pull/65/merge)"
+          test "$(awk '$2 == "refs/heads/main" { print $1 }' <<<"$refs")" = "$base"
+          test "$(awk '$2 == "refs/pull/65/head" { print $1 }' <<<"$refs")" = "$head"
+          test "$(awk '$2 == "refs/pull/65/merge" { print $1 }' <<<"$refs")" = "$synthetic"
+          printf 'baseline=%s base=%s pr_head=%s diagnostic=%s\n' "$synthetic" "$base" "$head" "$GITHUB_SHA"
+
+      - name: Install the lockfile-selected dependencies
+        uses: ./.github/actions/setup-node-env
+        with:
+          node-version: "24.22.3"
+          cache-mode: "off"
+          install-bun: "false"
+          frozen-lockfile: "true"
+
+      - name: Check the exact file with the lock-pinned formatter
+        shell: bash
+        run: pnpm exec oxfmt --check src/agents/bash-tools.exec-background-followup.test.ts
+
+      - name: Run the single required-exec custody fixture file
+        shell: bash
+        env:
+          OPENCLAW_NODE_TEST_TARGETS_JSON: '["src/agents/bash-tools.exec-background-followup.test.ts"]'
+          OPENCLAW_VITEST_SHARD_NAME: diagnostic-pr60-required-exec-custody
+          OPENCLAW_VITEST_MAX_WORKERS: "2"
+          OPENCLAW_VITEST_NO_OUTPUT_TIMEOUT_MS: "300000"
+        run: node --import tsx scripts/ci-run-node-test-shard.mts
