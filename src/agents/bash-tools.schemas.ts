@@ -40,6 +40,11 @@ export const execSchema = Type.Object({
       description: "Milliseconds to yield; default10000.",
     }),
   ),
+  awaitResults: Type.Optional(
+    Type.Boolean({
+      description: "Terminal required; no deadline: poll after yield. No services.",
+    }),
+  ),
   background: Type.Optional(
     Type.Boolean({
       description: "Service; timeout applies.",
@@ -67,16 +72,16 @@ export const execSchema = Type.Object({
     }),
   ),
   host: optionalStringEnum(EXEC_TOOL_HOST_VALUES, {
-    description: "auto=host default.",
+    description: "auto=default.",
   }),
   ask: Type.Optional(
     Type.String({
-      description: "Tightens tools.exec.mode/host policy; channel-origin can't override ask=off.",
+      description: "Tightens tools.exec.mode/host policy; channel-origin obeys ask=off.",
     }),
   ),
   node: Type.Optional(
     Type.String({
-      description: "Node id/name; host=node.",
+      description: "id/name;host=node.",
     }),
   ),
 });

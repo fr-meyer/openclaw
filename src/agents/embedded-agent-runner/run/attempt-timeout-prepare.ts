@@ -1,5 +1,6 @@
-/** Owns the execution deadline, approval pauses, and one compaction grace. */
 import { MAX_TIMER_TIMEOUT_MS } from "@openclaw/normalization-core/number-coercion";
+/** Owns the execution deadline, approval pauses, and one compaction grace. */
+import { observeExecResultPhysicalWait } from "../../../infra/exec-request-context.js";
 import { observeAgentRunApprovalWait } from "../../agent-run-approval-wait.js";
 import type { AgentSession } from "../../sessions/index.js";
 import { log } from "../logger.js";
@@ -36,9 +37,12 @@ export function prepareEmbeddedAttemptTimeout(input: {
   let abortTimer: NodeJS.Timeout | undefined;
   let abortWarnTimer: NodeJS.Timeout | undefined;
   const approvalWait = observeAgentRunApprovalWait(attempt);
+  const physicalWait = observeExecResultPhysicalWait();
+  let approvalPending = false;
   const clearTimers = () => {
     deadline = { kind: "closed" };
     approvalWait.dispose();
+    physicalWait.dispose();
     runAbortSignal.removeEventListener("abort", clearTimers);
     clearTimeout(abortTimer);
     clearTimeout(abortWarnTimer);
@@ -114,7 +118,8 @@ export function prepareEmbeddedAttemptTimeout(input: {
     attempt.onAttemptDeadlineChanged?.({ kind: "bounded", deadlineAtMs: armed.deadlineAtMs });
   };
 
-  approvalWait.onChange = (pending) => {
+  const updatePause = () => {
+    const pending = approvalPending || physicalWait.pending;
     if (pending && deadline.kind === "bounded") {
       // Human review preserves the unused execution or compaction-grace budget;
       // the lane and async-task waiter must not retain its old wall-clock deadline.
@@ -129,11 +134,17 @@ export function prepareEmbeddedAttemptTimeout(input: {
       scheduleAbortTimer(deadline.remainingMs, deadline.compactionGraceUsed);
     }
   };
+  approvalWait.onChange = (pending) => {
+    approvalPending = pending;
+    updatePause();
+  };
+  physicalWait.onChange = updatePause;
   if (attempt.timeoutMs >= MAX_TIMER_TIMEOUT_MS) {
     attempt.onAttemptDeadlineChanged?.({ kind: "unlimited" });
   } else {
     scheduleAbortTimer(attempt.timeoutMs, false);
   }
+  updatePause();
   if (!runAbortSignal.aborted) {
     attempt.onAttemptTimeoutArmed?.();
   }

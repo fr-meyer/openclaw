@@ -67,6 +67,7 @@ export type ProcessGatewayAllowlistParams = {
   /** Validated exec input intent; a writable pipe must not escape a deferred invocation. */
   stdinMode?: "pipe-open";
   requireInlineApproval?: boolean;
+  requireTerminalCollection?: boolean;
   trustedSafeBinDirs?: ReadonlySet<string>;
 };
 
