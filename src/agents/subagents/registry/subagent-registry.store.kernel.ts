@@ -5,6 +5,10 @@ import { deferSqlitePostCommitPublication } from "../../../infra/sqlite-post-com
 import type { OpenClawStateDatabase } from "../../../state/openclaw-state-db-contract.js";
 import { ensureColumn, tableHasColumns } from "../../../state/openclaw-state-db-schema-helpers.js";
 import type { DB as OpenClawStateKyselyDatabase } from "../../../state/openclaw-state-db.generated.js";
+import type {
+  ManagedFlowNativeLaunchClaim,
+  ManagedFlowNativeKillClaim,
+} from "../../../tasks/managed-task-flow-kill-claim.worker.js";
 
 type SubagentRunsTable = OpenClawStateKyselyDatabase["subagent_runs"];
 type SubagentRegistryDatabase = Pick<OpenClawStateKyselyDatabase, "subagent_runs">;
@@ -14,6 +18,8 @@ export type SubagentRegistryWrite = {
   writeId: string;
   values: readonly BoundSubagentRunRecord[];
   deleteRunIds: readonly string[];
+  managedFlowLaunch?: { claim: ManagedFlowNativeLaunchClaim; runId: string; generation: number };
+  managedFlowKillClaim?: ManagedFlowNativeKillClaim;
 };
 
 const parentStoreSchemas = new WeakSet<DatabaseSync>();

@@ -12,6 +12,7 @@ import {
   assertAgentHarnessExecutionEnvironment,
   resolveAgentHarnessNativeToolPolicyRestricted,
 } from "../../harness/execution-environment.js";
+import type { PreparedNativeSessionRuntime } from "../../harness/prepared-native-session-runtime.types.js";
 import { getRegisteredAgentHarness } from "../../harness/registry.js";
 import { ensureSelectedAgentHarnessPlugin } from "../../harness/runtime-plugin.js";
 import { selectAgentHarness } from "../../harness/selection.js";
@@ -20,7 +21,6 @@ import { assertPluginHarnessConversationToolPolicySupport } from "../../harness/
 import type { AgentHarness } from "../../harness/types.js";
 import type { ModelCatalogEntry } from "../../model-catalog.types.js";
 import { resolveModelCandidateChain } from "../../model-fallback-candidates.js";
-import type { ModelRef } from "../../model-selection.js";
 import { resolveSelectedOpenAIRuntimeProvider } from "../../openai-routing.js";
 import { assertPreparedModelRuntimeInputCurrent } from "../../prepared-model-runtime.errors.js";
 import type { PreparedModelRuntimeSnapshot } from "../../prepared-model-runtime.js";
@@ -35,10 +35,7 @@ import {
   resolveHookModelSelection,
 } from "./setup.js";
 
-export type PreparedNativeSessionRuntime = {
-  harness: AgentHarness;
-  assertCurrent: () => Promise<void>;
-} & ({ auth: "native"; modelRef?: ModelRef } | { auth: "host"; modelRef: ModelRef });
+export type { PreparedNativeSessionRuntime } from "../../harness/prepared-native-session-runtime.types.js";
 
 function prepareNativeSessionRuntime(
   runParams: RunEmbeddedAgentInternalParams,

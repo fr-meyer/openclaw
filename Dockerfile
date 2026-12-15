@@ -228,6 +228,43 @@ ARG OPENCLAW_NODE_BOOKWORM_SLIM_DIGEST
 LABEL org.opencontainers.image.base.name="docker.io/library/node:24-bookworm-slim" \
   org.opencontainers.image.base.digest="${OPENCLAW_NODE_BOOKWORM_SLIM_DIGEST}"
 
+# Install missing runtime utilities and the OpenMP library required by llama-server.
+# `ca-certificates` ships in `bookworm` (full) but not in `bookworm-slim`,
+# so it must be installed explicitly here. Without it `/etc/ssl/certs/`
+# stays empty and every HTTPS outbound dies at TLS handshake with
+# `error setting certificate file`.
+# The runtime image must include the SSH client because the sandbox backend
+# spawns `ssh` directly, and bookworm-slim does not provide it.
+# Apply current Debian point-release security fixes even when the pinned base
+# digest predates them, without waiting for a base-digest refresh.
+RUN --mount=type=cache,id=openclaw-bookworm-apt-cache,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,id=openclaw-bookworm-apt-lists,target=/var/lib/apt,sharing=locked \
+    apt-get update && \
+    DEBIAN_FRONTEND=noninteractive apt-get dist-upgrade -y && \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+      ca-certificates curl git hostname libgomp1 lsof openssh-client openssl procps python3 tini && \
+    update-ca-certificates
+
+# Optional pre-qualified Linux/amd64 userspace tools. Reuse the runtime's
+# Python closure; only validated output crosses into the final image. Context
+# COPY follows the existing supported Podman/Buildah disposable-stage pattern.
+FROM base-runtime AS protected-tools
+ARG OPENCLAW_INSTALL_PROTECTED_TOOLS=0
+ARG OPENCLAW_PROTECTED_TOOLS_ARCHIVE_SHA256=""
+ARG TARGETARCH
+COPY scripts/docker/install-protected-tools.py /tmp/install-protected-tools.py
+COPY scripts/docker/protected-runtime-assets/ /tmp/protected-runtime-assets/
+RUN mkdir -p /out && \
+    case "$OPENCLAW_INSTALL_PROTECTED_TOOLS" in \
+      0|"") ;; \
+      1) python3 -I -S -B /tmp/install-protected-tools.py install \
+           --archive /tmp/protected-runtime-assets/composefs-tools.tar \
+           --sha256 "$OPENCLAW_PROTECTED_TOOLS_ARCHIVE_SHA256" \
+           --arch "$TARGETARCH" \
+           --destination /out/opt/openclaw/protected-runtime-tools ;; \
+      *) echo "OPENCLAW_INSTALL_PROTECTED_TOOLS must be 0 or 1" >&2; exit 1 ;; \
+    esac
+
 # ── Stage 3: Runtime ────────────────────────────────────────────
 FROM base-runtime
 ARG OPENCLAW_BUNDLED_PLUGIN_DIR
@@ -245,22 +282,7 @@ LABEL org.opencontainers.image.source="https://github.com/openclaw/openclaw" \
 
 WORKDIR /app
 
-# Install missing runtime utilities and the OpenMP library required by llama-server.
-# `ca-certificates` ships in `bookworm` (full) but not in `bookworm-slim`,
-# so it must be installed explicitly here. Without it `/etc/ssl/certs/`
-# stays empty and every HTTPS outbound dies at TLS handshake with
-# `error setting certificate file`.
-# The runtime image must include the SSH client because the sandbox backend
-# spawns `ssh` directly, and bookworm-slim does not provide it.
-# Apply current Debian point-release security fixes even when the pinned base
-# digest predates them, without waiting for a base-digest refresh.
-RUN --mount=type=cache,id=openclaw-bookworm-apt-cache,target=/var/cache/apt,sharing=locked \
-    --mount=type=cache,id=openclaw-bookworm-apt-lists,target=/var/lib/apt,sharing=locked \
-    apt-get update && \
-    DEBIAN_FRONTEND=noninteractive apt-get dist-upgrade -y && \
-    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-      ca-certificates curl git hostname libgomp1 lsof openssh-client openssl procps python3 tini && \
-    update-ca-certificates
+COPY --from=protected-tools /out/ /
 
 # Keep npm as an operator-facing capability while replacing the base image's
 # bundled CLI dependency tree with the current release. The published package

@@ -106,6 +106,7 @@ function retentionCapNote(session: Pick<ProcessSession, "totalOutputChars" | "ag
 const MAX_POLL_WAIT_MS = 30_000;
 
 type RunningSessionRuntime = {
+  execution?: ProcessSession["execution"];
   stdinWritable: boolean;
   waitingForInput: boolean;
   idleMs: number;
@@ -124,6 +125,7 @@ function isWritableStdin(stdin: ManagedRunStdin | undefined): stdin is ManagedRu
 
 function runningSessionInputDetails(runtime: RunningSessionRuntime) {
   return {
+    ...(runtime.execution ? { execution: runtime.execution } : {}),
     stdinWritable: runtime.stdinWritable,
     waitingForInput: runtime.waitingForInput,
     idleMs: runtime.idleMs,
@@ -176,6 +178,7 @@ function isConfirmedRequestedStop(session: ProcessSession): boolean {
 
 function finishedSessionDetails(sessionId: string, finished: ProcessSession) {
   return {
+    ...(finished.execution ? { execution: finished.execution } : {}),
     status:
       finished.terminalStatus === "completed" || isConfirmedRequestedStop(finished)
         ? "completed"
@@ -290,6 +293,7 @@ export function createProcessTool(
     const stdinWritable = isWritableStdin(session.stdin);
     return {
       stdinWritable,
+      ...(session.execution ? { execution: session.execution } : {}),
       waitingForInput: stdinWritable && idleMs >= inputWaitIdleMs,
       idleMs,
       lastOutputAt,
@@ -429,6 +433,7 @@ export function createProcessTool(
         text: string,
       ): AgentToolResult<unknown> =>
         textResult(text, {
+          ...(sessionLocal.execution ? { execution: sessionLocal.execution } : {}),
           status: "running",
           sessionId: params.sessionId,
           name: deriveSessionName(sessionLocal.command),

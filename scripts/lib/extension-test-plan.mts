@@ -41,6 +41,7 @@ const repoRoot = path.resolve(import.meta.dirname, "..", "..");
 const TRACKED_EXTENSION_TEST_PATHSPECS = [
   `:(glob)${BUNDLED_PLUGIN_ROOT_DIR}/**/*.test.ts`,
   `:(glob)${BUNDLED_PLUGIN_ROOT_DIR}/**/*.test.tsx`,
+  `:(glob)${BUNDLED_PLUGIN_ROOT_DIR}/**/*.test.mjs`,
 ];
 /** Default number of shards for broad bundled extension test batches. */
 export const DEFAULT_EXTENSION_TEST_SHARD_COUNT = 8;
@@ -203,7 +204,7 @@ function loadTrackedRepoTestFiles() {
       listTrackedTestPlanFiles(repoRoot, TRACKED_EXTENSION_TEST_PATHSPECS)?.filter(
         (line) =>
           !isSkippedTrackedTestFile(line) &&
-          (line.endsWith(".test.ts") || line.endsWith(".test.tsx")),
+          (line.endsWith(".test.ts") || line.endsWith(".test.tsx") || line.endsWith(".test.mjs")),
       ) ?? null;
   }
   return trackedRepoTestFiles;
@@ -248,7 +249,12 @@ function listFilesystemTestFiles(rootPath: string, cwd = repoRoot) {
         stack.push(fullPath);
         continue;
       }
-      if (entry.isFile() && (fullPath.endsWith(".test.ts") || fullPath.endsWith(".test.tsx"))) {
+      if (
+        entry.isFile() &&
+        (fullPath.endsWith(".test.ts") ||
+          fullPath.endsWith(".test.tsx") ||
+          fullPath.endsWith(".test.mjs"))
+      ) {
         files.push(normalizeRelative(path.relative(cwd, fullPath)));
       }
     }

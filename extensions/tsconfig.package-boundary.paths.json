@@ -957,6 +957,9 @@
       ],
       "openclaw/plugin-sdk/secret-egress-runtime": [
         "../packages/plugin-sdk/dist/src/plugin-sdk/secret-egress-runtime.d.ts"
+      ],
+      "openclaw/plugin-sdk/test-temp-dir": [
+        "../packages/plugin-sdk/dist/src/plugin-sdk/test-temp-dir.d.ts"
       ]
     }
   }

@@ -27,8 +27,7 @@ import { stripMalformedXmlArgValueSuffixFromKeys } from "./agent-tools.params.js
 import { DEFAULT_PATH, applyPathPrepend, applyShellPath } from "./bash-tools.exec-runtime.js";
 import type { ExecToolDefaults } from "./bash-tools.exec-types.js";
 import { type ExecWorkdirResolution, resolveExecWorkdir } from "./bash-tools.exec-workdir.js";
-import { buildSandboxEnv, coerceEnv } from "./bash-tools.shared.js";
-import type { BashSandboxConfig } from "./bash-tools.shared.js";
+import { buildSandboxEnv, coerceEnv, type BashSandboxConfig } from "./bash-tools.shared.js";
 import { prepareGitHubToolEnvironment } from "./github-tool-identity.js";
 import { sanitizeEnvVars } from "./sandbox/sanitize-env-vars.js";
 import { ToolInputError } from "./tools/common.js";
@@ -41,6 +40,7 @@ export type ExecToolArgs = Record<string, unknown> & {
   background?: boolean;
   timeoutSeconds?: number;
   pty?: boolean;
+  stdin?: "closed" | "pipe";
   elevated?: boolean;
   host?: string;
   ask?: string;
@@ -64,9 +64,24 @@ const resolvedExecWorkdirPreparedStates = new WeakMap<
   ExecToolArgs,
   ResolvedExecWorkdirPreparedState
 >();
-const XML_ARG_VALUE_EXEC_PARAM_KEYS = ["command", "workdir", "host", "ask", "node"] as const;
+const XML_ARG_VALUE_EXEC_PARAM_KEYS = [
+  "command",
+  "workdir",
+  "host",
+  "ask",
+  "node",
+  "stdin",
+] as const;
 
 export function assertSupportedExecParams(args: unknown): void {
+  if (isRecord(args) && args.stdin !== undefined) {
+    if (args.stdin !== "closed" && args.stdin !== "pipe") {
+      throw new ToolInputError('exec parameter "stdin" must be "closed" or "pipe"');
+    }
+    if (args.pty === true) {
+      throw new ToolInputError('exec parameter "stdin" cannot be combined with "pty": true');
+    }
+  }
   if (isRecord(args) && Object.hasOwn(args, "timeout")) {
     throw new ToolInputError(
       'exec parameter "timeout" is unsupported; use "timeoutSeconds" instead',

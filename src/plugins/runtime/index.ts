@@ -19,6 +19,7 @@ import {
   resolveNativePluginModelAuth,
   resolveNativePluginModelConfig,
 } from "../loader-runtime-load.js";
+import { associateManagedTaskFlowFacet } from "./managed-task-flow-facet.js";
 import { createRuntimeAgent } from "./runtime-agent.js";
 import { createRuntimeBase } from "./runtime-base.js";
 import { createRuntimeChannel } from "./runtime-channel.js";
@@ -279,6 +280,9 @@ export const createPluginRuntime: PluginRuntimeFactory = (
   ] as const) {
     const value = runtime[key];
     Object.defineProperty(runtime, key, { get: () => value });
+  }
+  if (_options.managedTaskFlow) {
+    associateManagedTaskFlowFacet(runtime, _options.managedTaskFlow);
   }
   return runtime;
 };

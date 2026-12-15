@@ -8,6 +8,7 @@ import { sliceUtf16Safe } from "@openclaw/normalization-core/utf16-slice";
 import type { EventSessionRoutingPolicy } from "../infra/event-session-routing.js";
 import type {
   ManagedRunStdin,
+  ProcessExecutionFacts,
   ProcessRunActivity,
   TerminationReason,
 } from "../process/supervisor/types.js";
@@ -55,6 +56,8 @@ type PendingPollDelivery = {
 
 /** One process record from execution through completed retention. */
 export interface ProcessSession {
+  /** An admitted source that failed capture must not become an anonymous passive event. */
+  execSourceRequired?: boolean;
   id: string;
   command: string;
   scopeKey?: string;
@@ -78,6 +81,8 @@ export interface ProcessSession {
   child?: ChildProcessWithoutNullStreams;
   /** Retain the exact process producer while backend finalization is pending. */
   processActivity?: ProcessRunActivity;
+  /** Same admitted native launch facts retained through terminal collection. */
+  execution?: ProcessExecutionFacts;
   stdin?: ManagedRunStdin;
   pid?: number;
   startedAt: number;
@@ -384,6 +389,13 @@ export function getActiveBackgroundExecSessionCount(): number {
     }
   }
   return count;
+}
+
+export function waitForExecSession(session: ProcessSession): Promise<void> {
+  const active = activeExecSessions.get(session.id);
+  return active?.session === session
+    ? (active.settled ??= createDeferredCore()).promise
+    : Promise.resolve();
 }
 
 /** Joins registered exec cleanup, including foreground and hidden processes. */

@@ -145,18 +145,40 @@ describe("prepareAgentRunTaskTracking", () => {
 
   it("registers plugin work only after its lookup settles", async () => {
     const lookup = delayLookup();
-    const params = parameters({ client: pluginClient() });
+    const admissionRetired = new Error("registration admission retired");
+    let admitted = true;
+    const assertCurrent = vi.fn(() => {
+      if (!admitted) {
+        throw admissionRetired;
+      }
+    });
+    const params = parameters({
+      client: pluginClient(),
+      assertResumeAdmissionCurrent: assertCurrent,
+    });
     const preparation = prepareAgentRunTaskTracking(params);
     try {
       await Promise.resolve();
       expect(mocks.registerSubagentRun).not.toHaveBeenCalled();
+      expect(assertCurrent).toHaveBeenCalledTimes(1);
       lookup.resolve(undefined);
       await expect(preparation).resolves.toEqual({ taskTrackingMode: "plugin_subagent" });
       expect(mocks.registerSubagentRun).toHaveBeenCalledOnce();
       expect(mocks.registerSubagentRun).toHaveBeenCalledWith(
         expect.objectContaining({ runId, childSessionKey, task: "Continue the child task" }),
-        { assertCurrent: params.assertResumeAdmissionCurrent },
+        { assertCurrent: expect.any(Function), managedFlowLaunch: undefined },
       );
+      const options: { assertCurrent: () => void } | undefined =
+        mocks.registerSubagentRun.mock.calls[0]?.[1];
+      if (!options) {
+        throw new Error("Expected the retained plugin registration guard");
+      }
+      const admissionChecks = assertCurrent.mock.calls.length;
+      expect(options.assertCurrent).not.toThrow();
+      expect(assertCurrent).toHaveBeenCalledTimes(admissionChecks + 1);
+      admitted = false;
+      expect(options.assertCurrent).toThrow(admissionRetired);
+      expect(assertCurrent).toHaveBeenCalledTimes(admissionChecks + 2);
     } finally {
       lookup.resolve(undefined);
       await Promise.allSettled([lookup.promise, preparation]);

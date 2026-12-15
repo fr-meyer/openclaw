@@ -5,9 +5,14 @@ import { createNonExitingRuntime } from "../src/runtime.js";
 import { WizardSession } from "../src/wizard/session.js";
 
 const guardedFetch = vi.hoisted(() => vi.fn());
-const loopback = vi.hoisted<{ port: number; boundPorts: number[] }>(() => ({
+const loopback = vi.hoisted<{
+  port: number;
+  boundPorts: number[];
+  closedAttempts: number[];
+}>(() => ({
   port: 0,
   boundPorts: [],
+  closedAttempts: [],
 }));
 vi.mock("openclaw/plugin-sdk/ssrf-runtime", () => ({ fetchWithSsrFGuard: guardedFetch }));
 vi.mock("node:http", async (importOriginal) => {
@@ -26,6 +31,8 @@ vi.mock("node:http", async (importOriginal) => {
             if (address && typeof address !== "string") {
               loopback.port = address.port;
               loopback.boundPorts.push(address.port);
+              const attempt = loopback.boundPorts.length;
+              server.once("close", () => loopback.closedAttempts.push(attempt));
             }
           });
         }
@@ -35,6 +42,28 @@ vi.mock("node:http", async (importOriginal) => {
     },
   };
 });
+
+function classifyRetryError(error: string | undefined): string {
+  switch (error) {
+    case undefined:
+      return "missing";
+    case "Login cancelled":
+      return "login-cancelled";
+    case "Sign-in timed out":
+    case "The operation was aborted due to timeout":
+      return "sign-in-timeout";
+    case "wizard: session not running":
+      return "wizard-not-running";
+    default:
+      if (error.startsWith("listen EADDRINUSE:")) {
+        return "listen-EADDRINUSE";
+      }
+      if (error.startsWith("listen EACCES:")) {
+        return "listen-EACCES";
+      }
+      return "unrecognized-message-omitted";
+  }
+}
 
 it("releases the SIWC callback port when OAuth expires before the wizard note is acknowledged", async () => {
   const method = buildOpenAIProvider().auth.find((entry) => entry.id === "siwc");
@@ -68,6 +97,7 @@ it("releases the SIWC callback port when OAuth expires before the wizard note is
     timeout.abort(new DOMException("Sign-in timed out", "TimeoutError"));
     // Retry only after the expired runner has released its callback listener.
     await session.whenSettled();
+    const closedAttemptsAtSettlement = [...loopback.closedAttempts];
     expect(await session.next()).toMatchObject({
       done: true,
       status: "error",
@@ -76,7 +106,19 @@ it("releases the SIWC callback port when OAuth expires before the wizard note is
 
     retry = start();
     // SIWC publishes this note only after its callback listener has bound successfully.
-    expect(await retry.next()).toMatchObject({
+    const retryNext = await retry.next();
+    const retryDiagnostic = retryNext.done
+      ? JSON.stringify({
+          status: retryNext.status,
+          errorCategory: classifyRetryError(retryNext.error),
+          errorLength: retryNext.error?.length,
+          port: loopback.port,
+          boundPorts: loopback.boundPorts.slice(0, 2),
+          closedAttemptsAtSettlement: closedAttemptsAtSettlement.slice(0, 2),
+          closedAttemptsAtRetryResult: loopback.closedAttempts.slice(0, 2),
+        })
+      : undefined;
+    expect(retryNext, retryDiagnostic).toMatchObject({
       done: false,
       step: {
         type: "note",

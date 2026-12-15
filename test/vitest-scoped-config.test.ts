@@ -876,7 +876,7 @@ describe("scoped vitest configs", () => {
   it("normalizes extension include patterns relative to the scoped dir", () => {
     const testConfig = requireTestConfig(defaultExtensionsConfig);
     expect(testConfig.dir).toBe(path.join(process.cwd(), "extensions"));
-    expect(testConfig.include).toEqual(["**/*.test.ts"]);
+    expect(testConfig.include).toEqual(["**/*.test.{ts,mjs}"]);
   });
 
   it("normalizes extension provider include patterns relative to the scoped dir", () => {
