@@ -17,6 +17,7 @@ import {
   bindGatewayContextResolver,
   getGatewayContextResolver,
 } from "./runtime/gateway-request-scope.js";
+import { associateManagedTaskFlowFacet } from "./runtime/managed-task-flow-facet.js";
 import { createRuntimeBase } from "./runtime/runtime-base.js";
 import type {
   CreatePluginRuntimeOptions,
@@ -339,6 +340,12 @@ export function createLazyPluginRuntime(params: {
   // Reserve this proxy's private owner slot without initializing its broad runtime.
   prepareGatewayContextBindingOwner(runtime);
   preparingOwner = false;
+  const managedTaskFlow = params.runtimeOptions?.managedTaskFlow;
+  if (managedTaskFlow) {
+    // Associate the real loader facade without resolving its broad runtime.
+    // The original Gateway issuer remains the only authority source.
+    associateManagedTaskFlowFacet(runtime, managedTaskFlow);
+  }
   // Injected accessors remain deferred. A plain host facet can carry its owner
   // without reading a lazy runtime surface or initializing broad services.
   const subagent: unknown = params.runtimeOptions

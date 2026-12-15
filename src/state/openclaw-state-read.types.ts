@@ -51,6 +51,7 @@ import type {
   ConversationRef,
   SessionBindingRecord,
 } from "../infra/outbound/session-binding.types.js";
+import type { SqliteWorkerCommand } from "../infra/sqlite-worker-contract.js";
 import type { SqliteWorkerStateContext } from "../infra/sqlite-worker-state-context.js";
 import type {
   readInterruptedUpdateCandidate,
@@ -68,6 +69,7 @@ import type {
 } from "../plugin-state/plugin-blob-worker-contract.js";
 import type { AsyncWorkScope } from "../shared/async-work-scope.js";
 import type { SkillLibraryReadOnlyOperations } from "../skills/library/selection-read.kernel.js";
+import type { ManagedTaskFlowReadOperations } from "../tasks/managed-task-flow-contract.js";
 import type {
   TaskRegistryMutationScope,
   TaskRegistryStoreSnapshot,
@@ -111,6 +113,7 @@ export type OpenClawStateReadAuthority = {
 };
 
 export type OpenClawStateReadCommand =
+  | SqliteWorkerCommand<ManagedTaskFlowReadOperations>
   | { type: "deliveryQueue.outbound"; id?: string; mode: "pending" | "unfinished" }
   | { type: "config.snapshot.read" }
   | { type: "acpSessions.metadata"; entries: readonly AcpSessionReadInput[] }
@@ -206,6 +209,14 @@ export type OpenClawStateReadRequest = {
   command: OpenClawStateReadCommand | { type: "admit" };
 };
 export type OpenClawStateReadReply = (
+  | {
+      [Kind in keyof ManagedTaskFlowReadOperations]: {
+        ok: true;
+        type: Kind;
+        sourceAdmitted: true;
+        value: ManagedTaskFlowReadOperations[Kind]["output"];
+      };
+    }[keyof ManagedTaskFlowReadOperations]
   | {
       ok: true;
       type: "deliveryQueue.outbound";

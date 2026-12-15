@@ -94,6 +94,104 @@ function emitLifecycleReceipts(directory, identity) {
   let captured = 0;
   let visited = 0;
   const hooks = /^(?:task|beforeEach|beforeAll|afterEach|afterAll|qa-cleanup|file-teardown)$/u;
+  const nativeLifecycleSpanLabels = new Set([
+    "config-rpc.server-start",
+    "config-rpc.handle-published",
+    "config-rpc.server-close",
+    "gateway.close-prelude",
+    "gateway.close-prepare",
+    "config.snapshot",
+    "config.auth",
+    "runtime.config",
+    "plugins.bootstrap",
+    "gateway.kernel-state",
+    "gateway.lifecycle",
+    "gateway.core-runtime",
+    "gateway.request-runtime",
+    "gateway.shutdown-runtime-import",
+    "gateway.active-work-import",
+    "gateway.ws-attach",
+    "gateway.ws-imports",
+    "http.listen",
+    "runtime.post-attach",
+    "plugins.runtime-post-bind",
+    "post-attach.log",
+    "post-attach.system-ca",
+    "sidecars.acp.identity-reconcile",
+    "sidecars.acp.runtime-ready",
+    "sidecars.channel-skip",
+    "sidecars.channel-start",
+    "sidecars.channels",
+    "sidecars.chat-metadata",
+    "sidecars.internal-hooks",
+    "sidecars.main-session-recovery",
+    "sidecars.main-session-recovery-load",
+    "sidecars.main-session-recovery-scan",
+    "sidecars.model-auth",
+    "sidecars.model-runtime",
+    "sidecars.plugin-services",
+    "sidecars.reply-runtime",
+    "sidecars.total",
+    "shutdown.connection-dependent-sidecars",
+    "shutdown.received-connection-work",
+    "shutdown.terminal-sessions",
+    "shutdown.gateway-lifetime-sidecars",
+    "shutdown.post-ready-sidecars",
+    "shutdown.gateway_stop-plugin-hooks",
+    "shutdown.gateway-close-prelude",
+    "shutdown.late-sidecar-cleanup",
+    "shutdown.gateway-close",
+    "restart.close.acp-session-manager",
+    "restart.close.bundle-runtimes",
+    "restart.close.channels",
+    "restart.close.config-reloader",
+    "restart.close.gmail-watcher",
+    "restart.close.http-server",
+    "restart.close.plugin-services",
+    "restart.close.reply-drain",
+    "restart.close.session-end-drain",
+    "restart.close.websocket-server",
+  ]);
+
+  function span(value) {
+    try {
+      if (!value || typeof value !== "object") {
+        return undefined;
+      }
+      const { owner, event, spanId, generation, atMs, parentSpanId, targetGeneration } = value;
+      if (
+        typeof owner !== "string" ||
+        owner.length > 64 ||
+        !nativeLifecycleSpanLabels.has(owner) ||
+        typeof event !== "string" ||
+        !["begin", "complete", "failed", "mark"].includes(event) ||
+        !Number.isSafeInteger(spanId) ||
+        spanId <= 0 ||
+        !Number.isSafeInteger(generation) ||
+        generation <= 0 ||
+        !Number.isSafeInteger(atMs) ||
+        atMs < 0 ||
+        (parentSpanId !== undefined &&
+          (!Number.isSafeInteger(parentSpanId) || parentSpanId <= 0)) ||
+        (targetGeneration !== undefined &&
+          (!Number.isSafeInteger(targetGeneration) || targetGeneration < 0))
+      ) {
+        return undefined;
+      }
+      return {
+        owner,
+        event,
+        spanId,
+        generation,
+        atMs,
+        ...(parentSpanId !== undefined ? { parentSpanId } : {}),
+        ...(targetGeneration !== undefined ? { targetGeneration } : {}),
+      };
+    } catch {
+      // Invalid/accessor-backed span metadata is unavailable; retain no unchecked values.
+      return undefined;
+    }
+  }
   function phase(value) {
     if (
       !value ||
@@ -156,7 +254,26 @@ function emitLifecycleReceipts(directory, identity) {
         if (value.version !== 1 || !Number.isSafeInteger(value.workerPid) || value.workerPid <= 0) {
           continue;
         }
+        const pendingInput = value.pendingSpans;
+        const recentInput = value.spanEvents;
+        const pendingSpans = Array.isArray(pendingInput)
+          ? pendingInput.slice(0, 4).map(span).filter(Boolean)
+          : [];
+        const spanEvents = Array.isArray(recentInput)
+          ? recentInput.slice(-8).map(span).filter(Boolean)
+          : [];
+        const pendingLoss =
+          !Array.isArray(pendingInput) ||
+          pendingInput.length > 4 ||
+          pendingSpans.length !== Math.min(pendingInput.length, 4);
+        const recentLoss =
+          !Array.isArray(recentInput) ||
+          recentInput.length > 8 ||
+          spanEvents.length !== Math.min(recentInput.length, 8);
         const projected = {
+          pendingSpans,
+          spanEvents,
+          spansTruncated: value.spansTruncated === true || pendingLoss || recentLoss,
           enteredWithoutCompletion: Array.isArray(value.enteredWithoutCompletion)
             ? value.enteredWithoutCompletion.slice(0, 8).map(phase).filter(Boolean)
             : [],

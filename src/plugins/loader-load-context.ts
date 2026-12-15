@@ -388,6 +388,7 @@ export function resolvePluginLoadCacheContext(options: PluginLoadOptions = {}) {
     runtimeSubagentMode,
     runtimeBindingIdentity: JSON.stringify({
       capabilityCatalogContext: resolveRuntimeBindingCacheId(options.capabilityCatalogContext),
+      managedTaskFlow: resolveRuntimeBindingCacheId(options.runtimeOptions?.managedTaskFlow),
       modelAuth: resolveRuntimeBindingCacheId(options.runtimeOptions?.modelAuth),
       modelConfig: resolveRuntimeBindingCacheId(options.runtimeOptions?.modelConfig),
       nodes: resolveRuntimeBindingCacheId(options.runtimeOptions?.nodes),

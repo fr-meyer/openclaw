@@ -61,6 +61,8 @@ import {
   selectSkillLibraryRevisionMetadataBatch,
   selectSkillLibraryRevisionManifestsBatch,
 } from "../skills/library/selection-read.kernel.js";
+import { isManagedTaskFlowReadCommand } from "../tasks/managed-task-flow-contract.js";
+import { executeManagedTaskFlowReadCommand } from "../tasks/managed-task-flow.worker.js";
 import {
   readTaskRegistryMutationSnapshotInDatabase,
   readTaskRegistrySnapshot,
@@ -191,6 +193,61 @@ serveOwnedWorkerTasks(
             return withOpenClawStateReadOnlyLocation(
               ({ db }) => {
                 sourceAdmitted = true;
+                if (isManagedTaskFlowReadCommand(command)) {
+                  switch (command.type) {
+                    case "tasks.managedFlows.capacitySnapshot":
+                      return {
+                        ok: true,
+                        type: command.type,
+                        sourceAdmitted,
+                        value:
+                          executeManagedTaskFlowReadCommand<"tasks.managedFlows.capacitySnapshot">(
+                            { db, path: input.databasePath },
+                            command,
+                          ),
+                      };
+                    case "tasks.managedFlows.get":
+                      return {
+                        ok: true,
+                        type: command.type,
+                        sourceAdmitted,
+                        value: executeManagedTaskFlowReadCommand<"tasks.managedFlows.get">(
+                          { db, path: input.databasePath },
+                          command,
+                        ),
+                      };
+                    case "tasks.managedFlows.list":
+                      return {
+                        ok: true,
+                        type: command.type,
+                        sourceAdmitted,
+                        value: executeManagedTaskFlowReadCommand<"tasks.managedFlows.list">(
+                          { db, path: input.databasePath },
+                          command,
+                        ),
+                      };
+                    case "tasks.runs.get":
+                      return {
+                        ok: true,
+                        type: command.type,
+                        sourceAdmitted,
+                        value: executeManagedTaskFlowReadCommand<"tasks.runs.get">(
+                          { db, path: input.databasePath },
+                          command,
+                        ),
+                      };
+                    case "tasks.runs.list":
+                      return {
+                        ok: true,
+                        type: command.type,
+                        sourceAdmitted,
+                        value: executeManagedTaskFlowReadCommand<"tasks.runs.list">(
+                          { db, path: input.databasePath },
+                          command,
+                        ),
+                      };
+                  }
+                }
                 if (command.type === "deliveryQueue.outbound") {
                   // Custody reads retain queue ownership admission even on a read-only connection.
                   assertOpenClawStateWriteAllowed({

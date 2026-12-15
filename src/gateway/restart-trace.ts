@@ -1,6 +1,7 @@
 // Gateway restart timing trace helpers.
 // Emits opt-in restart handoff diagnostics with bounded metric formatting.
 import { performance } from "node:perf_hooks";
+import { observeDiagnosticsTimelineSpan } from "../infra/diagnostics-timeline.js";
 import { isTruthyEnvValue } from "../infra/env.js";
 import { createSubsystemLogger } from "../logging/subsystem.js";
 
@@ -143,21 +144,34 @@ export async function measureGatewayRestartTrace<T>(
   run: () => Promise<T> | T,
   metrics?: RestartTraceMetrics | (() => RestartTraceMetrics | undefined),
 ): Promise<T> {
-  if (!isGatewayRestartTraceActive()) {
-    return await run();
-  }
-  const before = nowMs();
+  const finishObservation = observeDiagnosticsTimelineSpan(name);
+  let observationFailed = true;
   try {
-    return await run();
+    if (!isGatewayRestartTraceActive()) {
+      const result = await run();
+      observationFailed = false;
+      return result;
+    }
+    const before = nowMs();
+    try {
+      const result = await run();
+      observationFailed = false;
+      return result;
+    } finally {
+      const now = nowMs();
+      emitRestartTrace(
+        name,
+        now - before,
+        now - startedAt,
+        typeof metrics === "function" ? metrics() : metrics,
+      );
+      lastAt = now;
+    }
+  } catch (error) {
+    observationFailed = true;
+    throw error;
   } finally {
-    const now = nowMs();
-    emitRestartTrace(
-      name,
-      now - before,
-      now - startedAt,
-      typeof metrics === "function" ? metrics() : metrics,
-    );
-    lastAt = now;
+    finishObservation(observationFailed);
   }
 }
 
