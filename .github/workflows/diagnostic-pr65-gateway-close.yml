@@ -1,0 +1,74 @@
+name: PR 65 gateway shutdown diagnostic
+
+on:
+  push:
+    branches:
+      - diagnostic/pr65-gateway-close-19ab3f7
+    paths:
+      - .github/workflows/diagnostic-pr65-gateway-close.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: diagnostic-pr65-gateway-close-19ab3f7
+  cancel-in-progress: false
+
+jobs:
+  gateway-close:
+    if: github.repository == 'fr-meyer/openclaw' && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - name: Check out the designated PR test merge
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: 19ab3f7e08cf01f88ee34c27e2abc7a6deb3b653
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Verify PR merge identity and current refs
+        shell: bash
+        env:
+          GIT_TERMINAL_PROMPT: "0"
+        run: |
+          set -euo pipefail
+          merge=19ab3f7e08cf01f88ee34c27e2abc7a6deb3b653
+          base=db194b869cd43b84f75fb7473d56ad6fbb23536e
+          head=8e982229510214422e45b1b5b1fc62923087e91a
+          test "$(git rev-parse HEAD)" = "$merge"
+          test "$(git rev-parse HEAD^1)" = "$base"
+          test "$(git rev-parse HEAD^2)" = "$head"
+          test "$(git rev-list --parents -n 1 HEAD)" = "$merge $base $head"
+          refs="$(git ls-remote --exit-code origin refs/heads/main refs/pull/65/head refs/pull/65/merge)"
+          test "$(awk '$2 == "refs/heads/main" { print $1 }' <<<"$refs")" = "$base"
+          test "$(awk '$2 == "refs/pull/65/head" { print $1 }' <<<"$refs")" = "$head"
+          test "$(awk '$2 == "refs/pull/65/merge" { print $1 }' <<<"$refs")" = "$merge"
+          printf 'checkout=%s base=%s pr_head=%s\n' "$merge" "$base" "$head"
+
+      - name: Install the lockfile-selected dependencies
+        uses: ./.github/actions/setup-node-env
+        with:
+          node-version: "24.22.3"
+          cache-mode: "off"
+          install-bun: "false"
+          frozen-lockfile: "true"
+
+      - name: Build the same public QA runtime as the old shard
+        shell: bash
+        env:
+          NODE_OPTIONS: --max-old-space-size=8192
+          OPENCLAW_BUILD_PRIVATE_QA: "0"
+          VITEST: "1"
+        run: pnpm build qaRuntime
+
+      - name: Run the configuration test file with lifecycle diagnostics
+        shell: bash
+        env:
+          OPENCLAW_NODE_TEST_CONFIGS_JSON: '["test/vitest/vitest.gateway-server.config.ts"]'
+          OPENCLAW_NODE_TEST_INCLUDE_PATTERNS_JSON: '["src/gateway/server.config-patch.test.ts"]'
+          OPENCLAW_VITEST_SHARD_NAME: diagnostic-pr65-gateway-close
+          OPENCLAW_VITEST_MAX_WORKERS: "2"
+          OPENCLAW_VITEST_NO_OUTPUT_TIMEOUT_MS: "300000"
+        run: node --import tsx scripts/ci-run-node-test-shard.mts
+
