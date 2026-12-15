@@ -290,10 +290,15 @@ function verifyForkBoundProvenance(ociDir, image, manifest) {
       (layer) => layer?.annotations?.["in-toto.io/predicate-type"] === provenance,
     );
   });
-  need(layers.length === 1 && layers[0].mediaType === "application/vnd.in-toto+json", requiredSource);
+  need(
+    layers.length === 1 && layers[0].mediaType === "application/vnd.in-toto+json",
+    requiredSource,
+  );
   const statement = metadata(layers[0].digest);
   need(
-    statement?._type === "https://in-toto.io/Statement/v1" &&
+    statement !== null &&
+      typeof statement === "object" &&
+      Reflect.get(statement, "_type") === "https://in-toto.io/Statement/v1" &&
       statement.predicateType === provenance,
     requiredSource,
   );

@@ -435,7 +435,6 @@ if (args[0] === "start" && process.env.SMOKE_FAIL_START === "1") process.exit(17
       }
     }
     delete process.env.SMOKE_PLUGIN_FAILURE;
-
   } finally {
     for (const [key, value] of Object.entries(previous)) {
       if (value === undefined) {
