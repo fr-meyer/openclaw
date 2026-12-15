@@ -29,7 +29,7 @@ function renderComment({ changes, pullRequest, approval }) {
       "",
       `- Current SHA: ${code(approval.sha)}`,
       `- Maintainer: @${sanitizeGuardDisplayValue(approval.login)}`,
-      `- Repository role: ${code(approval.role)}`,
+      `- Workflow authority: ${code(approval.role)}`,
       `- Approval comment: ${approval.url}`,
       "",
       "A later push requires a fresh approval comment for an external contributor's PR.",
@@ -44,11 +44,11 @@ function renderComment({ changes, pullRequest, approval }) {
   const lines = [marker, "", `### ${heading}`, ""];
   if (changes.length > 0 && approval?.kind === "author") {
     lines.push(
-      "This maintainer PR changes sensitive security components. This comment is informational because the PR author has repository Maintain or Admin access.",
+      "This maintainer PR changes sensitive security components. This comment is informational because the PR author is recognized as a maintainer by this workflow.",
       "",
       `- Current SHA: ${code(pullRequest.head.sha)}`,
       `- Maintainer: @${sanitizeGuardDisplayValue(approval.login)}`,
-      `- Repository role: ${code(approval.role)}`,
+      `- Workflow authority: ${code(approval.role)}`,
     );
   } else if (changes.length > 0 && !approval) {
     lines.push(

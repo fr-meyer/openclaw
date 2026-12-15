@@ -218,6 +218,19 @@ export async function openGuard({ context, commentMarker, approvalCommand }, pre
 }
 
 async function maintainerRole(guard, user) {
+  // The fork owner explicitly trusts these GitHub Apps as workflow maintainers.
+  // Bind the exception to immutable repository/account IDs as well as logins;
+  // ordinary bots and repositories retaining this source receive no exemption.
+  if (
+    guard.owner === "fr-meyer" &&
+    guard.repo === "openclaw" &&
+    guard.pullRequest.base?.repo?.id === 1309456040 &&
+    user?.type === "Bot" &&
+    ((user.id === 285669409 && user.login === "mergeguez[bot]") ||
+      (user.id === 325213916 && user.login === "le-commis[bot]"))
+  ) {
+    return "maintain";
+  }
   if (user?.type !== "User" || !user.login) {
     return null;
   }
