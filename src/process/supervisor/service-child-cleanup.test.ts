@@ -46,7 +46,11 @@ it.skipIf(process.platform === "win32").each([
       emit({ type: "root-result", code: 0, signal: null });
     }
     const failure = new Error("synthetic cleanup observer failed");
-    adapter.onError(() => {
+    let identityLossError: Error | undefined;
+    adapter.onError((error) => {
+      if (error.message.startsWith("service child cleanup identity lost:")) {
+        identityLossError ??= error;
+      }
       throw failure;
     });
     const unhandled = vi.fn();
@@ -68,16 +72,21 @@ it.skipIf(process.platform === "win32").each([
       await nextTurn();
       await nextTurn();
       expect(unhandled).not.toHaveBeenCalled();
-      await expect(Promise.allSettled([cleanup, adapter.waitForExtinction()])).resolves.toEqual([
-        { status: "rejected", reason: failure },
-        { status: "rejected", reason: failure },
-      ]);
+      const outcomes = await Promise.allSettled([cleanup, adapter.waitForExtinction()]);
+      const expectedError = fault === "poll" ? failure : identityLossError;
+      expect(expectedError).toBeInstanceOf(Error);
+      for (const outcome of outcomes) {
+        if (outcome.status !== "rejected") {
+          throw new Error("Expected cleanup to reject");
+        }
+        expect(outcome.reason).toBe(expectedError);
+      }
       stub.child.stdout?.emit("end");
       stub.child.stderr?.emit("end");
       if (rootObserved) {
         await expect(adapter.wait()).resolves.toEqual({ code: 0, signal: null });
       } else {
-        await expect(adapter.wait()).rejects.toBe(failure);
+        await expect(adapter.wait()).rejects.toBe(expectedError);
       }
     } finally {
       process.off("unhandledRejection", unhandled);

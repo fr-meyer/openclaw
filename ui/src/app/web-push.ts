@@ -1,3 +1,4 @@
+import { createChangeListeners } from "../../../src/shared/listeners.ts";
 import { isIosBrowserPlatform } from "../lib/browser-platform.ts";
 import type { ConnectionBootstrapCoordinator } from "./connection-bootstrap.ts";
 import type { ApplicationGateway } from "./gateway.ts";
@@ -50,11 +51,11 @@ export function createWebPushCapability(
       return owner?.pending ?? false;
     },
   };
-  let render: (() => void) | undefined;
+  const listeners = createChangeListeners();
 
   const publish = (patch: WebPushCapabilityPatch) => {
     Object.assign(snapshot, patch);
-    render?.();
+    listeners.publish();
   };
   const stopGateway = gateway.subscribe((next) => {
     const access = readWebPushAccess(next);
@@ -87,18 +88,13 @@ export function createWebPushCapability(
   });
   return {
     snapshot,
-    subscribe(listener: () => void) {
-      render = listener;
-      return () => {
-        render = undefined;
-      };
-    },
+    subscribe: listeners.subscribe,
     run: (action: WebPushCapabilityAction) =>
       runtime ? runtime.then((runtimeOwner) => runtimeOwner?.run(action)) : Promise.resolve(),
     dispose(this: void) {
       stopGateway();
       void runtime?.then((runtimeOwner) => runtimeOwner?.dispose());
-      render = undefined;
+      listeners.clear();
     },
   };
 }

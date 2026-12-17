@@ -503,6 +503,29 @@ describe("web push Gateway reconciliation", () => {
     }
   });
 
+  it("keeps subscribers independent when an older listener unsubscribes", () => {
+    setNavigatorValue("userAgent", "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X)");
+    setNavigatorValue("standalone", false);
+    const harness = gatewayHarness();
+    const connection = gatewayClient(Promise.resolve(encodedVapidKey([4, 1, 2, 3])));
+    const capability = createWebPushCapability(harness.gateway);
+    const first = vi.fn();
+    const second = vi.fn();
+    const stopFirst = capability.subscribe(first);
+    const stopSecond = capability.subscribe(second);
+    try {
+      expect(capability.snapshot.supported).toBe(false);
+      stopFirst();
+      harness.connect(connection.client);
+      expect(first).not.toHaveBeenCalled();
+      expect(second).toHaveBeenCalledOnce();
+      expect(connection.request).not.toHaveBeenCalled();
+    } finally {
+      stopSecond();
+      capability.dispose();
+    }
+  });
+
   it("preserves initial reconciliation failures through the connection bootstrap coordinator", async ({
     signal,
   }) => {

@@ -231,9 +231,8 @@ export async function createServiceChildRelayAdapter(
     waitError = new Error(`service child cleanup identity lost: ${message}`, options);
     try {
       events.emitError(waitError, "process");
-    } catch (error) {
-      // Observer failure cannot interrupt the authoritative cleanup settlement.
-      waitError = toErrorObject(error, "service child cleanup error observer failed");
+    } catch {
+      // Keep the identity-loss error when a diagnostic observer throws.
     }
     if (!commandPid) {
       startup.reject(waitError);
