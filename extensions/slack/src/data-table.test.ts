@@ -74,6 +74,30 @@ describe("Slack data table blocks", () => {
     });
   });
 
+  it("preserves intermediate text columns in a native table", () => {
+    expect(
+      buildSlackDataTableBlock({
+        type: "table",
+        caption: "Pipeline report",
+        headers: ["Account", "Stage", "ARR"],
+        rows: [
+          ["Acme", "Won", 125_000],
+          ["Globex", "Review", 82_000],
+        ],
+        rowHeaderColumnIndex: 0,
+      }),
+    ).toEqual({
+      type: "data_table",
+      caption: "Pipeline report",
+      rows: [
+        [rawText("Account"), rawText("Stage"), rawText("ARR")],
+        [rawText("Acme"), rawText("Won"), rawNumber(125_000, "125000")],
+        [rawText("Globex"), rawText("Review"), rawNumber(82_000, "82000")],
+      ],
+      row_header_column_index: 0,
+    });
+  });
+
   it("enforces Slack's column, data-row, and aggregate character limits", () => {
     const base = {
       type: "table" as const,
