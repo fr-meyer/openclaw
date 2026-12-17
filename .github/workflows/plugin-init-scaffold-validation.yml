@@ -30,6 +30,7 @@ on:
       - "patches/**"
       - "src/cli/plugins-*.ts"
   pull_request:
+    branches: [main]
     types: [opened, reopened, synchronize, ready_for_review]
     paths: *validation_paths
 

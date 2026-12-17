@@ -1,6 +1,6 @@
 import type { WorkboardCard } from "@openclaw/workboard-contract";
 import { describe, expect, it } from "vitest";
-import { redactClaimToken } from "./card-redaction.js";
+import { redactClaimToken, redactDispatchResult } from "./card-redaction.js";
 
 function createCard(metadata?: WorkboardCard["metadata"]): WorkboardCard {
   return {
@@ -41,5 +41,32 @@ describe("redactClaimToken", () => {
     expect(redacted.metadata?.claim).not.toBe(card.metadata?.claim);
     expect(redacted.metadata?.claim?.token).toBe("[redacted]");
     expect(card.metadata?.claim?.token).toBe("secret-token");
+  });
+});
+
+describe("redactDispatchResult", () => {
+  it("redacts all summary card groups and preserves failure metadata", () => {
+    const claim = { ownerId: "fixture", token: "fixture-marker", claimedAt: 1, lastHeartbeatAt: 2 };
+    const card = createCard({ claim });
+    const startFailures = [{ cardId: "failed-card", error: "Fixture failure." }];
+    const result = {
+      promoted: [card],
+      reclaimed: [card],
+      blocked: [card],
+      orchestrated: [card],
+      count: 4,
+      startFailures,
+    };
+
+    const redacted = redactDispatchResult(result);
+
+    for (const group of ["promoted", "reclaimed", "blocked", "orchestrated"] as const) {
+      expect(redacted[group]).toEqual([
+        { ...card, metadata: { ...card.metadata, claim: { ...claim, token: "[redacted]" } } },
+      ]);
+    }
+    expect(redacted.count).toBe(result.count);
+    expect(redacted.startFailures).toEqual(startFailures);
+    expect(card.metadata?.claim?.token).toBe("fixture-marker");
   });
 });

@@ -173,6 +173,95 @@ export function createStateStartupCorpusFixture() {
           signal.throwIfAborted();
           diagnostics.stage(name);
         };
+        const doctorSteps = new Map<string, string>([
+          ["doctor.config-preflight.state-write-admission", "doctor-state-write-admission"],
+          ["doctor.config-preflight.stale-update-runs", "doctor-stale-update-runs"],
+          ["doctor.config-preflight.config-snapshot", "doctor-config-snapshot"],
+          ["doctor.config-preflight.state-migrations-import", "doctor-state-migrations-import"],
+          ["doctor.config-preflight.state-dir-migrations", "doctor-state-dir-migrations"],
+          ["doctor.config-preflight.state-schema", "doctor-state-schema"],
+          ["doctor.config-preflight.session-entry-state", "doctor-session-entry-state"],
+          ["doctor.config-preflight.exec-approvals-migration", "doctor-exec-approvals-migration"],
+          ["doctor.config-preflight.cron-repair-import", "doctor-cron-repair-import"],
+          ["doctor.config-preflight.cron-repair", "doctor-cron-repair"],
+          ["doctor.config-preflight.cron-policy-scan", "doctor-cron-policy-scan"],
+          ["doctor.config-preflight.legacy-state-migrations", "doctor-legacy-state-migrations"],
+          [
+            "doctor.config-preflight.media-persistence-migration",
+            "doctor-media-persistence-migration",
+          ],
+          ["doctor.config-preflight.automatic-config-repair", "doctor-automatic-config-repair"],
+        ]);
+        type Observation = { label: string; active: boolean; parent?: Observation };
+        let currentObservation: Observation | undefined;
+        const observe = (callback: () => unknown) => {
+          try {
+            // Only the observer is normalized, never the operation or its result.
+            void Promise.resolve(callback()).catch(() => {});
+          } catch {
+            // Optional diagnostics cannot replace work, rejection, or cleanup outcomes.
+          }
+        };
+        const observeOperation = <T>(
+          label: string | undefined,
+          pass: number,
+          parentLabel: "doctor-repair" | "state-assertions",
+          run: () => T,
+        ): T => {
+          if (label === undefined) {
+            return run();
+          }
+          let finish: (event?: "end" | "error") => void = () => {};
+          try {
+            const observation: Observation = {
+              label: `${label}-p${pass + 1}`,
+              active: true,
+              parent: currentObservation,
+            };
+            currentObservation = observation;
+            observe(() => diagnostics.stage(`${observation.label}-start`));
+            finish = (event) => {
+              observe(() => {
+                try {
+                  if (event !== undefined) {
+                    observe(() => diagnostics.stage(`${observation.label}-${event}`));
+                  }
+                } finally {
+                  observation.active = false;
+                  if (currentObservation === observation) {
+                    let parent = observation.parent;
+                    while (parent && !parent.active) {
+                      parent = parent.parent;
+                    }
+                    currentObservation = parent;
+                    observe(() => diagnostics.stage(parent?.label ?? parentLabel));
+                  }
+                }
+              });
+            };
+          } catch {
+            // A diagnostic setup failure must still invoke the operation once.
+          }
+          let result: T;
+          try {
+            result = run();
+          } catch (error) {
+            finish("error");
+            throw error;
+          }
+          try {
+            // Observe native promises without reading/consuming arbitrary thenables.
+            void Promise.prototype.then.call(
+              result,
+              () => finish("end"),
+              () => finish("error"),
+            );
+          } catch {
+            // Unsupported results/observers do not imply operation success or failure.
+            finish();
+          }
+          return result;
+        };
         const errors: unknown[] = [];
         try {
           await scope.run(async () => {
@@ -217,6 +306,9 @@ export function createStateStartupCorpusFixture() {
                 repairPrefixedConfig: true,
                 doctorOnlyStateMigrations: true,
                 preparePluginMetadataSnapshot: true,
+                // Doctor awaits this Promise-returning seam; preserve values and rejection reasons.
+                measure: async <T>(name: string, run: () => T | Promise<T>): Promise<T> =>
+                  observeOperation(doctorSteps.get(name), pass, "doctor-repair", run),
               });
               phase("startup-config-read");
               const initialSnapshotRead = await io.readConfigFileSnapshotWithPluginMetadata();
@@ -242,7 +334,9 @@ export function createStateStartupCorpusFixture() {
                   sessionId: session.sessionId,
                 });
                 expect(
-                  await readRecentUserAssistantTextForSession(target),
+                  await observeOperation("transcript-read", pass, "state-assertions", () =>
+                    readRecentUserAssistantTextForSession(target),
+                  ),
                   session.sessionKey,
                 ).toContainEqual(expect.objectContaining({ text: session.transcriptText }));
               }
@@ -255,7 +349,9 @@ export function createStateStartupCorpusFixture() {
               }
               const cronPath = resolveCronJobsStorePathFromConfig(config);
               expect(cronPath).toBe(fixture.cronStorePath);
-              const cron = await loadCronJobsStore(cronPath);
+              const cron = await observeOperation("cron-store-read", pass, "state-assertions", () =>
+                loadCronJobsStore(cronPath),
+              );
               signal.throwIfAborted();
               expect(cron.jobs.find((job) => job.id === fixture.cronJob.id)).toMatchObject(
                 fixture.cronJob,

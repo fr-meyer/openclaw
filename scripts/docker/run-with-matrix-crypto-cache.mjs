@@ -2,6 +2,7 @@
 
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
+import { once } from "node:events";
 import { closeSync, constants, fstatSync, openSync, readFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { constants as osConstants } from "node:os";
@@ -81,14 +82,16 @@ export async function runWithVerifiedMatrixCryptoAsset(asset, command, args) {
   const onInterrupt = () => forward("SIGINT");
   const onTerminate = () => forward("SIGTERM");
   try {
-    await new Promise((resolve, reject) => {
-      const fail = (error) => reject(error);
-      server.once("error", fail);
-      server.listen(0, "127.0.0.1", () => {
-        server.off("error", fail);
-        resolve();
-      });
-    });
+    // Observe immediately, including if listen throws, without replacing any rejection reason.
+    const listening = once(server, "listening").then(
+      () => null,
+      (/** @type {unknown} */ error) => ({ error }),
+    );
+    server.listen(0, "127.0.0.1");
+    const listenFailure = await listening;
+    if (listenFailure !== null) {
+      throw listenFailure.error;
+    }
     const address = server.address();
     if (!address || typeof address === "string") {
       throw new Error("Matrix crypto cache did not bind a loopback port");

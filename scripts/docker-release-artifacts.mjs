@@ -95,6 +95,14 @@ export function dockerReleaseArtifactName(sourceSha, runAttempt) {
   return `docker-release-${sourceSha}-${runAttempt}`;
 }
 
+function isDockerReleaseArtifactName(name, sourceSha) {
+  return (
+    typeof name === "string" &&
+    name.startsWith(`docker-release-${sourceSha}-`) &&
+    POSITIVE_INTEGER.test(name.slice(`docker-release-${sourceSha}-`.length))
+  );
+}
+
 export function preparedDockerEvidenceFromFullRelease({ manifest, sourceSha, runId, runAttempt }) {
   const prepared = manifest.publicationArtifacts?.docker;
   // Historical successful FRV manifests did not prepare publication images.
@@ -115,8 +123,7 @@ export function preparedDockerEvidenceFromFullRelease({ manifest, sourceSha, run
       POSITIVE_INTEGER.test(prepared.preparedRunId) &&
       typeof prepared.preparedRunAttempt === "string" &&
       POSITIVE_INTEGER.test(prepared.preparedRunAttempt) &&
-      prepared.preparedArtifactName ===
-        dockerReleaseArtifactName(sourceSha, prepared.preparedRunAttempt) &&
+      isDockerReleaseArtifactName(prepared.preparedArtifactName, sourceSha) &&
       /^[a-f0-9]{64}$/u.test(prepared.preparedManifestSha256),
     "Full release Docker qualification tuple is incomplete or stale.",
   );
@@ -151,12 +158,21 @@ export async function verifyDockerReleaseLayout({
   directory,
   architecture,
   sourceSha,
+  sourceRepository,
   version,
   builtAt,
   expectedDigest,
 }) {
   requireValue(ARCHITECTURES.includes(architecture), "Unsupported Docker release architecture.");
   requireValue(DIGEST.test(expectedDigest), "Missing BuildKit image digest.");
+  if (sourceRepository !== undefined) {
+    requireValue(
+      typeof sourceRepository === "string" &&
+        /^[A-Za-z0-9][A-Za-z0-9_.-]*\/[A-Za-z0-9][A-Za-z0-9_.-]*$/u.test(sourceRepository) &&
+        SHA.test(sourceSha),
+      "Provenance source requires a repository and full lowercase commit SHA.",
+    );
+  }
   requireValue(
     readJson(path.join(directory, "oci-layout")).imageLayoutVersion === "1.0.0",
     "Unsupported OCI layout.",
@@ -220,6 +236,46 @@ export async function verifyDockerReleaseLayout({
     inspectAttestation: (digest) => manifests.get(digest),
   });
   requireValue(errors.length === 0, errors.join("\n"));
+  if (sourceRepository !== undefined) {
+    const sourceUri = `https://github.com/${sourceRepository}.git#${sourceSha}`;
+    const sourceMatches = (source) =>
+      source?.uri === sourceUri && source.digest?.sha1 === sourceSha;
+    let provenanceCount = 0;
+    for (const descriptor of index.manifests) {
+      if (
+        descriptor.annotations?.["vnd.docker.reference.type"] !== "attestation-manifest" ||
+        descriptor.annotations?.["vnd.docker.reference.digest"] !== images[0].digest
+      ) {
+        continue;
+      }
+      for (const layer of manifests.get(descriptor.digest).layers) {
+        if (layer.annotations?.["in-toto.io/predicate-type"] !== "https://slsa.dev/provenance/v1") {
+          continue;
+        }
+        // Descriptor annotations alone do not bind the statement to this image or source.
+        const statement = await blob(layer, true);
+        requireValue(
+          statement?.predicateType === "https://slsa.dev/provenance/v1" &&
+            Array.isArray(statement.subject) &&
+            statement.subject.length === 1 &&
+            statement.subject[0]?.digest?.sha256 === images[0].digest.slice(7),
+          "Docker provenance statement does not identify the selected image manifest.",
+        );
+        const definition = statement.predicate?.buildDefinition;
+        requireValue(
+          sourceMatches(definition?.externalParameters?.configSource) &&
+            Array.isArray(definition?.resolvedDependencies) &&
+            definition.resolvedDependencies.some(sourceMatches),
+          "Docker provenance Git source does not match the pinned repository and commit.",
+        );
+        provenanceCount += 1;
+      }
+    }
+    requireValue(
+      provenanceCount > 0,
+      "Missing Docker provenance statement for the selected image.",
+    );
+  }
   const image = manifests.get(images[0].digest);
   const config = await blob(image.config, true);
   const labels = config.config?.Labels;
@@ -259,35 +315,145 @@ if printf '%s\\n' "$smoke_output" | grep -q "Missing workspace template:"; then 
 if [ "$smoke_status" -ne 0 ]; then echo "Agent exited $smoke_status after workspace bootstrap (provider credentials are intentionally absent)."; fi
 `;
 
-function smokeImage(directory, architecture, variant, configDigest) {
+function smokeImage(directory, architecture, variant, configDigest, options = {}) {
+  requireValue(
+    options.beforeNative === undefined || typeof options.beforeNative === "function",
+    "Docker smoke beforeNative must be a function.",
+  );
+  requireValue(
+    options.isolation === undefined || options.isolation === "secretless",
+    "Unsupported Docker smoke isolation.",
+  );
+  requireValue(
+    options.transport === undefined || ["skopeo", "loaded"].includes(options.transport),
+    "Unsupported Docker smoke transport.",
+  );
+  requireValue(DIGEST.test(configDigest), "Missing exact smoke config digest.");
+  requireValue(
+    options.loadedIndexDigest === undefined ||
+      (options.transport === "loaded" &&
+        typeof options.loadedIndexDigest === "string" &&
+        DIGEST.test(options.loadedIndexDigest)),
+    "Loaded smoke index requires loaded transport and an exact digest.",
+  );
+  const imageReference = options.loadedIndexDigest ?? configDigest;
+  const platform =
+    options.loadedIndexDigest === undefined ? [] : ["--platform", `linux/${architecture}`];
+  requireValue(
+    options.loadedIndexDigest === undefined || ARCHITECTURES.includes(architecture),
+    "Unsupported loaded smoke platform.",
+  );
   const image = `openclaw-release-smoke:${architecture}-${variant}`;
   // Only the smoke copy enters Docker's single-image store. The OCI artifact
   // retains the original index, SBOM, and provenance for digest-preserving promotion.
-  run(
-    "skopeo",
-    [
-      "--override-os",
-      "linux",
-      "--override-arch",
-      architecture,
-      "copy",
-      `oci:${directory}`,
-      `docker-daemon:${image}`,
-    ],
-    { timeout: 600_000, stdio: "inherit" },
-  );
+  if (options.transport !== "loaded") {
+    run(
+      "skopeo",
+      [
+        "--override-os",
+        "linux",
+        "--override-arch",
+        architecture,
+        "copy",
+        `oci:${directory}`,
+        `docker-daemon:${image}`,
+      ],
+      { timeout: 600_000, stdio: "inherit" },
+    );
+  }
   requireValue(
-    run("docker", ["image", "inspect", "--format", "{{.Id}}", image]).trim() === configDigest,
+    run("docker", [
+      "image",
+      "inspect",
+      "--format",
+      "{{.Id}}",
+      // Containerd's unqualified image identity is the loaded OCI index.
+      // Platform-qualified inspect reports the selected manifest instead.
+      options.transport === "loaded" ? imageReference : image,
+    ]).trim() === imageReference,
     "Smoke image does not match the prepared OCI image.",
   );
   const script =
     variant === "browser"
       ? String.raw`set -eu; browser="$(find /home/node/.cache/ms-playwright -maxdepth 5 -type f \( -name chrome -o -name chromium -o -name chrome-headless-shell \) -print | head -1)"; test -n "$browser"; "$browser" --version`
       : WORKSPACE_SMOKE;
-  run("docker", ["run", "--rm", "--entrypoint", "/bin/sh", image, "-lc", script], {
-    timeout: 120_000,
-    stdio: "inherit",
-  });
+  const isolation =
+    options.isolation === "secretless"
+      ? [
+          "--network",
+          "none",
+          "--read-only",
+          "--cap-drop",
+          "ALL",
+          "--security-opt",
+          "no-new-privileges",
+          "--pids-limit",
+          "128",
+          "--memory",
+          "2g",
+          "--cpus",
+          "1",
+          "--tmpfs",
+          "/tmp:rw,nosuid,nodev,size=536870912",
+        ]
+      : [];
+  // Keep the native workspace/browser smoke contract. Fork preparation on a
+  // shared host opts into isolation without replacing that contract.
+  // The caller owns fresh resource admission. Refusal must escape before either
+  // native launch path acquires a container; preparation/inspection is not launch.
+  options.beforeNative?.();
+  if (options.isolation === "secretless") {
+    const container = run("docker", [
+      "create",
+      ...platform,
+      ...isolation,
+      "--entrypoint",
+      "/bin/sh",
+      imageReference,
+      "-lc",
+      script,
+    ]).trim();
+    requireValue(/^[0-9a-f]{64}$/u.test(container), "Invalid owned smoke container identity.");
+    try {
+      run("docker", ["start", "--attach", container], {
+        timeout: 120_000,
+        stdio: "inherit",
+      });
+      requireValue(
+        run("docker", [
+          "inspect",
+          "--format",
+          "{{.State.Running}} {{.State.ExitCode}}",
+          container,
+        ]).trim() === "false 0",
+        "Native smoke did not complete successfully.",
+      );
+    } finally {
+      // Only this create response grants cleanup authority. A failed native
+      // check or attached-client timeout cannot leave the test writer running.
+      run("docker", ["rm", "--force", container], { timeout: 30_000 });
+    }
+    return { imageReference };
+  }
+  run(
+    "docker",
+    [
+      "run",
+      "--rm",
+      ...platform,
+      ...isolation,
+      "--entrypoint",
+      "/bin/sh",
+      imageReference,
+      "-lc",
+      script,
+    ],
+    {
+      timeout: 120_000,
+      stdio: "inherit",
+    },
+  );
+  return { imageReference };
 }
 
 function releaseContext(env) {
@@ -369,17 +535,69 @@ function artifactByName(repository, runId, name, readApi) {
   return artifacts[0];
 }
 
-export function sealDockerRelease({ metadataDirectory, context, checkRunId, readApi = ghJson }) {
-  const artifactName = dockerReleaseArtifactName(context.sourceSha, context.producer.runAttempt);
+function jobsForAttempt(repository, runId, runAttempt, readApi) {
+  const jobs = [];
+  for (let page = 1; ; page += 1) {
+    const result = readApi(
+      `repos/${repository}/actions/runs/${runId}/attempts/${runAttempt}/jobs?per_page=100&page=${page}`,
+    );
+    requireValue(
+      Array.isArray(result.jobs) && Number.isSafeInteger(result.total_count),
+      "Invalid Docker producer jobs response.",
+    );
+    jobs.push(...result.jobs);
+    if (page * 100 >= result.total_count) {
+      break;
+    }
+  }
+  return jobs;
+}
+
+export function sealDockerRelease({
+  metadataDirectory,
+  context,
+  artifactName = dockerReleaseArtifactName(context.sourceSha, context.producer.runAttempt),
+  checkRunId,
+  readApi = ghJson,
+}) {
+  requireValue(
+    isDockerReleaseArtifactName(artifactName, context.sourceSha),
+    "Invalid Docker preparation artifact name.",
+  );
   const architectures = ARCHITECTURES.map((architecture) => {
     const metadata = readJson(path.join(metadataDirectory, `${architecture}.json`));
-    for (const key of Object.keys(context)) {
+    for (const key of Object.keys(context).filter((contextKey) => contextKey !== "producer")) {
       requireValue(
         JSON.stringify(metadata[key]) === JSON.stringify(context[key]),
         `Docker ${architecture} metadata mismatch: ${key}`,
       );
     }
+    requireValue(
+      metadata.producer?.runId === context.producer.runId &&
+        POSITIVE_INTEGER.test(metadata.producer.runAttempt) &&
+        BigInt(metadata.producer.runAttempt) <= BigInt(context.producer.runAttempt) &&
+        metadata.producer.workflowRef === context.producer.workflowRef &&
+        metadata.producer.workflowSha === context.producer.workflowSha &&
+        metadata.producer.preparationWorkflowRef === context.producer.preparationWorkflowRef,
+      `Docker ${architecture} producer mismatch.`,
+    );
     requireValue(metadata.architecture === architecture, "Docker architecture metadata mismatch.");
+    const expectedJobName = `Prepare Docker images (${architecture})`;
+    const producerJobs = jobsForAttempt(
+      context.repository,
+      context.producer.runId,
+      metadata.producer.runAttempt,
+      readApi,
+    ).filter(
+      (job) =>
+        (job.name === expectedJobName || job.name.endsWith(` / ${expectedJobName}`)) &&
+        String(job.run_id) === context.producer.runId &&
+        String(job.run_attempt) === metadata.producer.runAttempt &&
+        job.status === "completed" &&
+        job.conclusion === "success" &&
+        job.head_sha === context.toolingSha,
+    );
+    requireValue(producerJobs.length === 1, `Cannot resolve the exact Docker ${architecture} job.`);
     const artifact = artifactByName(
       context.repository,
       context.producer.runId,
@@ -388,6 +606,11 @@ export function sealDockerRelease({ metadataDirectory, context, checkRunId, read
     );
     return {
       architecture,
+      producer: {
+        ...metadata.producer,
+        jobId: String(producerJobs[0].id),
+        jobName: producerJobs[0].name,
+      },
       artifact: {
         id: String(artifact.id),
         name: artifact.name,
@@ -401,26 +624,16 @@ export function sealDockerRelease({ metadataDirectory, context, checkRunId, read
     POSITIVE_INTEGER.test(String(checkRunId)),
     "Missing Docker seal check-run identity.",
   );
-  const jobs = [];
-  for (let page = 1; ; page += 1) {
-    const result = readApi(
-      `repos/${context.repository}/actions/runs/${context.producer.runId}/attempts/${context.producer.runAttempt}/jobs?per_page=100&page=${page}`,
-    );
-    requireValue(
-      Array.isArray(result.jobs) && Number.isSafeInteger(result.total_count),
-      "Invalid Docker producer jobs response.",
-    );
-    jobs.push(
-      ...result.jobs.filter(
-        (job) =>
-          job.check_run_url ===
-          `https://api.github.com/repos/${context.repository}/check-runs/${checkRunId}`,
-      ),
-    );
-    if (page * 100 >= result.total_count) {
-      break;
-    }
-  }
+  const jobs = jobsForAttempt(
+    context.repository,
+    context.producer.runId,
+    context.producer.runAttempt,
+    readApi,
+  ).filter(
+    (job) =>
+      job.check_run_url ===
+      `https://api.github.com/repos/${context.repository}/check-runs/${checkRunId}`,
+  );
   requireValue(
     jobs.length === 1 &&
       (jobs[0].name === SEAL_JOB_NAME || jobs[0].name.endsWith(` / ${SEAL_JOB_NAME}`)),
@@ -447,7 +660,7 @@ export function validateDockerReleaseManifest(manifest, expected) {
     sourceSha: expected.sourceSha,
     imageTagSuffix: expected.imageTagSuffix ?? "",
   });
-  const artifactName = dockerReleaseArtifactName(expected.sourceSha, expected.runAttempt);
+  const artifactName = expected.artifactName;
   requireValue(
     manifest.schemaVersion === 1 &&
       manifest.repository === expected.repository &&
@@ -456,7 +669,7 @@ export function validateDockerReleaseManifest(manifest, expected) {
       manifest.version === policy.version &&
       manifest.imageTagSuffix === (expected.imageTagSuffix ?? "") &&
       manifest.artifactName === artifactName &&
-      expected.artifactName === artifactName,
+      isDockerReleaseArtifactName(artifactName, expected.sourceSha),
     "Prepared Docker manifest does not match the release.",
   );
   requireValue(
@@ -485,8 +698,17 @@ export function validateDockerReleaseManifest(manifest, expected) {
   );
   for (const [index, architecture] of ARCHITECTURES.entries()) {
     const entry = manifest.architectures[index];
+    const expectedJobName = `Prepare Docker images (${architecture})`;
     requireValue(
       entry.architecture === architecture &&
+        (entry.producer === undefined ||
+          (entry.producer.runId === String(expected.runId) &&
+            POSITIVE_INTEGER.test(entry.producer.runAttempt) &&
+            BigInt(entry.producer.runAttempt) <= BigInt(expected.runAttempt) &&
+            entry.producer.workflowSha === manifest.toolingSha &&
+            POSITIVE_INTEGER.test(entry.producer.jobId) &&
+            (entry.producer.jobName === expectedJobName ||
+              entry.producer.jobName?.endsWith(` / ${expectedJobName}`)))) &&
         entry.artifact?.name === `${artifactName}-${architecture}` &&
         POSITIVE_INTEGER.test(entry.artifact.id) &&
         DIGEST.test(entry.artifact.digest),
@@ -667,6 +889,19 @@ export async function verifyDockerReleaseProducer(
     }
   }
   for (const entry of manifest.architectures) {
+    if (entry.producer) {
+      const architectureJob = readApi(`repos/${repository}/actions/jobs/${entry.producer.jobId}`);
+      requireValue(
+        String(architectureJob.id) === entry.producer.jobId &&
+          String(architectureJob.run_id) === producer.runId &&
+          String(architectureJob.run_attempt) === entry.producer.runAttempt &&
+          architectureJob.name === entry.producer.jobName &&
+          architectureJob.status === "completed" &&
+          architectureJob.conclusion === "success" &&
+          architectureJob.head_sha === toolingSha,
+        `Exact Docker ${entry.architecture} preparation job has not completed successfully.`,
+      );
+    }
     const artifact = artifactByName(repository, producer.runId, entry.artifact.name, readApi);
     requireValue(
       String(artifact.id) === entry.artifact.id &&
@@ -896,6 +1131,7 @@ async function main() {
     const manifest = sealDockerRelease({
       metadataDirectory: values.directory,
       context: releaseContext(env),
+      artifactName: env.PREPARED_ARTIFACT_NAME,
       checkRunId: env.SEAL_CHECK_RUN_ID,
     });
     writeJson(values.output, manifest);
@@ -933,3 +1169,5 @@ if (isDirectRunUrl(process.argv[1], import.meta.url)) {
     process.exitCode = 1;
   });
 }
+
+export { smokeImage as smokeDockerReleaseImage };

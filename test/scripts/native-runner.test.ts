@@ -91,7 +91,7 @@ it("keeps the import/ownership mapper dependency-free and precise", () => {
 
 it("owns mandatory security members and only present legacy MCP members", () => {
   const root = fixture();
-  expect(listNativeSecurityTests(root)).toHaveLength(6);
+  expect(listNativeSecurityTests(root)).toHaveLength(7);
   put(
     root,
     "src/agents/mcp-http-tool-schema-compatibility.ts",

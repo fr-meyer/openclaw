@@ -217,7 +217,9 @@ export function readPluginSdkSurfaceBudgets(env: NodeJS.ProcessEnv = process.env
       // +3: approved async session entry reads and typed incognito refusal on the existing subpath.
       // +1: deprecated createSessionHeaderLink retained from shipped 2026.10.1.
       // +1: retain the fork's CONFIG_MUTATION_CAPABILITIES durable-backup contract.
-      3646,
+      // +4: embedding-provider-runtime-contract exposes EmbeddingCandidateAdmission,
+      // EmbeddingCandidateControllerIdentity, EmbeddingBatchPartialResult, and EmbeddingBatchResult.
+      3650,
       env,
     ),
     publicFunctionExports: readPluginSdkSurfaceBudgetEnv(

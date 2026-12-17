@@ -100,6 +100,16 @@ openclaw workboard move 7f4a2c10 --status done --json
 
 ## `dispatch`
 
+The 10.7 integration has verified CLI argument validation, request forwarding,
+and the Gateway requirement for exact-card requests. The CLI reports a Gateway
+failure for an exact-card request without falling back to local data-only
+dispatch. Gateway dispatch, worker context selection, and terminal claim
+settlement remain pending integration verification.
+
+The dispatch examples and runtime behavior below describe production 10.5.
+That scope also applies to dispatch-related permissions, slash-command
+behavior, and troubleshooting on this page.
+
 ```bash
 openclaw workboard dispatch
 openclaw workboard dispatch --json
@@ -109,7 +119,11 @@ openclaw workboard dispatch --admin
 openclaw workboard dispatch --url http://127.0.0.1:18789 --token "$OPENCLAW_GATEWAY_TOKEN"
 ```
 
-`dispatch` first calls the running Gateway RPC method `workboard.cards.dispatch`. That method uses the same subagent runtime as the dashboard dispatch action. Ready cards therefore become task-tracked worker runs with linked session keys. `--max-starts` uses the additive `workboard.cards.dispatchWithOptions` method, so an older Gateway rejects the option before starting any workers. Restart the Gateway after upgrading, before you use the flag. Cards with an assigned agent use agent-scoped subagent session keys. Unassigned cards keep an unscoped subagent key, so the Gateway's configured default agent is preserved.
+`dispatch` first calls the running Gateway RPC method `workboard.cards.dispatch`. That method uses the same subagent runtime as the dashboard dispatch action. Ready cards therefore become task-tracked worker runs with linked session keys. `--max-starts` and `--card` use the additive `workboard.cards.dispatchWithOptions` method, so an older Gateway rejects either option before starting any workers. Restart the Gateway after upgrading, before you use these flags. Cards with an assigned agent use agent-scoped subagent session keys. Unassigned cards keep an unscoped subagent key, so the Gateway's configured default agent is preserved.
+
+Pass `--card <id>` with the full persisted card id to dispatch only that card. The Gateway performs dependency and schedule promotion for the target, applies stale-claim and retry handling only to the target, and still enforces its workspace, permission, claim, and global owner-slot gates. It does not enumerate or mutate unrelated queued or stale cards. When `--board` is also present, the target must belong to that board. `--max-starts` may be omitted or set to `1`; larger values are rejected. Exact-card dispatch never falls back to local data-only dispatch when the Gateway is unavailable.
+
+For a previously written Speculoos dispatch receipt, pass `--intent-run-id wb-<40 lowercase hex>` together with the full `--card` id. The CLI validates the receipt-id shape and forwards it only through `workboard.cards.dispatchWithOptions`; the Gateway binds it to the prepared launch key. A receipt id is correlation evidence, not proof that a worker started or that Speculoos admitted its output. Read back the card run, session, and claim before taking a later step.
 
 Pass `--card <full-card-id>` to dispatch only that ready card through `workboard.cards.dispatchWithOptions`. It does not scan or start other queued cards, and an optional `--board` must match the card. The same dependency, owner, claim, and workspace checks still apply. `--max-starts`, when provided with `--card`, must be `1`. Exact-card dispatch requires the Gateway and never falls back to local data-only dispatch.
 
@@ -132,9 +146,16 @@ Selection is conservative. One dispatch starts at most three workers by default.
 
 If worker start fails after a card is claimed, Workboard blocks that card and clears the claim. It records the failure in card execution and worker-log metadata. Failed starts stay visible instead of returning the card to the queue silently.
 
-The CLI falls back to data-only dispatch against local Workboard state when both of these are true:
+The 10.7 integration still needs to verify terminal claim settlement. The
+expected behavior is that matching terminal run evidence releases that run's
+claim in the same update that moves the card to `review` or `blocked`.
+Restart recovery uses the session's exact last run ID. Missing, mismatched,
+or nonterminal evidence leaves the current claim intact.
+
+The CLI falls back to data-only dispatch against local Workboard state when all of these are true:
 
 - You give no explicit Gateway target.
+- You do not use `--card`.
 - The local Gateway is unavailable, or it does not expose the Workboard dispatch method yet.
 
 Data-only dispatch can still promote dependencies, clean stale claims, and block timed-out runs, but it does not start workers. Auth, permission, and validation failures, and failures for an explicit `--url` or `--token` target, are reported directly instead of triggering the fallback.

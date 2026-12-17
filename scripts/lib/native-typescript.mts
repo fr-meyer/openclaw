@@ -155,6 +155,57 @@ export async function createNativeTypeScriptProjectAsync(options: ProjectOptions
   }
 }
 
+/** Own one API per invocation; every serial project gets a fresh independent snapshot. */
+export async function createNativeTypeScriptProjectSessionAsync(
+  options: Omit<ProjectOptions, "configFileName">,
+) {
+  const { API: AsyncAPI } = await import("typescript/unstable/async");
+  const cwd = path.resolve(options.cwd);
+  const api = new AsyncAPI({
+    cwd,
+    fs: options.files ? overlayFileSystem(cwd, options.files, options.fs) : options.fs,
+  });
+  let closePromise: Promise<void> | undefined;
+  let active = false;
+  const close = () => (closePromise ??= api.close());
+  const openProject = async (fileName: string) => {
+    if (closePromise || active) {
+      throw new Error(
+        "Native TypeScript project session is closed or already has an active project",
+      );
+    }
+    const configFileName = compilerFileName(cwd, fileName);
+    active = true;
+    let snapshot: Awaited<ReturnType<typeof api.createSnapshot>> | undefined;
+    try {
+      snapshot = await api.createSnapshot({
+        openProjects: [configFileName],
+        ensurePrograms: true,
+        fileNotifications: { invalidateAll: true },
+      });
+      const project = snapshot.getConfiguredProject(configFileName);
+      if (!project) {
+        throw new Error(`Native TypeScript did not open ${configFileName}`);
+      }
+      const openedSnapshot = snapshot;
+      let releasePromise: Promise<void> | undefined;
+      const release = () =>
+        (releasePromise ??= openedSnapshot.dispose().finally(() => {
+          active = false;
+        }));
+      return { snapshot, project, close: release, [Symbol.asyncDispose]: release };
+    } catch (error) {
+      try {
+        await snapshot?.dispose();
+      } finally {
+        active = false;
+      }
+      throw error;
+    }
+  };
+  return { openProject, close, [Symbol.asyncDispose]: close };
+}
+
 /** Batch syntax scans share one explicit process; source trees remain local after disposal. */
 export function createNativeTypeScriptParser({
   cwd = process.cwd(),

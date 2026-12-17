@@ -49,17 +49,12 @@ function writeLine(writer: OutputWriter, message: string): void {
   writer.write(`${message}\n`);
 }
 
-export function main(argv = process.argv.slice(2), io: RegistryCheckIo = process): 0 | 1 | 2 {
-  let requestedAsOf: string | undefined;
-  try {
-    requestedAsOf = parseAsOf(argv);
-  } catch (error) {
-    writeLine(io.stderr, error instanceof Error ? error.message : String(error));
-    return 2;
-  }
-
-  const asOf = requestedAsOf ?? new Date().toISOString().slice(0, 10);
-  const expired = findExpiredDeprecatedDoctorRecords(listDoctorDeprecationCompatRecords(), asOf);
+export function checkDoctorDeprecationRegistry(
+  records: readonly DeadlineRecord[],
+  asOf: string,
+  io: RegistryCheckIo = process,
+): 0 | 1 {
+  const expired = findExpiredDeprecatedDoctorRecords(records, asOf);
   if (expired.length === 0) {
     writeLine(io.stdout, `[doctor-deprecation-registry] OK as of ${asOf}`);
     return 0;
@@ -77,6 +72,19 @@ export function main(argv = process.argv.slice(2), io: RegistryCheckIo = process
     "Remove each migration after supported-upgrade proof, or move it to removal-pending with a documented blocker.",
   );
   return 1;
+}
+
+export function main(argv = process.argv.slice(2), io: RegistryCheckIo = process): 0 | 1 | 2 {
+  let requestedAsOf: string | undefined;
+  try {
+    requestedAsOf = parseAsOf(argv);
+  } catch (error) {
+    writeLine(io.stderr, error instanceof Error ? error.message : String(error));
+    return 2;
+  }
+
+  const asOf = requestedAsOf ?? new Date().toISOString().slice(0, 10);
+  return checkDoctorDeprecationRegistry(listDoctorDeprecationCompatRecords(), asOf, io);
 }
 
 if (isDirectRunUrl(process.argv[1], import.meta.url)) {

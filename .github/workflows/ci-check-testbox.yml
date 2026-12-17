@@ -11,6 +11,7 @@ on:
         description: "GitHub job runtime; explicit long-proof requests may use up to 240 minutes"
         default: 60
   pull_request:
+    branches: [main]
     types: [opened, reopened, synchronize, ready_for_review]
     paths:
       - "scripts/ci-testbox-budget.mjs"

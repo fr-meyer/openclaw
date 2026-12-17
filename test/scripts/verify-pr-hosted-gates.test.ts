@@ -12,6 +12,7 @@ import {
   notApplicableScheduledHostedWorkflows,
   parseArgs,
   parseWorkflowRunPage,
+  pullRequestTriggerApplies,
   SCHEDULED_HOSTED_WORKFLOWS,
   workflowRunQueryPaths,
   workflowRunPageCount,
@@ -282,24 +283,169 @@ describe("verify-pr-hosted-gates", () => {
   });
 
   it("derives hosted-gate applicability from declared workflow path filters", () => {
-    expect(notApplicableScheduledHostedWorkflows([".github/workflows/ci.yml"])).toEqual([
+    expect(notApplicableScheduledHostedWorkflows([".github/workflows/ci.yml"], "main")).toEqual([
       "Blacksmith Testbox",
       "Blacksmith ARM Testbox",
       "Blacksmith Build Artifacts Testbox",
     ]);
     expect(
-      notApplicableScheduledHostedWorkflows([".github/actions/setup-node-env/action.yml"]),
+      notApplicableScheduledHostedWorkflows([".github/actions/setup-node-env/action.yml"], "main"),
     ).toEqual([]);
     expect(
-      notApplicableScheduledHostedWorkflows(["test/e2e/qa-lab/runtime/script-evidence.ts"]),
+      notApplicableScheduledHostedWorkflows(["test/e2e/qa-lab/runtime/script-evidence.ts"], "main"),
     ).toEqual([
       "Blacksmith Testbox",
       "Blacksmith ARM Testbox",
       "Blacksmith Build Artifacts Testbox",
     ]);
-    expect(notApplicableScheduledHostedWorkflows(["CHANGELOG.md"])).toEqual(
+    expect(notApplicableScheduledHostedWorkflows(["CHANGELOG.md"], "main")).toEqual(
       SCHEDULED_HOSTED_WORKFLOWS,
     );
+  });
+
+  it("intersects the actual target main branch with the declared path filters", () => {
+    const trigger = { branches: ["main"], paths: ["src/**", "!src/private/**"] };
+    expect(pullRequestTriggerApplies(trigger, ["src/public.ts"], "main")).toBe(true);
+    expect(pullRequestTriggerApplies(trigger, ["docs/help.md"], "main")).toBe(false);
+    expect(pullRequestTriggerApplies(trigger, ["src/private/key.ts"], "main")).toBe(false);
+    expect(pullRequestTriggerApplies(trigger, ["src/public.ts"], "release/topic")).toBe(false);
+    expect(pullRequestTriggerApplies({ paths: ["src/**"] }, ["src/a.ts"], "release/topic")).toBe(
+      true,
+    );
+    expect(pullRequestTriggerApplies(null, ["src/a.ts"], "release/topic")).toBe(true);
+    expect(
+      pullRequestTriggerApplies(
+        { branches: ["main"], "paths-ignore": ["docs/**"] },
+        ["docs/help.md"],
+        "main",
+      ),
+    ).toBe(false);
+    expect(
+      pullRequestTriggerApplies(
+        { branches: ["main"], "paths-ignore": ["docs/**"] },
+        ["src/a.ts"],
+        "main",
+      ),
+    ).toBe(true);
+    expect(pullRequestTriggerApplies({ branches: ["main"] }, [], "main")).toBe(true);
+    expect(pullRequestTriggerApplies({ branches: ["main"], paths: ["src/**"] }, [], "main")).toBe(
+      false,
+    );
+  });
+
+  it.each([
+    { branches: ["*"] },
+    { branches: ["release/**"] },
+    { branches: ["!main"] },
+    { branches: ["main", "release"] },
+    { branches: [] },
+    { branches: "main" },
+    { "branches-ignore": ["release"] },
+    { branches: ["main"], "branches-ignore": [] },
+  ])("rejects unsupported branch declarations even for excluded targets: %j", (trigger) => {
+    expect(() => pullRequestTriggerApplies(trigger, ["src/a.ts"], "release")).toThrow(
+      "Only an unfiltered or branches: [main]",
+    );
+  });
+
+  it.each([
+    { paths: "src/**" },
+    { paths: [null] },
+    { "paths-ignore": [""] },
+    { paths: [] },
+    { paths: ["src/**"], "paths-ignore": ["docs/**"] },
+  ])("rejects malformed path policy before excluding nonmain: %j", (paths) => {
+    expect(() =>
+      pullRequestTriggerApplies({ branches: ["main"], ...paths }, ["src/a.ts"], "release"),
+    ).toThrow();
+  });
+
+  it.each([
+    undefined,
+    "",
+    " main",
+    "main\nrelease",
+    "refs/heads/main",
+    "main*",
+    "a//b",
+    "-topic",
+    "HEAD",
+    "x\u0000y",
+  ])("rejects missing or ambiguous actual target evidence: %j", (baseRefName) => {
+    expect(() =>
+      pullRequestTriggerApplies({ branches: ["main"] }, ["src/a.ts"], baseRefName as string),
+    ).toThrow("unambiguous target base branch");
+    expect(() =>
+      main(requiredCliArgs, {
+        number: pr,
+        baseRepository: { nameWithOwner: "openclaw/openclaw" },
+        baseRefName,
+        baseRefOid: mainSha,
+        headRefName: "main",
+        headRefOid: sha,
+        headRepository: { nameWithOwner: "openclaw/openclaw" },
+      }),
+    ).toThrow("unambiguous target base branch");
+  });
+
+  it("requires actual target base SHA before hosted discovery", () => {
+    expect(() =>
+      main(requiredCliArgs, {
+        number: pr,
+        baseRepository: { nameWithOwner: "openclaw/openclaw" },
+        baseRefName: "release",
+        headRefName: "main",
+        headRefOid: sha,
+        headRepository: { nameWithOwner: "openclaw/openclaw" },
+      }),
+    ).toThrow("missing a full target base SHA");
+  });
+
+  it("classifies absent main-only workflows by target, never by the head branch", () => {
+    const paths = [".github/actions/setup-node-env/action.yml"];
+    const notApplicable = notApplicableScheduledHostedWorkflows(paths, "release/topic");
+    expect(notApplicable).toEqual(SCHEDULED_HOSTED_WORKFLOWS);
+    const ciApplicable = pullRequestTriggerApplies({ branches: ["main"] }, paths, "release/topic");
+    expect(
+      collectHostedGateEvidence({
+        sha,
+        workflowRuns: [],
+        pullRequestHeadBranch: "main",
+        ciApplicable,
+        notApplicableScheduledWorkflows: notApplicable,
+      }),
+    ).toEqual({
+      headSha: sha,
+      workflows: [],
+      notApplicableWorkflows: ["CI", ...SCHEDULED_HOSTED_WORKFLOWS],
+    });
+    expect(() =>
+      collectHostedGateEvidence({
+        sha,
+        workflowRuns: [],
+        pullRequestHeadBranch: "release",
+        ciApplicable: pullRequestTriggerApplies({ branches: ["main"] }, paths, "main"),
+        notApplicableScheduledWorkflows: [],
+      }),
+    ).toThrow("Missing successful recent CI workflow");
+    expect(() =>
+      collectHostedGateEvidence({
+        sha,
+        ciApplicable: false,
+        notApplicableScheduledWorkflows: notApplicable,
+        workflowRuns: [successfulRun("CI", 10, "2026-06-17T10:50:00Z", { conclusion: "failure" })],
+      }),
+    ).toThrow("Missing successful recent CI workflow");
+  });
+
+  it("fails closed for unknown collector applicability instead of waiving CI", () => {
+    expect(() =>
+      collectHostedGateEvidence({
+        sha,
+        workflowRuns: [],
+        ciApplicable: null as unknown as boolean,
+      }),
+    ).toThrow("ciApplicable must be an explicit boolean");
   });
 
   it("requires an authoritative ARM run when declared workflow paths apply", () => {

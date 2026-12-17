@@ -247,7 +247,7 @@ Doctor also refuses these retired config inputs:
 - Agent `model.timeoutMs` and `subagents.model.timeoutMs`, including defaults.
   Timeouts on tool-model selectors remain supported.
 - `memorySearch.store.path`, including its agent and `memory.search` forms.
-- `plugins.installs`, `gateway.webchat`, `session.parentForkMaxTokens`,
+- Nonempty or malformed `plugins.installs`, `gateway.webchat`, `session.parentForkMaxTokens`,
   `browser.relayBindHost`, and `browser.ssrfPolicy.allowPrivateNetwork`.
 - Extension browser profiles with a legacy `cdpUrl`. Current extension profiles
   discover their relay endpoint automatically; the extension driver remains supported.
@@ -279,6 +279,11 @@ of stripping these settings or replacing them with a backup. For an older instal
 [upgrade through `2026.9.5`](/install/updating#upgrading-very-old-versions)
 and run its Doctor migrations before installing the latest version.
 
+An empty `plugins.installs: {}` contains no install records. `openclaw doctor --fix`
+backs up the config and removes this retired key, preserving the SQLite plugin
+index and any settings retained for pending plugin migrations. Runtime config
+validation still rejects the key until Doctor repairs it.
+
 WhatsApp's `exposeErrorText` has been ignored since April 2026. Remove it from
 the reported channel or account path before retrying; removing this no-op does
 not change error delivery. Doctor leaves the authored config unchanged, or you
@@ -294,6 +299,17 @@ and do not block the upgrade; `2026.9.7` also keeps them, because agent
 directories outside its scan might still use them. The supported `auth.json`,
 `auth-profiles.json`, SQLite credential, and migration-recovery contracts
 remain unchanged.
+
+### Compatibility migration removal reviews
+
+The Doctor compatibility inventory uses `removeAfter` as a review deadline, not
+as evidence that an input is outside the retention policy above. Remove a
+migration only after supported-upgrade proof. When a specific retirement
+prerequisite is unresolved, keep the existing repair in `removal-pending` with
+its concrete blocker, owning area, and next evidence/action recorded in the
+inventory. Preserve the original dates and history; an unknown last-writer
+publication date is not proof of safe removal. This queue does not restore
+retired runtime settings or bypass their intermediate-upgrade refusal.
 
 ## Cron ownership before roster migration
 

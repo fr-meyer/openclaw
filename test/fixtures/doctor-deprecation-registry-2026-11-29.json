@@ -1,0 +1,112 @@
+{
+  "description": "Immutable projection of the actual expired records at the989bf9c native guard failure; not a fabricated expiry fixture or current acceptance result.",
+  "repository": "fr-meyer/openclaw",
+  "repositoryId": 1309456040,
+  "sourceHead": "989bf9c7a19bd276cc174e86b0e71e69e5568ca3",
+  "sourceRegistrySha256": "3c21c1f71791f74f08064f9077b49f765e2f82833398bd347b84db3d566e1e6f",
+  "nativeRunId": 46232515078,
+  "nativeJobId": 141251477567,
+  "asOf": "2026-11-29",
+  "records": [
+    {
+      "code": "doctor-context-budget-one-knob",
+      "status": "deprecated",
+      "removeAfter": "2026-11-29"
+    },
+    {
+      "code": "doctor-cli-backends-plugin-registration",
+      "status": "deprecated",
+      "removeAfter": "2026-11-29"
+    },
+    {
+      "code": "doctor-model-compat-catalog-ownership",
+      "status": "deprecated",
+      "removeAfter": "2026-11-29"
+    },
+    {
+      "code": "doctor-tier-eval-tranche",
+      "status": "deprecated",
+      "removeAfter": "2026-11-29"
+    },
+    {
+      "code": "doctor-final-layout-polish",
+      "status": "deprecated",
+      "removeAfter": "2026-11-29"
+    },
+    {
+      "code": "doctor-phase4-product-config-retirements",
+      "status": "deprecated",
+      "removeAfter": "2026-11-29"
+    },
+    {
+      "code": "doctor-media-models-consolidation",
+      "status": "deprecated",
+      "removeAfter": "2026-11-29"
+    },
+    {
+      "code": "doctor-runtime-tuning-knobs-purge",
+      "status": "deprecated",
+      "removeAfter": "2026-11-29"
+    },
+    {
+      "code": "doctor-phase2-channel-dm-aliases",
+      "status": "deprecated",
+      "removeAfter": "2026-11-29"
+    },
+    {
+      "code": "doctor-phase1-retired-runtime-config",
+      "status": "deprecated",
+      "removeAfter": "2026-11-29"
+    },
+    {
+      "code": "doctor-root-default-model",
+      "status": "deprecated",
+      "removeAfter": "2026-11-29"
+    },
+    {
+      "code": "doctor-session-prune-reset-aliases",
+      "status": "deprecated",
+      "removeAfter": "2026-11-29"
+    },
+    {
+      "code": "doctor-mcp-timeout-aliases",
+      "status": "deprecated",
+      "removeAfter": "2026-11-29"
+    },
+    {
+      "code": "doctor-cron-webhook-fallback",
+      "status": "deprecated",
+      "removeAfter": "2026-11-29"
+    },
+    {
+      "code": "doctor-canvas-host-root",
+      "status": "deprecated",
+      "removeAfter": "2026-11-29"
+    },
+    {
+      "code": "doctor-phase1-channel-noops-aliases",
+      "status": "deprecated",
+      "removeAfter": "2026-11-29"
+    },
+    {
+      "code": "doctor-memory-search-owner-consolidation",
+      "status": "deprecated",
+      "removeAfter": "2026-11-29"
+    },
+    {
+      "code": "doctor-session-typing-mode-owner",
+      "status": "deprecated",
+      "removeAfter": "2026-11-29"
+    },
+    {
+      "code": "doctor-tts-top-level-owner",
+      "status": "deprecated",
+      "removeAfter": "2026-11-29"
+    },
+    {
+      "code": "doctor-codex-supervisor-plugin-config",
+      "status": "deprecated",
+      "removeAfter": "2026-11-29"
+    }
+  ]
+}

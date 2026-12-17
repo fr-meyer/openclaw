@@ -12,6 +12,7 @@ import {
   rmSync,
   statSync,
   writeFileSync,
+  writeSync,
 } from "node:fs";
 import os from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -257,6 +258,94 @@ function collectOptInExtensionIds() {
     });
 }
 
+type DiscoveryPhaseRecord = {
+  order: number;
+  phase: "initial" | "post-emit";
+  project: number;
+  role: "selected" | "producer";
+  stage: "acquire" | "sources" | "dispose";
+  state: "start" | "finish" | "error";
+  atMs: number;
+  elapsedMs: number;
+};
+
+/** Retain only this protocol's safe fields, before ordinary output-tail truncation. */
+class DiscoveryPhaseTail {
+  private line = "";
+  private droppingLine = false;
+  private order = 0;
+  private records: DiscoveryPhaseRecord[] = [];
+
+  append(chunk: string) {
+    let offset = 0;
+    while (offset < chunk.length) {
+      const newline = chunk.indexOf("\n", offset);
+      const end = newline < 0 ? chunk.length : newline;
+      if (!this.droppingLine) {
+        if (this.line.length + end - offset > 512) {
+          this.line = "";
+          this.droppingLine = true;
+        } else {
+          this.line += chunk.slice(offset, end);
+        }
+      }
+      if (newline < 0) {
+        return;
+      }
+      if (!this.droppingLine) {
+        this.accept(this.line.replace(/\r$/u, ""));
+      }
+      this.line = "";
+      this.droppingLine = false;
+      offset = newline + 1;
+    }
+  }
+
+  private accept(line: string) {
+    const match =
+      /^\[boundary discovery\] phase=(initial|post-emit) project=([1-9]\d{0,9}) role=(selected|producer) producer=[a-z0-9-]{1,64} stage=(acquire|sources|dispose) state=(start|finish|error) at_ms=(\d{1,16}) elapsed_ms=(\d{1,16})$/u.exec(
+        line,
+      );
+    if (!match) {
+      return;
+    }
+    const project = Number(match[2]);
+    const atMs = Number(match[6]);
+    const elapsedMs = Number(match[7]);
+    if (![project, atMs, elapsedMs].every(Number.isSafeInteger)) {
+      return;
+    }
+    if (this.records.length === 32) {
+      this.records.shift();
+    }
+    this.records.push({
+      order: ++this.order,
+      phase: match[1] as DiscoveryPhaseRecord["phase"],
+      project,
+      role: match[3] as DiscoveryPhaseRecord["role"],
+      stage: match[4] as DiscoveryPhaseRecord["stage"],
+      state: match[5] as DiscoveryPhaseRecord["state"],
+      atMs,
+      elapsedMs,
+    });
+  }
+
+  format() {
+    if (this.records.length === 0) {
+      return "";
+    }
+    return [
+      "[boundary discovery retained tail]",
+      ...this.records.map(
+        (record) =>
+          `[boundary discovery retained] order=${record.order} phase=${record.phase} project=${record.project} role=${record.role} stage=${record.stage} state=${record.state} at_ms=${record.atMs} elapsed_ms=${record.elapsedMs}`,
+      ),
+      "[end boundary discovery retained tail]",
+      "",
+    ].join("\n");
+  }
+}
+
 export async function runNodeStepAsync(
   label: string,
   args: string[],
@@ -267,6 +356,7 @@ export async function runNodeStepAsync(
   const startedAt = Date.now();
   let stdout: StepOutputCapture = { text: "", truncatedChars: 0 };
   let stderr: StepOutputCapture = { text: "", truncatedChars: 0 };
+  const discoveryPhases = new DiscoveryPhaseTail();
   let receivedSignal: NodeJS.Signals | undefined;
   let activeChild: ChildProcess | undefined;
   try {
@@ -296,6 +386,13 @@ export async function runNodeStepAsync(
           stdout = appendBoundedTail(stdout, chunk, STEP_OUTPUT_MAX_CHARS);
         });
         child.stderr!.on("data", (chunk) => {
+          try {
+            if (typeof chunk === "string") {
+              discoveryPhases.append(chunk);
+            }
+          } catch {
+            // Optional diagnostics cannot fail the managed child or its output capture.
+          }
           stderr = appendBoundedTail(stderr, chunk, STEP_OUTPUT_MAX_CHARS);
         });
       },
@@ -315,6 +412,16 @@ export async function runNodeStepAsync(
       elapsedMs: Date.now() - startedAt,
     };
   } catch (error) {
+    try {
+      discoveryPhases.append("\n");
+      const phaseSummary = discoveryPhases.format();
+      if (phaseSummary) {
+        // Publish separately, before long Error messages/fullOutput can omit this tail.
+        writeSync(2, phaseSummary);
+      }
+    } catch {
+      // Even a closed diagnostic FD must preserve the original failure and cleanup cause.
+    }
     const original = toErrorObject(error, "Boundary step failed");
     const code = "code" in original ? original.code : undefined;
     const kind =

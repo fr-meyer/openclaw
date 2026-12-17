@@ -1,3 +1,4 @@
+import { channel } from "node:diagnostics_channel";
 import { performance } from "node:perf_hooks";
 import { racePromiseWithAbortSignal } from "../infra/abort-signal.js";
 import { resolveRuntimeProcessEntrypointUrl } from "../infra/runtime-process-url.js";
@@ -21,7 +22,6 @@ import {
 } from "../infra/sqlite-worker-store.js";
 import { createSubsystemLogger } from "../logging/subsystem.js";
 import { runInDetachedAsyncContext } from "../shared/detached-async-context.js";
-import { resolveGlobalSingleton } from "../shared/global-singleton.js";
 import { isStateDatabaseReadAdmissionInvalidatedError } from "./openclaw-state-db-async-lifecycle.js";
 import {
   captureOpenClawStateDatabaseReadAdmission,
@@ -30,6 +30,7 @@ import {
   registerOpenClawStateDatabaseAsyncResource,
   registerOpenClawStateDatabaseLifecycleListener,
 } from "./openclaw-state-db-cache.js";
+import type { OpenClawDatabaseMaintenanceScope } from "./openclaw-state-maintenance-context.js";
 import type { OpenClawStateWorkerContext } from "./openclaw-state-worker-context.types.js";
 import type {
   OpenClawStateWorkerCleanupOperations,
@@ -50,10 +51,22 @@ import type {
   StoreOperations,
 } from "./openclaw-state-worker-store.types.js";
 
+const coldHostPhase = channel("openclaw.internal.cold-host.phase");
+
+function publishColdHostPhase(phase: string, count?: number): void {
+  try {
+    if (coldHostPhase.hasSubscribers) {
+      coldHostPhase.publish({ phase, count });
+    }
+  } catch {
+    // Observation must not replace an operation or cleanup failure.
+  }
+}
+
 const log = createSubsystemLogger("state/worker");
 const SHARED_STATE_WORKER_IDLE_INSPECT_MS = 60_000;
 
-function createSharedStateWorkerOwner() {
+export function createSharedStateWorkerOwner() {
   const moduleUrl = resolveRuntimeProcessEntrypointUrl("sharedStateStore");
   const stores = new Set<Entry>();
   const activeEntries = new Set<Entry>();
@@ -376,6 +389,7 @@ function createSharedStateWorkerOwner() {
     return { pending: entry.activeOperations === 0 ? closing : undefined };
   };
   async function close(identity?: DatabasePathIdentity): Promise<void> {
+    publishColdHostPhase("state-worker:start");
     for (const entry of stores.values()) {
       if (matches(entry, identity)) {
         void retire(entry);
@@ -387,6 +401,7 @@ function createSharedStateWorkerOwner() {
         .filter(([, attempt]) => !identity || attempt.identity.key === identity.key)
         .map(([actor, attempt]) => retireActor(actor, attempt.identity)),
     ]);
+    publishColdHostPhase("state-worker:settled", settled.length);
     const errors = settled.flatMap((result) =>
       result.status === "rejected" ? [result.reason] : [],
     );
@@ -437,6 +452,7 @@ function createSharedStateWorkerOwner() {
       context: SqliteWorkerStateContext,
       assertOwned: () => void,
       identity: DatabasePathIdentity,
+      maintenanceScope?: OpenClawDatabaseMaintenanceScope,
     ) {
       const expectedIdentity = { ...identity };
       assertOwned();
@@ -488,6 +504,11 @@ function createSharedStateWorkerOwner() {
         { ...captureRuntimeWorkerSource(moduleUrl), databasePath, existingOnly: true },
         context,
         assertCurrent,
+        {
+          cleanupAccess: maintenanceScope && {
+            assertDatabaseAccess: maintenanceScope.assertCleanupDatabaseAccess,
+          },
+        },
       );
     },
     async open(
@@ -713,12 +734,4 @@ function createSharedStateWorkerOwner() {
       return store;
     },
   };
-}
-
-export function getOpenClawStateWorkerOwner() {
-  return resolveGlobalSingleton(
-    Symbol.for("openclaw.sharedStateWorkerOwner"),
-    createSharedStateWorkerOwner,
-    (sharedOwner) => sharedOwner.close(),
-  );
 }

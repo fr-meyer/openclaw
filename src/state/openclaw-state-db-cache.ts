@@ -1,3 +1,4 @@
+import { channel } from "node:diagnostics_channel";
 import { existsSync } from "node:fs";
 import type { DatabaseSync } from "node:sqlite";
 import {
@@ -16,10 +17,6 @@ import {
 } from "../infra/sqlite-error-diagnostics.js";
 import type { SqliteFileGeneration } from "../infra/sqlite-file-generation.js";
 import {
-  confirmSqliteFileIntegrity,
-  type SqliteIntegrityConfirmation,
-} from "../infra/sqlite-integrity.js";
-import {
   createSqliteLifecycleAggregateError,
   throwSqliteLifecycleErrors,
 } from "../infra/sqlite-lifecycle-errors.js";
@@ -27,7 +24,7 @@ import { createSqliteTerminalOpenLatch } from "../infra/sqlite-terminal-open-lat
 import { cancelSqliteWalWriteAdmission } from "../infra/sqlite-wal-write-admission.js";
 import { registerSqliteCacheExitClose } from "../infra/sqlite-wal.js";
 import type { DatabasePathIdentity } from "../infra/sqlite-worker-identity.js";
-import { resolveGlobalSingleton } from "../shared/global-singleton.js";
+import { readGlobalSingleton, resolveGlobalSingleton } from "../shared/global-singleton.js";
 import { OpenClawQuarantineReadCleanupError } from "./openclaw-quarantine-error.js";
 import { readOpenClawDatabaseQuarantineFailure } from "./openclaw-quarantine-store.js";
 import {
@@ -67,8 +64,21 @@ import { openClawStateSnapshotOwners } from "./openclaw-state-db-snapshot-owner.
 import { resolveDatabasePath } from "./openclaw-state-db.paths.js";
 import type { OpenClawStateWorkerContext } from "./openclaw-state-worker-context.types.js";
 
+const coldHostPhase = channel("openclaw.internal.cold-host.phase");
+
+function publishColdHostPhase(phase: string, count?: number): void {
+  try {
+    if (coldHostPhase.hasSubscribers) {
+      coldHostPhase.publish({ phase, count });
+    }
+  } catch {
+    // Observation must not replace an operation or cleanup failure.
+  }
+}
+
+const STATE_DATABASE_LIFECYCLE_KEY = Symbol.for("openclaw.stateDatabaseLifecycle");
 const stateDatabaseLifecycle = resolveGlobalSingleton<StateDatabaseLifecycle>(
-  Symbol.for("openclaw.stateDatabaseLifecycle"),
+  STATE_DATABASE_LIFECYCLE_KEY,
   () => ({
     cachedDatabases: new Map<string, CachedOpenClawStateDatabase>(),
     retainedDatabaseHandles: new Map<DatabaseSync, StateDatabaseHandle>(),
@@ -261,7 +271,12 @@ function closeOpenClawStateDatabaseHandle(
   openClawStateSnapshotOwners.release(database.db);
   try {
     void cancelSqliteWalWriteAdmission(database.db);
-    database.walMaintenance?.close(options);
+    publishColdHostPhase("state-checkpoint:start");
+    try {
+      database.walMaintenance?.close(options);
+    } finally {
+      publishColdHostPhase("state-checkpoint:settled");
+    }
   } catch (error) {
     errors.push(error);
   }
@@ -271,7 +286,12 @@ function closeOpenClawStateDatabaseHandle(
     errors.push(error);
   }
   try {
-    closeTrackedStateDatabase(database.db);
+    publishColdHostPhase("state-handle:start");
+    try {
+      closeTrackedStateDatabase(database.db);
+    } finally {
+      publishColdHostPhase("state-handle:settled");
+    }
   } catch (error) {
     errors.push(error);
   }
@@ -621,8 +641,18 @@ export async function closeOpenClawStateDatabaseAsync(
   options?: OpenClawStateDatabaseCloseOptions,
 ): Promise<void> {
   await asyncResources.close(undefined, async () => {
-    await stopOpenClawStateDatabaseMaintenance();
-    return retireOpenClawStateDatabaseHandles(undefined, options);
+    publishColdHostPhase("state-wal:start");
+    try {
+      await stopOpenClawStateDatabaseMaintenance();
+    } finally {
+      publishColdHostPhase("state-wal:settled");
+    }
+    publishColdHostPhase("state-native:start");
+    try {
+      return retireOpenClawStateDatabaseHandles(undefined, options);
+    } finally {
+      publishColdHostPhase("state-native:settled");
+    }
   });
 }
 
@@ -641,6 +671,19 @@ export function isOpenClawStateDatabaseOpen(pathname?: string): boolean {
 export function closeOpenClawStateDatabaseForTest(): void {
   closeOpenClawStateDatabase();
   terminalOpenLatch.clearAll();
+}
+
+/**
+ * Owners that register with this cache must serve only the published lifecycle.
+ * Every runtime chunk shares that lifecycle; only a retired module generation
+ * (a re-evaluated test graph whose detached work outlived its file) can differ.
+ */
+export function assertPublishedOpenClawStateDatabaseLifecycle(): void {
+  if (readGlobalSingleton(STATE_DATABASE_LIFECYCLE_KEY) !== stateDatabaseLifecycle) {
+    throw new Error(
+      "OpenClaw state database lifecycle is retired; its owners cannot serve the published lifecycle",
+    );
+  }
 }
 
 /** Process-wide owner for cached shared-state handles and terminal open failures. */
@@ -773,13 +816,4 @@ function retainSqliteDatabaseRemovalExclusion(
     // own probe must close so removal can proceed when no peer remains.
     close();
   }
-}
-
-/** Reconfirm an advisory worker failure on the live owner connection. */
-export async function confirmOpenClawStateDatabaseIntegrity(
-  pathname: string,
-): Promise<SqliteIntegrityConfirmation> {
-  const resolvedPath = resolveDatabasePath({ path: pathname });
-  await closeOpenClawStateDatabaseByPathAsync(resolvedPath);
-  return confirmSqliteFileIntegrity(resolvedPath, resolvedPath);
 }

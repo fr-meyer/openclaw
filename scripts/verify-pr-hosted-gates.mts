@@ -60,6 +60,7 @@ type CollectHostedGateEvidenceParams = {
   loadCiReuseCandidates?: () => WorkflowRun[];
   execGit?: ExecGit;
   notApplicableScheduledWorkflows?: string[];
+  ciApplicable?: boolean;
   changelogOnly?: boolean;
   nowMs?: number;
 };
@@ -237,22 +238,85 @@ function pullRequestPathFilterApplies(pullRequest: PullRequestPathFilter, change
   return true;
 }
 
-export function notApplicableScheduledHostedWorkflows(changedPaths: string[]) {
+function requirePullRequestBaseBranch(value: unknown): string {
+  if (
+    typeof value !== "string" ||
+    !value ||
+    value.trim() !== value ||
+    value.startsWith("refs/") ||
+    value.startsWith("-") ||
+    value === "@" ||
+    value === "HEAD" ||
+    /[\u0000-\u0020\u007f~^:?*\[\\]|\.\.|@\{|\/\/|(^|\/)\.|\/$|\.$|\.lock(?:\/|$)/u.test(value)
+  ) {
+    throw new Error("PR is missing an unambiguous target base branch.");
+  }
+  return value;
+}
+
+export function pullRequestTriggerApplies(
+  value: unknown,
+  changedPaths: string[],
+  baseRefName: string,
+) {
+  const baseBranch = requirePullRequestBaseBranch(baseRefName);
+  const pullRequest = value === null ? {} : value;
+  if (!isRecord(pullRequest)) {
+    throw new Error("Expected a pull_request trigger mapping.");
+  }
+  if (
+    Object.hasOwn(pullRequest, "branches-ignore") ||
+    (Object.hasOwn(pullRequest, "branches") &&
+      (!Array.isArray(pullRequest.branches) ||
+        pullRequest.branches.length !== 1 ||
+        pullRequest.branches[0] !== "main"))
+  ) {
+    throw new Error("Only an unfiltered or branches: [main] pull_request trigger is supported.");
+  }
+  if (Object.hasOwn(pullRequest, "paths") && Object.hasOwn(pullRequest, "paths-ignore")) {
+    throw new Error("pull_request cannot combine paths and paths-ignore.");
+  }
+  for (const key of ["paths", "paths-ignore"] as const) {
+    const patterns = pullRequest[key];
+    if (
+      Object.hasOwn(pullRequest, key) &&
+      (!Array.isArray(patterns) ||
+        patterns.length === 0 ||
+        patterns.some((pattern: unknown) => typeof pattern !== "string" || !pattern))
+    ) {
+      throw new Error(`Expected pull_request ${key} to be an array of nonempty strings.`);
+    }
+  }
+  // Validate every declaration before excluding a target; unsupported policy never becomes a waiver.
+  return (
+    (!Object.hasOwn(pullRequest, "branches") || baseBranch === "main") &&
+    ((!Object.hasOwn(pullRequest, "paths") && !Object.hasOwn(pullRequest, "paths-ignore")) ||
+      pullRequestPathFilterApplies(pullRequest as PullRequestPathFilter, changedPaths))
+  );
+}
+
+function pullRequestWorkflowApplies(
+  expectedName: string,
+  workflowPath: string,
+  changedPaths: string[],
+  baseRefName: string,
+) {
+  const workflow = parse(readFileSync(workflowPath, "utf8"));
+  if (workflow?.name !== expectedName) {
+    throw new Error(`${workflowPath} must declare workflow name ${expectedName}.`);
+  }
+  if (!Object.hasOwn(workflow?.on ?? {}, "pull_request")) {
+    throw new Error(`${workflowPath} must declare a pull_request trigger.`);
+  }
+  return pullRequestTriggerApplies(workflow.on.pull_request, changedPaths, baseRefName);
+}
+
+export function notApplicableScheduledHostedWorkflows(changedPaths: string[], baseRefName: string) {
   return [...SCHEDULED_HOSTED_WORKFLOW_PATHS]
-    .filter(([expectedName, workflowPath]) => {
-      const workflow = parse(readFileSync(workflowPath, "utf8"));
-      if (workflow?.name !== expectedName) {
-        throw new Error(`${workflowPath} must declare workflow name ${expectedName}.`);
-      }
-      if (!Object.hasOwn(workflow?.on ?? {}, "pull_request")) {
-        throw new Error(`${workflowPath} must declare a pull_request trigger.`);
-      }
-      const pullRequest = workflow.on.pull_request ?? {};
-      if (Object.hasOwn(pullRequest, "branches") || Object.hasOwn(pullRequest, "branches-ignore")) {
-        throw new Error(`${workflowPath} pull_request branch filters are not supported.`);
-      }
-      return !pullRequestPathFilterApplies(pullRequest, changedPaths);
-    })
+    .filter(
+      ([expectedName, workflowPath]) =>
+        !pullRequestWorkflowApplies(expectedName, workflowPath, changedPaths, baseRefName),
+    )
     .map(([workflowName]) => workflowName);
 }
 
@@ -697,17 +761,24 @@ export function collectHostedGateEvidence({
   loadCiReuseCandidates = () => [],
   execGit = runGit,
   notApplicableScheduledWorkflows,
+  ciApplicable = true,
   changelogOnly = false,
   nowMs = Date.now(),
 }: CollectHostedGateEvidenceParams): HostedGateEvidence {
   if (!Array.isArray(workflowRuns)) {
     throw new Error("workflowRuns must be an array.");
   }
+  if (typeof ciApplicable !== "boolean") {
+    throw new Error("ciApplicable must be an explicit boolean when supplied.");
+  }
   const notApplicableScheduledWorkflowNames =
     notApplicableScheduledWorkflows === undefined
       ? undefined
       : new Set(notApplicableScheduledWorkflows);
   const pullRequestCommitShaSet = new Set<string>(pullRequestCommitShas);
+  // A branch-filtered absence is not a waiver for an already observed authoritative run.
+  const ciRequired =
+    ciApplicable || matchingAuthoritativeRuns(workflowRuns, "CI", sha, true).length > 0;
 
   const collectForSha = (
     evidenceSha: string,
@@ -723,7 +794,7 @@ export function collectHostedGateEvidence({
   ) => {
     const workflows: WorkflowRun[] = [];
     const fallbackCoveredWorkflows: Array<{ name: string; coveredBy: string; reason: string }> = [];
-    if (!changelogOnly) {
+    if (!changelogOnly && ciRequired) {
       workflows.push(
         ciRun ??
           successfulRunOrThrow(workflowRuns, "CI", evidenceSha, {
@@ -778,7 +849,7 @@ export function collectHostedGateEvidence({
 
   let ciRun: WorkflowRun | undefined;
   let ciReuse: PatchIdenticalReuse | undefined;
-  if (!changelogOnly) {
+  if (!changelogOnly && ciRequired) {
     try {
       ciRun = successfulRunOrThrow(workflowRuns, "CI", sha, {
         allowManual: true,
@@ -892,7 +963,10 @@ export function collectHostedGateEvidence({
       url: run.html_url,
     })),
   };
-  const notApplicableWorkflows = (notApplicableScheduledWorkflows ?? []).filter(
+  const notApplicableWorkflows = [
+    ...(!ciRequired ? ["CI"] : []),
+    ...(notApplicableScheduledWorkflows ?? []),
+  ].filter(
     (workflowName) =>
       matchingAuthoritativeRuns(workflowRuns, workflowName, sha, false).length === 0,
   );
@@ -1092,6 +1166,8 @@ export function main(argv = process.argv.slice(2), observation?: unknown) {
   let headBranch: string | undefined;
   let headRepository: string | undefined;
   let headSha: string | undefined;
+  let baseBranch: string | undefined;
+  let baseSha: string | undefined;
   if (observation === undefined) {
     const pullRequest = JSON.parse(
       execGhRead(
@@ -1111,6 +1187,9 @@ export function main(argv = process.argv.slice(2), observation?: unknown) {
     headBranch = head ? readStringField(head, "ref") : undefined;
     headRepository = headRepo ? readStringField(headRepo, "full_name") : undefined;
     headSha = head ? readStringField(head, "sha") : undefined;
+    const base = isRecord(pullRequest) && isRecord(pullRequest.base) ? pullRequest.base : undefined;
+    baseBranch = base ? readStringField(base, "ref") : undefined;
+    baseSha = base ? readStringField(base, "sha") : undefined;
   } else {
     if (
       !isRecord(observation) ||
@@ -1125,6 +1204,8 @@ export function main(argv = process.argv.slice(2), observation?: unknown) {
       ? readStringField(observation.headRepository, "nameWithOwner")
       : undefined;
     headSha = readStringField(observation, "headRefOid");
+    baseBranch = readStringField(observation, "baseRefName");
+    baseSha = readStringField(observation, "baseRefOid");
   }
   if (!headBranch || !headRepository || !headSha) {
     throw new Error(`PR #${args.pr} is missing head metadata.`);
@@ -1132,21 +1213,33 @@ export function main(argv = process.argv.slice(2), observation?: unknown) {
   if (headSha !== args.sha) {
     throw new Error(`PR #${args.pr} head changed from ${args.sha} to ${headSha}.`);
   }
-  // Paths, membership and patch IDs share one snapshot; a newer API base may not exist locally.
-  const changedPaths = loadPullRequestChangedPaths(args.mainSha, headSha);
+  baseBranch = requirePullRequestBaseBranch(baseBranch);
+  if (!baseSha || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u.test(baseSha)) {
+    throw new Error(`PR #${args.pr} is missing a full target base SHA.`);
+  }
+  // Applicability and membership use the actual observed PR base, never its source branch
+  // or a main-branch default. Missing local base objects fail closed; patch-ID reuse
+  // retains the separately supplied immutable main snapshot.
+  const changedPaths = loadPullRequestChangedPaths(baseSha, headSha);
+  const ciApplicable = pullRequestWorkflowApplies("CI", CI_WORKFLOW_PATH, changedPaths, baseBranch);
+  const notApplicableScheduledWorkflows = notApplicableScheduledHostedWorkflows(
+    changedPaths,
+    baseBranch,
+  );
   const workflowRuns = loadWorkflowRuns(args.repo, args.sha, args.recentSha, headBranch);
   const evidence = collectHostedGateEvidence({
     sha: args.sha,
     mainSha: args.mainSha,
     pr: args.pr,
     recentSha: args.recentSha,
-    pullRequestCommitShas: loadPullRequestCommitShas({ baseSha: args.mainSha, headSha }),
+    pullRequestCommitShas: loadPullRequestCommitShas({ baseSha, headSha }),
     pullRequestHeadBranch: headBranch,
     pullRequestHeadRepository: headRepository,
     workflowRuns,
     ciGateJobs: loadCiGateJobs(args.repo, workflowRuns, args.sha),
     loadCiReuseCandidates: () => loadCiReuseCandidateRuns(args.repo, headBranch),
-    notApplicableScheduledWorkflows: notApplicableScheduledHostedWorkflows(changedPaths),
+    notApplicableScheduledWorkflows,
+    ciApplicable,
     changelogOnly: args.changelogOnly,
   });
   const evidenceHeadSha = evidence.evidenceHeadSha ?? args.sha;
@@ -1157,6 +1250,8 @@ export function main(argv = process.argv.slice(2), observation?: unknown) {
     generatedAt: new Date().toISOString(),
     repo: args.repo,
     pullRequestNumber: args.pr,
+    baseRefName: baseBranch,
+    baseRefOid: baseSha,
     selection: {
       mode: evidence.patchIdMatched
         ? "patch-identical-pre-rebase"

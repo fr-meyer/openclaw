@@ -1,8 +1,13 @@
+// Workboard tests cover gateway plugin behavior.
+import fs from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { createTestPluginApi } from "openclaw/plugin-sdk/plugin-test-api";
 import { describe, expect, it, vi } from "vitest";
 import type { OpenClawPluginApi } from "../api.js";
+import { dispatchAndStartWorkboardCards } from "./dispatcher.js";
 import { registerWorkboardGatewayMethods } from "./gateway.js";
+import { createWorkboardLiveExecutionTracker } from "./live-execution.js";
+import { createGatewayMethodCapture } from "./test/gateway-methods.js";
 import { startEmptySessionsBoardService } from "./test/sessions-board.js";
 import {
   createWorkboardSqliteTestHarness,
@@ -10,37 +15,102 @@ import {
 } from "./test/sqlite-store.js";
 import { createWorkboardTools } from "./tools.js";
 
-function createGatewayMethodCapture() {
-  type RegisteredMethod = {
-    handler: Parameters<OpenClawPluginApi["registerGatewayMethod"]>[1];
-    opts: Parameters<OpenClawPluginApi["registerGatewayMethod"]>[2];
-  };
-  const methods = new Map<string, RegisteredMethod>();
-  const api = {
-    runtime: {
-      state: {
-        openKeyedStore: vi.fn(),
-      },
-    },
-    registerGatewayMethod: vi.fn(
-      (method: string, handler: RegisteredMethod["handler"], opts: RegisteredMethod["opts"]) => {
-        methods.set(method, { handler, opts });
-      },
-    ),
-  } as unknown as OpenClawPluginApi;
-  const invoke = async (name: string, params: Record<string, unknown>) => {
-    const method = methods.get(name);
-    if (!method) {
-      throw new Error(`Missing Gateway method: ${name}`);
-    }
-    const respond = vi.fn();
-    await method.handler({ params, respond } as never);
-    return respond;
-  };
-  return { api, methods, invoke, registerGatewayMethod: api.registerGatewayMethod };
-}
-
 describe("workboard gateway methods", () => {
+  it("reads exact live settlement without granting release or mutating the card", async () => {
+    const store = createWorkboardSqliteTestStore();
+    const card = await store.create({
+      title: "Bound worker",
+      status: "ready",
+      workspaceAccess: { unrestricted: true },
+    });
+    const liveExecutions = createWorkboardLiveExecutionTracker();
+    await dispatchAndStartWorkboardCards({
+      store,
+      liveExecutions,
+      subagent: {
+        run: async () => ({
+          runId: "observed-run",
+          execution: { observeSettlement: () => "settled" },
+        }),
+      },
+      options: { cardId: card.id, maxStarts: 1, now: 10 },
+    });
+    const before = await store.get(card.id);
+    const { api, methods } = createGatewayMethodCapture();
+    registerWorkboardGatewayMethods({ api, store, liveExecutions });
+    const method = methods.get("workboard.cards.executionSettlement")!;
+    expect(method.opts).toEqual({ scope: "operator.read" });
+    const respond = vi.fn();
+    await method.handler({ params: { id: card.id }, respond } as never);
+    expect(respond).toHaveBeenCalledWith(
+      true,
+      expect.objectContaining({
+        cardId: card.id,
+        runId: "observed-run",
+        producerState: "settled",
+        resourceFencing: "unknown",
+        releaseAuthorized: false,
+      }),
+    );
+    expect(await store.get(card.id)).toEqual(before);
+    const claim = before?.metadata?.claim;
+    expect(claim).toBeDefined();
+    const released = await store.releaseClaim(card.id, {
+      ownerId: claim!.ownerId,
+      token: claim!.token,
+      status: "review",
+    });
+    expect(released.metadata?.claim).toBeUndefined();
+    expect(released.metadata?.automation?.launch).toEqual(before?.metadata?.automation?.launch);
+    respond.mockClear();
+    await method.handler({ params: { id: card.id }, respond } as never);
+    expect(respond).toHaveBeenCalledWith(
+      true,
+      expect.objectContaining({
+        runId: "observed-run",
+        claimOwnerId: claim!.ownerId,
+        claimGeneration: claim!.claimedAt,
+        producerState: "settled",
+        resourceFencing: "unknown",
+        releaseAuthorized: false,
+      }),
+    );
+    expect(await store.get(card.id)).toEqual(released);
+    liveExecutions.stop();
+    respond.mockClear();
+    await method.handler({ params: { id: card.id }, respond } as never);
+    expect(respond).toHaveBeenCalledWith(
+      true,
+      expect.objectContaining({ producerState: "unknown" }),
+    );
+  });
+
+  it("exposes exact-card targeting through the existing dashboard dispatch action", () => {
+    const manifest = JSON.parse(
+      fs.readFileSync(new URL("../openclaw.plugin.json", import.meta.url), "utf8"),
+    ) as {
+      dashboard?: {
+        actionVerbs?: Array<{
+          id?: string;
+          method?: string;
+          paramShape?: { properties?: Record<string, unknown> };
+        }>;
+      };
+    };
+    const dispatch = manifest.dashboard?.actionVerbs?.find((entry) => entry.id === "dispatch");
+
+    expect(dispatch).toMatchObject({
+      method: "workboard.cards.dispatchWithOptions",
+      paramShape: {
+        properties: {
+          boardId: expect.any(Object),
+          cardId: expect.objectContaining({ type: "string", minLength: 1 }),
+          maxStarts: expect.objectContaining({ type: "integer", minimum: 1 }),
+        },
+      },
+    });
+  });
+
   it("refuses a Sessions board edit after the Gateway caller loses authority", async () => {
     const store = createWorkboardSqliteTestStore();
     const sessionsBoard = await startEmptySessionsBoardService(store);
@@ -264,6 +334,7 @@ describe("workboard gateway methods", () => {
     registerWorkboardGatewayMethods({ api, store });
 
     expect([...methods.keys()]).toEqual([
+      "workboard.cards.executionSettlement",
       "workboard.cards.list",
       "workboard.cards.create",
       "workboard.cards.captureSession",
@@ -744,317 +815,6 @@ describe("workboard gateway methods", () => {
     expect(respond.mock.calls[0]?.[2]).toMatchObject({
       message: "labels must be 40 characters or fewer.",
     });
-  });
-
-  it("validates exact-card dispatch options before touching worker state", async () => {
-    const { api, methods, invoke } = createGatewayMethodCapture();
-    const store = createWorkboardSqliteTestStore();
-    using dispatch = vi.spyOn(store, "dispatch");
-    using prepareStart = vi.spyOn(store, "prepareStart");
-    registerWorkboardGatewayMethods({ api, store });
-    expect(methods.get("workboard.cards.dispatchWithOptions")?.opts).toEqual({
-      scope: "operator.write",
-    });
-    const intent = `wb-${"a".repeat(40)}`;
-    const cases: Array<[string, Record<string, unknown>, string]> = [
-      ["dispatch", { cardId: "target" }, "cardId requires workboard.cards.dispatchWithOptions."],
-      [
-        "dispatch",
-        { intentRunId: intent },
-        "intentRunId requires one exact card through dispatchWithOptions.",
-      ],
-      ...[null, 42, "   "].map((cardId): [string, Record<string, unknown>, string] => [
-        "dispatchWithOptions",
-        { cardId },
-        "cardId must be a non-empty string.",
-      ]),
-      [
-        "dispatchWithOptions",
-        { cardId: "target", maxStarts: 2 },
-        "maxStarts must be 1 when cardId is provided.",
-      ],
-      [
-        "dispatchWithOptions",
-        { intentRunId: intent },
-        "intentRunId requires one exact card through dispatchWithOptions.",
-      ],
-      ...["bad", `wb-${"A".repeat(40)}`, `wb-${"a".repeat(39)}`, `${intent}\n`].map(
-        (intentRunId): [string, Record<string, unknown>, string] => [
-          "dispatchWithOptions",
-          { cardId: "target", intentRunId },
-          "intentRunId must be a wb-<40 lowercase hex> dispatch intent id.",
-        ],
-      ),
-      [
-        "start",
-        { id: "target", intentRunId: intent },
-        "intentRunId requires one exact card through dispatchWithOptions.",
-      ],
-    ];
-    for (const [method, input, message] of cases) {
-      const respond = await invoke(`workboard.cards.${method}`, input);
-      expect(respond).toHaveBeenCalledWith(false, undefined, {
-        code: "workboard_error",
-        message,
-      });
-    }
-    expect(dispatch).not.toHaveBeenCalled();
-    expect(prepareStart).not.toHaveBeenCalled();
-  });
-
-  it("dispatches only the exact card, forwards its intent, and redacts the returned claim", async () => {
-    const { api, methods } = createGatewayMethodCapture();
-    const run = vi.fn(async (input: { idempotencyKey: string }) => ({
-      runId: `accepted:${input.idempotencyKey}`,
-    }));
-    api.runtime.subagent = { run } as unknown as OpenClawPluginApi["runtime"]["subagent"];
-    const store = createWorkboardSqliteTestStore();
-    const target = await store.create({
-      title: "Exact dispatch",
-      status: "ready",
-      agentId: "target",
-      workspaceAccess: { unrestricted: true },
-    });
-    const unrelated = await store.create({
-      title: "Unrelated urgent work",
-      status: "ready",
-      priority: "urgent",
-      agentId: "other",
-      workspaceAccess: { unrestricted: true },
-    });
-    using list = vi.spyOn(store, "list");
-    using prepareStart = vi.spyOn(store, "prepareStart");
-    using prepareLaunch = vi.spyOn(store, "prepareExecutionLaunch");
-    registerWorkboardGatewayMethods({ api, store });
-    const intentRunId = `wb-${"b".repeat(40)}`;
-    const respond = vi.fn();
-    await methods.get("workboard.cards.dispatchWithOptions")!.handler({
-      params: { cardId: target.id, intentRunId },
-      context: { getRuntimeConfig: () => ({}) },
-      respond,
-    } as never);
-    expect(respond.mock.calls[0]?.[0]).toBe(true);
-    expect(respond.mock.calls[0]?.[1]).toMatchObject({
-      started: [{ cardId: target.id, card: { metadata: { claim: { token: "[redacted]" } } } }],
-      startFailures: [],
-    });
-    expect(prepareLaunch).toHaveBeenCalledWith(target.id, expect.objectContaining({ intentRunId }));
-    expect(prepareStart).not.toHaveBeenCalled();
-    expect(list).not.toHaveBeenCalled();
-    expect(run).toHaveBeenCalledOnce();
-    await expect(store.get(unrelated.id)).resolves.toEqual(unrelated);
-  });
-
-  it("keeps exact dispatch eligibility and response separate from direct start", async () => {
-    const { api, methods } = createGatewayMethodCapture();
-    const run = vi.fn().mockResolvedValue({ runId: "run-manual-card" });
-    api.runtime.subagent = { run } as unknown as OpenClawPluginApi["runtime"]["subagent"];
-    const store = createWorkboardSqliteTestStore();
-    const target = await store.create({
-      title: "Manual todo card",
-      status: "todo",
-      workspaceAccess: { unrestricted: true },
-    });
-    const unrelated = await store.create({
-      title: "Unrelated ready card",
-      status: "ready",
-      agentId: "other",
-      workspaceAccess: { unrestricted: true },
-    });
-    registerWorkboardGatewayMethods({ api, store });
-    const respond = vi.fn();
-    await methods.get("workboard.cards.dispatchWithOptions")!.handler({
-      params: { cardId: target.id, maxStarts: 1 },
-      context: { getRuntimeConfig: () => ({}) },
-      respond,
-    } as never);
-    expect(respond.mock.calls[0]?.[0]).toBe(true);
-    expect(respond.mock.calls[0]?.[1]).toMatchObject({
-      started: [],
-      startFailures: [{ cardId: target.id, error: expect.stringContaining("cannot dispatch") }],
-    });
-    expect(run).not.toHaveBeenCalled();
-    await expect(store.get(unrelated.id)).resolves.toEqual(unrelated);
-    const direct = vi.fn();
-    await methods.get("workboard.cards.start")!.handler({
-      params: { id: target.id, provider: "openai", model: "test-model" },
-      context: { getRuntimeConfig: () => ({}) },
-      respond: direct,
-    } as never);
-    expect(direct.mock.calls[0]?.[0]).toBe(true);
-    expect(direct.mock.calls[0]?.[1]).toMatchObject({
-      cardId: target.id,
-      runId: "run-manual-card",
-    });
-    expect(direct.mock.calls[0]?.[1]).not.toHaveProperty("started");
-    expect(run).toHaveBeenCalledOnce();
-    expect(run).toHaveBeenCalledWith(
-      expect.objectContaining({ provider: "openai", model: "test-model" }),
-    );
-  });
-
-  it("keeps connected exact-card dispatch within configured workspace authority", async () => {
-    const { api, methods } = createGatewayMethodCapture();
-    const run = vi.fn();
-    api.runtime.subagent = { run } as unknown as OpenClawPluginApi["runtime"]["subagent"];
-    const store = createWorkboardSqliteTestStore();
-    const target = await store.create({
-      title: "Outside exact target",
-      status: "ready",
-      workspace: { kind: "worktree", sourcePath: "/outside/workboard-repo" },
-      workspaceAccess: { unrestricted: true },
-    });
-    registerWorkboardGatewayMethods({ api, store });
-    const respond = vi.fn();
-    await methods.get("workboard.cards.dispatchWithOptions")!.handler({
-      params: { cardId: target.id },
-      client: { connect: { scopes: ["operator.write"] } },
-      context: {
-        getRuntimeConfig: () => ({ agents: { defaults: { workspace: "/workspace" } } }),
-      },
-      respond,
-    } as never);
-    expect(respond.mock.calls[0]?.[0]).toBe(true);
-    expect(respond.mock.calls[0]?.[1]).toMatchObject({
-      started: [],
-      startFailures: [{ cardId: target.id, error: expect.stringContaining("outside the caller") }],
-    });
-    expect(run).not.toHaveBeenCalled();
-    await expect(store.get(target.id)).resolves.toMatchObject({ status: "ready" });
-  });
-
-  it("returns an actionable exact-card admission failure", async () => {
-    const { methods, registerGatewayMethod } = createGatewayMethodCapture();
-    const run = vi.fn();
-    const api = {
-      runtime: {
-        state: { openKeyedStore: vi.fn() },
-        subagent: { run },
-      },
-      registerGatewayMethod,
-    } as unknown as OpenClawPluginApi;
-    const store = createWorkboardSqliteTestStore();
-    const card = await store.create({
-      title: "Blocked exact start",
-      status: "blocked",
-      workspaceAccess: { unrestricted: true },
-    });
-    registerWorkboardGatewayMethods({ api, store });
-    const respond = vi.fn();
-
-    await methods.get("workboard.cards.start")?.handler({
-      params: { id: card.id },
-      context: { getRuntimeConfig: () => ({}) },
-      respond,
-    } as never);
-
-    expect(run).not.toHaveBeenCalled();
-    expect(respond).toHaveBeenCalledWith(
-      false,
-      undefined,
-      expect.objectContaining({
-        code: "workboard_error",
-        message: expect.stringMatching(/blocked.*backlog.*todo.*ready/i),
-      }),
-    );
-  });
-
-  it("threads maxStarts and dispatches omitted params with the legacy default cap", async () => {
-    const { methods, registerGatewayMethod } = createGatewayMethodCapture();
-    const run = vi.fn(async (input: { idempotencyKey: string }) => ({
-      runId: `accepted:${input.idempotencyKey}`,
-    }));
-    const api = {
-      runtime: {
-        state: { openKeyedStore: vi.fn() },
-        subagent: { run },
-      },
-      registerGatewayMethod,
-    } as unknown as OpenClawPluginApi;
-    const store = createWorkboardSqliteTestStore();
-    await Promise.all(
-      Array.from({ length: 5 }, (_, index) =>
-        store.create({
-          title: `Capped ${index}`,
-          status: "ready",
-          priority: "urgent",
-          agentId: `capped-${index}`,
-          boardId: "capped",
-          workspaceAccess: { unrestricted: true },
-        }),
-      ),
-    );
-    registerWorkboardGatewayMethods({ api, store });
-    const handler = methods.get("workboard.cards.dispatchWithOptions")?.handler;
-
-    const respond = vi.fn();
-    await handler?.({ params: { boardId: "capped", maxStarts: 4 }, respond } as never);
-
-    expect(respond.mock.calls[0]?.[0]).toBe(true);
-    expect(respond.mock.calls[0]?.[1]?.started).toHaveLength(4);
-    expect(run).toHaveBeenCalledTimes(4);
-
-    const defaultCards = await Promise.all(
-      Array.from({ length: 5 }, (_, index) =>
-        store.create({
-          title: `Legacy ${index}`,
-          status: "ready",
-          priority: "urgent",
-          agentId: index === 0 ? undefined : `legacy-${index}`,
-          boardId: "default",
-          workspaceAccess: { unrestricted: true },
-        }),
-      ),
-    );
-    const defaultRespond = vi.fn();
-    await methods.get("workboard.cards.dispatch")?.handler({ respond: defaultRespond } as never);
-    expect(defaultRespond.mock.calls[0]?.[0]).toBe(true);
-    expect(defaultRespond.mock.calls[0]?.[1]?.started).toHaveLength(3);
-    await expect(store.get(defaultCards[0]!.id)).resolves.toMatchObject({ status: "running" });
-    expect(run).toHaveBeenCalledTimes(7);
-    const startedCards = (await store.list()).filter((card) => card.status === "running");
-    expect(startedCards).toHaveLength(7);
-    const expectedRunIds = run.mock.calls.map(([input]) => `accepted:${input.idempotencyKey}`);
-    expect(startedCards.map((card) => card.runId)).toEqual(expect.arrayContaining(expectedRunIds));
-    for (const card of startedCards) {
-      const runId = card.runId;
-      if (defaultCards.some(({ id }) => id === card.id)) {
-        expect(defaultRespond.mock.calls[0]?.[1]).toMatchObject({
-          started: expect.arrayContaining([expect.objectContaining({ cardId: card.id, runId })]),
-        });
-        expect(run).toHaveBeenCalledWith(
-          expect.objectContaining({
-            sessionKey: `${card.agentId ? `agent:${card.agentId}:` : ""}subagent:workboard-default-${card.id}`,
-          }),
-        );
-      }
-      expect(card).toMatchObject({
-        runId,
-        execution: { runId },
-        metadata: {
-          automation: { launch: { phase: "accepted", acceptedRunId: runId } },
-          attempts: [expect.objectContaining({ id: runId, runId })],
-        },
-      });
-    }
-
-    const legacyRespond = vi.fn();
-    await methods
-      .get("workboard.cards.dispatch")
-      ?.handler({ params: { maxStarts: 1 }, respond: legacyRespond } as never);
-    expect(legacyRespond.mock.calls[0]?.[0]).toBe(false);
-    expect(legacyRespond.mock.calls[0]?.[2]?.message).toBe(
-      "maxStarts requires workboard.cards.dispatchWithOptions.",
-    );
-
-    for (const value of [0, -1, 1.5, "2"]) {
-      const invalidRespond = vi.fn();
-      await handler?.({ params: { maxStarts: value }, respond: invalidRespond } as never);
-      expect(invalidRespond.mock.calls[0]?.[0]).toBe(false);
-      expect(invalidRespond.mock.calls[0]?.[2]?.message).toBe(
-        "maxStarts must be a positive integer.",
-      );
-    }
   });
 
   it("keeps write-scope worktree dispatch within configured agent workspaces", async () => {

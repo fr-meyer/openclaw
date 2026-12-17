@@ -1,3 +1,4 @@
+import { channel } from "node:diagnostics_channel";
 import path from "node:path";
 import { normalizeAgentId } from "@openclaw/normalization-core/agent-id";
 import { toErrorObject } from "@openclaw/normalization-core/error-coercion";
@@ -12,6 +13,18 @@ import { reserveAgentCreationClaimAdmission } from "./agent-creation-claim.js";
 import { AgentDatabaseExecutionAdmissionClosedError } from "./agent-database-admission-error.js";
 import type { OpenClawAgentDatabaseOptions } from "./openclaw-agent-db-contract.js";
 import { getOpenClawDatabaseMaintenanceScope } from "./openclaw-state-db-async-lifecycle.js";
+
+const coldHostPhase = channel("openclaw.internal.cold-host.phase");
+
+function publishColdHostPhase(phase: string, count?: number): void {
+  try {
+    if (coldHostPhase.hasSubscribers) {
+      coldHostPhase.publish({ phase, count });
+    }
+  } catch {
+    // Observation must not replace an operation or cleanup failure.
+  }
+}
 
 export type OpenClawAgentDatabaseAsyncResource = {
   agentId: string;
@@ -266,20 +279,32 @@ export async function drainAgentDatabaseResources<T>(
       }
       resource.revoke();
     }
-    const results = await Promise.allSettled(
-      selected
-        .filter((resource) => !resource.retireAfterResources)
-        .map((resource) => closeAgentDatabaseResource(resource)),
-    );
+    let results: PromiseSettledResult<void>[];
+    publishColdHostPhase("dependent-drain:start", selected.length - nativeOwners.length);
+    try {
+      results = await Promise.allSettled(
+        selected
+          .filter((resource) => !resource.retireAfterResources)
+          .map((resource) => closeAgentDatabaseResource(resource)),
+      );
+    } finally {
+      publishColdHostPhase("dependent-drain:settled", selected.length - nativeOwners.length);
+    }
     const errors = results.flatMap((result) =>
       result.status === "rejected" ? [result.reason] : [],
     );
     if (errors.length > 0) {
       throw new AggregateError(errors, "Agent database resource drainage failed");
     }
-    const nativeResults = await Promise.allSettled(
-      nativeOwners.map((resource) => closeAgentDatabaseResource(resource)),
-    );
+    let nativeResults: PromiseSettledResult<void>[];
+    publishColdHostPhase("native-retire:start", nativeOwners.length);
+    try {
+      nativeResults = await Promise.allSettled(
+        nativeOwners.map((resource) => closeAgentDatabaseResource(resource)),
+      );
+    } finally {
+      publishColdHostPhase("native-retire:settled", nativeOwners.length);
+    }
     const nativeErrors = nativeResults.flatMap((result) =>
       result.status === "rejected" ? [result.reason] : [],
     );
