@@ -428,6 +428,7 @@ describe("doctor-contract-registry selection", () => {
   ];
   it.each([
     { name: "missing official plugin", pins: true },
+    { name: "authored endpoints without an installed owner", explicit: true, pins: true },
     { name: "unresolved host facts", warning: "Resolve account ambiguity", pins: false },
     { name: "deferred installed owner", ownerId: "feishu", pins: false },
     { name: "deferred trusted official owner", ownerId: "feishu", trusted: true, pins: true },
@@ -454,13 +455,19 @@ describe("doctor-contract-registry selection", () => {
     const { ownerId, trusted, restricted, warning, explicit = false, pins } = scenario;
     const config: OpenClawConfig = {
       meta: { migrations: { webhookListeners: { telegram: [] } } },
+      gateway: { port: 18789 },
       ...(restricted ? { plugins: { allow: ["other-plugin"] } } : {}),
       channels: {
         feishu: {
           enabled: true,
           connectionMode: "webhook",
+          tools: { base: true },
           ...(explicit ? { webhookPort: 9001, webhookHost: "0.0.0.0" } : {}),
-          accounts: { default: { enabled: true } },
+          accounts: {
+            default: { enabled: true },
+            optedOut: { legacyWebhook: false },
+            ...(explicit ? { specific: { enabled: true, webhookPort: 9002 } } : {}),
+          },
         },
       },
     };
@@ -477,7 +484,7 @@ describe("doctor-contract-registry selection", () => {
       },
       normalizeHistoricalWebhookConfig: ({ cfg }: { cfg: OpenClawConfig }) => ({
         ...listener.normalizeCompatibilityConfig({ cfg }),
-        historicalWebhookAccountIds: ["default"],
+        historicalWebhookAccountIds: ["default", "optedOut", ...(explicit ? ["specific"] : [])],
         ...(warning ? { warnings: [warning] } : {}),
       }),
     });
@@ -509,7 +516,10 @@ describe("doctor-contract-registry selection", () => {
           historicalWebhookListeners: true,
           surface: "configRepair",
         });
-        return contracts.applyCompatibilityMigrations(config, { onInspectedPlugin: inspected });
+        return contracts.applyCompatibilityMigrations(config, {
+          historicalWebhookCompletion: { marker: undefined },
+          onInspectedPlugin: inspected,
+        });
       },
     );
 
@@ -534,6 +544,8 @@ describe("doctor-contract-registry selection", () => {
         delete channel.webhookPort;
         delete channel.webhookHost;
         channel.legacyWebhook = { port: 9001, host: "0.0.0.0" };
+        delete channel.accounts.specific.webhookPort;
+        channel.accounts.specific.legacyWebhook = { port: 9002, host: "0.0.0.0" };
       } else {
         channel.accounts.default.legacyWebhook = { port: 3000, host: "127.0.0.1" };
       }
@@ -663,6 +675,14 @@ describe("doctor-contract-registry selection", () => {
     expect(
       doctor.collectDoctorConfigRepairPluginIds(raw, [["agents", "defaults", "model"]]),
     ).toEqual(touchedIds);
+    expect(
+      doctor.collectDoctorConfigRepairPluginIds(raw, [
+        ["agents", "defaults", "model"],
+        ["agents", "entries", "worker", "modelPolicy", "allow", "0"],
+        ["hooks", "gmail", "model"],
+        ["channels", "modelByChannel", "slack", "room"],
+      ]),
+    ).toEqual(touchedIds);
   });
 
   it("narrows touched doctor scans without treating channel metadata as owners", () => {
@@ -719,6 +739,54 @@ describe("doctor-contract-registry selection", () => {
     ).toEqual(expected);
   });
 
+  it("keeps dotted model providers in a scoped config edit", () => {
+    const raw = {
+      agents: { entries: { "worker.blue": { model: "provider.with.dots/model" } } },
+      plugins: { entries: { other: {}, untouched: {} } },
+    };
+
+    expect(
+      doctor.collectDoctorConfigRepairPluginIds(raw, [["plugins", "entries", "other", "enabled"]]),
+    ).toEqual(["other", "provider.with.dots"]);
+  });
+
+  it("loads a provider contract selected only by a media preference", async () => {
+    const config: OpenClawConfig = {
+      tools: { media: { image: { preferredModel: "fixture-image/original" } } },
+    };
+    const repaired: OpenClawConfig = {
+      tools: { media: { image: { preferredModel: "fixture-image/replacement" } } },
+    };
+    mockContract(
+      {
+        normalizeCompatibilityConfig: () => ({
+          config: repaired,
+          changes: ["normalized fixture image preference"],
+        }),
+      },
+      {
+        id: "fixture-image",
+        origin: "bundled",
+        providers: ["fixture-image"],
+        doctorContract: { configRepair: true },
+      },
+    );
+
+    const pluginIds = doctor.collectRelevantDoctorPluginIds(config);
+    expect(pluginIds).toEqual(["fixture-image"]);
+
+    const contracts = await doctor.readPluginDoctorContracts({
+      surface: "configRepair",
+      config,
+      env: {},
+      pluginIds,
+    });
+    const result = contracts.applyCompatibilityMigrations(config);
+    expect(result.config).toEqual(repaired);
+    expect(result.changes).toEqual(["normalized fixture image preference"]);
+    expect(mocks.createJiti).toHaveBeenCalledTimes(1);
+  });
+
   it("loads a plugin doctor contract when scoped by a contributed provider alias", async () => {
     const pluginRoot = writeContract();
     const unrelatedRoot = writeContract();
@@ -755,11 +823,14 @@ describe("doctor-contract-registry selection", () => {
       },
     );
 
+    const pluginIds = doctor.collectRelevantDoctorPluginIds(config);
+    expect(pluginIds).toEqual(["ollama-cloud"]);
+
     const contracts = await doctor.readPluginDoctorContracts({
       surface: "configRepair",
       config,
       env: {},
-      pluginIds: ["ollama-cloud"],
+      pluginIds,
     });
     const result = contracts.applyCompatibilityMigrations(config);
 
@@ -767,6 +838,7 @@ describe("doctor-contract-registry selection", () => {
     expect(result.config.models?.providers?.["ollama-cloud"]).toEqual(
       providerConfig("https://ollama.com"),
     );
+    expect(mocks.createJiti).toHaveBeenCalledTimes(1);
   });
 
   it("selects a mixed-case manifest Doctor owner from its canonical config entry", async () => {

@@ -45,6 +45,14 @@ Republishing config invalidates live results, including same-object updates;
 standalone mutable inputs are parsed on every call. The parser must return an owned
 JSON value without mutating its input. Errors propagate unchanged and are not cached.
 
+> The 2026.10.7 fork's durable-backup writer advertised
+> `CONFIG_MUTATION_CAPABILITIES.requireDurableBackup` as version `1` in
+> `config-mutation`. On that implementation, pass `writeOptions.requireBackup: true`
+> to require a synced backup of the existing config before publication. The writer
+> refuses publication if the config is missing or the backup fails. Its default
+> write path uses best-effort backups. Callers must satisfy the live-owner and
+> snapshot checks.
+
 When using the direct `config-mutation` import to replace a source snapshot, pass
 the edited config as `sourceConfig` to `replaceConfigFile`, retaining its `snapshot`,
 `baseHash`, `writeOptions`, and explicit `afterWrite` policy. Runtime-derived
