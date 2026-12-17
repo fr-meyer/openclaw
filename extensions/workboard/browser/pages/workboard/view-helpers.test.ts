@@ -1,9 +1,13 @@
 import "../../test/dom.setup.ts";
 import { expect, it, vi } from "vitest";
 import { formatDurationCompact } from "../../lib/format.ts";
-import { createWorkboardCard } from "../../lib/workboard/test/index-helpers.ts";
+import {
+  createGatewaySession,
+  createWorkboardCard,
+} from "../../lib/workboard/test/index-helpers.ts";
 import { workboardTestHost } from "../../test/host.setup.ts";
 import { formatUpdatedTime, matchesCardQuery } from "./view-helpers.tsx";
+import { getSessionStatus } from "./view-session-status.tsx";
 
 it("matches card ID prefixes case-insensitively", () => {
   const card = createWorkboardCard({ id: "123e4567-e89b-12d3-a456-426614174000" });
@@ -22,6 +26,28 @@ it("matches canonically equivalent Unicode in card titles", () => {
   expect(matchesCardQuery(card, "caf\u00e9")).toBe(true);
   expect(matchesCardQuery(card, "caf\u00e9".normalize("NFD"))).toBe(true);
 });
+
+it.each([
+  ["timeout", true, "timed_out", "Timed out", "blocked"],
+  ["killed", false, "stopped", "Stopped", "idle"],
+  ["failed", true, "stopped", "Stopped", "idle"],
+  ["failed", false, "failed", "Failed", "blocked"],
+] as const)(
+  "shows a %s session with aborted=%s as %s",
+  (status, abortedLastRun, state, label, tone) => {
+    const lifecycle = {
+      state: "failed",
+      session: createGatewaySession({ status, abortedLastRun, hasActiveRun: false }),
+    } as const;
+
+    expect(getSessionStatus(createWorkboardCard(), lifecycle, 0)).toMatchObject({
+      state,
+      label,
+      tone,
+      visible: true,
+    });
+  },
+);
 
 it("reuses card formatters and replaces them when the host locale changes", () => {
   const timestamp = 1_800_000_000_000;
