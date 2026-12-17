@@ -19,6 +19,8 @@ vi.mock("../../src/commands/doctor/shared/deprecation-compat.js", async (importO
   ...(await importOriginal<typeof DeprecationCompat>()),
   listDoctorDeprecationCompatRecords: () => [
     deadlineRecord,
+    { ...deadlineRecord, code: "doctor-test-earlier", removeAfter: "2026-07-25" },
+    { ...deadlineRecord, code: "doctor-test-future", removeAfter: "2026-07-27" },
     { ...deadlineRecord, code: "doctor-test-pending", status: "removal-pending" },
   ],
 }));
@@ -43,12 +45,15 @@ describe("doctor deprecation registry guard", () => {
 
   it("prints every offending code and date with actionable guidance", () => {
     const { io, readStderr } = createCapturedIo();
-    const exitCode = main(["--as-of", "9999-12-31"], io);
+    const exitCode = main(["--as-of", deadlineRecord.removeAfter], io);
     const stderr = readStderr();
 
     expect(exitCode).toBe(1);
-    expect(stderr).toContain("1 deprecated record(s) reached removeAfter by 9999-12-31");
-    expect(stderr).toContain("doctor-test-deadline: removeAfter 2026-07-26");
+    expect(stderr).toContain("2 deprecated record(s) reached removeAfter by 2026-07-26");
+    expect(stderr).toContain(
+      "- doctor-test-earlier: removeAfter 2026-07-25\n- doctor-test-deadline: removeAfter 2026-07-26",
+    );
+    expect(stderr).not.toContain("doctor-test-future");
     expect(stderr).not.toContain("doctor-test-pending");
     expect(stderr).toContain("Remove each migration after supported-upgrade proof");
     expect(stderr).toContain("move it to removal-pending with a documented blocker");
