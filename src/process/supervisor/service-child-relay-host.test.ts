@@ -545,6 +545,20 @@ it.each([
   },
 );
 
+it("preserves cleanup identity loss when an error observer throws", async () => {
+  const { adapter, close, endOutput } = await createRelay("darwin");
+  adapter.onError(() => {
+    throw new Error("synthetic observer failure");
+  });
+  const extinction = expect(adapter.waitForExtinction()).rejects.toThrow(
+    "service child cleanup identity lost",
+  );
+  close();
+  await extinction;
+  endOutput();
+  await expect(adapter.wait()).rejects.toThrow("service child cleanup identity lost");
+});
+
 it.each(["EOF", "close"])("joins outside-group lineage with %s", async (ending) => {
   const { adapter, completeRoot, emit, close, lineage } = await createRelay("darwin", true);
   completeRoot();

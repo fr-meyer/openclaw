@@ -37,6 +37,28 @@ it("starts at the first code pair without previous uploads", () => {
   });
 });
 
+it("keeps phone and Wear release notes tied to legacy builds with mixed-width uploads", () => {
+  const sourceRef = ref("2026.9.4-2026090401").ref;
+  expectPlan({
+    snapshot: snapshot(publicTracks(), [
+      202603080, 202603081, 2026031500, 2026041590, 1, 20260107, ...codes,
+    ]),
+  }).toMatchObject({
+    schemaVersion: 2,
+    gatewayVersion: "2026.9.6",
+    version: "2026.9.60",
+    revision: 0,
+    buildNumber: 1,
+    versionCode: 2026090452,
+    wearVersionCode: 2026090453,
+    legacyMaxVersionCode: 2026090451,
+    releaseNotesBaselines: [
+      { audience: "phone", version: "2026.9.4", build: "2026090401", sourceRef },
+      { audience: "wear", version: "2026.9.4", build: "2026090451", sourceRef },
+    ],
+  });
+});
+
 it("advances candidate revision when phone or Wear is public, with separate baselines", () => {
   const prepared = {
     refs: [...input.refs, marker, candidate],
