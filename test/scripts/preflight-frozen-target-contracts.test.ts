@@ -333,6 +333,79 @@ describe("frozen admission Docker consumer aliases", () => {
 
 describe("frozen admission upgrade Docker aliases", () => {
   const companion = "scripts/e2e/lib/plugin-index-sqlite.mjs";
+  const aliases = [
+    "published-upgrade-survivor",
+    "root-managed-vps-upgrade",
+    "update-restart-auth",
+    "update-migration",
+  ];
+  const survivorDir = "scripts/e2e/lib/upgrade-survivor";
+  const scenarioFiles = {
+    "scripts/lib/upgrade-survivor-scenarios.json": JSON.stringify({
+      scenarios: ["base"],
+      assertionOnlyScenarios: [],
+    }),
+    [`${survivorDir}/assertions.mjs`]: 'throw new Error("selected scenario executed");',
+  };
+
+  it.each(
+    aliases.flatMap((lane) =>
+      [
+        { version: "2026.6.35", recipe: "config-recipe.mjs", train: "extended-stable" },
+        { version: "2026.7.33", recipe: "config-recipe.mts", train: "extended-stable" },
+        { version: "2026.9.9", recipe: "", train: "stable" },
+      ].map((value) => ({ ...value, lane })),
+    ),
+  )("admits $lane with committed $version contracts", ({ lane, version, recipe, train }) => {
+    const pluginAssertions = "scripts/e2e/lib/plugins/assertions.mjs";
+    const files = recipe
+      ? survivorFiles(version, recipe)
+      : { "package.json": JSON.stringify({ type: "module", version }) };
+    const f = fixture({
+      ...scenarioFiles,
+      ...files,
+      [pluginAssertions]: 'throw new Error("unselected plugin code executed");',
+    });
+    removeBlob(f.selected, pluginAssertions);
+    const result = f.run({ docker: { lanes: [lane] } });
+
+    expect(result.status, result.stderr).toBe(0);
+    const record = JSON.parse(result.stdout);
+    expect(record.docker).toEqual({ lanes: [lane], omitted: [], status: "ADMITTED" });
+    expect(record.selection.consumers).toEqual(["upgrade-survivor"]);
+    expect(record.contracts).toHaveLength(1);
+    expect(record.contracts[0].modes.releaseTrain).toBe(train);
+    expect(record.selectedSha).toBe(f.selected.sha);
+    expect(record.toolingSha).toBe(f.tooling.sha);
+    expect(record.contracts[0].files).toHaveLength(recipe ? 5 : 0);
+    if (recipe) {
+      expect(record.contracts[0].files).toContainEqual({ source: "selected", path: companion });
+    } else {
+      expect(existsSync(join(f.selected.root, survivorDir, "config-recipe"))).toBe(false);
+    }
+    for (const root of [f.root, f.selected.root, f.tooling.root]) {
+      expect(existsSync(join(root, "selected-code-executed"))).toBe(false);
+      expect(existsSync(join(root, "node_modules"))).toBe(false);
+    }
+  });
+
+  it("deduplicates upgrade aliases without dropping the plugin consumer", () => {
+    const f = fixture({
+      ...scenarioFiles,
+      "package.json": '{"type":"module","version":"2026.9.9"}',
+    });
+    const lanes = [...aliases, "upgrade-survivor", "plugins-offline"];
+    const result = f.run({ docker: { lanes } });
+
+    expect(result.status, result.stderr).toBe(0);
+    const record = JSON.parse(result.stdout);
+    expect(record.docker.lanes.toSorted()).toEqual(lanes.toSorted());
+    expect(record.selection.consumers).toEqual(["plugins", "upgrade-survivor"]);
+    expect(record.contracts.map((contract: { consumer: string }) => contract.consumer)).toEqual([
+      "plugins",
+      "upgrade-survivor",
+    ]);
+  });
 
   it.each([
     {
@@ -386,7 +459,15 @@ describe("frozen admission upgrade Docker aliases", () => {
     expect(JSON.parse(currentOnly.stdout).sources.selected).toEqual([]);
   });
 
-  it.each(["plugins-offline", "update-first-hop-compat"])(
+  it.each([
+    "plugins-offline",
+    "docker-package-install",
+    "live-cli-backend-claude",
+    "live-cli-backend-gemini",
+    "update-first-hop-compat",
+    "release-user-journey",
+    "release-upgrade-user-journey",
+  ])(
     "keeps unselected upgrade contracts inert for %s",
     (lane) => {
       const files: Record<string, string> = {
