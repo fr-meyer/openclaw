@@ -1,5 +1,8 @@
 import { MAX_IMAGE_BYTES } from "@openclaw/media-core/constants";
-import { timestampMsToIsoString } from "@openclaw/normalization-core/number-coercion";
+import {
+  parseDateStringTimestampMs,
+  timestampMsToIsoString,
+} from "@openclaw/normalization-core/number-coercion";
 import {
   sliceUtf16Safe,
   truncateUtf16Safe,
@@ -154,7 +157,8 @@ function renderHistoryMessage(entry: CliSessionReseedMessage, fallback = ""): st
   if (!text) {
     return undefined;
   }
-  const timestamp = entry.timestamp;
+  const canonicalTimestamp = timestampMsToIsoString(parseDateStringTimestampMs(entry.timestamp));
+  const timestamp = canonicalTimestamp === entry.timestamp ? canonicalTimestamp : undefined;
   return `${timestamp ? `[${timestamp}] ` : ""}${role}: ${text}`;
 }
 

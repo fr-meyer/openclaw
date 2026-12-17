@@ -19,7 +19,7 @@ import { rememberCliForkRequester, readLiveCliForkRequester } from "../cli-fork-
 import { requireArgAfter } from "../cli-runner.test-helpers.js";
 import { persistCliCompactionCheckpoint } from "../cli-session-store.js";
 import { FailoverError } from "../failover-error.js";
-import { SessionManager } from "../sessions/session-manager.js";
+import { CURRENT_SESSION_VERSION, SessionManager } from "../sessions/session-manager.js";
 import { runCliRecovery } from "./cli-run-recovery.js";
 import { persistCliAssistantTranscript } from "./cli-run-transcript.js";
 import {
@@ -30,6 +30,79 @@ import {
 import { executePreparedCliRun } from "./execute.js";
 import { buildCliCurrentPrompt } from "./prompt-context.js";
 import { loadCliSessionPromptContext, prepareCliSessionHistoryInput } from "./session-history.js";
+
+it("omits noncanonical, malformed, and missing timestamps from prepared CLI history", async () => {
+  const result = await prepareCliSessionHistoryInput({
+    messages: [
+      { role: "user", content: "Fixture UTC", timestamp: "2026-06-17T16:00:00.000Z" },
+      { role: "user", content: "Fixture direct offset", timestamp: "2026-06-17T12:00:00-04:00" },
+      { role: "user", content: "Fixture malformed", timestamp: "not-a-date" },
+      { role: "user", content: "Fixture missing", timestamp: undefined },
+    ],
+    prompt: "Next turn",
+    workspaceDir: ".",
+    config: {},
+  });
+  assert(result);
+  expect(
+    result.openClawHistoryPrompt.split("\n").filter((line) => line.includes("Fixture ")),
+  ).toEqual([
+    "[2026-06-17T16:00:00.000Z] User: Fixture UTC",
+    "User: Fixture direct offset",
+    "User: Fixture malformed",
+    "User: Fixture missing",
+  ]);
+});
+
+it("loads a saved offset and renders its canonical UTC timestamp within the CLI history budget", async () => {
+  const offset = "2026-06-17T12:00:00-04:00";
+  const canonical = "2026-06-17T16:00:00.000Z";
+  const olderTimestamp = "2026-06-17T15:00:00.000Z";
+  const sessionManager = SessionManager.fromEntries([
+    {
+      type: "session",
+      version: CURRENT_SESSION_VERSION,
+      id: "fixture-session",
+      timestamp: olderTimestamp,
+      cwd: ".",
+    },
+    {
+      type: "message",
+      id: "older",
+      parentId: null,
+      timestamp: olderTimestamp,
+      message: makeUserMessage(`Older fixture prefix ${"x".repeat(600)}`, 1),
+    },
+    {
+      type: "message",
+      id: "recent",
+      parentId: "older",
+      timestamp: offset,
+      message: makeUserMessage("Recent fixture turn", 2),
+    },
+  ]);
+  expect(sessionManager.getBranch().at(-1)?.timestamp).toBe(offset);
+  const { reseedMessages } = await loadCliSessionPromptContext({ sessionManager });
+  expect(reseedMessages.at(-1)?.timestamp).toBe(canonical);
+
+  const maxHistoryChars = 240;
+  const result = await prepareCliSessionHistoryInput({
+    messages: reseedMessages,
+    prompt: "Next turn",
+    maxHistoryChars,
+    workspaceDir: ".",
+    config: {},
+  });
+  const history = result?.openClawHistoryPrompt
+    .split("<conversation_history>\n")[1]
+    ?.split("\n</conversation_history>")[0];
+  assert(history);
+  expect(history.length).toBeLessThanOrEqual(maxHistoryChars);
+  expect(history).toContain("[OpenClaw reseed history truncated; older turns dropped]");
+  expect(history).toContain(`[${canonical}] User: Recent fixture turn`);
+  expect(history).not.toContain("Older fixture prefix");
+  expect(history).not.toContain(offset);
+});
 
 const directive = "Report the final row.";
 const openingRequest = "Inspect the table. ".padEnd(3_000 - directive.length, "x") + directive;
