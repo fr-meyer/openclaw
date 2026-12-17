@@ -100,11 +100,21 @@ openclaw workboard move 7f4a2c10 --status done --json
 
 ## `dispatch`
 
+The 10.7 integration has verified CLI argument validation, request forwarding,
+and the Gateway requirement for exact-card requests. The CLI reports a Gateway
+failure for an exact-card request without falling back to local data-only
+dispatch. Gateway dispatch, worker context selection, and terminal claim
+settlement remain pending integration verification.
+
+The dispatch examples and runtime behavior below describe production 10.5.
+That scope also applies to dispatch-related permissions, slash-command
+behavior, and troubleshooting on this page.
+
 ```bash
 openclaw workboard dispatch
 openclaw workboard dispatch --json
 openclaw workboard dispatch --max-starts 10
-openclaw workboard dispatch --board ops --card f0a268f4-82f5-47c7-9c13-a9145c356752
+openclaw workboard dispatch --card <full-card-id>
 openclaw workboard dispatch --admin
 openclaw workboard dispatch --url http://127.0.0.1:18789 --token "$OPENCLAW_GATEWAY_TOKEN"
 ```
@@ -136,7 +146,11 @@ Selection is conservative. One dispatch starts at most three workers by default.
 
 If worker start fails after a card is claimed, Workboard blocks that card and clears the claim. It records the failure in card execution and worker-log metadata. Failed starts stay visible instead of returning the card to the queue silently.
 
-When an accepted worker run reports an exact terminal run id, Workboard releases that run's claim in the same fenced lifecycle update that moves the card to `review` or `blocked`. Restart recovery uses the session's exact last run id for the same reconciliation. Missing, mismatched, or nonterminal run evidence leaves the claim intact for ordinary expiry or explicit operator recovery instead of risking another live worker's lease.
+The 10.7 integration still needs to verify terminal claim settlement. The
+expected behavior is that matching terminal run evidence releases that run's
+claim in the same update that moves the card to `review` or `blocked`.
+Restart recovery uses the session's exact last run ID. Missing, mismatched,
+or nonterminal evidence leaves the current claim intact.
 
 The CLI falls back to data-only dispatch against local Workboard state when all of these are true:
 
