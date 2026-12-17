@@ -302,6 +302,7 @@ it.for([false, true])(
           const unavailable = await refresh();
           expect(unavailable.refreshFailed).toBe(true);
           expect.soft(unavailable.models).toContainEqual(model("unconfigured-starter"));
+          expect.soft(unavailable.models).toContainEqual(model("configured-native"));
           expect(unavailable.models).toContainEqual(model(nativeModelId));
           failedProviderCatalog = false;
           await refresh();
