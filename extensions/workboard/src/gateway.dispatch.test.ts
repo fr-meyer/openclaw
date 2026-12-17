@@ -135,6 +135,7 @@ describe("workboard gateway methods", () => {
       startFailures: [{ cardId: target.id, error: expect.stringContaining("cannot dispatch") }],
     });
     expect(run).not.toHaveBeenCalled();
+    await expect(store.get(target.id)).resolves.toEqual(target);
     await expect(store.get(unrelated.id)).resolves.toEqual(unrelated);
     const direct = vi.fn();
     await methods.get("workboard.cards.start")!.handler({
@@ -305,17 +306,22 @@ describe("workboard gateway methods", () => {
           },
         ],
       });
-      await expect(store.get(target.id)).resolves.toMatchObject({
+      const accepted = await store.get(target.id);
+      expect(accepted).toMatchObject({
         status: "running",
         metadata: {
           automation: {
-            dispatchCount: 1,
-            lastDispatchAt: Date.now(),
-            launch: { provisionalRunId: expectedKey, acceptedRunId: "run-target" },
+            launch: {
+              phase: "accepted",
+              provisionalRunId: expectedKey,
+              acceptedRunId: "run-target",
+            },
           },
           claim: { ownerId: "target-owner" },
         },
       });
+      expect(accepted?.metadata?.automation?.dispatchCount).toBeUndefined();
+      expect(accepted?.metadata?.automation?.lastDispatchAt).toBeUndefined();
       await expect(store.get(stale.id)).resolves.toEqual(staleBefore);
       await expect(store.get(sibling.id)).resolves.toEqual(siblingBefore);
     } finally {

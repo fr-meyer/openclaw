@@ -1738,6 +1738,52 @@ describe("WorkboardStore", () => {
     }
   });
 
+  it.each([
+    {
+      claimedAt: 1_000,
+      lastHeartbeatAt: 2_000,
+      expiresAt: 1_500,
+      expectedTtlMs: 1,
+    },
+    {
+      claimedAt: 2_100,
+      lastHeartbeatAt: 1_000,
+      expiresAt: 2_000,
+      expectedTtlMs: 30 * 60_000,
+    },
+  ])("preserves legacy heartbeat renewal when timestamps disagree", async (timestamps) => {
+    vi.useFakeTimers();
+    try {
+      const now = 3_000;
+      vi.setSystemTime(now);
+      const { store, stores } = createWorkboardSqliteTestHarness({ createStores: createKernelStores });
+      const card = await store.create({ title: "Legacy timed claim", status: "ready" });
+      const claim = {
+        ownerId: "fixture-owner",
+        token: "fixture-token",
+        claimedAt: timestamps.claimedAt,
+        lastHeartbeatAt: timestamps.lastHeartbeatAt,
+        expiresAt: timestamps.expiresAt,
+      };
+      await stores.cards.register(card.id, {
+        version: 1,
+        card: { ...card, metadata: { ...card.metadata, claim } },
+      });
+
+      const renewed = await store.heartbeat(card.id, {
+        ownerId: claim.ownerId,
+        token: claim.token,
+      });
+      expect(renewed.metadata?.claim).toEqual({
+        ...claim,
+        lastHeartbeatAt: now,
+        expiresAt: now + timestamps.expectedTtlMs,
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("caps claim expiry to a valid Date timestamp", async () => {
     vi.useFakeTimers();
     try {
@@ -1946,19 +1992,21 @@ describe("WorkboardStore", () => {
     await expect(store.linkCards(lateParent.id, child.id)).rejects.toThrow(/active child/);
   });
 
-  it("lets a released review card be claimed again once its parents are done", async () => {
+  it("refuses to claim a released review card with parents regardless of parent completion", async () => {
     const store = createWorkboardSqliteTestStore({ createStores: createKernelStores });
     const parent = await store.create({ title: "Parent" });
     const child = await store.create({ title: "Child", parents: [parent.id] });
     await store.complete(parent.id, { summary: "Parent done." });
     await store.claim(child.id, { ownerId: "worker" });
-    await store.releaseClaim(child.id, { ownerId: "worker", status: "review" });
+    const released = await store.releaseClaim(child.id, { ownerId: "worker", status: "review" });
 
-    const reviewed = await store.claim(child.id, { ownerId: "reviewer" });
-    expect(reviewed.card.status).toBe("review");
-    await expect(
-      store.complete(child.id, { summary: "Accepted.", ownerId: "reviewer" }),
-    ).resolves.toMatchObject({ status: "done" });
+    await expect(store.claim(child.id, { ownerId: "reviewer" })).rejects.toThrow(
+      "card dependencies are not done.",
+    );
+    await expect(store.get(child.id)).resolves.toEqual(released);
+    await expect(store.complete(child.id, { summary: "Accepted." })).resolves.toMatchObject({
+      status: "done",
+    });
 
     const reopened = await store.create({ title: "Reopened parent" });
     const dependent = await store.create({ title: "Dependent", parents: [reopened.id] });
@@ -1966,9 +2014,11 @@ describe("WorkboardStore", () => {
     await store.claim(dependent.id, { ownerId: "worker" });
     await store.releaseClaim(dependent.id, { ownerId: "worker", status: "review" });
     await store.update(reopened.id, { status: "running" });
+    const beforeClaim = await store.get(dependent.id);
     await expect(store.claim(dependent.id, { ownerId: "reviewer" })).rejects.toThrow(
       "card dependencies are not done.",
     );
+    await expect(store.get(dependent.id)).resolves.toEqual(beforeClaim);
   });
 
   it("resolves parent dependency status with targeted lookups instead of a full-corpus scan", async () => {

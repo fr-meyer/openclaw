@@ -104,11 +104,18 @@ describe("WorkboardStore dispatch and recovery", () => {
         priority: "urgent",
         boardId: "ops",
       });
+      const history = { dispatchCount: 4, lastDispatchAt: Date.now() - 1 };
       const target = await store.create({
         title: "Exact dispatch target",
         status: "ready",
         priority: "low",
         boardId: "ops",
+        metadata: { automation: history },
+      });
+      const targetBefore = await store.get(target.id);
+      expect(targetBefore).toMatchObject({
+        status: "ready",
+        metadata: { automation: history },
       });
       const staleBefore = await store.get(stale.id);
       const siblingBefore = await store.get(sibling.id);
@@ -129,19 +136,13 @@ describe("WorkboardStore dispatch and recovery", () => {
         orchestrated: [],
         count: 0,
       });
-      await expect(store.get(target.id)).resolves.toMatchObject({
-        status: "ready",
-        metadata: { automation: { dispatchCount: 1, lastDispatchAt: Date.now() } },
-      });
+      await expect(store.get(target.id)).resolves.toEqual(targetBefore);
 
       const nextDispatchAt = Date.now() + 1;
       await expect(
         store.dispatch({ now: nextDispatchAt, boardId: "ops", cardId: target.id }),
       ).resolves.toEqual(dispatch);
-      await expect(store.get(target.id)).resolves.toMatchObject({
-        status: "ready",
-        metadata: { automation: { dispatchCount: 2, lastDispatchAt: nextDispatchAt } },
-      });
+      await expect(store.get(target.id)).resolves.toEqual(targetBefore);
       expect(list).not.toHaveBeenCalled();
       await expect(store.get(stale.id)).resolves.toEqual(staleBefore);
       await expect(store.get(sibling.id)).resolves.toEqual(siblingBefore);

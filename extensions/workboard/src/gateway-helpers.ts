@@ -151,6 +151,16 @@ export function createWorkboardDispatchHandler(params: {
       : typeof rawCardId === "string"
         ? rawCardId.trim()
         : undefined;
+    const rawMaxStarts = input.maxStarts;
+    if (!options.supportsMaxStarts && rawMaxStarts !== undefined) {
+      throw new Error("maxStarts requires workboard.cards.dispatchWithOptions.");
+    }
+    const maxStarts = options.supportsMaxStarts
+      ? readOptionalPositiveInteger(rawMaxStarts, "maxStarts")
+      : undefined;
+    if (cardId && maxStarts !== undefined && maxStarts !== 1) {
+      throw new Error("maxStarts must be 1 when cardId is provided.");
+    }
     const intentRunId = input.intentRunId;
     if (intentRunId !== undefined) {
       if (!options.supportsCardId || !cardId) {
@@ -164,20 +174,11 @@ export function createWorkboardDispatchHandler(params: {
         throw new Error("intentRunId must be a wb-<40 lowercase hex> dispatch intent id.");
       }
     }
-    const { boardId: rawBoardId, maxStarts: rawMaxStarts } = input;
+    const rawBoardId = input.boardId;
     if (Object.hasOwn(input, "boardId") && (typeof rawBoardId !== "string" || !rawBoardId.trim())) {
       throw new Error("boardId must be a non-empty string.");
     }
     const boardId = typeof rawBoardId === "string" ? rawBoardId.trim() : undefined;
-    if (!options.supportsMaxStarts && rawMaxStarts !== undefined) {
-      throw new Error("maxStarts requires workboard.cards.dispatchWithOptions.");
-    }
-    const maxStarts = options.supportsMaxStarts
-      ? readOptionalPositiveInteger(rawMaxStarts, "maxStarts")
-      : undefined;
-    if (cardId && maxStarts !== undefined && maxStarts !== 1) {
-      throw new Error("maxStarts must be 1 when cardId is provided.");
-    }
     const provider = options.directCard ? normalizeOptionalString(input.provider) : undefined;
     const model = options.directCard ? normalizeOptionalString(input.model) : undefined;
     const result = await dispatchAndStartWorkboardCards({
