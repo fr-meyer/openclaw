@@ -1,12 +1,30 @@
+import assert from "node:assert/strict";
 import { describe, expect, it, vi } from "vitest";
 import {
   computeBackoff,
   computeBackoffSchedule,
   createRetryRunner,
+  raceWithTimeout,
   RetrySupervisor,
   retryAsync,
   sleepWithAbort,
 } from "./index.js";
+
+it("raceWithTimeout preserves a factory error when the same call aborts", async () => {
+  const controller = new AbortController();
+  const failure = new Error("factory failed");
+  const result = raceWithTimeout(
+    () => {
+      controller.abort();
+      throw failure;
+    },
+    0,
+    () => "timed out",
+    { signal: controller.signal },
+  );
+
+  await assert.rejects(result, (error) => error === failure);
+});
 
 describe("RetrySupervisor", () => {
   it("owns attempt counting, overrides, rebasing, and exhaustion", () => {
