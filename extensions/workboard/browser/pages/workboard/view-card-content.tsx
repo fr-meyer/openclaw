@@ -235,11 +235,13 @@ function labelOverflowRef(
             });
             overflow.hidden = visible === chips.length;
             overflow.textContent = `+${chips.length - visible}`;
+            const hiddenLabels = labels().slice(visible).join(", ");
+            overflow.title = hiddenLabels;
             overflow.setAttribute(
               "aria-label",
               t("workboard.cardMoreLabels", {
                 count: String(chips.length - visible),
-                labels: labels().slice(visible).join(", "),
+                labels: hiddenLabels,
               }),
             );
           };
