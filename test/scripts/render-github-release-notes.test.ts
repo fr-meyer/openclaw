@@ -248,6 +248,21 @@ describe("GitHub release-note rendering", () => {
     expect(over.mode).toBe("compact");
   });
 
+  it("compacts when UTF-8 bytes exceed the limit while code points still fit", () => {
+    const marker = "🧪";
+    const seed = renderNotes(changelogFor(marker));
+    const record = marker + "x".repeat(GITHUB_RELEASE_BODY_MAX_BYTES - seed.size.bytes);
+    const exact = renderNotes(changelogFor(record));
+
+    expect(exact.mode).toBe("full");
+    expect(exact.size).toEqual({
+      characters: GITHUB_RELEASE_BODY_MAX_BYTES - (Buffer.byteLength(marker, "utf8") - 1),
+      bytes: GITHUB_RELEASE_BODY_MAX_BYTES,
+    });
+    expect(exact.size.characters + 1).toBeLessThanOrEqual(GITHUB_RELEASE_BODY_MAX_CHARACTERS);
+    expect(renderNotes(changelogFor(record + "x")).mode).toBe("compact");
+  });
+
   it("round-trips canonical shipped baseline exclusions and rejects malformed metadata", () => {
     const line = formatShippedBaselineExclusions([
       { ref: "v2026.6.11", count: 2, pullRequests: [108, 101] },

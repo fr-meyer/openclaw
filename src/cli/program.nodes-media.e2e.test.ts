@@ -54,6 +54,27 @@ function nodeInvokeCalls() {
     });
 }
 
+it("describes node-owned camera defaults in help", async () => {
+  const { registerNodesCli } = await import("./nodes-cli.js");
+  const program = await createNodesProgram((root) =>
+    registerNodesCli(root, ["node", "openclaw", "nodes", "camera"]),
+  );
+  const nodes = program.commands.find((command) => command.name() === "nodes");
+  const camera = nodes?.commands.find((command) => command.name() === "camera");
+  const snap = camera?.commands.find((command) => command.name() === "snap");
+  if (!snap) {
+    throw new Error("expected camera snap command");
+  }
+
+  expect(snap.options.find((option) => option.long === "--facing")?.defaultValue).toBeUndefined();
+  expect(snap.options.find((option) => option.long === "--quality")?.description).toBe(
+    "JPEG quality (optional; platform-specific default)",
+  );
+  expect(snap.options.find((option) => option.long === "--delay-ms")?.description).toBe(
+    "Delay before capture in ms (optional; platform-specific default)",
+  );
+});
+
 describe("cli program (nodes media)", () => {
   const tempDirs = useAutoCleanupTempDirTracker(afterEach);
   let program: Command;
@@ -132,6 +153,7 @@ describe("cli program (nodes media)", () => {
   });
 
   it.each([
+    ["--facing", "", "invalid facing:  (expected front|back|both)"],
     ["--facing", "   ", "invalid facing:     (expected front|back|both)"],
     ["--quality", "1.5", "--quality must be at most 1."],
     ["--delay-ms", "-1", "--delay-ms must be a non-negative integer."],
