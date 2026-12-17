@@ -2,6 +2,7 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import { createRequire } from "node:module";
 import path from "node:path";
+import { inspect } from "node:util";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   ARTIFACT_CACHE_VERSION,
@@ -83,7 +84,7 @@ function fixture(noEmit = false, tempRoots = roots, owner: "boundary" | "compile
     fs.mkdirSync(resolve("dist"), { recursive: true });
     fs.rmSync(resolve(inputReceipt), { force: true });
     const result = spawnSync(process.execPath, args, { cwd: root, encoding: "utf8" });
-    expect(result.status, result.stdout + result.stderr).toBe(0);
+    expect(result.status, inspect(result, { depth: 2 })).toBe(0);
     return result.stdout
       .split("\n")
       .filter((line) => line.startsWith("TSFILE: "))
