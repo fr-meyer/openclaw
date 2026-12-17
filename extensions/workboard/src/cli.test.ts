@@ -240,26 +240,42 @@ describe("registerWorkboardCli", () => {
       "workboard.cards.dispatchWithOptions",
       expect.anything(),
       { boardId: "ops", cardId: "card-exact-1" },
-      expect.anything(),
+      { mode: "cli", scopes: ["operator.write", "operator.read"] },
     );
   });
 
-  it("forwards a receipt id only with an exact card", async () => {
+  it.each([
+    { extraArgs: [], boardId: undefined, maxStarts: undefined },
+    { extraArgs: ["--board", "ops", "--max-starts", "1"], boardId: "ops", maxStarts: 1 },
+  ])("forwards a receipt id with an exact card (board $boardId)", async (fixture) => {
     const store = createWorkboardSqliteTestStore();
     const program = createProgram(store);
     const intentRunId = `wb-${"a".repeat(40)}`;
     gatewayRuntime.callGatewayFromCli.mockResolvedValueOnce({ started: [], startFailures: [] });
 
     await program.parseAsync(
-      ["workboard", "dispatch", "--card", "card-exact-1", "--intent-run-id", intentRunId],
+      [
+        "workboard",
+        "dispatch",
+        "--card",
+        "card-exact-1",
+        "--intent-run-id",
+        intentRunId,
+        ...fixture.extraArgs,
+      ],
       { from: "user" },
     );
 
     expect(gatewayRuntime.callGatewayFromCli).toHaveBeenCalledWith(
       "workboard.cards.dispatchWithOptions",
       expect.anything(),
-      { boardId: undefined, cardId: "card-exact-1", intentRunId },
-      expect.anything(),
+      {
+        boardId: fixture.boardId,
+        cardId: "card-exact-1",
+        intentRunId,
+        ...(fixture.maxStarts !== undefined ? { maxStarts: fixture.maxStarts } : {}),
+      },
+      { mode: "cli", scopes: ["operator.write", "operator.read"] },
     );
   });
 
@@ -275,7 +291,7 @@ describe("registerWorkboardCli", () => {
     expect(gatewayRuntime.callGatewayFromCli).not.toHaveBeenCalled();
   });
 
-  it.each(["bad", `wb-${"A".repeat(40)}`, `wb-${"a".repeat(39)}`])(
+  it.each(["bad", `wb-${"A".repeat(40)}`, `wb-${"a".repeat(39)}`, `wb-${"a".repeat(40)}\n`])(
     "rejects invalid receipt id %s before contacting the Gateway",
     async (intentRunId) => {
       const store = createWorkboardSqliteTestStore();
