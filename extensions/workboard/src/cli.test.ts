@@ -60,6 +60,25 @@ describe("registerWorkboardCli", () => {
     );
   });
 
+  it("follows list cursors before applying the status filter", async () => {
+    const first = await store.create({ title: "First page", status: "todo" });
+    const match = await store.create({ title: "Second page", status: "ready" });
+    const { boards, revision, statuses } = await store.listCards("default");
+    const page = { boards, revision, statuses };
+    const nextCursor = { position: first.position, createdAt: first.createdAt, id: first.id };
+    using listCards = vi
+      .spyOn(store, "listCards")
+      .mockResolvedValueOnce({ ...page, cards: [first], nextCursor })
+      .mockResolvedValueOnce({ ...page, cards: [match] });
+
+    const output = await captureCli("list", "--board", "default", "--status", "ready", "--json");
+    expect(listCards.mock.calls).toEqual([
+      ["default", undefined, undefined],
+      ["default", undefined, nextCursor],
+    ]);
+    expect(JSON.parse(output)).toEqual({ cards: [expect.objectContaining({ id: match.id })] });
+  });
+
   it("requests minimum scopes unless full-host access is explicit", async () => {
     gatewayRuntime.callGatewayFromCli.mockResolvedValue({ started: [], startFailures: [] });
     for (const admin of [false, true]) {
