@@ -264,6 +264,7 @@ it.each(["same", "changed"])("resumes %s-boot logs and retries failures", async 
     expect(request.mock.calls[2]![1]).toMatchObject({ cursor: undefined });
   } else {
     await deliver(pending, tail(110, ["after"], "/tmp/gateway.log"));
+    expect(request).toHaveBeenCalledTimes(2);
   }
   page.expectRows(changed ? ["after"] : ["before", "after"], !changed);
   expect(page.text()).not.toContain("replacement boot is not ready");
