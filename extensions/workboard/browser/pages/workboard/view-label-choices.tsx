@@ -34,11 +34,10 @@ export function LabelChoices(props: {
     }
     return [...labels].toSorted((a, b) => a.localeCompare(b));
   });
-  const visible = createMemo(() =>
-    options().filter((label) =>
-      label.toLocaleLowerCase().includes(query().trim().toLocaleLowerCase()),
-    ),
-  );
+  const visible = createMemo(() => {
+    const term = query().trim().toLocaleLowerCase().normalize("NFC");
+    return options().filter((label) => label.toLocaleLowerCase().normalize("NFC").includes(term));
+  });
   const candidate = () => query().trim();
   const canCreate = () => candidate() && !options().includes(candidate());
   const full = () => props.limit !== undefined && props.value.length >= props.limit;
