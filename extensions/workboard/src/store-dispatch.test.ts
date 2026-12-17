@@ -172,10 +172,19 @@ describe("WorkboardStore dispatch and recovery", () => {
       boardId: "product",
     });
 
-    await expect(store.dispatch({ now: 10, boardId: "ops", cardId: target.id })).rejects.toThrow(
-      `belongs to board product, not ops`,
-    );
+    const sibling = await store.create({
+      title: "Unrelated ready card on the requested board",
+      status: "ready",
+      boardId: "ops",
+    });
+
+    await expect(
+      store.dispatch({ now: 10, boardId: "ops", cardId: target.id }),
+    ).rejects.toMatchObject({
+      message: `card ${target.id} does not belong to board ops.`,
+    });
     await expect(store.get(target.id)).resolves.toEqual(target);
+    await expect(store.get(sibling.id)).resolves.toEqual(sibling);
   });
 
   it("rejects an invalid external intent before preparing a claimed launch", async () => {
