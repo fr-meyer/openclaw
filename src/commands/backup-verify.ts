@@ -1,3 +1,4 @@
+import { isUtf8 } from "node:buffer";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -106,7 +107,7 @@ async function extractManifest(params: {
   archivePath: string;
   manifestEntryPath: string;
 }): Promise<string> {
-  let manifestContent: string | undefined;
+  let manifestContent: Buffer | undefined;
   await tar.t({
     file: params.archivePath,
     maxDecompressionRatio: BACKUP_MAX_DECOMPRESSION_RATIO,
@@ -116,16 +117,18 @@ async function extractManifest(params: {
       if (sizeError) {
         throw sizeError;
       }
-      // Await before advancing. bytes() preserves Buffer UTF-8 decoding,
-      // including BOM handling, unlike Response.text().
-      manifestContent = Buffer.from(await entry.bytes()).toString("utf8");
+      // Keep the original bytes for UTF-8 validation and preserve BOM handling.
+      manifestContent = Buffer.from(await entry.bytes());
     },
   });
 
   if (manifestContent === undefined) {
     throw new Error(`Archive is missing manifest entry: ${params.manifestEntryPath}`);
   }
-  return manifestContent;
+  if (!isUtf8(manifestContent)) {
+    throw new Error("Backup manifest must be valid UTF-8.");
+  }
+  return manifestContent.toString("utf8");
 }
 
 function formatResult(result: BackupVerifyResult): string {
