@@ -83,6 +83,23 @@ it.each([
   }
 });
 
+it("preserves the factory error when that factory aborts and throws", async () => {
+  const controller = new AbortController();
+  const failure = new Error("factory failed");
+  const pending = retry.raceWithTimeout(
+    () => {
+      controller.abort();
+      throw failure;
+    },
+    0,
+    () => "expired",
+    { signal: controller.signal },
+  );
+
+  await expect(pending).rejects.toBe(failure);
+  expectTimers(controller.signal);
+});
+
 it("owns attempt counting, overrides, rebasing, exhaustion, and cancellation", async () => {
   const policy = { initialMs: 100, maxMs: 250, factor: 2, jitter: 0 };
   const supervisor = new retry.RetrySupervisor(policy, 2);
