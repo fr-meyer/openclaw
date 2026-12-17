@@ -28,6 +28,10 @@ import { toolingIsolatedTestFiles } from "../vitest/vitest.tooling-isolated-path
 
 const ROOT = fileURLToPath(new URL("../../", import.meta.url));
 const ISOLATED = "test/vitest/vitest.tooling-isolated.config.ts";
+const FOCUSED_NATIVE_MEMBERS = [
+  "test/http-cache-semantics-compat.test.mjs",
+  "test/zod-container-bounds.test.mjs",
+] as const;
 const DOCKER_STANDALONE = [
   "scripts/docker/package-current-publisher.test.mjs",
   "scripts/docker/run-with-matrix-crypto-cache.test.mjs",
@@ -77,53 +81,56 @@ describe("native security suite ownership", () => {
     },
   );
 
-  it("retains an executable Node owner or fails closed for a deleted native member through the outer planner", () => {
-    const root = mkdtempSync(path.join(tmpdir(), "native-deleted-owner-"));
-    try {
-      mkdirSync(path.join(root, "test/scripts"), { recursive: true });
-      writeFileSync(path.join(root, "package.json"), '{"type":"module"}\n');
-      writeFileSync(
-        path.join(root, NATIVE_SECURITY_ADAPTER),
-        "// Synthetic metadata-only adapter.\n",
-      );
-      const reasons: string[] = [];
-      const shards = createChangedNodeTestShards(
-        [
-          expectDefined(
-            NATIVE_SECURITY_TEST_FILES[0],
-            "Expected a declared native security member",
-          ),
-        ],
-        {
-          cwd: root,
-          runnerBackend: "github",
-          onFallback: (reason) => reasons.push(reason),
-        },
-      );
-      // This tiny checkout may lack broader canonical metadata, but never admit an empty success.
-      expect(shards).not.toEqual([]);
-      if (shards === null) {
-        expect(reasons.length).toBeGreaterThan(0);
-        expect(reasons).not.toContain("missing native security test owner");
-        return;
-      }
-      expect(shards.length).toBeGreaterThan(0);
-      expect(
-        shards.some(
-          (shard) =>
-            shard.targets?.includes(NATIVE_SECURITY_ADAPTER) ||
-            shard.includePatterns?.includes(NATIVE_SECURITY_ADAPTER) ||
-            shard.groups?.some(
-              (group) =>
-                group.configs.includes(ISOLATED) &&
-                (!group.includePatterns || group.includePatterns.includes(NATIVE_SECURITY_ADAPTER)),
+  it.each(FOCUSED_NATIVE_MEMBERS)(
+    "retains an executable Node owner or fails closed for a deleted native member through the outer planner [%s]",
+    (focusedMember) => {
+      const root = mkdtempSync(path.join(tmpdir(), "native-deleted-owner-"));
+      try {
+        mkdirSync(path.join(root, "test/scripts"), { recursive: true });
+        writeFileSync(path.join(root, "package.json"), '{"type":"module"}\n');
+        writeFileSync(
+          path.join(root, NATIVE_SECURITY_ADAPTER),
+          "// Synthetic metadata-only adapter.\n",
+        );
+        const reasons: string[] = [];
+        const shards = createChangedNodeTestShards(
+          [
+            expectDefined(
+              focusedMember,
+              "Expected a declared native security member",
             ),
-        ),
-      ).toBe(true);
-    } finally {
-      rmSync(root, { recursive: true, force: true });
-    }
-  });
+          ],
+          {
+            cwd: root,
+            runnerBackend: "github",
+            onFallback: (reason) => reasons.push(reason),
+          },
+        );
+        // This tiny checkout may lack broader canonical metadata, but never admit an empty success.
+        expect(shards).not.toEqual([]);
+        if (shards === null) {
+          expect(reasons.length).toBeGreaterThan(0);
+          expect(reasons).not.toContain("missing native security test owner");
+          return;
+        }
+        expect(shards.length).toBeGreaterThan(0);
+        expect(
+          shards.some(
+            (shard) =>
+              shard.targets?.includes(NATIVE_SECURITY_ADAPTER) ||
+              shard.includePatterns?.includes(NATIVE_SECURITY_ADAPTER) ||
+              shard.groups?.some(
+                (group) =>
+                  group.configs.includes(ISOLATED) &&
+                  (!group.includePatterns || group.includePatterns.includes(NATIVE_SECURITY_ADAPTER)),
+              ),
+          ),
+        ).toBe(true);
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+  );
 
   it("fails closed through the outer planner when the native adapter was deleted", () => {
     const root = mkdtempSync(path.join(tmpdir(), "native-deleted-adapter-"));
@@ -142,36 +149,42 @@ describe("native security suite ownership", () => {
     }
   });
 
-  it("does not credit native coverage when the actual adapter was not discovered", () => {
-    const ordinary = ["test/scripts/example.test.ts"];
-    expect(expandNativeSecurityTestOwnership(ordinary)).toEqual(ordinary);
-    expect(expandNativeSecurityTestOwnership(ordinary)).not.toContain(
-      NATIVE_SECURITY_TEST_FILES[0],
-    );
-  });
+  it.each(FOCUSED_NATIVE_MEMBERS)(
+    "does not credit native coverage when the actual adapter was not discovered [%s]",
+    (focusedMember) => {
+      const ordinary = ["test/scripts/example.test.ts"];
+      expect(expandNativeSecurityTestOwnership(ordinary)).toEqual(ordinary);
+      expect(expandNativeSecurityTestOwnership(ordinary)).not.toContain(
+        focusedMember,
+      );
+    },
+  );
 
-  it("credits each declared native member through the discovered adapter exactly once", () => {
-    const files = [NATIVE_SECURITY_ADAPTER];
-    const expanded = expandNativeSecurityTestOwnership(files);
-    expect(files).toEqual([NATIVE_SECURITY_ADAPTER]);
-    expect(new Set(NATIVE_SECURITY_TEST_FILES).size).toBe(NATIVE_SECURITY_TEST_FILES.length);
-    for (const file of NATIVE_SECURITY_TEST_FILES) {
+  it.each(FOCUSED_NATIVE_MEMBERS)(
+    "credits each declared native member through the discovered adapter exactly once [%s]",
+    (focusedMember) => {
+      const files = [NATIVE_SECURITY_ADAPTER];
+      const expanded = expandNativeSecurityTestOwnership(files);
+      expect(files).toEqual([NATIVE_SECURITY_ADAPTER]);
+      expect(new Set(NATIVE_SECURITY_TEST_FILES).size).toBe(NATIVE_SECURITY_TEST_FILES.length);
+      for (const file of NATIVE_SECURITY_TEST_FILES) {
+        expect(
+          expanded.filter((owned) => owned === file),
+          file,
+        ).toHaveLength(1);
+      }
+      // Do not erase a direct duplicate; the aggregate auditor must still reject it.
+      const member = expectDefined(
+        focusedMember,
+        "Expected a declared native security member",
+      );
       expect(
-        expanded.filter((owned) => owned === file),
-        file,
-      ).toHaveLength(1);
-    }
-    // Do not erase a direct duplicate; the aggregate auditor must still reject it.
-    const member = expectDefined(
-      NATIVE_SECURITY_TEST_FILES[0],
-      "Expected a declared native security member",
-    );
-    expect(
-      expandNativeSecurityTestOwnership([NATIVE_SECURITY_ADAPTER, member]).filter(
-        (file) => file === member,
-      ),
-    ).toHaveLength(2);
-  });
+        expandNativeSecurityTestOwnership([NATIVE_SECURITY_ADAPTER, member]).filter(
+          (file) => file === member,
+        ),
+      ).toHaveLength(2);
+    },
+  );
 
   it("retains legacy MCP ownership without taking existing Docker native owners", () => {
     expect(OPTIONAL_NATIVE_SECURITY_TEST_FILES).toEqual([
@@ -205,18 +218,21 @@ describe("native security suite ownership", () => {
     },
   );
 
-  it("retains a removed declared member and adapter as nonempty changed owners", () => {
-    const missingRoot = path.join(ROOT, ".native-ownership-missing-fixture");
-    for (const file of [
-      expectDefined(NATIVE_SECURITY_TEST_FILES[0], "Expected a declared native security member"),
-      NATIVE_SECURITY_ADAPTER,
-    ]) {
-      expect(resolveChangedTestTargetPlan([file], { cwd: missingRoot })).toMatchObject({
-        mode: "targets",
-        targets: [NATIVE_SECURITY_ADAPTER],
-      });
-    }
-  });
+  it.each(FOCUSED_NATIVE_MEMBERS)(
+    "retains a removed declared member and adapter as nonempty changed owners [%s]",
+    (focusedMember) => {
+      const missingRoot = path.join(ROOT, ".native-ownership-missing-fixture");
+      for (const file of [
+        expectDefined(focusedMember, "Expected a declared native security member"),
+        NATIVE_SECURITY_ADAPTER,
+      ]) {
+        expect(resolveChangedTestTargetPlan([file], { cwd: missingRoot })).toMatchObject({
+          mode: "targets",
+          targets: [NATIVE_SECURITY_ADAPTER],
+        });
+      }
+    },
+  );
 
   it("maps shared runner changes but refuses an undeclared native file", () => {
     expect(nativeSecurityAdapterForPath("scripts/fork-release/native_tests.mjs")).toBe(
@@ -231,28 +247,31 @@ describe("native security suite ownership", () => {
     expect(nativeSecurityAdapterForPath("test/unregistered-native.test.mjs")).toBeNull();
   });
 
-  it("maps explicit source CI selections before constructing executable plans", () => {
-    const member = expectDefined(
-      NATIVE_SECURITY_TEST_FILES[0],
-      "Expected a declared native security member",
-    );
-    const shards = createChangedNodeTestShards([member], {
-      cwd: ROOT,
-      runnerBackend: "github",
-      selectedTestTargets: [member],
-    });
-    expect(shards).not.toBeNull();
-    // Compact planning may retain the whole isolated owner instead of a file stripe.
-    expect(
-      selectedFiles(shards).includes(NATIVE_SECURITY_ADAPTER) ||
-        (shards ?? []).some((shard) =>
-          shard.groups?.some(
-            (group) =>
-              group.configs.includes(ISOLATED) &&
-              (!group.includePatterns || group.includePatterns.includes(NATIVE_SECURITY_ADAPTER)),
+  it.each(FOCUSED_NATIVE_MEMBERS)(
+    "maps explicit source CI selections before constructing executable plans [%s]",
+    (focusedMember) => {
+      const member = expectDefined(
+        focusedMember,
+        "Expected a declared native security member",
+      );
+      const shards = createChangedNodeTestShards([member], {
+        cwd: ROOT,
+        runnerBackend: "github",
+        selectedTestTargets: [member],
+      });
+      expect(shards).not.toBeNull();
+      // Compact planning may retain the whole isolated owner instead of a file stripe.
+      expect(
+        selectedFiles(shards).includes(NATIVE_SECURITY_ADAPTER) ||
+          (shards ?? []).some((shard) =>
+            shard.groups?.some(
+              (group) =>
+                group.configs.includes(ISOLATED) &&
+                (!group.includePatterns || group.includePatterns.includes(NATIVE_SECURITY_ADAPTER)),
+            ),
           ),
-        ),
-    ).toBe(true);
-    expect(selectedFiles(shards)).not.toContain(member);
-  });
+      ).toBe(true);
+      expect(selectedFiles(shards)).not.toContain(member);
+    },
+  );
 });
