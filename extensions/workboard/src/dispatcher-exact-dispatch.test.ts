@@ -175,9 +175,17 @@ describe("Workboard exact dispatch", () => {
       expect(result.startFailures).toEqual([]);
       expect(run).toHaveBeenCalledOnce();
       expect(result.started).toEqual([
-        expect.objectContaining({ cardId: target.id, runId: "target-run" }),
+        expect.objectContaining({
+          cardId: target.id,
+          runId: "target-run",
+          card: expect.objectContaining({
+            id: target.id,
+            metadata: expect.objectContaining({
+              claim: expect.objectContaining({ token: "[redacted]" }),
+            }),
+          }),
+        }),
       ]);
-      expect(result.started[0]).not.toHaveProperty("card");
       await expect(store.get(target.id)).resolves.toMatchObject({
         status: "running",
         metadata: { claim: { ownerId: "target-owner" } },

@@ -63,7 +63,7 @@ describe("workboard gateway methods", () => {
     expect(prepareStart).not.toHaveBeenCalled();
   });
 
-  it("dispatches only the exact card, forwards its intent, and omits private card state", async () => {
+  it("dispatches only the exact card, forwards its intent, and redacts the returned claim", async () => {
     const { api, methods } = createGatewayMethodCapture();
     const run = vi.fn(async (input: { idempotencyKey: string }) => ({
       runId: `accepted:${input.idempotencyKey}`,
@@ -96,10 +96,9 @@ describe("workboard gateway methods", () => {
     } as never);
     expect(respond.mock.calls[0]?.[0]).toBe(true);
     expect(respond.mock.calls[0]?.[1]).toMatchObject({
-      started: [{ cardId: target.id }],
+      started: [{ cardId: target.id, card: { metadata: { claim: { token: "[redacted]" } } } }],
       startFailures: [],
     });
-    expect(respond.mock.calls[0]?.[1].started[0]).not.toHaveProperty("card");
     expect(prepareLaunch).toHaveBeenCalledWith(target.id, expect.objectContaining({ intentRunId }));
     expect(prepareStart).not.toHaveBeenCalled();
     expect(list).not.toHaveBeenCalled();
@@ -298,9 +297,14 @@ describe("workboard gateway methods", () => {
       expect(run.mock.calls[0]?.[0]).toMatchObject({ idempotencyKey: expectedKey });
       expect(respond.mock.calls[0]?.[0]).toBe(true);
       expect(respond.mock.calls[0]?.[1]).toMatchObject({
-        started: [expect.objectContaining({ cardId: target.id, runId: "run-target" })],
+        started: [
+          {
+            cardId: target.id,
+            runId: "run-target",
+            card: { id: target.id, metadata: { claim: { token: "[redacted]" } } },
+          },
+        ],
       });
-      expect(respond.mock.calls[0]?.[1]?.started[0]).not.toHaveProperty("card");
       await expect(store.get(target.id)).resolves.toMatchObject({
         status: "running",
         metadata: {

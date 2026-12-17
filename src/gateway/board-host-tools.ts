@@ -1,3 +1,4 @@
+import { asNullableRecord, readStringField } from "@openclaw/normalization-core/record-coerce";
 import {
   ErrorCodes,
   errorShape,
@@ -220,6 +221,26 @@ function isBoardDataBindingId(value: string): value is BoardDataBindingId {
   return (CORE_BOARD_DATA_BINDING_IDS as readonly string[]).includes(value);
 }
 
+function projectWorkboardWidgetDispatchReply(payload: unknown): unknown {
+  const reply = asNullableRecord(payload);
+  if (!reply || !Array.isArray(reply.started) || reply.started.length === 0) {
+    return payload;
+  }
+  // The widget action has always returned run summaries without the accepted card.
+  return {
+    ...reply,
+    started: reply.started.map((value: unknown) => {
+      const run = asNullableRecord(value);
+      return {
+        cardId: readStringField(run, "cardId"),
+        title: readStringField(run, "title"),
+        sessionKey: readStringField(run, "sessionKey"),
+        runId: readStringField(run, "runId"),
+      };
+    }),
+  };
+}
+
 async function invokeGatewayHandler(
   handler: GatewayRequestHandlers[string],
   method: string,
@@ -227,6 +248,7 @@ async function invokeGatewayHandler(
   invocation: GatewayHandlerInvocation,
   authority: BoardCapabilityAuthority,
   publish: GatewayHandlerInvocation["respond"],
+  projectSuccess?: (payload: unknown) => unknown,
 ): Promise<void> {
   let outcome:
     | { kind: "reply"; ok: boolean; payload: unknown; error: ErrorShape | undefined }
@@ -262,7 +284,7 @@ async function invokeGatewayHandler(
         errorShape(ErrorCodes.INVALID_REQUEST, outcome.error?.message || `${method} failed`),
       );
     } else {
-      publish(true, outcome.payload);
+      publish(true, projectSuccess ? projectSuccess(outcome.payload) : outcome.payload);
     }
   });
 }
@@ -339,6 +361,11 @@ export async function runBoardActionVerb(
     invocation,
     authority,
     publish,
+    registration.capabilityId === "workboard.dispatch" &&
+      registration.method === "workboard.cards.dispatchWithOptions" &&
+      typeof params.cardId === "string" && params.cardId.trim()
+      ? projectWorkboardWidgetDispatchReply
+      : undefined,
   );
 }
 

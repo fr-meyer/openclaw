@@ -12,6 +12,7 @@ import {
 } from "openclaw/plugin-sdk/number-runtime";
 import type { PluginRuntime } from "openclaw/plugin-sdk/plugin-runtime";
 import { canonicalPathFromExistingAncestor } from "openclaw/plugin-sdk/security-runtime";
+import { redactClaimToken } from "./card-redaction.js";
 import {
   assertRestrictedWorkboardTarget,
   cleanupWorkboardCardWorktree,
@@ -554,6 +555,7 @@ async function runWorkboardDispatch(
         sessionKey: acceptedSessionKey,
         runId: run.runId,
         ...(targetMode === "start" ? { card: updated } : {}),
+        ...(targetMode === "dispatch" ? { card: redactClaimToken(updated) } : {}),
       });
       // A worker already accepted this run. Logging must never revoke its
       // claim, block live execution, or reopen the owner's capacity slot.
