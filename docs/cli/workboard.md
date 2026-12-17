@@ -55,7 +55,10 @@ An invalid `--status` exits with an error listing the allowed values instead of 
 | `--include-archived` | Include archived cards in compact text output |
 | `--json`             | Print the full card list as machine JSON      |
 
-Compact text output hides archived cards by default so the CLI matches `/workboard list`. Pass `--include-archived` to show them. JSON output always keeps the full card list, including archived cards, for existing automation.
+The CLI follows the list cursors for the selected board before applying `--status`.
+Compact text output hides archived cards by default, like `/workboard list`.
+Pass `--include-archived` to show them. JSON returns one `{"cards": [...]}` object
+without a pagination cursor. It includes archived cards that match the filters.
 
 ## `create`
 
