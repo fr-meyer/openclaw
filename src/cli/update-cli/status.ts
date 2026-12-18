@@ -628,7 +628,11 @@ async function inspectUpdateStatus(
       if (!abandonedRun && !staleRun) {
         defaultRuntime.log(historical ?? summary);
       }
-      for (const warning of updateRunWarningMessages(run.steps)) {
+      const runWarnings = updateRunWarningMessages(run.steps);
+      if (run.status === "succeeded" && runWarnings.length > 0) {
+        printWarning(`Recorded update warnings: ${runWarnings.length}`);
+      }
+      for (const warning of runWarnings) {
         printWarning(safeMessage(`Warning: ${warning}`));
       }
       const omission = historical ? formatUpdateRunOmittedSteps(run.steps) : undefined;

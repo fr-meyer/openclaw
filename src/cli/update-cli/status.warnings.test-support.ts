@@ -10,6 +10,27 @@ import { printResult } from "./progress.js";
 import { updateStatusCommand } from "./status.js";
 
 export function registerUpdateStatusWarningTests(readConsoleOutput: () => string) {
+  it("counts distinct recorded warnings in successful update status", async () => {
+    const run = createUpdateRun({ trigger: "cli" });
+    const details = ["Fixture warning A", "Fixture warning B", "Fixture warning A"];
+    for (const [index, detail] of details.entries()) {
+      recordUpdateRunStep(run.runId, {
+        step: `warning:fixture:${index}`,
+        status: "completed",
+        detail,
+      });
+    }
+    finishUpdateRun(run.runId, { status: "succeeded" });
+
+    await updateStatusCommand({});
+
+    const output = readConsoleOutput();
+    expect(output).toContain("OpenClaw updated");
+    expect(output).toContain("Recorded update warnings: 2");
+    expect(output).toContain("Warning: Fixture warning A");
+    expect(output).toContain("Warning: Fixture warning B");
+  });
+
   for (const surface of ["summary", "status"] as const) {
     it.each(["completed", "failed", "skipped", undefined] as const)(
       `settles historical retirement warnings only with a completed receipt in ${surface} (receipt=%s)`,
