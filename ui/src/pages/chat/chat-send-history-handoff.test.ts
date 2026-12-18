@@ -4,7 +4,12 @@ import { createDeferred } from "../../../../test/helpers/promise.js";
 import type { ChatHistoryResult } from "./chat-history-snapshot.ts";
 import { loadChatHistory } from "./chat-history.ts";
 import { findChatSendPayload, makeChatHost, requestCalls } from "./chat-host.test-support.ts";
-import { resumeStoredChatOutboxes as drain } from "./chat-send-actions.ts";
+import { enqueueChatMessage } from "./chat-queue.ts";
+import {
+  resumeStoredChatOutboxes as drain,
+  retryQueuedChatMessage,
+  steerQueuedChatMessage,
+} from "./chat-send-actions.ts";
 import { handleSendChat } from "./chat-send-submit.ts";
 import { useChatSendBrowserFixture } from "./outbox-browser.test-support.ts";
 useChatSendBrowserFixture();
@@ -78,6 +83,34 @@ it("holds attachments across history settlement", async () => {
     attachments: [expect.objectContaining({ fileName: "a", content: "aGVsbG8=" })],
   });
 });
+
+it.each(["steer", "retry"] as const)(
+  "holds queued %s without changing custody during initial history",
+  async (action) => {
+    const history = createDeferred<ChatHistoryResult>();
+    const host = makeChatHost({
+      chatRunId: "current-run",
+      requestHandlers: { "chat.startup": () => history.promise },
+    });
+    const queued = enqueueChatMessage(host, "already queued", false);
+    if (!queued) {
+      throw new Error("Expected an admitted queue item");
+    }
+    expect(host.chatQueue).toHaveLength(1);
+    const before = structuredClone(host.chatQueue);
+    const loading = loadChatHistory(host, { startup: true, deferBranches: true });
+    try {
+      await vi.waitFor(() => expect(requestCalls(host.request, "chat.startup")).toHaveLength(1));
+      expect(host.chatLoading).toBe(true);
+      await (action === "steer" ? steerQueuedChatMessage : retryQueuedChatMessage)(host, queued.id);
+      expect(requestCalls(host.request, "chat.send")).toHaveLength(0);
+      expect(host.chatQueue).toEqual(before);
+    } finally {
+      history.resolve({ messages: [] });
+      await loading;
+    }
+  },
+);
 
 it.each([false, true])("steers after superseded history (refresh first: %s)", async (first) => {
   const admitted = createDeferred();
