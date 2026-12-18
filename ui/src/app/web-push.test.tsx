@@ -547,14 +547,19 @@ describe("web push Gateway reconciliation", () => {
     });
 
     // The read receipt publishes synchronously before the coordinator admits the task.
+    const earlierListener = vi.fn();
+    const unsubscribeEarlier = capability.subscribe(earlierListener);
     const scheduled = createDeferred();
     capability.subscribe(() => {
       if (capability.snapshot.read) {
         scheduled.resolve();
       }
     });
+    unsubscribeEarlier();
+    earlierListener.mockClear();
     harness.connect(connection.client);
     await withinTest(scheduled.promise, signal);
+    expect(earlierListener).not.toHaveBeenCalled();
     expect(run).toHaveBeenCalledExactlyOnceWith("web-push-reconcile", expect.any(Function));
     expect(connection.request).not.toHaveBeenCalled();
     const read = capability.snapshot.read;
