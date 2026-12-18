@@ -370,7 +370,7 @@ export function closeAgentDatabaseByPathWithReceipt(pathname: string, expectedAg
   return receipt;
 }
 
-type OpenClawAgentDatabaseWorkerCloseResult = {
+export type OpenClawAgentDatabaseWorkerCloseResult = {
   errors: Error[];
   settled: boolean;
 };

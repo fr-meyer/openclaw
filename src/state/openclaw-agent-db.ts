@@ -698,6 +698,7 @@ export {
   closeOpenClawAgentDatabasesForTest,
   closeOpenClawAgentDatabasesAsync,
   settleOpenClawAgentDatabaseWorkerClose,
+  type OpenClawAgentDatabaseWorkerCloseResult,
 } from "./openclaw-agent-db-lifecycle.js";
 
 export { getOpenClawAgentDatabaseIfOpen } from "./openclaw-agent-db-borrower.js";
