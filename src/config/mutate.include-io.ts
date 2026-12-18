@@ -216,6 +216,7 @@ export async function writeRootBoundJsonFile(params: {
   preCommitRuntimePreflight?: () => Promise<unknown>;
   beforeCommit?: () => void | Promise<void>;
   assertBeforePublish?: () => void;
+  requireBackup?: ConfigWriteOptions["requireBackup"];
   skipOutputLogs?: boolean;
 }): Promise<IncludePublicationProof> {
   params.assertConfigPathForWrite();
@@ -297,6 +298,7 @@ export async function writeRootBoundJsonFile(params: {
     await using preparedFile = await prepareConfigFileWrite({
       configPath: targetAtCommit.absolutePath,
       previousRaw: currentRaw,
+      requireBackup: params.requireBackup,
       content,
       warn: (message) => {
         if (!params.skipOutputLogs) {

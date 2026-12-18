@@ -39,6 +39,8 @@ export type ConfigWriteAuditOrigin =
   | "cli";
 
 export type ConfigWriteOptions = {
+  /** Refuse publication unless an existing config has a durable prepared backup. */
+  requireBackup?: boolean;
   /** Offline database-config repair cannot inspect or record shared database state. */
   databaseAccess?: "none";
   /** Doctor/update supplies inspected facts; ordinary writes do not query migration state. */

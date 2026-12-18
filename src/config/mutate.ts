@@ -628,6 +628,7 @@ async function tryWriteIncludeOwnedConfigMutation(params: {
             assertOwnerForRollback: assertScopedOwner,
             beforeCommit: params.writeOptions?.beforeCommit,
             assertBeforePublish: params.writeOptions?.assertBeforePublish,
+            requireBackup: params.writeOptions?.requireBackup,
             skipOutputLogs: params.writeOptions?.skipOutputLogs,
             preCommitRuntimePreflight: async () => {
               await callerPreCommit?.(runtimeConfigToWrite);

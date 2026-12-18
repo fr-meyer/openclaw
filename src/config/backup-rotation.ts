@@ -21,13 +21,22 @@ export async function prepareConfigFileWrite(
     assertCurrent?: () => void;
     destinationHardlinks?: "reject";
     durable?: boolean;
+    requireBackup?: boolean;
   } & Pick<ReplaceFileAtomicSyncOptions, "assertBeforeMutation" | "onDestinationState" | "dirMode">,
 ) {
-  const { configPath, fsModule } = params;
+  const { configPath, fsModule, requireBackup } = params;
+  const durable = requireBackup || params.durable;
   const assertCurrent = createConfigWriteAuthorityGuard(params.assertCurrent);
   const assertBeforeMutation = createConfigWriteAuthorityGuard(
     params.assertBeforeMutation ?? assertCurrent,
   );
+  const rethrowRequiredBackupConflict = (...errors: unknown[]) => {
+    const conflict =
+      requireBackup && errors.find((error) => error instanceof ConfigMutationConflictError);
+    if (conflict) {
+      throw conflict;
+    }
+  };
   let backupRotationWarningIssued = false;
   const warnBackupRotationFailure = () => {
     if (backupRotationWarningIssued) {
@@ -45,6 +54,9 @@ export async function prepareConfigFileWrite(
   assertCurrent?.();
   // Refuse invalid source bytes before staging them as recovery history.
   assertBeforeMutation();
+  if (requireBackup && params.previousRaw === null) {
+    throw new Error("Required config backup has no existing source");
+  }
   let backup: Awaited<ReturnType<typeof tempFile>> | undefined;
   try {
     if (params.previousRaw !== null) {
@@ -58,7 +70,7 @@ export async function prepareConfigFileWrite(
       assertCurrent?.();
       await handle.writeFile(params.previousRaw, "utf8");
       assertCurrent?.();
-      if (params.durable) {
+      if (durable) {
         await handle.sync();
         assertCurrent?.();
       }
@@ -67,20 +79,24 @@ export async function prepareConfigFileWrite(
     try {
       await backup?.[Symbol.asyncDispose]();
     } catch (cleanupError) {
+      rethrowRequiredBackupConflict(error, cleanupError);
       throw new AggregateError(
         [error, cleanupError],
         "Config backup preparation and cleanup failed",
-        { cause: cleanupError },
+        { cause: requireBackup ? error : cleanupError },
       );
     }
     backup = undefined;
+    if (requireBackup) {
+      throw error;
+    }
     // Backup creation remains best effort; failed preparation never consumes history.
     assertCurrent?.();
     warnBackupRotationFailure();
   }
   return {
     publish() {
-      return replaceFileAtomicSync({
+      const publication = {
         filePath: configPath,
         content: params.content,
         allowDrvfsRenameRecovery: true,
@@ -88,8 +104,8 @@ export async function prepareConfigFileWrite(
         mode: 0o600,
         copyFallbackOnPermissionError: true,
         destinationHardlinks: params.destinationHardlinks,
-        syncTempFile: params.durable,
-        syncParentDir: params.durable,
+        syncTempFile: durable,
+        syncParentDir: durable,
         fileSystem: fsModule,
         throwOnCleanupError: true,
         assertBeforeMutation,
@@ -145,17 +161,24 @@ export async function prepareConfigFileWrite(
               }
             };
           };
-          const mutateBackupArtifact = (from: string, to?: string) => {
+          const mutateBackupArtifact = (from: string, to?: string, mustExist = false) => {
             assertBeforeMutation();
             try {
               using destination = to ? openBackupArtifact(to) : undefined;
               if (destination && !destination.ok && !isRootFileMissingFailure(destination)) {
+                if (requireBackup) {
+                  throw new Error("Required config backup destination is unavailable");
+                }
                 warnBackupRotationFailure();
                 return;
               }
               using source = openBackupArtifact(from);
               if (!source.ok) {
-                if (!isRootFileMissingFailure(source)) {
+                const missing = isRootFileMissingFailure(source);
+                if (requireBackup && (mustExist || !missing)) {
+                  throw new Error("Required config backup source is unavailable");
+                }
+                if (!missing) {
                   warnBackupRotationFailure();
                 }
                 return;
@@ -182,8 +205,20 @@ export async function prepareConfigFileWrite(
                 fsModule.unlinkSync(source.path);
               }
             } catch (error) {
-              assertBeforeMutation();
-              if (error instanceof ConfigMutationConflictError) {
+              try {
+                assertBeforeMutation();
+              } catch (authorityError) {
+                if (!requireBackup || authorityError === error) {
+                  throw authorityError;
+                }
+                rethrowRequiredBackupConflict(authorityError, error);
+                throw new AggregateError(
+                  [error, authorityError],
+                  "Config backup mutation and authority check failed",
+                  { cause: error },
+                );
+              }
+              if (requireBackup || error instanceof ConfigMutationConflictError) {
                 throw error;
               }
               warnBackupRotationFailure();
@@ -195,9 +230,64 @@ export async function prepareConfigFileWrite(
             const from = index === 0 ? base : `${base}.${index}`;
             mutateBackupArtifact(from, `${base}.${index + 1}`);
           }
-          mutateBackupArtifact(backup.path, base);
+          mutateBackupArtifact(backup.path, base, true);
+          if (requireBackup) {
+            // Retain and sync the recovery name before publishing new config bytes.
+            const directoryFd = fsModule.openSync(path.dirname(configPath), "r");
+            let primaryFailure: { error: unknown } | undefined;
+            let closeFailure: { error: unknown } | undefined;
+            try {
+              assertBeforeMutation();
+              fsModule.fsyncSync(directoryFd);
+              assertBeforeMutation();
+            } catch (error) {
+              primaryFailure = { error };
+            } finally {
+              try {
+                fsModule.closeSync(directoryFd);
+              } catch (error) {
+                closeFailure = { error };
+              }
+            }
+            if (primaryFailure && closeFailure) {
+              rethrowRequiredBackupConflict(primaryFailure.error, closeFailure.error);
+              throw new AggregateError(
+                [primaryFailure.error, closeFailure.error],
+                "Config backup sync and close failed",
+                { cause: primaryFailure.error },
+              );
+            }
+            if (primaryFailure) {
+              throw primaryFailure.error;
+            }
+            if (closeFailure) {
+              throw closeFailure.error;
+            }
+          }
         },
-      });
+      } satisfies ReplaceFileAtomicSyncOptions;
+      if (!requireBackup) {
+        return replaceFileAtomicSync(publication);
+      }
+      // Cleanup of the atomic writer's temp file can wrap a pre-publication conflict.
+      let backupConflict: ConfigMutationConflictError | undefined;
+      try {
+        return replaceFileAtomicSync({
+          ...publication,
+          beforeRename() {
+            try {
+              publication.beforeRename();
+            } catch (error) {
+              if (error instanceof ConfigMutationConflictError) {
+                backupConflict = error;
+              }
+              throw error;
+            }
+          },
+        });
+      } catch (error) {
+        throw backupConflict ?? error;
+      }
     },
     async [Symbol.asyncDispose]() {
       await backup?.[Symbol.asyncDispose]();
