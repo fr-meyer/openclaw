@@ -21,6 +21,7 @@ import { KeyedAsyncQueue } from "openclaw/plugin-sdk/keyed-async-queue";
 import type { CopilotAttemptParams } from "./src/attempt-types.js";
 import { sessionAuthFields, sessionAuthMatches } from "./src/auth-bridge.js";
 import { createCopilotByokProxy } from "./src/byok-proxy.js";
+import { failedCompaction } from "./src/compaction-result.js";
 import {
   buildCopilotCompactionHookContext,
   compactTrackedSdkSession,
@@ -86,15 +87,6 @@ type DeferredCompactionCleanup = {
   abort: () => void;
   sdkSessionId: string;
 };
-
-function failedCompaction(reason: string, rawError?: string): AgentHarnessCompactResult {
-  return {
-    ok: false,
-    compacted: false,
-    reason,
-    failure: { reason, ...(rawError === undefined ? {} : { rawError }) },
-  };
-}
 
 export function createCopilotAgentHarness(
   options?: CreateCopilotAgentHarnessOptions,
@@ -202,7 +194,9 @@ export function createCopilotAgentHarness(
       // An in-memory manager alone is not one-shot: memory Ask reuses it across turns.
       // Explicitly detached runs own fresh native history, never a resumable binding.
       const openclawSessionId =
-        params.sessionPersistence === "detached" ? undefined : params.sessionId;
+        params.sessionPersistence === "detached" || typeof params.sessionId !== "string"
+          ? undefined
+          : params.sessionId;
 
       // Reuse the SDK session across turns within the same OpenClaw session so
       // Copilot's prompt cache, tool history, and compaction state survive.
