@@ -1,5 +1,9 @@
 import { resolveGlobalSingleton } from "../shared/global-singleton.js";
 import {
+  type OpenClawStateDatabaseAsyncResource,
+  StateDatabaseCustodyRetainedError,
+} from "../state/openclaw-state-db-async-lifecycle.js";
+import {
   registerOpenClawStateDatabaseAsyncResource,
   requireOpenClawStateDatabaseIdentity,
 } from "../state/openclaw-state-db-cache.js";
@@ -105,6 +109,7 @@ export async function prepareCronExecHostPolicyUse(
   use.retired = [...(pendingPolicyPublications.get(key) ?? [])].some((file) => !use.accepts(file));
   uses.add(use);
   let unregister = () => {};
+  let nativeInitiation: Promise<void> | undefined;
   const release = () => {
     use.retired = true;
     if (use.initiating) {
@@ -122,15 +127,21 @@ export async function prepareCronExecHostPolicyUse(
       throw new Error("Exec approval policy changed before cron execution");
     }
   };
+  const resource: OpenClawStateDatabaseAsyncResource = {
+    async close(identity) {
+      if (identity && identity.key !== key) {
+        return;
+      }
+      if (nativeInitiation) {
+        await nativeInitiation;
+      } else {
+        release();
+      }
+    },
+  };
   try {
-    unregister = registerOpenClawStateDatabaseAsyncResource({
-      async close(identity) {
-        if (!identity || identity.key === key) {
-          use.initiating = false;
-          release();
-        }
-      },
-    });
+    unregister = registerOpenClawStateDatabaseAsyncResource(resource);
+    context.maintenanceScope?.own(resource, "shared-resources", () => resource.close());
     const reply = await executeExistingOpenClawStateRead(
       { path: context.admission.databasePath, env: context.environment },
       { type: "exec-approvals.read" },
@@ -156,15 +167,19 @@ export async function prepareCronExecHostPolicyUse(
         use.retired = true;
         use.initiating = true;
         if (settlement) {
-          void settlement.then(
+          nativeInitiation = settlement.then(
             () => {
               use.initiating = false;
               release();
             },
-            () => {
-              // Unknown native initiation retains the mutation fence until source retirement.
+            (cause: unknown) => {
+              throw new StateDatabaseCustodyRetainedError(
+                "Cron native launch retirement is unconfirmed; state database custody is retained.",
+                { cause },
+              );
             },
           );
+          void nativeInitiation.catch(() => {});
         }
         try {
           return effect();
