@@ -7,12 +7,18 @@ vi.mock("../../../plugins/manifest-contract-eligibility.js", async (importOrigin
   ...(await importOriginal<typeof import("../../../plugins/manifest-contract-eligibility.js")>()),
   loadManifestMetadataSnapshot: () =>
     fixture.createPluginMetadataSnapshotFixture({
-      plugins: [{ id: "firecrawl", contracts: { tools: ["firecrawl_search"] } }, { id: "lobster" }],
+      plugins: [
+        { id: "firecrawl", contracts: { tools: ["firecrawl_search"] } },
+        { id: "lobster" },
+        { id: "memory-core", contracts: { tools: ["memory_bounded_control"] } },
+      ],
     }),
 }));
 
 const outlook = { command: "node", args: ["outlook-server.js"] };
 const sandboxTools = { alsoAllow: ["web_fetch"] };
+const retiredMemoryToolWarning =
+  '- "memory_bounded_control" is retired and unsupported in Memory Core.';
 type Agent = NonNullable<NonNullable<OpenClawConfig["agents"]>["entries"]>[string];
 const sandboxAgent: Agent = {
   sandbox: { mode: "all" },
@@ -48,6 +54,54 @@ describe("collectPluginToolAllowlistWarnings", () => {
         cfg: { plugins: { allow: ["telegram"] }, ...cfg },
       }),
     ).toEqual([expect.stringContaining(warning)]);
+  });
+
+  it("reports an exact retired selection once without printing config labels", () => {
+    expect(
+      collectPluginToolAllowlistWarnings({
+        cfg: {
+          tools: { allow: ["memory_bounded_control"] },
+          agents: {
+            entries: {
+              "fixture-agent": {
+                tools: {
+                  byProvider: { "fixture-provider": { alsoAllow: ["memory_bounded_control"] } },
+                },
+              },
+            },
+          },
+        },
+      }),
+    ).toEqual([retiredMemoryToolWarning]);
+  });
+
+  it.each<[string, OpenClawConfig]>([
+    ["deny-only", { tools: { deny: ["memory_bounded_control"] } }],
+    ["near matches", { tools: { allow: ["memory-bounded-control", "memory_bounded_*"] } }],
+    [
+      "plugins disabled",
+      {
+        plugins: { enabled: false, allow: ["telegram"] },
+        tools: { allow: ["memory_bounded_control"] },
+      },
+    ],
+  ])("keeps %s selections quiet", (_case, cfg) => {
+    expect(collectPluginToolAllowlistWarnings({ cfg })).toEqual([]);
+  });
+
+  it("preserves ownership warnings when a manifest still declares the retired name", () => {
+    expect(
+      collectPluginToolAllowlistWarnings({
+        cfg: {
+          plugins: { allow: ["telegram"] },
+          tools: { allow: ["memory_bounded_control", "firecrawl_search"] },
+        },
+      }),
+    ).toEqual([
+      retiredMemoryToolWarning,
+      expect.stringContaining('tool "firecrawl_search", owned by plugin "firecrawl"'),
+      expect.stringContaining('tool "memory_bounded_control", owned by plugin "memory-core"'),
+    ]);
   });
 
   it.each<[string | null, OpenClawConfig]>([

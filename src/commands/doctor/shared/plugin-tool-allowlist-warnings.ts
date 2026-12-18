@@ -372,6 +372,10 @@ export function collectPluginToolAllowlistWarnings(params: {
     return [];
   }
   const warnings = collectSandboxMcpAllowlistWarnings(params.cfg);
+  const sources = collectToolAllowlistSources(params.cfg);
+  if (sources.some(({ entries }) => entries.includes("memory_bounded_control"))) {
+    warnings.push('- "memory_bounded_control" is retired and unsupported in Memory Core.');
+  }
   const allowedPluginIds = (params.cfg.plugins?.allow ?? [])
     .map(normalizePluginIdMaybe)
     .filter((pluginId): pluginId is string => Boolean(pluginId));
@@ -380,7 +384,6 @@ export function collectPluginToolAllowlistWarnings(params: {
     return warnings;
   }
 
-  const sources = collectToolAllowlistSources(params.cfg);
   if (sources.length === 0) {
     return warnings;
   }
