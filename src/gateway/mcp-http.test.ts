@@ -600,6 +600,172 @@ describe("buildMcpToolSchema", () => {
   });
 });
 
+describe("MCP HTTP response lifetime", () => {
+  const execute = vi.fn<MockGatewayTool["execute"]>();
+  const toolCall = mcpToolCallMessage("wait_probe");
+  const waitForResponse = <T>(promise: Promise<T>) =>
+    withTestTimeout(promise, 500, "timed out waiting for MCP response");
+
+  beforeEach(() => {
+    execute.mockReset();
+    mockScopedTools([makeMockTool({ name: "wait_probe", execute })]);
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+  });
+
+  afterEach(async () => {
+    try {
+      await closeMcpLoopbackServer();
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  async function startClient() {
+    const { port, runtime } = await startLoopbackServerForTest();
+    return (method: "GET" | "POST", message?: Omit<typeof toolCall, "id"> & { id?: number }) =>
+      sendRaw({
+        port,
+        token: runtime.ownerToken,
+        method,
+        headers: jsonHeaders(),
+        ...(message ? { body: JSON.stringify(message) } : {}),
+      });
+  }
+
+  it("disables connection reuse for consecutive completed tool calls", async () => {
+    execute.mockResolvedValue({ content: [{ type: "text", text: "completed once" }] });
+    const send = await startClient();
+    for (let id = 1; id <= 2; id++) {
+      const response = await send("POST", { ...toolCall, id });
+      expect(response.status).toBe(200);
+      expect(response.headers.get("connection")).toBe("close");
+      expect(await response.json()).toMatchObject({
+        id,
+        result: { content: [{ type: "text", text: "completed once" }], isError: false },
+      });
+    }
+    expect(execute).toHaveBeenCalledTimes(2);
+  });
+
+  it.each(["success", "serialization-error", "notification"])(
+    "keeps pending calls alive without writing notification bodies: %s",
+    async (outcome) => {
+      const entered = createDeferred();
+      const release = createDeferred();
+      execute.mockImplementation(async () => {
+        entered.resolve();
+        await release.promise;
+        return {
+          content: [
+            {
+              type: "text",
+              text: "completed once",
+              ...(outcome === "serialization-error" ? { _meta: { invalid: 1n } } : {}),
+            },
+          ],
+        };
+      });
+      const send = await startClient();
+      const serverTimers = vi.getTimerCount();
+      const { id: _id, ...notification } = toolCall;
+      const responsePromise = send("POST", outcome === "notification" ? notification : toolCall);
+      let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+      try {
+        await waitForResponse(entered.promise);
+        if (outcome === "notification") {
+          expect(vi.getTimerCount()).toBe(serverTimers);
+          await vi.advanceTimersByTimeAsync(60_000);
+          release.resolve();
+          const response = await waitForResponse(responsePromise);
+          expect(response.status).toBe(202);
+          expect(response.headers.get("connection")).toBe("close");
+          expect(await response.text()).toBe("");
+          expect(vi.getTimerCount()).toBe(serverTimers);
+          return;
+        }
+        expect(vi.getTimerCount()).toBe(serverTimers + 1);
+        await vi.advanceTimersByTimeAsync(30_000);
+        const response = await waitForResponse(responsePromise);
+        expect(response.headers.get("content-type")).toBe("application/json");
+        expect(response.headers.get("connection")).toBe("close");
+        reader = expectDefined(response.body, "response body").getReader();
+        const decoder = new TextDecoder();
+        let body = decoder.decode((await waitForResponse(reader.read())).value);
+        expect(body.trim()).toBe("");
+        await vi.advanceTimersByTimeAsync(30_000);
+        body += decoder.decode((await waitForResponse(reader.read())).value);
+        expect(body.trim()).toBe("");
+        release.resolve();
+        for (;;) {
+          const chunk = await waitForResponse(reader.read());
+          if (chunk.done) {
+            break;
+          }
+          body += decoder.decode(chunk.value);
+        }
+        expect(JSON.parse(body)).toEqual(
+          outcome === "serialization-error"
+            ? {
+                jsonrpc: "2.0",
+                id: 1,
+                error: { code: -32603, message: "Internal error" },
+              }
+            : {
+                jsonrpc: "2.0",
+                id: 1,
+                result: {
+                  content: [{ type: "text", text: "completed once" }],
+                  isError: false,
+                },
+              },
+        );
+        expect(execute).toHaveBeenCalledOnce();
+        expect(vi.getTimerCount()).toBe(serverTimers);
+      } finally {
+        release.resolve();
+        if (reader) {
+          await reader.cancel();
+        } else if (outcome !== "notification") {
+          await (await responsePromise).body?.cancel();
+        }
+      }
+    },
+  );
+
+  it("keeps a GET notification stream alive and releases it during shutdown", async () => {
+    const send = await startClient();
+    const response = await send("GET");
+    expect(response.headers.get("content-type")).toBe("text/event-stream");
+    expect(response.headers.get("connection")).toBe("close");
+    const reader = expectDefined(response.body, "notification stream").getReader();
+    try {
+      const decoder = new TextDecoder();
+      expect(decoder.decode((await waitForResponse(reader.read())).value)).toBe(":\n\n");
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(decoder.decode((await waitForResponse(reader.read())).value)).toMatch(/^(?::\n\n)+$/);
+      await waitForResponse(closeMcpLoopbackServer());
+      const buffered = await waitForResponse(
+        (async () => {
+          let body = "";
+          for (;;) {
+            const chunk = await reader.read();
+            if (chunk.done) {
+              return body;
+            }
+            body += decoder.decode(chunk.value);
+          }
+        })(),
+      );
+      expect(buffered).toMatch(/^(?::\n\n)*$/);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      await reader.cancel();
+      reader.releaseLock();
+    }
+  });
+});
+
 describe("mcp loopback server", () => {
   it("keeps equal schemas quiet and dedupes genuine conflicts across HTTP cache misses", async () => {
     mockScopedTools([
