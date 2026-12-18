@@ -342,6 +342,76 @@ describe("chat submission handoff", () => {
     },
   );
 
+  it("delivers only the surviving queued message after startup history settles", async () => {
+    const sessionKey = "agent:main:main";
+    const first = "Discard this first message";
+    const second = "Keep this second message";
+    const accepted = {
+      messages: [],
+      sessionInfo: row(sessionKey, {
+        sessionId: "accepted-session",
+        activeLeafEntryId: "accepted-leaf",
+        hasActiveRun: false,
+        status: "done",
+        updatedAt: 1,
+      }),
+    };
+    const history = createDeferred<typeof accepted>();
+    const host = makeChatHost({
+      sessionKey,
+      currentSessionId: "cached-session",
+      chatDisplayedLeafEntryId: "cached-leaf",
+      chatMessage: first,
+      requestHandlers: {
+        "chat.startup": () => history.promise,
+        "chat.history": accepted,
+        "chat.send": { status: "started", messageSeq: 1 },
+      },
+    });
+    const sends = () => host.request.mock.calls.filter(([method]) => method === "chat.send");
+    const settlements: Promise<PromiseSettledResult<unknown>[]>[] = [
+      Promise.allSettled([loadChatHistory(host, { startup: true, deferBranches: true })]),
+    ];
+    try {
+      settlements.push(Promise.allSettled([handleSendChat(host)]));
+      await waitForFast(() => expect(host.chatQueue).toHaveLength(1));
+      const firstId = host.chatQueue[0]!.id;
+      host.chatMessage = second;
+      settlements.push(Promise.allSettled([handleSendChat(host)]));
+      await waitForFast(() => expect(host.chatQueue).toHaveLength(2));
+      const survivorId = host.chatQueue[1]!.id;
+      expect(removeQueuedMessage(host, firstId)).toBe("removed");
+      expect(host.chatQueue).toEqual([
+        expect.objectContaining({ id: survivorId, text: second, sendAttempts: 0 }),
+      ]);
+      expect(host.chatMessage).toBe("");
+      expect(host.chatLoading).toBe(true);
+      expect(sends()).toEqual([]);
+    } finally {
+      history.resolve(accepted);
+      const failures = (await Promise.all(settlements))
+        .flat()
+        .filter((result) => result.status === "rejected");
+      if (failures.length) {
+        throw new AggregateError(
+          failures.map((result) => result.reason),
+          "Chat handoff work failed",
+        );
+      }
+    }
+
+    expect(sends()).toHaveLength(1);
+    const payload = findChatSendPayload(host);
+    expect(payload).toMatchObject({
+      sessionKey,
+      sessionId: "accepted-session",
+      message: second,
+    });
+    expect(payload).not.toHaveProperty("expectedLeafEntryId", "cached-leaf");
+    expect(host.chatQueue).toEqual([]);
+    expect(listStoredChatOutboxes(host)).toEqual([]);
+  });
+
   it("keeps a replacement and a newer reply after the browser input yield", async () => {
     const host = makeChatHost({
       connected: false,
