@@ -369,6 +369,37 @@ describe("stable release closeout", () => {
       expect(result.manifest).toBeNull();
     });
 
+    it("records a withdrawal and replays it without another lookup", () => {
+      const lookups: string[] = [];
+      const first = succeeds({
+        ...params,
+        findAppcastWithdrawal: (requestedVersion: string) => {
+          lookups.push(requestedVersion);
+          return findAppcastWithdrawal([marker], requestedVersion);
+        },
+      });
+      expect(lookups).toEqual([version]);
+      expect(first).toMatchObject({
+        apps: "pending",
+        appPlatforms: { macos: "withdrawn" },
+        appcast: "withdrawn",
+        appcastWithdrawal: withdrawal,
+      });
+      expect(first).not.toHaveProperty("appcastSha256");
+
+      expectReplay(
+        {
+          ...params,
+          existingManifest: first,
+          mainAppcast: olderFeed.replace("2026.9.5", "2026.9.4"),
+          findAppcastWithdrawal: () => {
+            throw new Error("Recorded withdrawal unexpectedly required a lookup.");
+          },
+        },
+        first,
+      );
+    });
+
     it("rejects forged withdrawal and platform state in a withdrawn receipt", () => {
       const first = succeeds({
         ...params,
