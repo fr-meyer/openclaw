@@ -6,6 +6,7 @@
 import fs from "node:fs/promises";
 import path from "node:path";
 import { expect, it, vi } from "vitest";
+import { createDeferred, withinTest } from "../../../../test/helpers/promise.js";
 import type { SessionEntry } from "../../../config/sessions.js";
 import {
   applySessionEntryLifecycleMutation,
@@ -20,9 +21,13 @@ import {
 import { withEnvAsync } from "../../../test-utils/env.js";
 import { cleanupSessionStateForTest } from "../../../test-utils/session-state-cleanup.js";
 import {
+  createSessionEntry,
   createSubagentRunRecord,
+  mockGatewayMethods,
   type SubagentRegistryHarness,
+  waitForFast,
 } from "../../subagent-test-fixtures.test-helpers.js";
+import { observeRootWork } from "./subagent-registry.browser-cleanup.test-support.js";
 import type { createSubagentRegistryMockState } from "./subagent-registry.mock-state.test-support.js";
 import type { SubagentRunRecord } from "./subagent-registry.types.js";
 
@@ -270,11 +275,91 @@ export function registerSubagentRegistrationPersistenceTests({
   getRegistry: () => SubagentRegistryHarness;
   mocks: Pick<
     ReturnType<typeof createSubagentRegistryMockState>,
-    "callGateway" | "persistRegistryRows" | "entries"
+    | "callGateway"
+    | "emitSessionLifecycleEvent"
+    | "entries"
+    | "persistRegistryRows"
+    | "runSubagentAnnounceFlow"
   >;
   mockPendingAgentWait: () => void;
   findRequesterRun: (runId: string) => SubagentRunRecord | undefined;
 }) {
+  it("persists and announces successful completion once after registration", async ({ signal }) => {
+    const mod = getRegistry();
+    const settleRootWork = observeRootWork();
+    const runId = "run-registration-complete";
+    const childSessionKey = "agent:main:subagent:child";
+    const registeredAt = Date.now();
+    const startedAt = registeredAt + 10;
+    const endedAt = startedAt + 111;
+    const resultText = "final completion reply";
+    const terminal = {
+      status: "ok",
+      startedAt,
+      endedAt,
+      terminalReply: { disposition: "visible", text: resultText },
+    };
+    const completion = createDeferred<typeof terminal>();
+    mockGatewayMethods(mocks.callGateway, { "agent.wait": completion.promise });
+    mocks.entries[childSessionKey] = createSessionEntry({
+      lifecycleRevision: "revision-child",
+      lastRunError: "previous failure",
+      abortedLastRun: true,
+    });
+
+    try {
+      await withinTest(
+        mod.registerSubagentRun({
+          runId,
+          childSessionKey,
+          requesterOrigin: { channel: " quietchat ", accountId: " acct-1 " },
+          task: "finish the task",
+          cleanup: "delete",
+          expectsCompletionMessage: true,
+        }),
+        signal,
+      );
+      expect(mocks.persistRegistryRows).toHaveBeenCalledWith(expect.any(Map), [runId]);
+
+      vi.setSystemTime(endedAt);
+      completion.resolve(terminal);
+      await waitForFast(() => expect(mocks.runSubagentAnnounceFlow).toHaveBeenCalledOnce());
+    } finally {
+      completion.resolve(terminal);
+      await withinTest(settleRootWork(), signal);
+    }
+
+    expect(mocks.emitSessionLifecycleEvent).toHaveBeenCalledWith({
+      sessionKey: childSessionKey,
+      reason: "subagent-status",
+      parentSessionKey: "agent:main:main",
+      label: undefined,
+    });
+    expect(mocks.runSubagentAnnounceFlow).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        childSessionKey,
+        childRunId: runId,
+        requesterSessionKey: "agent:main:main",
+        requesterOrigin: { channel: "quietchat", accountId: "acct-1" },
+        task: "finish the task",
+        cleanup: "delete",
+        roundOneReply: resultText,
+        outcome: { status: "ok", startedAt, endedAt, elapsedMs: 111 },
+      }),
+    );
+
+    const child = mocks.entries[childSessionKey];
+    expect(child).toMatchObject({
+      sessionId: "sess-child",
+      startedAt: registeredAt,
+      endedAt,
+      runtimeMs: 111,
+      status: "done",
+    });
+    expect(child).not.toHaveProperty("lastRunError");
+    expect(child).not.toHaveProperty("abortedLastRun");
+  });
+
   it("throws and removes the entry when the initial durable registry write fails", async () => {
     const mod = getRegistry();
     mocks.persistRegistryRows.mockImplementationOnce(() => {
