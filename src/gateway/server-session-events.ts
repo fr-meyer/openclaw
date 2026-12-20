@@ -245,6 +245,7 @@ export function createTranscriptUpdateBroadcastHandler(params: {
     };
     const task = (tail?.settled ?? Promise.resolve()).then(async () => {
       reservation.pending = undefined;
+      let transcriptReadRejected = false;
       try {
         if (sessionKey) {
           await joinQueue(laneKey);
@@ -255,16 +256,23 @@ export function createTranscriptUpdateBroadcastHandler(params: {
           agentScope,
           projection,
           markerCaptured,
+          () => {
+            transcriptReadRejected = true;
+          },
           sessionKey ? undefined : joinQueue,
         );
         // A reset requests history reconciliation, not delivery of each collapsed
         // message. Keep its source fallback until history actually replaces it.
         return pending.coalesced ? false : published;
       } catch (error) {
-        // A rejected publication cannot prove delivery: invalidate history so followers
-        // refetch the durable transcript. The caller still logs and keeps the source fallback.
-        // Pending assistant errors keep their deferral; marker-only legacy updates name no session.
-        if (sessionKey && agentScope && !isPendingAssistantError(pending.update.message)) {
+        // Other publication failures still invalidate history. Pending assistant errors
+        // keep their deferral; marker-only legacy updates name no session.
+        if (
+          !transcriptReadRejected &&
+          sessionKey &&
+          agentScope &&
+          !isPendingAssistantError(pending.update.message)
+        ) {
           try {
             const { connIds, broadcastKeys } = resolveSessionEventAudience(
               params,
@@ -363,6 +371,7 @@ async function handleTranscriptUpdateBroadcast(
   capturedAgentScope: SessionEventAgentScope | undefined,
   projection: SessionRowProjection | undefined,
   markerCaptured: ReturnType<SessionRowProjection["capture"]>,
+  markTranscriptReadRejected: () => void,
   joinQueue?: (key: string) => Promise<void>,
 ): Promise<false | void> {
   const legacyMarker = parseSqliteSessionFileMarker(update.sessionFile);
@@ -486,31 +495,35 @@ async function handleTranscriptUpdateBroadcast(
   if (message !== undefined && update.messageId && completeTarget && targetSessionId) {
     // A queued append can cross a rewrite. Read content and placement together;
     // never attach a new generation to the producer's stale queued payload.
-    try {
-      const stored = await readSessionMessageByIdAsync(
-        {
-          agentId: targetAgentId,
-          sessionId: targetSessionId,
-          sessionKey,
-          storePath: targetStorePath,
-        },
-        update.messageId,
-      );
-      message = stored.message;
-      messageSeq = stored.seq;
-      transcriptPosition = readTranscriptDisplayPosition(
-        asOptionalRecord(asOptionalRecord(message)?.["__openclaw"])?.transcriptPosition,
-      );
-    } catch (error) {
-      if (
-        !isSessionTranscriptProjectionUnavailableError(error) &&
-        !(error instanceof WorkerTaskError && error.code === "overloaded")
-      ) {
-        throw error;
-      }
-      message = undefined;
-      publicationFailed = true;
-    }
+    const messageRead = readSessionMessageByIdAsync(
+      {
+        agentId: targetAgentId,
+        sessionId: targetSessionId,
+        sessionKey,
+        storePath: targetStorePath,
+      },
+      update.messageId,
+    );
+    await messageRead.then(
+      (stored) => {
+        message = stored.message;
+        messageSeq = stored.seq;
+        transcriptPosition = readTranscriptDisplayPosition(
+          asOptionalRecord(asOptionalRecord(message)?.["__openclaw"])?.transcriptPosition,
+        );
+      },
+      (error: unknown) => {
+        if (
+          !isSessionTranscriptProjectionUnavailableError(error) &&
+          !(error instanceof WorkerTaskError && error.code === "overloaded")
+        ) {
+          markTranscriptReadRejected();
+          throw error;
+        }
+        message = undefined;
+        publicationFailed = true;
+      },
+    );
   } else if (message !== undefined && messageSeq === undefined) {
     // Updates from raw transcript events may not carry seq; fall back to the
     // current transcript line count for cursor-compatible live history.
@@ -532,24 +545,27 @@ async function handleTranscriptUpdateBroadcast(
       normalizeOptionalString(update.target?.sessionId) ??
       entry?.sessionId;
     const storePath = publicationStorePath ?? fallbackTarget?.storeTarget.storePath;
-    try {
-      messageSeq = messageSessionId
-        ? asPositiveSafeInteger(
-            await readSessionMessageCountAsync({
-              agentId: update.target?.agentId ?? routingAgentId,
-              sessionEntry: entry,
-              sessionId: messageSessionId,
-              sessionKey,
-              storePath,
-            }),
-          )
-        : undefined;
-    } catch (error) {
-      if (!(error instanceof WorkerTaskError && error.code === "overloaded")) {
-        throw error;
-      }
-      message = undefined;
-      publicationFailed = true;
+    if (messageSessionId) {
+      const countRead = readSessionMessageCountAsync({
+        agentId: update.target?.agentId ?? routingAgentId,
+        sessionEntry: entry,
+        sessionId: messageSessionId,
+        sessionKey,
+        storePath,
+      });
+      await countRead.then(
+        (count) => {
+          messageSeq = asPositiveSafeInteger(count);
+        },
+        (error: unknown) => {
+          if (!(error instanceof WorkerTaskError && error.code === "overloaded")) {
+            markTranscriptReadRejected();
+            throw error;
+          }
+          message = undefined;
+          publicationFailed = true;
+        },
+      );
     }
   }
   const resolveCronJobName = await prepareForwardedMessageCronJobNameResolver(

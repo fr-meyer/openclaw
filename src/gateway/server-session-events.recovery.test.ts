@@ -1,6 +1,11 @@
 import { STREAM_ERROR_FALLBACK_TEXT } from "@openclaw/ai/internal/shared";
 import { beforeEach, expect, it, vi } from "vitest";
-import { createDeferred, withinTest } from "../../test/helpers/promise.js";
+import {
+  awaitGateBeforeSettlement,
+  createDeferred,
+  nextEventLoopTurn,
+  withinTest,
+} from "../../test/helpers/promise.js";
 import { SessionTranscriptProjectionUnavailableError } from "../config/sessions/session-transcript-projection-error.js";
 import { clearAgentRunContext, registerAgentRunContext } from "../infra/agent-run-registry.js";
 import { WorkerTaskError } from "../infra/worker-task-pool.js";
@@ -8,6 +13,7 @@ import { setRpcSourceProjectSessionActive } from "../sessions/session-controller
 import { rpcSourceTesting } from "../sessions/session-lifecycle-admission.test-support.js";
 import { CONTEXT_OVERFLOW_ERROR_MESSAGE } from "../shared/assistant-error-format.js";
 import { projectChatDisplayMessage } from "./chat-display-projection.core.js";
+import * as displayPreparation from "./chat-display-projection.cron.js";
 import {
   createActiveRun,
   createHandler,
@@ -17,6 +23,7 @@ import {
   readSessionMessageCountAsyncMock as readCount,
   projectChatDisplayMessageMock,
   resetSessionEventMocks,
+  runtimeConfigState,
   transcriptTarget,
 } from "./server-session-events.test-support.js";
 
@@ -111,13 +118,70 @@ it.each([
   }
 });
 
-it("invalidates history and keeps the rejection when a transcript read fails", async () => {
-  const failure = new Error("history worker failed");
-  readMessage.mockRejectedValueOnce(failure);
+it.for(["by-id", "count"] as const)(
+  "keeps a rejected transcript %s read silent and drains the queued successor",
+  async (kind, { signal }) => {
+    runtimeConfigState.value = { agents: { entries: { main: {} } } };
+    const failure = new Error("Synthetic transcript read failure");
+    const entered = createDeferred();
+    const release = createDeferred();
+    const reader = kind === "by-id" ? readMessage : readCount;
+    reader.mockImplementationOnce(async () => {
+      entered.resolve();
+      await release.promise;
+      throw failure;
+    });
+    using _ = vi
+      .spyOn(displayPreparation, "prepareForwardedMessageCronJobNameResolver")
+      .mockResolvedValue(() => undefined);
+    const { broadcastToConnIds, handler } = createHandler(false, true, () => new Set(["targeted"]));
+    const message = { role: "user", content: "Synthetic message" };
+    const first = Promise.resolve().then(() =>
+      handler(update({ message, ...(kind === "by-id" ? { messageId: "failed-id" } : {}) })),
+    );
+    const firstOutcome = first.catch((error: unknown) => error);
+    let next: Promise<unknown> | undefined;
+    try {
+      await withinTest(
+        awaitGateBeforeSettlement(entered.promise, first, "Expected the transcript reader to start"),
+        signal,
+      );
+      next = handler(update({ message, messageSeq: 2 })).catch((error: unknown) => error);
+      await withinTest(nextEventLoopTurn(), signal);
+      expect(broadcastToConnIds).not.toHaveBeenCalled();
+      release.resolve();
+      expect(await withinTest(firstOutcome, signal)).toBe(failure);
+      expect(await withinTest(next, signal)).toBeUndefined();
+      expect(reader).toHaveBeenCalledOnce();
+      expect(broadcastToConnIds).toHaveBeenCalledExactlyOnceWith(
+        "session.message",
+        expect.objectContaining({ sessionKey: target.sessionKey, messageSeq: 2 }),
+        new Set(["conn-1", "targeted"]),
+        expect.objectContaining({
+          sessionEventSubscriptionKeys: expect.arrayContaining([target.sessionKey]),
+        }),
+      );
+    } finally {
+      release.resolve();
+      await Promise.allSettled([firstOutcome, next]);
+    }
+  },
+);
+
+it("keeps the history fallback when display preparation rejects", async () => {
+  runtimeConfigState.value = { agents: { entries: { main: {} } } };
+  const failure = new Error("Synthetic display preparation failure");
+  using _ = vi
+    .spyOn(displayPreparation, "prepareForwardedMessageCronJobNameResolver")
+    .mockRejectedValueOnce(failure);
   const { broadcastToConnIds, handler } = createHandler(false, true, () => new Set(["targeted"]));
   await expect(
-    handler(update({ messageId: "failed-id", message: { role: "assistant", content: "reply" } })),
+    Promise.resolve().then(() =>
+      handler(update({ messageSeq: 1, message: { role: "user", content: "Synthetic message" } })),
+    ),
   ).rejects.toBe(failure);
+  expect(readMessage).not.toHaveBeenCalled();
+  expect(readCount).not.toHaveBeenCalled();
   expect(broadcastToConnIds).toHaveBeenCalledExactlyOnceWith(
     "sessions.changed",
     { sessionKey: "agent:main:main", agentId: "main", phase: "message", ts: expect.any(Number) },

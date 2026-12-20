@@ -5,15 +5,14 @@ import * as historyWorker from "../config/sessions/session-history-worker-runtim
 import { WorkerTaskError } from "../infra/worker-task-pool.js";
 import { sessionChanges } from "../sessions/session-row-changes.js";
 import { emitSessionTranscriptUpdate } from "../sessions/transcript-events.js";
+import * as displayPreparation from "./chat-display-projection.cron.js";
 import { waitForSessionEvent } from "./session-message-event.test-support.js";
 import { rpcReq, writeSessionStore } from "./test-helpers.server.js";
 import { setupGatewaySessionsTestHarness } from "./test/server-sessions.test-helpers.js";
 
 const { createSessionStoreDir, openClient } = setupGatewaySessionsTestHarness();
 
-test("invalidates selected-session history when a transcript publication rejects", async ({
-  signal,
-}) => {
+test("invalidates selected-session history when display preparation rejects", async ({ signal }) => {
   const { storePath } = await createSessionStoreDir();
   const target = {
     agentId: "main",
@@ -27,11 +26,11 @@ test("invalidates selected-session history when a transcript publication rejects
   });
   const message = {
     role: "user",
-    content: [{ type: "text", text: "prompt behind a failed read" }],
+    content: [{ type: "text", text: "prompt behind failed display preparation" }],
     timestamp: Date.now(),
   };
   await persistSessionTranscriptTurn(target, {
-    messages: [{ eventId: "msg-rejected", message }],
+    messages: [{ eventId: "msg-display-failure", message }],
     updateMode: "none",
   });
   const { ws } = await openClient({ scopes: ["operator.read"] });
@@ -39,17 +38,19 @@ test("invalidates selected-session history when a transcript publication rejects
   void cleanup;
   await rpcReq(ws, "sessions.messages.subscribe", { key: "main" });
 
-  using _ = vi
-    .spyOn(historyWorker, "readSessionHistoryPageInWorker")
-    .mockRejectedValueOnce(new Error("history worker failed"));
+  using prepareDisplay = vi
+    .spyOn(displayPreparation, "prepareForwardedMessageCronJobNameResolver")
+    .mockRejectedValueOnce(new Error("Synthetic display preparation failure"));
   const changed = waitForSessionEvent(
     ws,
     "sessions.changed",
     { sessionKey: target.sessionKey },
     signal,
   );
-  emitSessionTranscriptUpdate({ target, message, messageId: "msg-rejected" });
+  // The committed sequence goes straight to display preparation without a transcript read.
+  emitSessionTranscriptUpdate({ target, message, messageSeq: 1 });
   const invalidation = await changed;
+  expect(prepareDisplay).toHaveBeenCalledWith([message]);
   expect(invalidation.payload).toMatchObject({ sessionKey: target.sessionKey, phase: "message" });
   expect(invalidation.payload).not.toHaveProperty("messageSeq");
 
