@@ -582,12 +582,24 @@ describe("SQLite exclusions and candidate reference reads", () => {
       const storedRows = database.db
         .prepare("SELECT session_key, current_session_id FROM session_nodes")
         .all();
-      expect(read(excluded).toSorted()).toEqual(
-        storedRows
-          .filter((row) => !excluded.has(String(row.session_key)))
-          .map((row) => String(row.current_session_id))
-          .toSorted(),
-      );
+      const expected = storedRows
+        .filter((row) => !excluded.has(String(row.session_key)))
+        .map((row) => String(row.current_session_id))
+        .toSorted();
+      expect(expected).toContain("id-0");
+      expect(expected).not.toContain("id-3");
+      for (const row of storedRows) {
+        if (row.current_session_id === "id-1" || row.current_session_id === "id-2") {
+          const original = row.current_session_id === "id-1" ? keys[1] : keys[2];
+          if (original === undefined) {
+            throw new Error("Missing original session key for SQLite exclusion comparison");
+          }
+          const returned = String(row.session_key);
+          expect([original, original.slice(0, -1) + "\uFFFD"]).toContain(returned);
+          expect(excluded.has(returned)).toBe(returned === original);
+        }
+      }
+      expect(read(excluded).toSorted()).toEqual(expected);
       expect(read(new Set(storedRows.map((row) => String(row.session_key))))).toEqual([]);
     },
   );
@@ -653,7 +665,7 @@ describe("SQLite exclusions and candidate reference reads", () => {
     expect(cap(excludedKeys)).toEqual({});
   });
   it("bounds reference rows when planning removal among 5,000 unrelated entries", async () => {
-    const { database, put, plan } = excludedRowsFixture();
+    const { database, put, plan, refs } = excludedRowsFixture();
     const removedKey = "agent:main:removed";
     const entry = { sessionId: "removed", updatedAt: 1, previousSessionId: "shared" };
     runSqliteImmediateTransactionSync(database.db, () => {
@@ -666,9 +678,13 @@ describe("SQLite exclusions and candidate reference reads", () => {
     });
     // Admit the fixture before measuring the hot lifecycle planning path.
     readSessionEntryStore(database);
+    const fullReferences = refs(new Set([removedKey]));
     const keys = trackMaterializedKeys(database);
     const result = await plan([{ sessionKey: removedKey, expectedEntry: entry }]);
     expect(result.removals).toHaveLength(1);
+    expect(result.deletePlans.map((item) => item.sessionId)).toEqual(
+      [entry.sessionId, entry.previousSessionId].filter((id) => !fullReferences.has(id)),
+    );
     expect(result.deletePlans.map((item) => item.sessionId)).toEqual(["removed"]);
     expect(keys.length).toBeLessThan(50);
   });
