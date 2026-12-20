@@ -686,12 +686,14 @@ describe("prepared model catalog worker boundary", () => {
     expect(await refreshProfile(fixture.snapshot)).toBeUndefined();
 
     fs.writeFileSync(fixture.externalAuthPath, "A", "utf8");
-    expect(await refreshProfile(fixture.snapshot)).toMatchObject({ access: "v1:A" });
+    const initial = await refreshProfile(fixture.snapshot);
+    expect(initial).toMatchObject({ access: "v1:A" });
 
     writeFixturePlugin({ root: fixture.root, spinMs: 0, pluginVersion: "v2" });
     fs.writeFileSync(fixture.externalAuthPath, "B", "utf8");
 
     expect(await refreshProfile(fixture.snapshot)).toMatchObject({ access: "v1:B" });
+    expect(initial).toMatchObject({ access: "v1:A" });
 
     const catalog = await fixture.snapshot.loadFullModelCatalog?.({ refresh: true });
     expect(catalog?.entries).toContainEqual(catalogEntry("plugin-generation-v1"));
