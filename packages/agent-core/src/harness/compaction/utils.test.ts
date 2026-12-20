@@ -75,6 +75,33 @@ it("merges file identity forward across two compactions", () => {
 });
 
 describe("serializeConversation", () => {
+  it.each([
+    { metadata: { provenance: null }, label: "Unknown-origin input" },
+    { metadata: { provenance: {} }, label: "Unknown-origin input" },
+    { metadata: { provenance: "unparsed" }, label: "Unknown-origin input" },
+    { metadata: { provenance: { kind: "realtime_voice" } }, label: "Unknown-origin input" },
+    {
+      metadata: { provenance: { kind: "realtime_voice", sourceChannel: "other" } },
+      label: "Unknown-origin input",
+    },
+    {
+      metadata: { provenance: { kind: "external_user" }, synthetic: true as const },
+      label: "Synthetic input",
+    },
+    {
+      metadata: { provenance: { kind: "external_user" }, operatorMessage: { turnScoped: true } },
+      label: "Operator input",
+    },
+  ])("labels and budgets recorded source $metadata", ({ metadata, label }) => {
+    const message = Object.assign(
+      { role: "user" as const, content: "data", timestamp: 1 },
+      metadata,
+    );
+    expect(serializeConversation([message])).toBe(`[${label}]: data`);
+    // Ordinary User text is already the estimator's baseline; charge the added label.
+    expect(estimateTokens(message)).toBe(Math.ceil((4 + label.length - "User".length) / 4));
+  });
+
   it("serializes tool arguments once for the full call and sampled-result label", () => {
     const payload = { path: "src/example.ts", content: "synthetic content" };
     const shortResult = `${"s".repeat(1_997)}\r\n!`;
