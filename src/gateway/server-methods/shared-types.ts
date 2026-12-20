@@ -415,6 +415,8 @@ type GatewayResidentBridgeContext = {
   }) => Promise<HealthSummary>;
   /** Durable cloud-worker lifecycle; absent from lightweight in-process contexts. */
   workerEnvironmentService?: WorkerEnvironmentServiceContract;
+  /** Exact namespace prepared for this Gateway's native worker runtime. */
+  nodeWorkerGatewayNamespace?: string;
   /** Gateway-host desktop acquisition and observation; present only after enabled startup. */
   hostDesktopService?: import("../desktop/host-source.js").HostDesktopService;
   /** Experimental OpenClaw ID remote access owner; inert while its Labs switch is off. */
@@ -480,6 +482,8 @@ export type GatewayRequestContext = GatewayKernelContext &
     trackExecution: typeof import("../../shared/async-work-scope.js").trackAsyncWork;
     /** Local commands can dispatch methods without owning a Gateway server. */
     localEmbedded?: true;
+    /** Startup-prepared worker namespace paired with this exact live kernel boot. */
+    readWorkerRuntimeIdentity?: () => Readonly<{ bootId: string; namespace: string }>;
     /** Agent-turn admission facts; a host without a Gateway publication supplies its own. */
     loadReplyDispatchRuntime?: (params: {
       agentId: string;

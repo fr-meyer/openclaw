@@ -67,6 +67,22 @@ export async function prepareGatewayKernelRequestRuntime(params: {
       logHealth,
     });
   });
+  const { bootId, nodeWorkerGatewayNamespace, requestEntryLifetime, resolvePluginGatewayContext } =
+    runtime;
+  if (nodeWorkerGatewayNamespace) {
+    const identity = Object.freeze({ bootId, namespace: nodeWorkerGatewayNamespace });
+    const lifetimeSignal = requestEntryLifetime.signal;
+    gatewayRequestContext.readWorkerRuntimeIdentity = () => {
+      if (
+        lifetimeSignal.aborted ||
+        runtime.lifecycle.closePreludeStarted ||
+        resolvePluginGatewayContext() !== gatewayRequestContext
+      ) {
+        throw new Error("Gateway worker runtime identity is unavailable");
+      }
+      return identity;
+    };
+  }
   gatewayRequestContext.restartResumeWindows = runtime.opts.restartResumeWindows;
   gatewayRequestContext.restartLoopBreakerTripped =
     runtime.opts.channelAutostartSuppression?.reason === "crash-loop-breaker";

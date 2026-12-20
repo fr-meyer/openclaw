@@ -77,6 +77,7 @@ type GatewayRequestContextRuntime = Pick<
   | "nodeUnsubscribeAll"
   | "nodeRegistry"
   | "workerEnvironmentService"
+  | "nodeWorkerGatewayNamespace"
   | "hostDesktopService"
   | "openclawIdService"
   | "gatewayComputerService"
@@ -569,6 +570,9 @@ export function createGatewayRequestContext(
       : {}),
     ...(runtime.workerEnvironmentService
       ? { workerEnvironmentService: runtime.workerEnvironmentService }
+      : {}),
+    ...(runtime.nodeWorkerGatewayNamespace
+      ? { nodeWorkerGatewayNamespace: runtime.nodeWorkerGatewayNamespace }
       : {}),
     ...(runtime.hostDesktopService ? { hostDesktopService: runtime.hostDesktopService } : {}),
     ...(runtime.openclawIdService ? { openclawIdService: runtime.openclawIdService } : {}),
