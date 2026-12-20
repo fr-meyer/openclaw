@@ -955,6 +955,33 @@ describe("assistant failure fallback guards", () => {
       }
     }
   });
+  it("waits for profile bookkeeping before surfacing an exhausted overload", async () => {
+    const input = makeAssistantFailureInput({ errorMessage: "HTTP 503 overloaded" });
+    input.overloadProfileRotations = input.failover.overloadProfileRotationLimit;
+    input.failover.resolveAuthProfileFailureReason = () => "overloaded";
+    const markStarted = Promise.withResolvers<void>();
+    const releaseMark = Promise.withResolvers<void>();
+    input.failover.maybeMarkAuthProfileFailure = vi.fn(async () => {
+      markStarted.resolve();
+      await releaseMark.promise;
+    });
+
+    const failure = failureFor(input);
+    try {
+      await expect(Promise.race([markStarted.promise, failure])).resolves.toBeUndefined();
+      expect(input.traceAttempts).toEqual([]);
+      expect(input.failover.advanceAuthProfile).not.toHaveBeenCalled();
+    } finally {
+      releaseMark.resolve();
+      await failure;
+    }
+
+    expect(await failure).toMatchObject({ reason: "overloaded", status: 503 });
+    expect(input.failover.maybeMarkAuthProfileFailure).toHaveBeenCalledOnce();
+    expect(input.traceAttempts).toMatchObject([
+      { reason: "overloaded", status: 503, result: "error" },
+    ]);
+  });
   it("preserves billing failures when bookkeeping rejects=true", async () => {
     using warn = vi.spyOn(log, "warn").mockImplementation(() => {});
     const input = makeAssistantFailureInput({ errorMessage: "credit balance is too low" });
