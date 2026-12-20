@@ -1,8 +1,13 @@
 import http from "node:http";
 import type { AddressInfo } from "node:net";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Context } from "../../../../packages/ai/src/types.js";
 import { projectProviderError } from "../../../../packages/ai/src/utils/provider-error.js";
+import {
+  awaitGateBeforeSettlement,
+  nextEventLoopTurn,
+  withinTest,
+} from "../../../../test/helpers/promise.js";
 import {
   buildExternalRunFailureReply,
   resolveReplyFailureSummary,
@@ -19,11 +24,15 @@ import { buildRealtimeVoiceAgentErrorProviderResult } from "../../../talk/agent-
 import { loadBundledPluginFacade } from "../../../test-utils/bundled-plugin-public-surface.js";
 import { withEnvAsync } from "../../../test-utils/env.js";
 import { createCapturedPluginRegistration } from "../../../test-utils/plugin-registration.js";
-import { buildAgentRunTerminalOutcomeFromLifecycleEvent } from "../../agent-run-terminal-outcome.js";
+import {
+  buildAgentRunTerminalOutcomeFromLifecycleEvent,
+  type AgentRunAttemptTerminal,
+} from "../../agent-run-terminal-outcome.js";
 import { createApiKeyCredential } from "../../auth-profiles/credential-fixtures.test-support.js";
 import { classifyAssistantFailoverReason } from "../../embedded-agent-helpers/assistant-message-failures.js";
 import { FailoverError } from "../../failover-error.js";
 import { resolveReplyFailoverFacts } from "../../failover/request-error-facts.js";
+import { AUTH_INVALID_TOKEN_USER_TEXT, formatBillingErrorMessage } from "../../failover/user-copy.js";
 import { runWithModelFallback } from "../../model-fallback-runner.js";
 import { resolveAgentRunErrorLifecycleFields } from "../../run-termination.js";
 import {
@@ -902,6 +911,73 @@ describe("assistant failure fallback guards", () => {
     }
     return failure;
   }
+
+  function waitForProfileFailureMark(
+    started: Promise<void>,
+    outcome: Promise<FailoverError>,
+    signal: AbortSignal,
+  ): Promise<void> {
+    return withinTest(
+      awaitGateBeforeSettlement(
+        started,
+        outcome,
+        "Assistant failure settled before profile bookkeeping started",
+      ),
+      signal,
+    );
+  }
+
+  it.for(["returns", "rejects"] as const)(
+    "releases bookkeeping and restores the spy when the assistant failure %s early",
+    async (earlyOutcome, { signal }) => {
+      const started = Promise.withResolvers<void>();
+      const earlyFailure = new FailoverError("Synthetic early failure", { reason: "overloaded" });
+      const failure =
+        earlyOutcome === "returns" ? Promise.resolve(earlyFailure) : Promise.reject(earlyFailure);
+      // Observe the source even if the guard regresses and stops watching it.
+      void failure.catch(() => {});
+      const releaseMark = vi.fn();
+      const target = { warn() {} };
+      const originalWarn = target.warn;
+      const warn = vi.spyOn(target, "warn");
+      const guarded = (async () => {
+        try {
+          await waitForProfileFailureMark(started.promise, failure, signal);
+        } finally {
+          releaseMark();
+          warn.mockRestore();
+        }
+      })();
+      const outcome = guarded.then(
+        () => ({ kind: "returned" as const }),
+        (error: unknown) => ({ kind: "rejected" as const, error }),
+      );
+
+      try {
+        const result = await Promise.race([
+          outcome,
+          nextEventLoopTurn().then(() => ({ kind: "pending" as const })),
+        ]);
+        if (result.kind !== "rejected") {
+          throw new Error("The bookkeeping guard did not reject before the next event loop turn");
+        }
+        if (earlyOutcome === "rejects") {
+          expect(result.error).toBe(earlyFailure);
+        } else {
+          expect(result.error).toMatchObject({
+            message: "Assistant failure settled before profile bookkeeping started",
+          });
+        }
+        expect(releaseMark).toHaveBeenCalledOnce();
+        expect(target.warn).toBe(originalWarn);
+      } finally {
+        started.resolve();
+        warn.mockRestore();
+        await withinTest(outcome, signal);
+      }
+    },
+  );
+
   it.each([
     { errorMessage: "Model prompt projection lost its canonical user turn" },
     { errorMessage: "Request rejected by content policy", errorType: "invalid_request_error" },
@@ -932,6 +1008,240 @@ describe("assistant failure fallback guards", () => {
     expect(run).toHaveBeenCalledOnce();
     expect(attempts).toBe(1);
   });
+  describe("recorded assistant failures", () => {
+    beforeEach(() => {
+      vi.spyOn(log, "warn").mockImplementation(() => {});
+    });
+    afterEach(() => {
+      vi.mocked(log.warn).mockRestore();
+    });
+
+    it("selects the replacement profile before starting asynchronous failure bookkeeping", async ({
+      signal,
+    }) => {
+      const input = makeAssistantFailureInput(
+        { errorMessage: "rate limit exceeded" },
+        { profileId: "anthropic:p1" },
+      );
+      const events: string[] = [];
+      const releaseMark = Promise.withResolvers<void>();
+      const markFinished = Promise.withResolvers<void>();
+      input.failover.resolveAuthProfileFailureReason = () => "rate_limit";
+      input.failover.advanceAuthProfile = vi.fn(async () => {
+        events.push("advance");
+        return true;
+      });
+      input.failover.maybeMarkAuthProfileFailure = vi.fn(async () => {
+        events.push("mark-start");
+        await releaseMark.promise;
+        events.push("mark-finish");
+        markFinished.resolve();
+      });
+
+      const outcome = handleEmbeddedAssistantFailure(input).then(
+        (result) => ({ result }),
+        (error: unknown) => ({ error }),
+      );
+      try {
+        expect(await withinTest(outcome, signal)).toMatchObject({
+          result: { action: "retry", thinkLevel: "low" },
+        });
+        expect(input.traceAttempts[0]?.result).toBe("rotate_profile");
+        expect(events).toEqual(["advance", "mark-start"]);
+        expect(input.failover.maybeMarkAuthProfileFailure).toHaveBeenCalledWith(
+          expect.objectContaining({
+            profileId: "anthropic:p1",
+            reason: "rate_limit",
+            modelId: "test-model",
+          }),
+        );
+      } finally {
+        releaseMark.resolve();
+        await withinTest(outcome, signal);
+      }
+      await withinTest(markFinished.promise, signal);
+      expect(events).toEqual(["advance", "mark-start", "mark-finish"]);
+    });
+
+    it("rotates the profile after transient rate-limit recovery is exhausted", async () => {
+      const input = makeAssistantFailureInput({
+        errorMessage: "429 rate_limit_exceeded: too many requests per minute",
+      });
+      input.failover = { ...input.failover, transientRetryCount: 8 };
+      input.failover.advanceAuthProfile = vi.fn(async () => true);
+
+      expect((await handleEmbeddedAssistantFailure(input)).action).toBe("retry");
+      expect(input.failover.advanceAuthProfile).toHaveBeenCalledExactlyOnceWith("rate_limit", {
+        failoverProvider: "anthropic",
+        failoverModel: "test-model",
+        logFallbackDecision: expect.any(Function),
+      });
+      expect(input.traceAttempts[0]?.result).toBe("rotate_profile");
+    });
+
+    it.for([undefined, "anthropic:p1"] as const)(
+      "records billing failures for profile %s before surfacing",
+      async (profileId, { signal }) => {
+        const input = makeAssistantFailureInput(
+          { errorMessage: "credit balance is too low" },
+          { profileId },
+        );
+        input.failover.resolveAuthProfileFailureReason = () => "billing";
+        const markStarted = Promise.withResolvers<void>();
+        const releaseMark = Promise.withResolvers<void>();
+        input.failover.maybeMarkAuthProfileFailure = vi.fn(async () => {
+          markStarted.resolve();
+          await releaseMark.promise;
+        });
+
+        let settled = false;
+        const handled = failureFor(input).finally(() => {
+          settled = true;
+        });
+        try {
+          await waitForProfileFailureMark(markStarted.promise, handled, signal);
+          expect(settled).toBe(false);
+          expect(input.traceAttempts).toEqual([]);
+          expect(input.runInput.suspendForFailure).not.toHaveBeenCalled();
+        } finally {
+          releaseMark.resolve();
+        }
+        const error = await withinTest(handled, signal);
+        expect(settled).toBe(true);
+        expect(error).toMatchObject({ reason: "billing", status: 402 });
+        expect(error.message).toBe(formatBillingErrorMessage("anthropic", "test-model"));
+        expect(input.failover.maybeMarkAuthProfileFailure).toHaveBeenCalledWith(
+          expect.objectContaining({ profileId, reason: "billing", modelId: "test-model" }),
+        );
+        expect(input.runInput.suspendForFailure).toHaveBeenCalledWith(
+          expect.objectContaining({ reason: "manual" }),
+        );
+        expect(input.traceAttempts).toHaveLength(1);
+      },
+    );
+
+    it("propagates a failed rate-limit rotation without assistant bookkeeping", async () => {
+      const input = makeAssistantFailureInput({ errorMessage: "rate limit exceeded" });
+      const error = new FailoverError("Rate-limit rotation exhausted", { reason: "rate_limit" });
+      input.failover.resolveAuthProfileFailureReason = () => "rate_limit";
+      input.failover.advanceAuthProfile = vi.fn(async () => {
+        throw error;
+      });
+
+      await expect(handleEmbeddedAssistantFailure(input)).rejects.toBe(error);
+      expect(input.failover.maybeMarkAuthProfileFailure).not.toHaveBeenCalled();
+      expect(input.runInput.suspendForFailure).not.toHaveBeenCalled();
+      expect(input.traceAttempts).toEqual([]);
+    });
+
+    it("marks a timeout rotation without inventing a failed profile", async () => {
+      const input = makeAssistantFailureInput(
+        { errorMessage: "request timed out" },
+        { terminal: { kind: "timeout", phase: "prompt", source: "runtime" } },
+      );
+      input.normalizedAttempt.attempt.cloudCodeAssistFormatError = true;
+      input.failover.resolveAuthProfileFailureReason = () => "timeout";
+      input.failover.advanceAuthProfile = vi.fn(async () => true);
+
+      expect((await handleEmbeddedAssistantFailure(input)).action).toBe("retry");
+      expect(input.failover.maybeMarkAuthProfileFailure).toHaveBeenCalledWith(
+        expect.objectContaining({ profileId: undefined, reason: "timeout", modelId: "test-model" }),
+      );
+      expect(log.warn).not.toHaveBeenCalledWith(expect.stringContaining("Profile "));
+    });
+
+    it.each([false, true])(
+      "retains provider error details with model fallback=%s",
+      async (fallbackConfigured) => {
+        for (const [message, reason, status] of [
+          ['  400 {"error":{"message":"credit balance is too low"}}  ', "billing", 400],
+          ["500 provider returned HTTP 500", "server_error", 500],
+          ["503 service unavailable", "overloaded", 503],
+          ["request timed out", "timeout", 408],
+          ["401 invalid api key", "auth", 401],
+          ["429 rate limit exceeded", "rate_limit", 429],
+          [
+            '{"type":"error","error":{"type":"invalid_request_error","message":"thinking blocks cannot be modified"}}',
+            "format",
+            400,
+          ],
+        ] as const) {
+          const input = makeAssistantFailureInput({ errorMessage: message }, { fallbackConfigured });
+          const error = await failureFor(input);
+          expect(error).toMatchObject({
+            reason,
+            status,
+            rawError: message.trim(),
+            provider: "anthropic",
+            model: "test-model",
+          });
+          if (reason === "auth") {
+            expect(error.message).toBe(AUTH_INVALID_TOKEN_USER_TEXT);
+          } else if (reason === "rate_limit") {
+            expect(error.message).toBe(
+              "⚠️ The AI service needs a short break. Please try again in a few minutes.",
+            );
+          }
+          expect(input.traceAttempts[0]?.status).toBe(status);
+        }
+      },
+    );
+
+    it.each([
+      [{ kind: "ok" }, {}],
+      [{ kind: "timeout", phase: "compaction", source: "observation" }, {}],
+      [{ kind: "timeout", phase: "compaction", source: "runtime" }, { stopReason: "timeout" }],
+      [
+        { kind: "timeout", phase: "tool_execution", source: "runtime" },
+        { stopReason: "timeout", timeoutPhase: "tool_execution" },
+      ],
+      [
+        { kind: "timeout", phase: "prompt", source: "idle" },
+        { stopReason: "timeout", timeoutPhase: "provider", providerStarted: true },
+      ],
+      [{ kind: "timeout", phase: "compaction", source: "idle" }, { stopReason: "timeout" }],
+    ] satisfies Array<readonly [AgentRunAttemptTerminal, object]>)(
+      "keeps recorded timeout facts independent of provider status: %s",
+      async (terminal, expected) => {
+        const input = makeAssistantFailureInput(
+          { errorMessage: "500 injected provider failure" },
+          { terminal },
+        );
+        const failure = await failureFor(input);
+        expect(failure.status).toBe(500);
+        expect(resolveAgentRunErrorLifecycleFields(failure, undefined)).toEqual(expected);
+      },
+    );
+
+    it.each(["billing", "timeout"])(
+      "ignores stale %s text on a successful assistant",
+      async (error) => {
+        const input = makeAssistantFailureInput({ errorMessage: error, stopReason: "stop" });
+        expect((await handleEmbeddedAssistantFailure(input)).action).toBe("proceed");
+        expect(input.failover.advanceAuthProfile).not.toHaveBeenCalled();
+      },
+    );
+
+    it("keeps harness-owned timeout handling inside the harness", async () => {
+      const input = makeAssistantFailureInput({ errorMessage: "request timed out" });
+      input.runtime.pluginHarnessOwnsTransport = true;
+      expect((await handleEmbeddedAssistantFailure(input)).action).toBe("proceed");
+      expect(input.failover.advanceAuthProfile).not.toHaveBeenCalled();
+    });
+
+    it("surfaces provider-owned stalled streams with their owning provider", async () => {
+      const input = makeAssistantFailureInput({
+        provider: "opencode-go",
+        errorMessage: "opencode-go stream timed out after provider-owned SSE boundary stalled",
+      });
+      expect(await failureFor(input)).toMatchObject({
+        reason: "timeout",
+        status: 408,
+        provider: "opencode-go",
+      });
+    });
+  });
+
   it("preserves redacted plugin copy or generic advice at the overload cap", async () => {
     for (const copy of [
       "Contact support. api_key=sk-fixture1234567890abcdefghijklmnop",
@@ -955,33 +1265,48 @@ describe("assistant failure fallback guards", () => {
       }
     }
   });
-  it("waits for profile bookkeeping before surfacing an exhausted overload", async () => {
-    const input = makeAssistantFailureInput({ errorMessage: "HTTP 503 overloaded" });
-    input.overloadProfileRotations = input.failover.overloadProfileRotationLimit;
-    input.failover.resolveAuthProfileFailureReason = () => "overloaded";
-    const markStarted = Promise.withResolvers<void>();
-    const releaseMark = Promise.withResolvers<void>();
-    input.failover.maybeMarkAuthProfileFailure = vi.fn(async () => {
-      markStarted.resolve();
-      await releaseMark.promise;
-    });
+  it.for([503, 529] as const)(
+    "waits for profile bookkeeping before surfacing an exhausted %s overload",
+    async (status, { signal }) => {
+      const errorMessage = `${status} overloaded`;
+      const input = makeAssistantFailureInput({ errorMessage });
+      input.overloadProfileRotations = 3;
+      input.failover.resolveAuthProfileFailureReason = () => "overloaded";
+      const markStarted = Promise.withResolvers<void>();
+      const releaseMark = Promise.withResolvers<void>();
+      input.failover.maybeMarkAuthProfileFailure = vi.fn(async () => {
+        markStarted.resolve();
+        await releaseMark.promise;
+      });
+      const warn = vi.spyOn(log, "warn").mockImplementation(() => {});
+      let settled = false;
+      const failure = failureFor(input).finally(() => {
+        settled = true;
+      });
+      try {
+        await waitForProfileFailureMark(markStarted.promise, failure, signal);
+        expect(settled).toBe(false);
+        expect(input.traceAttempts).toEqual([]);
+        expect(input.failover.advanceAuthProfile).not.toHaveBeenCalled();
+        releaseMark.resolve();
 
-    const failure = failureFor(input);
-    try {
-      await expect(Promise.race([markStarted.promise, failure])).resolves.toBeUndefined();
-      expect(input.traceAttempts).toEqual([]);
-      expect(input.failover.advanceAuthProfile).not.toHaveBeenCalled();
-    } finally {
-      releaseMark.resolve();
-      await failure;
-    }
+        expect(await withinTest(failure, signal)).toMatchObject({
+          reason: "overloaded",
+          status,
+          rawError: errorMessage,
+          message: "The AI service is temporarily overloaded. Please try again in a moment.",
+        });
+        expect(settled).toBe(true);
+        expect(input.failover.maybeMarkAuthProfileFailure).toHaveBeenCalledOnce();
+        expect(warn).toHaveBeenCalledWith(expect.stringContaining("after 4 rotations"));
+        expect(input.traceAttempts).toMatchObject([{ reason: "overloaded", status, result: "error" }]);
+      } finally {
+        releaseMark.resolve();
+        warn.mockRestore();
+      }
+    },
+  );
 
-    expect(await failure).toMatchObject({ reason: "overloaded", status: 503 });
-    expect(input.failover.maybeMarkAuthProfileFailure).toHaveBeenCalledOnce();
-    expect(input.traceAttempts).toMatchObject([
-      { reason: "overloaded", status: 503, result: "error" },
-    ]);
-  });
   it("preserves billing failures when bookkeeping rejects=true", async () => {
     using warn = vi.spyOn(log, "warn").mockImplementation(() => {});
     const input = makeAssistantFailureInput({ errorMessage: "credit balance is too low" });
@@ -992,9 +1317,12 @@ describe("assistant failure fallback guards", () => {
     expect(await failureFor(input)).toMatchObject({ reason: "billing", status: 402 });
     expect(warn).toHaveBeenCalledWith("profile failure mark failed: Error: storage unavailable");
   });
-  it("keeps provider Error failures visible to realtime voice", async () => {
-    const error = new Error("provider connection failed"),
-      signal = new AbortController().signal;
+  it.each([
+    Object.assign(new Error("This operation was aborted"), { name: "AbortError" }),
+    Object.assign(new Error("The operation timed out"), { name: "TimeoutError" }),
+    new Error("provider connection failed"),
+  ])("keeps provider $name failures visible to realtime voice", async (error) => {
+    const signal = new AbortController().signal;
     const input = makeAssistantFailureInput({ errorMessage: error.message });
     Object.assign(input.normalizedAttempt.attemptAssistant, projectProviderError(error, signal));
     input.normalizedAttempt.attemptAssistant.content = [];
