@@ -1222,7 +1222,16 @@ describe("idle summary held by keep-warm", () => {
       replayCurrentTranscript: true,
       config: idleOn,
     });
+    const userEntryIds = () =>
+      resumed.sessionManager
+        .getEntries()
+        .flatMap((entry) =>
+          entry.type === "message" && entry.message.role === "user" ? [entry.id] : [],
+        );
+    const beforeRetry = userEntryIds();
     await resumed.submit("what is the codeword?");
+    await resumed.sessionManager.reloadPersistedTranscriptAsync();
+    expect(userEntryIds()).toEqual(beforeRetry);
     expect(resumed.onModelRequest).toHaveBeenCalledOnce();
     const sent = ordinaryRequestMessages();
     expect(sent).toContain(heldSummary);
