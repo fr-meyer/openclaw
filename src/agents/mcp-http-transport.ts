@@ -21,6 +21,7 @@ import {
   createNormalizedSecretRedactor,
 } from "../infra/request-header-secrets.js";
 import { isSecretValueRegisteredForRedaction } from "../logging/secret-redaction-registry.js";
+import { McpHttpToolSchemaCompatibility } from "./mcp-http-tool-schema-compatibility.js";
 
 const STREAM_RETRY_EXHAUSTED_RE = /^Maximum reconnection attempts \(\d+\) exceeded\.$/;
 const SESSION_TERMINATION_TIMEOUT_MS = 5_000;
@@ -345,13 +346,18 @@ abstract class OpenClawMcpHttpTransport implements Transport {
     }
   }
 
+  protected normalizeMessage(message: JSONRPCMessage): JSONRPCMessage {
+    return message;
+  }
+
   protected abstract readonly transport: Transport & { setProtocolVersion(version: string): void };
   protected abstract onTransportError(error: Error): void;
 
   async start(): Promise<void> {
     // The SDK transport exposes callback properties rather than EventTarget listeners.
     // oxlint-disable-next-line unicorn/prefer-add-event-listener
-    this.transport.onmessage = (message) =>
+    this.transport.onmessage = (wireMessage) => {
+      const message = this.normalizeMessage(wireMessage);
       this.onmessage?.(
         "error" in message
           ? {
@@ -360,6 +366,7 @@ abstract class OpenClawMcpHttpTransport implements Transport {
             }
           : message,
       );
+    };
     // oxlint-disable-next-line unicorn/prefer-add-event-listener
     this.transport.onclose = () => this.emitClose();
     // oxlint-disable-next-line unicorn/prefer-add-event-listener
@@ -491,6 +498,7 @@ export class OpenClawStreamableHTTPClientTransport extends OpenClawMcpHttpTransp
   /** Whether the last POST was refused: it could not be sent, or sign-in was rejected. */
   postRefused?: boolean;
   private readonly url: URL;
+  private readonly toolSchemaCompatibility: McpHttpToolSchemaCompatibility;
   private readonly cleanupFetch: FetchLike;
   private readonly requestInit?: RequestInit;
   private failedStartupSessionId?: string;
@@ -505,6 +513,7 @@ export class OpenClawStreamableHTTPClientTransport extends OpenClawMcpHttpTransp
   ) {
     super(redactErrorMessage);
     this.url = url;
+    this.toolSchemaCompatibility = new McpHttpToolSchemaCompatibility(url);
     this.cleanupFetch = options.fetch ?? fetch;
     this.requestInit = options.requestInit;
     const runtimeFetch: FetchLike = async (input, init) => {
@@ -577,29 +586,45 @@ export class OpenClawStreamableHTTPClientTransport extends OpenClawMcpHttpTransp
     }
   }
 
+  protected override normalizeMessage(message: JSONRPCMessage): JSONRPCMessage {
+    return this.toolSchemaCompatibility.normalizeResponse(message);
+  }
+
+  protected override emitClose(): void {
+    this.toolSchemaCompatibility.clear();
+    super.emitClose();
+  }
+
+  override async close(): Promise<void> {
+    this.toolSchemaCompatibility.clear();
+    await super.close();
+  }
+
   async send(message: JSONRPCMessage, options?: Parameters<Transport["send"]>[1]): Promise<void> {
+    this.toolSchemaCompatibility.recordRequest(message, options?.requestSignal);
     // The SDK shares capabilities between eras. Use the actual transport version when
     // projecting the modern envelope, including the probe before negotiation completes.
-    if (
+    const outgoing =
       this.modernClientCapabilities &&
       "method" in message &&
       (message.method === "server/discover" || (this.protocolVersion ?? "") >= "2026-07-28")
-    ) {
-      return this.transport.send(
-        {
-          ...message,
-          params: {
-            ...message.params,
-            _meta: {
-              ...message.params?._meta,
-              [CLIENT_CAPABILITIES_META_KEY]: this.modernClientCapabilities,
+        ? {
+            ...message,
+            params: {
+              ...message.params,
+              _meta: {
+                ...message.params?._meta,
+                [CLIENT_CAPABILITIES_META_KEY]: this.modernClientCapabilities,
+              },
             },
-          },
-        },
-        options,
-      );
+          }
+        : message;
+    try {
+      await this.transport.send(outgoing, options);
+    } catch (error) {
+      this.toolSchemaCompatibility.forgetRequest(message);
+      throw error;
     }
-    return this.transport.send(message, options);
   }
 
   /** Uses a fresh request signal because failed initialization makes the SDK's signal unusable. */

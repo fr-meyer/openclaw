@@ -7,11 +7,41 @@ import { createDeferredCore } from "../shared/deferred.js";
 import { settlesWithin } from "../shared/settle-within.js";
 import { disposeMcpClient, isMcpHttpSessionExpired } from "./mcp-client-lifecycle.js";
 import { redactMcpDiagnosticError } from "./mcp-error.js";
+import { McpHttpToolSchemaCompatibility } from "./mcp-http-tool-schema-compatibility.js";
 import {
   McpSseSessionExpiredError,
   OpenClawSSEClientTransport,
   OpenClawStreamableHTTPClientTransport,
 } from "./mcp-http-transport.js";
+
+it.each(["abort", "response", "close"] as const)(
+  "releases the catalog request's abort listener on %s",
+  (settlement) => {
+    const compatibility = new McpHttpToolSchemaCompatibility(
+      new URL("https://api.nowistay.com/mcp"),
+    );
+    const controller = new AbortController();
+    const add = vi.spyOn(controller.signal, "addEventListener");
+    const remove = vi.spyOn(controller.signal, "removeEventListener");
+
+    compatibility.recordRequest({ jsonrpc: "2.0", id: 1, method: "tools/list" }, controller.signal);
+    const listener = add.mock.calls.find(([type]) => type === "abort")?.[1];
+    expect(listener).toBeTypeOf("function");
+
+    if (settlement === "abort") {
+      controller.abort();
+    } else if (settlement === "response") {
+      const reply = { jsonrpc: "2.0" as const, id: 1, result: { tools: [] } };
+      expect(compatibility.normalizeResponse(reply)).toBe(reply);
+    } else {
+      compatibility.clear();
+    }
+
+    expect(remove).toHaveBeenCalledExactlyOnceWith("abort", listener);
+    compatibility.clear();
+    expect(remove).toHaveBeenCalledTimes(1);
+  },
+);
 
 function jsonResponse(value: unknown, init?: ResponseInit): Response {
   const headers = new Headers(init?.headers);
