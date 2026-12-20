@@ -2,7 +2,11 @@ import { createServer, type ServerResponse } from "node:http";
 import { setTimeout as delay } from "node:timers/promises";
 import { expect, it, vi } from "vitest";
 import type { ModelsListResult } from "../../../packages/gateway-protocol/src/schema/agents-models-skills.js";
-import { createDeferred, withinTest } from "../../../test/helpers/promise.js";
+import {
+  awaitGateBeforeSettlement,
+  createDeferred,
+  withinTest,
+} from "../../../test/helpers/promise.js";
 import { getPublishedPreparedModelCatalogOwnerSnapshot } from "../../agents/prepared-model-catalog.js";
 import { resolvePreparedModelRuntimeOwnerBySnapshot } from "../../agents/prepared-model-runtime.owner.js";
 import { waitForCatalogPublication } from "./models-auth-catalog.test-support.js";
@@ -14,7 +18,11 @@ import {
   createCatalogState,
   writeCatalogPlugin,
 } from "./models-catalog-fixture.test-support.js";
-import { serveModelsEndpoint, startModelsGateway } from "./models-integration.test-support.js";
+import {
+  serveModelsEndpoint,
+  startModelsGateway,
+  writeAuthStoreExternally,
+} from "./models-integration.test-support.js";
 import * as modelsListResult from "./models-list-result.js";
 
 const RESPONSE_CACHE_TTL_MS = 500;
@@ -33,7 +41,7 @@ it.for([
     const providers = withSibling ? [sibling, provider] : [provider];
     let requests = 0;
     let hold = false;
-    const renewal = createDeferred();
+    let renewal = createDeferred();
     const original = initiallyEmpty ? [] : ["original"];
     let advertised = original;
     const held: ServerResponse[] = [];
@@ -114,7 +122,7 @@ it.for([
       gateway: { mode: "local", auth: { mode: "token", token } },
     };
     await state.writeConfig(cfg);
-    await state.writeAuthProfiles(
+    const authDatabasePath = await state.writeAuthProfiles(
       createCatalogAuthProfiles({
         [provider]: "freshness-account-key",
         ...(withSibling ? { [sibling]: "sibling-account-key" } : {}),
@@ -219,6 +227,47 @@ it.for([
       expect(requests).toBe(initialRequests + 1);
       const renewed = await acceptRenewal(release);
       expect(ids(renewed)).toEqual(["newly-published", ...original]);
+
+      // The single-provider row owns the only profile in this fixture's primary store.
+      if (!withSibling) {
+        if (!owner.loadFullModelCatalog) {
+          throw new Error("Missing refreshable freshness fixture inventory");
+        }
+        renewal = createDeferred();
+        hold = true;
+        advertised = ["late-revoked"];
+        const refresh = owner.loadFullModelCatalog({
+          providerIds: [provider],
+          refresh: true,
+          wait: true,
+        });
+        const settled = Promise.allSettled([refresh]);
+        try {
+          await withinTest(
+            awaitGateBeforeSettlement(
+              renewal.promise,
+              refresh,
+              "Old discovery settled before the fixture held its response",
+            ),
+            signal,
+          );
+          expect(held).toHaveLength(1);
+          await withinTest(writeAuthStoreExternally(state, authDatabasePath), signal);
+          await expect(
+            withinTest(
+              client.request("models.authRefresh", { agentId: "main", operation: "logout" }),
+              signal,
+            ),
+          ).resolves.toEqual({ refreshed: true });
+          expect(owner.isCurrent()).toBe(false);
+          expect(ids(await withinTest(list(), signal))).toEqual([]);
+          expect(held).toHaveLength(1);
+        } finally {
+          release();
+          await withinTest(settled, signal);
+        }
+        expect(ids(await withinTest(list(), signal))).toEqual([]);
+      }
     } finally {
       release();
     }

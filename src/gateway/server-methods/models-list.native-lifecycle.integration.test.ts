@@ -70,6 +70,10 @@ it.for([false, true])(
     let nativeReleased = createDeferred();
     const providerRequested = createDeferred();
     const providerReleased = createDeferred();
+    const replacementRequested = createDeferred();
+    const replacementReleased = createDeferred();
+    const replacementAccess = "native-replacement";
+    const replacementModelId = "replacement-provider-account";
     const nativeRow = (id: string, name: string) => ({
       provider,
       id,
@@ -101,6 +105,16 @@ it.for([false, true])(
         nativeRequested.resolve();
         void nativeReleased.promise.then(() => response.end(JSON.stringify(nativeRows())));
       } else if (request.url === "/provider/models" || request.url === "/other/models") {
+        if (
+          request.url === "/provider/models" &&
+          request.headers["x-fixture-account"] === replacementAccess
+        ) {
+          replacementRequested.resolve();
+          void replacementReleased.promise.then(() =>
+            response.end(JSON.stringify([{ id: replacementModelId, name: "Replacement model" }])),
+          );
+          return;
+        }
         if (failedProviderCatalog && request.url === "/provider/models") {
           providerRequested.resolve();
           void providerReleased.promise.then(() => response.writeHead(503).end());
@@ -111,14 +125,14 @@ it.for([false, true])(
         response.writeHead(404).end();
       }
     });
-    const saveAccount = (access: string) =>
+    const saveAccount = (access: string, accountId = "native-account") =>
       state.writeAuthProfiles({
         version: 1,
         profiles: {
           [`${provider}:primary`]: {
             type: "oauth",
             provider,
-            accountId: "native-account",
+            accountId,
             access,
             refresh: `${access}-refresh`,
             expires: Date.now() + 3_600_000,
@@ -173,7 +187,13 @@ it.for([false, true])(
           catalog: { order: "profile", async run(ctx) {
             const auth = ctx.resolveProviderAuth(providerId);
             if (!auth.discoveryApiKey && ${withProviderCredentials ? "true" : "false"}) return null;
-            const response = await fetch(${JSON.stringify(baseUrl)} + (providerId === ${JSON.stringify(provider)} ? "/provider/models" : "/other/models"));
+            const target = providerId === ${JSON.stringify(provider)};
+            const response = await fetch(
+              ${JSON.stringify(baseUrl)} + (target ? "/provider/models" : "/other/models"),
+              target && ${withProviderCredentials}
+                ? { headers: { "x-fixture-account": auth.discoveryApiKey } }
+                : undefined,
+            );
             if (!response.ok) return { providers: {}, outcomes: [{ provider: providerId, status: "unavailable" }] };
             return { provider: { baseUrl: ${JSON.stringify(baseUrl)}, api: "openai-completions",
               models: (await response.json()).map(row => ({ ...row, reasoning: false, input: ["text"],
@@ -381,6 +401,7 @@ it.for([false, true])(
           await cachedReads((result) => {
             expect(result.pendingProviders).toContain(provider);
             expect.soft(result.models).toContainEqual(model(nativeModelId));
+            expect(result.models).toContainEqual(model("provider-account"));
             expect(result.models).not.toContainEqual(model("harness-host-row"));
           });
           nativeReleased.resolve();
@@ -393,6 +414,32 @@ it.for([false, true])(
         const settledRequests = requests.length;
         await Promise.all([list(), list(), list()]);
         expect(requests).toHaveLength(settledRequests);
+
+        if (withProviderCredentials) {
+          // Keep the profile id; only its account identity changes.
+          try {
+            await withinTest(saveAccount(replacementAccess, "replacement-account"), signal);
+            await expect(
+              withinTest(
+                client.request("models.authRefresh", { agentId: "main", operation: "login" }),
+                signal,
+              ),
+            ).resolves.toEqual({ refreshed: true });
+            await withinTest(replacementRequested.promise, signal);
+            const pending = await withinTest(list(), signal);
+            expect(pending.models).not.toContainEqual(model("provider-account"));
+            expect(pending.models).not.toContainEqual(model(replacementModelId));
+          } finally {
+            replacementReleased.resolve();
+          }
+          const replaced = await withinTest(
+            published((result) =>
+              result.models.some((row) => row.provider === provider && row.id === replacementModelId),
+            ),
+            signal,
+          );
+          expect(replaced.models).not.toContainEqual(model("provider-account"));
+        }
       } finally {
         nativeReleased.resolve();
         providerReleased.resolve();
