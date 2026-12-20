@@ -1,10 +1,18 @@
 import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { onTrustedInternalDiagnosticEvent } from "../infra/diagnostic-events.js";
+import * as diagnosticsTimeline from "../infra/diagnostics-timeline.js";
 import type { MemorySearchResult } from "../memory-host-sdk/host/types.js";
+import {
+  bindMemoryProvider,
+  withMemoryCandidateAdmission,
+} from "../plugins/memory-provider-adapter.js";
+import { settleMemoryProviderOpen } from "../plugins/memory-provider-open.js";
 import type {
   MemoryProviderHandle,
   MemorySearchHit,
 } from "../plugins/memory-provider-runtime-types.js";
+import type { MemoryCallerContext } from "../plugins/memory-provider-types.js";
+import { ProjectMemoryBudget } from "../plugins/project-memory-budget.js";
 import {
   admittedWorkspaceMemoryPath,
   filterProjectScopedCuratedContextFiles,
@@ -467,82 +475,357 @@ describe("native project memory bootstrap", () => {
   );
 });
 
-it.each(["legacy", "native", "open", "close"])(
-  "bounds optional project recall and records a slow %s provider",
-  async (stage) => {
-    resetRuntime(stage !== "legacy");
+function recallCaller(
+  caller: AbortController,
+  assertCurrent: () => void = () => {},
+): MemoryCallerContext {
+  return {
+    authority: { kind: "host", operation: "project-test" },
+    signal: caller.signal,
+    assertCurrent,
+  };
+}
+
+it("keeps the original candidate admission check when the same request reenters", async () => {
+  const request = { kind: "project" as const, limit: 48 };
+  const read = vi.fn(async () => ({ hits: [] }));
+  const nestedRead = vi.fn(async () => undefined);
+  const check = vi.fn<() => void>();
+  const provider = bindMemoryProvider(
+    {
+      capabilities: {
+        sources: ["memory"],
+        pagination: false,
+        candidates: ["project"],
+        projectFilter: false,
+      },
+      search: vi.fn(),
+      get: vi.fn(),
+      health: vi.fn(),
+      candidates: read,
+      close: vi.fn(async () => {}),
+    },
+    "records",
+    recallCaller(new AbortController()),
+  );
+  try {
+    await withMemoryCandidateAdmission(request, check, async () => {
+      await expect(withMemoryCandidateAdmission(request, () => {}, nestedRead)).rejects.toThrow(
+        "memory candidate request already has an admission check",
+      );
+      expect(nestedRead).not.toHaveBeenCalled();
+      check.mockImplementationOnce(() => {
+        throw new Error("Original candidate admission ended");
+      });
+      await expect(provider.candidates!(request)).rejects.toThrow(
+        "Original candidate admission ended",
+      );
+      expect(read).not.toHaveBeenCalled();
+    });
+    await expect(
+      withMemoryCandidateAdmission(request, check, () => provider.candidates!(request)),
+    ).resolves.toEqual({ hits: [] });
+    expect(read).toHaveBeenCalledOnce();
+  } finally {
+    await provider.close();
+  }
+});
+
+it.each([
+  "timer",
+  "elapsed clock",
+  "abort first at cutoff",
+  "timeout first at cutoff",
+  "caller retirement",
+] as const)("skips legacy candidate admission after %s", async (boundary) => {
+  resetRuntime(false);
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  const clock = vi.spyOn(performance, "now").mockReturnValue(0);
+  const caller = new AbortController();
+  const reason = new Error("Synthetic caller cancellation");
+  const budget = new ProjectMemoryBudget();
+  const manager = { close: vi.fn(), listCuratedProjectCandidates: runtimeMocks.listCurated };
+  const lookup = Promise.withResolvers<{ manager: typeof manager }>();
+  runtimeMocks.getManager.mockReturnValueOnce(lookup.promise);
+  runtimeMocks.listCurated.mockResolvedValue(entries);
+  let callerCurrent = true;
+  try {
+    await budget.run(() => {
+      clock.mockReturnValue(700);
+      return Promise.resolve();
+    });
+    if (boundary === "abort first at cutoff") {
+      setTimeout(() => caller.abort(reason), 300);
+    }
+    let result: string[] | undefined;
+    const preparation = bootstrap({
+      budget,
+      context: recallCaller(caller, () => {
+        if (!callerCurrent) {
+          throw new Error("Synthetic caller retired");
+        }
+      }),
+    }).then((lines) => {
+      result = lines;
+    });
+    expect(runtimeMocks.getManager).toHaveBeenCalledWith({
+      cfg: {},
+      agentId: "main",
+      purpose: "default",
+    });
+    if (boundary === "timeout first at cutoff") {
+      setTimeout(() => caller.abort(reason), 300);
+    }
+    if (boundary === "caller retirement") {
+      callerCurrent = false;
+    } else {
+      clock.mockReturnValue(1_000);
+    }
+    if (boundary === "timer" || boundary.endsWith("at cutoff")) {
+      await vi.advanceTimersByTimeAsync(300);
+      expect(result).toEqual([]);
+    }
+    lookup.resolve({ manager });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(result).toEqual([]);
+    await preparation;
+    expect(runtimeMocks.listCurated).not.toHaveBeenCalled();
+    expect(manager.close).not.toHaveBeenCalled();
+    const budgetExpired = ["timer", "elapsed clock", "timeout first at cutoff"].includes(boundary);
+    expect(logMocks.warn).toHaveBeenCalledTimes(budgetExpired ? 1 : 0);
+    expect(caller.signal.reason).toBe(boundary.endsWith("at cutoff") ? reason : undefined);
+    expect(vi.getTimerCount()).toBe(0);
+  } finally {
+    lookup.resolve({ manager });
+    clock.mockRestore();
+    vi.useRealTimers();
+  }
+});
+
+it.each(["elapsed clock", "caller retirement"] as const)(
+  "lets an admitted legacy read settle without publishing after %s",
+  async (boundary) => {
+    resetRuntime(false);
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const clock = vi.spyOn(performance, "now").mockReturnValue(0);
+    const caller = new AbortController();
+    let callerCurrent = true;
+    const read = Promise.withResolvers<MemorySearchResult[]>();
+    const manager = { close: vi.fn(), listCuratedProjectCandidates: runtimeMocks.listCurated };
+    runtimeMocks.getManager.mockResolvedValue({ manager });
+    runtimeMocks.listCurated.mockReturnValueOnce(read.promise);
+    try {
+      let result: string[] | undefined;
+      const preparation = bootstrap({
+        context: recallCaller(caller, () => {
+          if (!callerCurrent) {
+            throw new Error("Synthetic caller retired");
+          }
+        }),
+      }).then((lines) => {
+        result = lines;
+      });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(runtimeMocks.listCurated).toHaveBeenCalledOnce();
+
+      if (boundary === "elapsed clock") {
+        clock.mockReturnValue(1_000);
+      } else {
+        callerCurrent = false;
+      }
+      read.resolve(entries);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(result).toEqual([]);
+      await preparation;
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(logMocks.warn).toHaveBeenCalledTimes(boundary === "elapsed clock" ? 1 : 0);
+      expect(caller.signal.aborted).toBe(false);
+      expect(manager.close).not.toHaveBeenCalled();
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      read.resolve(entries);
+      clock.mockRestore();
+      vi.useRealTimers();
+    }
+  },
+);
+
+it.each([
+  "project-memory.legacy.candidates",
+  "project-memory.legacy.manager",
+  "project-memory.select",
+] as const)("drops legacy recall when diagnostics consume the budget at %s", async (boundary) => {
+  resetRuntime(false);
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  const clock = vi.spyOn(performance, "now").mockReturnValue(0);
+  const diagnostics = vi.spyOn(diagnosticsTimeline, "observeDiagnosticsTimelinePhases");
+  diagnostics.mockImplementation((scope) => ({
+    mark(phase) {
+      if (phase === boundary) {
+        clock.mockReturnValue(1_000);
+      }
+    },
+    [Symbol.dispose]() {
+      if (scope === boundary) {
+        clock.mockReturnValue(1_000);
+      }
+    },
+  }));
+  try {
+    await expect(prepareLegacy(entries)).resolves.toEqual([]);
+    expect(runtimeMocks.listCurated).toHaveBeenCalledTimes(
+      boundary === "project-memory.legacy.candidates" ? 0 : 1,
+    );
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(logMocks.warn).toHaveBeenCalledTimes(1);
+    expect(vi.getTimerCount()).toBe(0);
+  } finally {
+    diagnostics.mockRestore();
+    clock.mockRestore();
+    vi.useRealTimers();
+  }
+});
+
+it.each([
+  ["legacy", "timeout"],
+  ["open", "timeout"],
+  ["native", "timeout"],
+  ["close", "timeout"],
+  ["open", "caller cancellation"],
+  ["native", "caller cancellation"],
+  ["close", "caller cancellation"],
+  ["open", "elapsed clock"],
+  ["native", "elapsed clock"],
+  ["close", "elapsed clock"],
+  ["candidate marker", "elapsed clock"],
+  ["bound admission marker", "elapsed clock"],
+  ["select disposal", "elapsed clock"],
+] as const)(
+  "bounds optional project recall during %s on %s",
+  async (stage, stopReason) => {
+    const legacy = stage === "legacy";
+    resetRuntime(!legacy);
     vi.useFakeTimers();
+    const elapsedClock = stopReason === "elapsed clock";
+    const clock = elapsedClock ? vi.spyOn(performance, "now").mockReturnValue(0) : undefined;
+    const diagnosticBoundary =
+      stage === "candidate marker" || stage === "bound admission marker" || stage === "select disposal";
+    const diagnostics = diagnosticBoundary
+      ? vi.spyOn(diagnosticsTimeline, "observeDiagnosticsTimelinePhases")
+      : undefined;
+    diagnostics?.mockImplementation((scope) => ({
+      mark(phase) {
+        if (
+          (stage === "candidate marker" && phase === "project-memory.candidates") ||
+          (stage === "bound admission marker" && phase === "memory.provider-call.execute")
+        ) {
+          clock?.mockReturnValue(1_000);
+        }
+      },
+      [Symbol.dispose]() {
+        if (stage === "select disposal" && scope === "project-memory.select") {
+          clock?.mockReturnValue(1_000);
+        }
+      },
+    }));
     const pending = Promise.withResolvers<void>();
-    const started = Promise.withResolvers<void>();
+    const entered = vi.fn();
     const delayed = async () => {
-      started.resolve();
+      entered();
       await pending.promise;
-      return stage === "legacy" ? entries : { hits: nativeEntries };
     };
-    const closed = Promise.withResolvers<void>();
-    const provider = setProvider({
+    const provider: MemoryProviderHandle = {
+      capabilities: {
+        sources: ["memory"],
+        pagination: false,
+        candidates: ["project"],
+        projectFilter: false,
+      },
+      search: vi.fn(),
+      get: vi.fn(),
+      health: vi.fn(),
+      candidates: runtimeMocks.listCurated,
       close: vi.fn(async () => {
         if (stage === "close") {
           await delayed();
         }
-        closed.resolve();
       }),
-    });
-    runtimeMocks.getManager.mockResolvedValue({
-      manager: { listCuratedProjectCandidates: runtimeMocks.listCurated },
-    });
-    runtimeMocks.listCurated.mockImplementation(delayed);
-    if (stage === "open") {
-      runtimeMocks.getProvider.mockImplementation(async () => {
+    };
+    const manager = { close: vi.fn(), listCuratedProjectCandidates: runtimeMocks.listCurated };
+    runtimeMocks.getManager.mockResolvedValue({ manager });
+    runtimeMocks.listCurated.mockImplementation(async () => {
+      if (legacy || stage === "native") {
         await delayed();
-        return { provider };
-      });
-      runtimeMocks.listCurated.mockResolvedValue({ hits: nativeEntries });
-    }
-    if (stage === "close") {
-      runtimeMocks.listCurated.mockResolvedValue({ hits: nativeEntries });
+      }
+      return legacy ? entries : { hits: nativeEntries };
+    });
+    runtimeMocks.getProvider.mockResolvedValue({ provider });
+    if (stage === "open" || elapsedClock) {
+      runtimeMocks.getProvider.mockImplementation(
+        async ({ context }: { context: MemoryCallerContext }) => {
+          if (stage === "open") {
+            await delayed();
+          }
+          return await settleMemoryProviderOpen({ provider }, "records", context, context, provider);
+        },
+      );
     }
     const caller = new AbortController();
+    const reason = new Error("Synthetic caller cancellation");
     const outcomes: unknown[] = [];
     const stop = onTrustedInternalDiagnosticEvent((event) => outcomes.push(event), {
       include: ["diagnostic.phase.completed"],
     });
-    let result: string[] | undefined;
-    const preparation = bootstrap({
-      context: {
-        authority: { kind: "host", operation: "project-test" },
-        signal: caller.signal,
-        assertCurrent() {},
-      },
-    }).then((lines) => {
-      result = lines;
-    });
+    const preparation = bootstrap({ context: recallCaller(caller) });
     try {
-      await started.promise;
-      await vi.advanceTimersByTimeAsync(1_000);
-      expect(result).toEqual([]);
-      expect(logMocks.warn).toHaveBeenCalledWith(expect.stringContaining("1000ms budget"));
-      expect(outcomes).toEqual([
-        expect.objectContaining({
-          type: "diagnostic.phase.completed",
-          name: "project-memory.recall",
-          details: { outcome: "skipped", reason: "budget_exceeded", budgetMs: 1_000 },
-        }),
-      ]);
-      expect(caller.signal.aborted).toBe(false);
-      caller.abort();
-      if (stage !== "legacy") {
-        const context = runtimeMocks.getProvider.mock.calls[0]?.[0].context;
-        expect(context?.signal.aborted).toBe(true);
-        expect(() => context?.assertCurrent()).toThrow();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(entered).toHaveBeenCalledTimes(diagnosticBoundary ? 0 : 1);
+      const callerCancelled = stopReason === "caller cancellation";
+      if (callerCancelled) {
+        caller.abort(reason);
+      } else if (!elapsedClock) {
+        await vi.advanceTimersByTimeAsync(1_000);
+      } else if (!diagnosticBoundary) {
+        clock?.mockReturnValue(1_000);
+        pending.resolve();
+        await vi.advanceTimersByTimeAsync(0);
       }
+      await expect(preparation).resolves.toEqual([]);
+      expect(outcomes).toEqual(
+        callerCancelled
+          ? []
+          : [
+              expect.objectContaining({
+                type: "diagnostic.phase.completed",
+                name: "project-memory.recall",
+                details: { outcome: "skipped", reason: "budget_exceeded", budgetMs: 1_000 },
+              }),
+            ],
+      );
+      expect(caller.signal.aborted).toBe(callerCancelled);
+      expect(logMocks.warn).toHaveBeenCalledTimes(callerCancelled ? 0 : 1);
+      if (!legacy) {
+        const context: MemoryCallerContext = runtimeMocks.getProvider.mock.calls[0]![0].context;
+        expect(context.signal?.aborted).toBe(!elapsedClock);
+        expect(() => context.assertCurrent()).toThrow();
+        if (callerCancelled) {
+          expect(context.signal?.reason).toBe(reason);
+        }
+      }
+      pending.resolve();
+      await vi.advanceTimersByTimeAsync(0);
+      const deniedBeforeRead =
+        stage === "open" || stage === "candidate marker" || stage === "bound admission marker";
+      expect(runtimeMocks.listCurated).toHaveBeenCalledTimes(deniedBeforeRead ? 0 : 1);
+      expect(provider.close).toHaveBeenCalledTimes(legacy ? 0 : 1);
+      expect(manager.close).not.toHaveBeenCalled();
+      expect(vi.getTimerCount()).toBe(0);
     } finally {
       stop();
       pending.resolve();
       await preparation;
-      if (stage !== "legacy") {
-        await closed.promise;
-      }
+      diagnostics?.mockRestore();
+      clock?.mockRestore();
       vi.useRealTimers();
     }
   },

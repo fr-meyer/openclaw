@@ -420,6 +420,96 @@ it.each([false, true])(
   },
 );
 
+it.each([false, true])(
+  "allows one overflow retry after in-attempt compaction (settled tool effects=%s)",
+  async (hadPotentialSideEffects) => {
+    await withRecovery(
+      SessionManager.inMemory("/tmp/workspace"),
+      "run-already-compacted",
+      async (input) => {
+        const compact = vi.spyOn(input.contextEngine, "compact");
+        const markOwnedTranscriptRetry = vi.fn();
+        const prepareCurrentTranscriptRetry = vi.fn();
+        const prepareCompactedTranscriptRetry = vi.fn(async () => {});
+        const recovery = {
+          ...input,
+          attemptCompactionCount: 1,
+          attempt: makeAttemptResult({
+            replayMetadata: { replaySafe: !hadPotentialSideEffects, hadPotentialSideEffects },
+          }),
+          markOwnedTranscriptRetry,
+          prepareCurrentTranscriptRetry,
+          prepareCompactedTranscriptRetry,
+        };
+
+        await expect(recoverEmbeddedRunOverflow(recovery)).resolves.toEqual({ action: "retry" });
+        input.state.observeContextAccounting({
+          kind: "model",
+          contextTokens: 20,
+          successful: false,
+        });
+        await expect(recoverEmbeddedRunOverflow(recovery)).resolves.toMatchObject({
+          action: "surface",
+          kind: "context_overflow",
+        });
+        expect(markOwnedTranscriptRetry).toHaveBeenCalledOnce();
+        expect(prepareCurrentTranscriptRetry).toHaveBeenCalledTimes(
+          hadPotentialSideEffects ? 1 : 0,
+        );
+        expect(prepareCompactedTranscriptRetry).toHaveBeenCalledTimes(
+          hadPotentialSideEffects ? 0 : 1,
+        );
+
+        input.state.observeContextAccounting({
+          kind: "model",
+          contextTokens: 20,
+          successful: true,
+        });
+        await expect(recoverEmbeddedRunOverflow(recovery)).resolves.toEqual({ action: "retry" });
+        expect(markOwnedTranscriptRetry).toHaveBeenCalledTimes(2);
+        expect(compact).not.toHaveBeenCalled();
+      },
+    );
+  },
+);
+
+it("surfaces overflow after empty compaction without clearing the prior estimate", async () => {
+  const manager = SessionManager.inMemory("/tmp/workspace");
+  await manager.appendMessageAsync({ role: "user", content: "Active fixture request", timestamp: 1 });
+  const before = structuredClone(manager.getPersistedEntries());
+  await withRecovery(manager, "run-empty-compaction", async (input) => {
+    input.state.lastCompactionTokensAfter = 80_000;
+    const compact = vi.fn(async () => ({
+      ok: true,
+      compacted: false,
+      reason: "no real conversation messages",
+    }));
+    input.contextEngine.compact = compact;
+    const markOwnedTranscriptRetry = vi.fn();
+    const prepareCurrentTranscriptRetry = vi.fn();
+    const prepareCompactedTranscriptRetry = vi.fn(async () => {});
+
+    await expect(
+      recoverEmbeddedRunOverflow({
+        ...input,
+        attempt: makeAttemptResult({
+          replayMetadata: { replaySafe: true, hadPotentialSideEffects: false },
+        }),
+        markOwnedTranscriptRetry,
+        prepareCurrentTranscriptRetry,
+        prepareCompactedTranscriptRetry,
+      }),
+    ).resolves.toMatchObject({ action: "surface", kind: "context_overflow" });
+
+    expect(compact).toHaveBeenCalledOnce();
+    expect(markOwnedTranscriptRetry).not.toHaveBeenCalled();
+    expect(prepareCurrentTranscriptRetry).not.toHaveBeenCalled();
+    expect(prepareCompactedTranscriptRetry).not.toHaveBeenCalled();
+    expect(input.state.lastCompactionTokensAfter).toBe(80_000);
+    expect(manager.getPersistedEntries()).toEqual(before);
+  });
+});
+
 describe("engine-requested compaction", () => {
   it("calls the engine's compact for budget; one that compacts nothing declines later requests", async () => {
     const runId = "run-engine-request";

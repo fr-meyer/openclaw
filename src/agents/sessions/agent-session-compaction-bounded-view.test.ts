@@ -79,12 +79,13 @@ async function compactBoundedView(sessionId: string, withCheckpoint: boolean) {
     sessionManager,
     settingsManager: createAutoCompactionSettings(),
   });
-  await session.compact();
+  const result = await session.compact();
   const branch = sessionManager.getBranch();
   const compaction = branch.findLast((entry) => entry.type === "compaction");
   if (compaction?.type !== "compaction") {
     throw new Error("Expected a committed compaction");
   }
+  expect(result.summary).toBe(compaction.summary);
   return { branch, compaction, requests };
 }
 

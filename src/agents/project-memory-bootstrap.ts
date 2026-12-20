@@ -195,22 +195,31 @@ function toLegacyProjectMemoryHit(entry: MemorySearchResult, providerId: string)
 async function prepareLegacyProjectMemoryBootstrap(
   params: ProjectMemoryBootstrapParams,
   runtime: MemoryPluginRuntime,
+  isCurrent: () => boolean,
 ): Promise<string[]> {
   using phases = observeDiagnosticsTimelinePhases("project-memory.legacy.manager");
   try {
+    if (!isCurrent()) {
+      return [];
+    }
     const lookup = await runtime.getMemorySearchManager({
       cfg: params.cfg,
       agentId: params.agentId,
       purpose: "default",
     });
-    if (!lookup.manager?.listCuratedProjectCandidates) {
+    const manager = lookup.manager;
+    if (!manager?.listCuratedProjectCandidates) {
       return [];
     }
     phases.mark("project-memory.legacy.candidates");
-    const results = await lookup.manager.listCuratedProjectCandidates({
-      activeProjectKeys: [...params.activeProjectKeys],
-      limit: 48,
-    });
+    const request = { activeProjectKeys: [...params.activeProjectKeys], limit: 48 };
+    if (!isCurrent()) {
+      return [];
+    }
+    const results = await manager.listCuratedProjectCandidates(request);
+    if (!isCurrent()) {
+      return [];
+    }
     phases.mark("project-memory.legacy.render");
     const providerId = normalizePluginsConfig(params.cfg.plugins).slots.memory ?? "memory";
     return buildProjectMemoryBootstrap({
@@ -241,12 +250,17 @@ export async function prepareProjectMemoryBootstrap(
   }
   const startedAt = Date.now();
   return await (params.budget ?? new ProjectMemoryBudget()).run((remainingMs) => {
+    const deadlineAt = performance.now() + remainingMs;
     const deadline = new AbortController();
     const signal = params.context?.signal
       ? AbortSignal.any([params.context.signal, deadline.signal])
       : deadline.signal;
-    const skip = () => {
-      deadline.abort();
+    let reportedTimeout = false;
+    const reportTimeout = () => {
+      if (reportedTimeout) {
+        return;
+      }
+      reportedTimeout = true;
       const endedAt = Date.now();
       emitTrustedDiagnosticEvent({
         type: "diagnostic.phase.completed",
@@ -263,13 +277,39 @@ export async function prepareProjectMemoryBootstrap(
       log.warn(
         "project memory recall skipped: 1000ms budget exceeded; continuing without project candidates",
       );
+    };
+    const skip = () => {
+      deadline.abort();
+      reportTimeout();
       return [];
     };
+    const isWithinRecallBudget = () => {
+      if (signal.aborted) {
+        return false;
+      }
+      // The clock can pass the cutoff before the timer runs. Fence new work and
+      // results without aborting a native read that the owner already admitted.
+      if (performance.now() >= deadlineAt) {
+        reportTimeout();
+        return false;
+      }
+      return true;
+    };
+    const isLegacyRecallCurrent = () => {
+      if (signal.aborted) {
+        return false;
+      }
+      params.context?.assertCurrent();
+      return isWithinRecallBudget();
+    };
     return remainingMs
-      ? raceWithTimeout(() => loadProjectMemoryBootstrap(params, signal), remainingMs, skip, {
-          signal: params.context?.signal,
-          onAbort: () => [],
-        })
+      ? raceWithTimeout(
+          () =>
+            loadProjectMemoryBootstrap(params, signal, isWithinRecallBudget, isLegacyRecallCurrent),
+          remainingMs,
+          skip,
+          { signal: params.context?.signal, onAbort: () => [] },
+        )
       : Promise.resolve(skip());
   });
 }
@@ -277,15 +317,48 @@ export async function prepareProjectMemoryBootstrap(
 async function loadProjectMemoryBootstrap(
   params: ProjectMemoryBootstrapParams,
   signal: AbortSignal,
+  isWithinRecallBudget: () => boolean,
+  isLegacyRecallCurrent: () => boolean,
 ): Promise<string[]> {
-  using phases = observeDiagnosticsTimelinePhases("project-memory.select");
-  // Only a native slot owner serves recall under caller authority. Classification reads
-  // owners this process already loaded; legacy owners keep the loaded-runtime path.
-  if (resolveLoadedMemoryProviderKind(params.cfg) !== "native") {
-    phases.mark("project-memory.legacy");
-    const runtime = getMemoryRuntime();
-    return runtime ? await prepareLegacyProjectMemoryBootstrap(params, runtime) : [];
+  let releaseRecall: () => string[];
+  {
+    using phases = observeDiagnosticsTimelinePhases("project-memory.select");
+    // Only a native slot owner serves recall under caller authority. Classification reads
+    // owners this process already loaded; legacy owners keep the loaded-runtime path.
+    if (resolveLoadedMemoryProviderKind(params.cfg) === "native") {
+      releaseRecall = await prepareNativeProjectMemoryBootstrap(
+        params,
+        signal,
+        phases,
+        isWithinRecallBudget,
+      );
+    } else {
+      phases.mark("project-memory.legacy");
+      const runtime = getMemoryRuntime();
+      const lines = runtime
+        ? await prepareLegacyProjectMemoryBootstrap(params, runtime, isLegacyRecallCurrent)
+        : [];
+      releaseRecall = () => {
+        try {
+          return lines.length === 0 || isLegacyRecallCurrent() ? lines : [];
+        } catch {
+          return [];
+        }
+      };
+    }
   }
+  // Provider cleanup and both legacy diagnostic scopes have settled before release.
+  return releaseRecall();
+}
+
+class ProjectMemoryBudgetExpiredError extends Error {}
+
+async function prepareNativeProjectMemoryBootstrap(
+  params: ProjectMemoryBootstrapParams,
+  signal: AbortSignal,
+  phases: ReturnType<typeof observeDiagnosticsTimelinePhases>,
+  isWithinRecallBudget: () => boolean,
+): Promise<() => string[]> {
   let active = true;
   const caller: MemoryCallerContext = params.context ?? {
     authority: { kind: "host", operation: "project-memory-bootstrap" },
@@ -306,17 +379,29 @@ async function loadProjectMemoryBootstrap(
       assertCallerCurrent();
     },
   };
+  const assertNativeRecallCurrent = () => {
+    context.assertCurrent();
+    if (!isWithinRecallBudget()) {
+      throw new ProjectMemoryBudgetExpiredError("optional project recall budget expired");
+    }
+  };
   let provider: MemoryProviderHandle | null = null;
   let lines: string[] = [];
   const selectedPluginId = normalizePluginsConfig(params.cfg.plugins).slots.memory;
   try {
     phases.mark("project-memory.imports");
-    const [{ getActiveMemoryProviderCore }, { assertMemoryCallerCurrent }] = await Promise.all([
+    const [
+      { getActiveMemoryProviderCore },
+      { assertMemoryCallerCurrent },
+      { withMemoryCandidateAdmission },
+    ] = await Promise.all([
       import("../plugins/memory-runtime.js"),
       import("../plugins/memory-audience.js"),
+      import("../plugins/memory-provider-adapter.js"),
     ]);
     assertCallerCurrent = () => assertMemoryCallerCurrent(caller);
     phases.mark("project-memory.provider");
+    assertNativeRecallCurrent();
     const lookup = await getActiveMemoryProviderCore({
       cfg: params.cfg,
       agentId: params.agentId,
@@ -332,16 +417,20 @@ async function loadProjectMemoryBootstrap(
       lookup.provider.capabilities.candidates.includes("project")
     ) {
       phases.mark("project-memory.candidates");
-      const results = await lookup.provider.candidates({
-        kind: "project",
+      const { provider: openedProvider } = lookup;
+      const request = {
+        kind: "project" as const,
         // buildProjectMemoryBootstrap applies the all-of key check when the provider cannot filter.
-        ...(lookup.provider.capabilities.projectFilter
+        ...(openedProvider.capabilities.projectFilter
           ? { activeProjectKeys: [...params.activeProjectKeys] }
           : {}),
         limit: 48,
-      });
+      };
+      const results = await withMemoryCandidateAdmission(request, assertNativeRecallCurrent, () =>
+        openedProvider.candidates!(request),
+      );
       phases.mark("project-memory.authority");
-      context.assertCurrent();
+      assertNativeRecallCurrent();
       phases.mark("project-memory.render");
       lines = buildProjectMemoryBootstrap({
         entries: results.hits,
@@ -354,9 +443,11 @@ async function loadProjectMemoryBootstrap(
       );
     }
   } catch (error) {
-    log.debug(
-      `project memory recall failed for ${selectedPluginId ?? "selected memory plugin"}: ${String(error)}`,
-    );
+    if (!(error instanceof ProjectMemoryBudgetExpiredError)) {
+      log.debug(
+        `project memory recall failed for ${selectedPluginId ?? "selected memory plugin"}: ${String(error)}`,
+      );
+    }
     lines = [];
   } finally {
     phases.mark("project-memory.close");
@@ -372,14 +463,16 @@ async function loadProjectMemoryBootstrap(
     }
   }
   phases.mark("project-memory.publish");
-  try {
-    // Cleanup may yield after selection; the owning run and its audience still control release.
-    assertCallerCurrent();
-    return lines;
-  } catch (error) {
-    log.debug(
-      `project memory recall denied after provider close for ${selectedPluginId ?? "selected memory plugin"}: ${String(error)}`,
-    );
-    return [];
-  }
+  return () => {
+    try {
+      // Cleanup and diagnostics may yield; the caller and audience still control release.
+      assertCallerCurrent();
+      return isWithinRecallBudget() ? lines : [];
+    } catch (error) {
+      log.debug(
+        `project memory recall denied after provider close for ${selectedPluginId ?? "selected memory plugin"}: ${String(error)}`,
+      );
+      return [];
+    }
+  };
 }

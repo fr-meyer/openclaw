@@ -28,6 +28,27 @@ export function refreshMemoryProviderWithHandoff(
   return refresh(onStarted);
 }
 
+type MemoryCandidateRequest = Parameters<NonNullable<MemoryProviderHandle["candidates"]>>[0];
+const candidateAdmissionChecks = new WeakMap<MemoryCandidateRequest, () => void>();
+
+/** Host-only check for an exact request, including after a bound handle waits for its audience. */
+export async function withMemoryCandidateAdmission<T>(
+  request: MemoryCandidateRequest,
+  assertAdmission: () => void,
+  read: () => Promise<T>,
+): Promise<T> {
+  if (candidateAdmissionChecks.has(request)) {
+    throw new Error("memory candidate request already has an admission check");
+  }
+  candidateAdmissionChecks.set(request, assertAdmission);
+  try {
+    assertAdmission();
+    return await read();
+  } finally {
+    candidateAdmissionChecks.delete(request);
+  }
+}
+
 /** Recheck both caller and provider lifetime after every asynchronous boundary. */
 const MAX_MEMORY_STORE_TEXT = 64 * 1024;
 
@@ -156,7 +177,7 @@ export function bindMemoryProvider(
     health: () => invoke(() => provider.health()),
     ...(provider.candidates
       ? {
-          candidates: (request: Parameters<NonNullable<MemoryProviderHandle["candidates"]>>[0]) => {
+          candidates: (request: MemoryCandidateRequest) => {
             return invoke(async () => {
               if (!capabilities.candidates.includes(request.kind)) {
                 throw new Error(
@@ -166,6 +187,7 @@ export function bindMemoryProvider(
               if (request.activeProjectKeys?.length && !capabilities.projectFilter) {
                 throw new Error("memory provider does not support the project filter capability");
               }
+              candidateAdmissionChecks.get(request)?.();
               return validatePage(await provider.candidates!(request));
             });
           },
