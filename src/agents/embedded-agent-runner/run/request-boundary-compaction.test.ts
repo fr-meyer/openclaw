@@ -35,6 +35,7 @@ import {
 import { guardSessionManager } from "../../session-tool-result-guard-wrapper.js";
 import {
   createAssistant,
+  createAssistantResultStream,
   createTestSession,
   registerAgentSessionLoopTestLifecycle,
 } from "../../sessions/agent-session-loop-correctness.test-support.js";
@@ -611,6 +612,88 @@ describe("warm text compaction at the request boundary", () => {
     );
     const kept = manager.buildSessionContext().messages;
     expect(kept.filter((message) => message.role === "toolResult")).toHaveLength(1);
+  });
+
+  it.each([
+    { name: "checkpoints after a settled tool result and steering", steer: true },
+    { name: "sends the settled tool continuation without steering", steer: false },
+  ])("$name", async ({ steer }) => {
+    const manager = SessionManager.inMemory();
+    manager.appendMessage({ role: "user", content: "Earlier request.", timestamp: 1 });
+    manager.appendMessage(createAssistant(model, "Earlier answer.", "stop", 10));
+    const f = await fixture({ history: manager });
+    const toolCallId = "settled-lookup";
+    const steering = "Use the settled lookup result.";
+    const evidence = "large tool output. ".repeat(1_200);
+    const execute = vi.fn(async () => ({
+      content: [{ type: "text" as const, text: evidence }],
+      details: {},
+    }));
+    f.session.agent.state.tools[0]!.execute = execute;
+    f.session.agent.prepareNextTurn = async () => {
+      const result = f.session.messages.at(-1);
+      if (steer && result?.role === "toolResult" && result.toolCallId === toolCallId) {
+        expect(f.session.agent.state.pendingToolCalls.size).toBe(0);
+        await f.session.steer(steering);
+      }
+      return undefined;
+    };
+
+    const isCheckpoint = (context: Parameters<StreamFn>[1]) =>
+      JSON.stringify(context.messages.at(-1) ?? "").includes(CHECKPOINT_INSTRUCTION_MARKER);
+    const stream = vi
+      .fn<StreamFn>((activeModel, context) =>
+        createAssistantResultStream(
+          createAssistant(
+            activeModel,
+            isCheckpoint(context) ? checkpointText({ Goal: steering }) : "Ordinary continuation.",
+          ),
+        ),
+      )
+      .mockImplementationOnce((activeModel) =>
+        createAssistantResultStream(
+          createAssistant(
+            activeModel,
+            [{ type: "toolCall", id: toolCallId, name: "lookup", arguments: {} }],
+            "toolUse",
+          ),
+        ),
+      );
+    f.session.agent.streamFn = stream;
+
+    await f.submit();
+
+    expect(execute).toHaveBeenCalledOnce();
+    expect(requests).toEqual([]);
+    expect(stream.mock.calls.map(([, context]) => isCheckpoint(context))).toEqual([false, steer]);
+    const entries = manager.getEntries();
+    const toolResults = entries.filter(
+      (entry) =>
+        entry.type === "message" &&
+        entry.message.role === "toolResult" &&
+        entry.message.toolCallId === toolCallId,
+    );
+    const steeringRows = entries.filter(
+      (entry) =>
+        entry.type === "message" &&
+        entry.message.role === "user" &&
+        JSON.stringify(entry.message.content).includes(steering),
+    );
+    const checkpoints = entries.filter((entry) => entry.type === "compaction");
+    expect(toolResults).toHaveLength(1);
+    expect(toolResults[0]).toMatchObject({
+      message: { content: [{ type: "text", text: evidence }], isError: false },
+    });
+    expect(steeringRows).toHaveLength(steer ? 1 : 0);
+    expect(checkpoints).toHaveLength(steer ? 1 : 0);
+    expect(f.onCompacted).toHaveBeenCalledTimes(steer ? 1 : 0);
+    if (steer) {
+      expect(entries.indexOf(steeringRows[0]!)).toBeGreaterThan(entries.indexOf(toolResults[0]!));
+      expect(entries.indexOf(checkpoints[0]!)).toBeGreaterThan(entries.indexOf(steeringRows[0]!));
+      expect(f.session.messages.some(isRequestBoundaryCompactedMessage)).toBe(true);
+    } else {
+      expect(f.session.getLastAssistantText()).toBe("Ordinary continuation.");
+    }
   });
 
   it.each([false, true])(
