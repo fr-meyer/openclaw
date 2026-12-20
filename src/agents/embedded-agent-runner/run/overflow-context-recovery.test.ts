@@ -371,6 +371,55 @@ describe("provider overflow admission", () => {
   });
 });
 
+it.each([false, true])(
+  "surfaces failed compaction with the completed-action caution only when needed (%s)",
+  async (hadPotentialSideEffects) => {
+    await withRecovery(
+      SessionManager.inMemory("/tmp/workspace"),
+      "run-failed-overflow-compaction",
+      async (input) => {
+        const compact = vi.fn(async () => ({
+          ok: false,
+          compacted: false,
+          reason: "compaction unavailable",
+        }));
+        input.contextEngine.compact = compact;
+        const markOwnedTranscriptRetry = vi.fn();
+        const prepareCurrentTranscriptRetry = vi.fn();
+        const prepareCompactedTranscriptRetry = vi.fn(async () => {});
+
+        const outcome = await recoverEmbeddedRunOverflow({
+          ...input,
+          promptError: new Error("Context overflow: prompt is too long"),
+          attempt: makeAttemptResult({
+            replayMetadata: { replaySafe: !hadPotentialSideEffects, hadPotentialSideEffects },
+          }),
+          markOwnedTranscriptRetry,
+          prepareCurrentTranscriptRetry,
+          prepareCompactedTranscriptRetry,
+        });
+
+        expect(compact).toHaveBeenCalledOnce();
+        expect(markOwnedTranscriptRetry).not.toHaveBeenCalled();
+        expect(prepareCurrentTranscriptRetry).not.toHaveBeenCalled();
+        expect(prepareCompactedTranscriptRetry).not.toHaveBeenCalled();
+        expect(outcome).toMatchObject({
+          action: "surface",
+          kind: "compaction_failure",
+          errorText: expect.stringContaining("compaction unavailable"),
+          userText: expect.stringContaining("Use /reset (or /new)"),
+        });
+        expect(outcome).toHaveProperty(
+          "userText",
+          hadPotentialSideEffects
+            ? expect.stringContaining("Completed tool actions were not replayed")
+            : expect.not.stringContaining("Completed tool actions were not replayed"),
+        );
+      },
+    );
+  },
+);
+
 describe("engine-requested compaction", () => {
   it("calls the engine's compact for budget; one that compacts nothing declines later requests", async () => {
     const runId = "run-engine-request";
