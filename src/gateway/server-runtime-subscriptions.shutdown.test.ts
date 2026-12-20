@@ -1,6 +1,10 @@
 import { setImmediate as nextTurn } from "node:timers/promises";
 import { expect, it, vi } from "vitest";
-import { createDeferred, withinTest } from "../../test/helpers/promise.js";
+import {
+  awaitGateBeforeSettlement,
+  createDeferred,
+  withinTest,
+} from "../../test/helpers/promise.js";
 import {
   addSession,
   appendOutput,
@@ -34,6 +38,7 @@ import {
   target,
 } from "./session-activity-summaries.test-support.js";
 import * as sessionObserverModel from "./session-observer-model.js";
+import { createSessionRowProjectionFixture } from "./session-row-projection.test-support.js";
 
 const runtimeConfigState = vi.hoisted(() => ({ value: {} as Record<string, unknown> }));
 // mock-isolation: Subscription and transcript readers share the fixture config without live file I/O.
@@ -87,6 +92,120 @@ it("attributes detached lifecycle and transcript fan-out to session-event public
     subscriptions.lifecycleUnsub();
   }
 });
+
+it.for(["lifecycle", "transcript"] as const)(
+  "keeps subscription shutdown pending when the committed %s publication finishes first",
+  async (firstKind, { signal }) => {
+    const cfg = {};
+    const storePath = "/synthetic/subscription-drain.sqlite";
+    const revision = "transcript-revision";
+    const createPublication = (kind: string) => ({
+      key: `agent:main:drain-${kind}`,
+      entered: createDeferred(),
+      release: createDeferred(),
+      published: createDeferred(),
+    });
+    const lifecycle = createPublication("lifecycle");
+    const transcript = createPublication("transcript");
+    const projection = createSessionRowProjectionFixture({
+      cfg,
+      storePath,
+      store: {
+        [lifecycle.key]: { sessionId: "lifecycle-session", updatedAt: 1 },
+        [transcript.key]: {
+          sessionId: "transcript-session",
+          updatedAt: 1,
+          lifecycleRevision: revision,
+        },
+      },
+    });
+    const prepareRows = projection.withPreparedExactRows.bind(projection);
+    projection.withPreparedExactRows = async (queries, consume, options) => {
+      const key = queries(cfg)[0]?.key;
+      const publication = [lifecycle, transcript].find((candidate) => candidate.key === key);
+      if (publication) {
+        publication.entered.resolve();
+        await publication.release.promise;
+      }
+      return prepareRows(queries, consume, options);
+    };
+
+    const params = createSubscriptionTestFixture().createParams();
+    params.getSessionRowProjection = () => projection;
+    params.sessionEventSubscribers.subscribe("viewer");
+    const broadcast = vi.fn((event: string) => {
+      if (event === "sessions.changed") {
+        lifecycle.published.resolve();
+      } else if (event === "session.message") {
+        transcript.published.resolve();
+      }
+    });
+    params.broadcastToConnIds = broadcast;
+    const subscriptions = startGatewayEventSubscriptions(params);
+    const [first, last] =
+      firstKind === "lifecycle" ? [lifecycle, transcript] : [transcript, lifecycle];
+    let draining: Promise<void> | undefined;
+    try {
+      emitSessionLifecycleEvent({ sessionKey: lifecycle.key, agentId: "main", reason: "rename" });
+      emitSessionTranscriptUpdate({
+        target: {
+          sessionKey: transcript.key,
+          agentId: "main",
+          sessionId: "transcript-session",
+          storePath,
+        },
+        lifecycleRevision: revision,
+        messageSeq: 1,
+        message: { role: "user", content: "Synthetic message" },
+      });
+      const drain = subscriptions.agentUnsub();
+      draining = drain;
+      const waitWhileDraining = (work: PromiseLike<unknown>) =>
+        withinTest(
+          awaitGateBeforeSettlement(
+            work,
+            drain,
+            "Subscriptions drained with a publication pending",
+          ),
+          signal,
+        );
+      await waitWhileDraining(Promise.all([lifecycle.entered.promise, transcript.entered.promise]));
+      expect(broadcast).not.toHaveBeenCalled();
+
+      first.release.resolve();
+      await waitWhileDraining(first.published.promise);
+      await waitWhileDraining(nextTurn());
+      expect(broadcast).toHaveBeenCalledTimes(1);
+
+      last.release.resolve();
+      await withinTest(drain, signal);
+      expect(broadcast).toHaveBeenCalledTimes(2);
+      expect(broadcast).toHaveBeenCalledWith(
+        "sessions.changed",
+        expect.objectContaining({ sessionKey: lifecycle.key, reason: "rename" }),
+        new Set(["viewer"]),
+        expect.any(Object),
+      );
+      expect(broadcast).toHaveBeenCalledWith(
+        "session.message",
+        expect.objectContaining({ sessionKey: transcript.key, messageSeq: 1 }),
+        new Set(["viewer"]),
+        expect.any(Object),
+      );
+    } finally {
+      lifecycle.release.resolve();
+      transcript.release.resolve();
+      try {
+        await withinTest(draining ?? subscriptions.agentUnsub(), signal);
+      } finally {
+        heartbeatNotifications.onEvent = () => {};
+        subscriptions.transcriptUnsub();
+        subscriptions.lifecycleUnsub();
+        projection.dispose();
+      }
+    }
+  },
+);
 
 it("coalesces background process changes without invalidating session rows and stops on disposal", async () => {
   const listeners = readGlobalSingleton(Symbol.for("openclaw.internalSessionTranscriptListeners"));
