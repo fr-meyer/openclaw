@@ -296,6 +296,9 @@ async function renderBoundedDiagnostics(
         .filter((_fact, index) => facts[index]?.check !== "npm" && facts[index]?.check !== "bun")
         .map(formatUpdateFailureFact),
     );
+    if (facts.some((fact) => fact.code === "package-recovery-permissions-unsafe")) {
+      diagnostics.push("Package recovery permissions are unsafe. Run openclaw doctor --fix.");
+    }
     if (
       !refused &&
       publicFacts.some(

@@ -1,6 +1,7 @@
 import { expect, it } from "vitest";
 import { UpdateCommandRecoveryPendingError } from "../cli/update-cli/update-command-recovery-error.js";
 import { DeferredPluginMigrationConflictError } from "./deferred-plugin-migrations.js";
+import { packageUpdateRefusal } from "./package-update-refusal.js";
 import {
   createUpdateErrorFact,
   createUpdateFailureFact,
@@ -249,6 +250,33 @@ it.each(diagnostics)("publishes only bounded diagnostic facts: $name", async (en
     expect(prepared.title).toContain(entry.title);
   }
 });
+
+it.each([
+  ["package-recovery-permissions-unsafe", true],
+  ["managed-handoff-lease-identity-changed", false],
+  ["Error", false],
+] as const)(
+  "gives fixed Doctor guidance only for a package permissions refusal: %s",
+  async (code, showGuidance) => {
+    const detail =
+      'Package recovery journal "/fixture/local-only/recovery-journal.sqlite" unsafe: local detail. Run openclaw doctor --fix.';
+    const failure = code === "Error" ? new Error(detail) : packageUpdateRefusal(code, detail);
+    const fact = createUpdateErrorFact("package-swap", failure, context.env);
+    expect(fact.code).toBe(code);
+    const { body } = await report({
+      steps: [step("package-swap", { failureFacts: [fact], stderrTail: detail })],
+    });
+    expectText(
+      body,
+      ["Failed phase package-swap: exit 1"],
+      /\/fixture\/|recovery-journal\.sqlite|local detail/u,
+    );
+    expect(
+      body.includes("Package recovery permissions are unsafe. Run openclaw doctor --fix."),
+    ).toBe(showGuidance);
+    expect(body.includes("openclaw doctor --fix")).toBe(showGuidance);
+  },
+);
 
 it("keeps allowlisted stderr causes alongside a classified startup fact", async () => {
   const prepared = await report({
