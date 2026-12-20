@@ -494,6 +494,16 @@ describe("prepareEmbeddedAttemptTransport", () => {
   it.each([
     {
       apiKey: "test-api-key",
+      pruning: false,
+      clearing: false,
+    },
+    {
+      apiKey: "sk-ant-oat01-synthetic-profile",
+      pruning: true,
+      clearing: false,
+    },
+    {
+      apiKey: "test-api-key",
       pruning: true,
       clearing: true,
     },
@@ -503,7 +513,7 @@ describe("prepareEmbeddedAttemptTransport", () => {
       clearing: false,
       baseUrl: "https://proxy.example.test/anthropic",
     },
-  ])("prepares transport and replay from resolved auth/config: %j", async (testCase) => {
+  ])("prepares transport and tool clearing from resolved auth/config: %j", async (testCase) => {
     const { input, session } = createTransportFixture(testCase);
 
     const result = await prepareEmbeddedAttemptTransport(input);
@@ -513,7 +523,10 @@ describe("prepareEmbeddedAttemptTransport", () => {
     expect(result.serverToolClearingEnabled).toBe(testCase.clearing);
   });
 
-  it.each([{ source: "resolved run", resolvedApiKey: "sk-ant-oat01-synthetic-run" }])(
+  it.each([
+    { source: "stored profile", resolvedApiKey: undefined },
+    { source: "resolved run", resolvedApiKey: "sk-ant-oat01-synthetic-run" },
+  ])(
     "gives provider wrappers the $source credential the Anthropic transport sends",
     async ({ resolvedApiKey }) => {
       await import("../src/agents/ai-transport-runtime-host.js");
@@ -626,6 +639,33 @@ describe("prepareEmbeddedAttemptTransport", () => {
       expectedSearch: false,
       codeMode: true,
     },
+    {
+      label: "foreground run",
+      toolExecutionAllow: undefined,
+      expectedSearch: true,
+      codeMode: false,
+    },
+    {
+      label: "skill review",
+      toolExecutionAllow: ["skill_workshop"],
+      fork: false,
+      expectedSearch: false,
+      codeMode: false,
+    },
+    {
+      label: "search-enabled non-fork run",
+      toolExecutionAllow: ["web_search"],
+      fork: false,
+      expectedSearch: true,
+      codeMode: true,
+    },
+    {
+      label: "tool-free non-fork run",
+      toolExecutionAllow: [],
+      fork: false,
+      expectedSearch: false,
+      codeMode: true,
+    },
   ])("honors hosted-search execution for a $label (code mode=$codeMode)", async (testCase) => {
     const { input, streamFn } = createTransportFixture();
     input.attempt.model = {
@@ -650,12 +690,14 @@ describe("prepareEmbeddedAttemptTransport", () => {
       wrapProviderStreamFn: ({ context }) =>
         createCodexNativeWebSearchWrapper(context.streamFn, context),
     });
-    const functionTools = ["exec", "wait"].map((name) => ({
-      type: "function",
-      name,
-      description: name,
-      parameters: Type.Object({}),
-    }));
+    const functionTools = (testCase.codeMode ? ["exec", "wait"] : ["read", "skill_workshop"]).map(
+      (name) => ({
+        type: "function",
+        name,
+        description: name,
+        parameters: Type.Object({}),
+      }),
+    );
     const payload: { tools: Array<Record<string, unknown>>; tool_choice?: string } = {
       tools: [...functionTools],
     };
@@ -677,7 +719,9 @@ describe("prepareEmbeddedAttemptTransport", () => {
     );
     expect(payload.tools.some((tool) => tool.type === "web_search")).toBe(testCase.expectedSearch);
     expect(payload.tool_choice).toBe(
-      testCase.toolExecutionAllow?.length === 0 ? "none" : undefined,
+      input.attempt.sessionForkRequest && testCase.toolExecutionAllow?.length === 0
+        ? "none"
+        : undefined,
     );
   });
 
