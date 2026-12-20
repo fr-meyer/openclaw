@@ -47,6 +47,7 @@ import {
 } from "./subagent-registry.browser-cleanup.test-support.js";
 import { registerCancellationReconciliationTests } from "./subagent-registry.cancellation-reconciliation.test-support.js";
 import { registerCollectorArchiveTests } from "./subagent-registry.collector-archive.test-support.js";
+import { registerSubagentForcedCollectorYieldCompletionTests } from "./subagent-registry.collector-yield.test-support.js";
 import {
   registerForcedCollectorCompletionSettlementTests,
   registerPendingAbortSettlementTests,
@@ -1025,6 +1026,14 @@ describe("subagent registry seam flow", () => {
     findRequesterRun,
     getLifecycleHandler,
     mockPendingAgentWait,
+  });
+
+  registerSubagentForcedCollectorYieldCompletionTests({
+    getRegistry: () => mod,
+    mocks,
+    mockPendingAgentWait,
+    findRequesterRun,
+    getLifecycleHandler,
   });
 
   registerYieldFollowupAdoptionTests({

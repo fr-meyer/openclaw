@@ -101,6 +101,7 @@ export function registerForcedCollectorCompletionSettlementTests({
 }: RegistryTestContext<
   | "entries"
   | "callGateway"
+  | "captureSubagentCompletionReply"
   | "runSubagentAnnounceFlow"
   | "persistRegistryRows"
   | "loadSessionEntry"
@@ -242,6 +243,10 @@ export function registerForcedCollectorCompletionSettlementTests({
     } finally {
       await settleRootWork();
     }
+    expect(
+      mocks.captureSubagentCompletionReply,
+      "exact child completion capture admitted",
+    ).toHaveBeenCalledWith(childSessionKey, expect.anything());
     const entry = findRequesterRun(runId);
     expect(entry?.execution.status).toBe("terminal");
     expect(entry?.collectorCompletion?.status).toBe("done");
