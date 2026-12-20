@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { observeHostDataSql } from "../../test/helpers/sqlite-statement-execution-counter.js";
+import { getContextWindowCaches, providerContextTokenCacheKey } from "../agents/context-cache.js";
 import {
   beginPromptCacheObservation,
   completePromptCacheObservation,
@@ -1003,20 +1004,41 @@ describe("prepared status", () => {
     ["another runtime's limits", 262_144, "45k/?", "other-runtime", undefined],
     ["API limits for a native runtime", 262_144, "45k/?", undefined, "fixture-native"],
   ] as const)(
-    "renders %s without stale estimates",
+    "renders %s without stale estimates or cached limits",
     async (_name, window, expected, nativeRuntime, harness) => {
-      const provider = "ollama",
-        model = "qwen3:8b";
-      await expectText(
-        prepared({
+      const provider = "ollama";
+      const model = "qwen3:8b";
+      const key = providerContextTokenCacheKey(provider, model);
+      const { discoveredTokenCache, contextWindowCache } = getContextWindowCaches();
+      const caches = [discoveredTokenCache, contextWindowCache];
+      const previous = caches.map((cache) => cache.get(key));
+      for (const cache of caches) {
+        cache.set(key, 128_000);
+      }
+      try {
+        const parts = await prepared({
           provider,
           model,
           resolvedHarness: harness ?? "openclaw",
           contextTokens: 200_000,
           thinkingCatalog: [{ ...modelLimits(provider, model, window), nativeRuntime }],
-        }),
-        [`Context: ${expected}`],
-      );
+        });
+        expect(parts.text).toContain(`Context: ${expected}`);
+        const table = parts.presentation.blocks.find((block) => block.type === "table");
+        expect(table?.type === "table" ? table.rows : []).toContainEqual([
+          "📚 Context",
+          expect.stringContaining(expected),
+        ]);
+      } finally {
+        caches.forEach((cache, index) => {
+          const value = previous[index];
+          if (value === undefined) {
+            cache.delete(key);
+          } else {
+            cache.set(key, value);
+          }
+        });
+      }
     },
   );
 
@@ -1105,6 +1127,11 @@ describe("prepared status", () => {
     });
     await expectText(parts.text, [`Model: ${label}`, `Fallback: ${fallback}`], ["45k/1.0m"]);
     expect(parts.text).toContain("Context: 45k/128k");
+    const table = parts.presentation.blocks.find((block) => block.type === "table");
+    expect(table?.type === "table" ? table.rows : []).toContainEqual([
+      "📚 Context",
+      expect.stringContaining("45k/128k"),
+    ]);
   });
 
   it.each<[string, Terminal]>([
@@ -1118,8 +1145,17 @@ describe("prepared status", () => {
     ["later run", { laterMessage: assistant({}, "other-run") }],
     ["unmatched active notice", { entry: notice({ activeModel: "fallback/other-model" }) }],
     ["stale selected notice", { entry: notice({ selectedModel: "deepseek/older-model" }) }],
-  ])("does not project terminal fallback for %s", async (_name, patch) => {
+  ])("does not project terminal fallback for %s", async (name, patch) => {
+    const readTail =
+      name === "stale selected notice"
+        ? vi
+            .spyOn(transcriptTail, "readSessionTranscriptBoundedMessageTailPageAsync")
+            .mockRejectedValue(new Error("Unexpected terminal tail read"))
+        : undefined;
     await expectText(terminal(patch), ["Context: 45k/1.0m"], [`Fallback: ${fallback}`]);
+    if (readTail) {
+      expect(readTail).not.toHaveBeenCalled();
+    }
   });
 
   it.each([false, true])("caps the terminal window (choice=%s)", async (choice) => {
@@ -1141,11 +1177,13 @@ describe("prepared status", () => {
   it.each([fallback, "usage/previous-model"])(
     "keeps %s through independent usage hydration",
     async (activeModel) => {
-      vi.spyOn(transcriptUsage, "readRecentSessionUsageFromTranscriptAsync").mockResolvedValue({
-        ...modelEntry({ provider: "usage", model: "previous-model" }),
-        inputTokens: 10,
-        outputTokens: 2,
-      });
+      const readUsage = vi
+        .spyOn(transcriptUsage, "readRecentSessionUsageFromTranscriptAsync")
+        .mockResolvedValue({
+          ...modelEntry({ provider: "usage", model: "previous-model" }),
+          inputTokens: 10,
+          outputTokens: 2,
+        });
       await expectText(
         terminal({
           entry: {
@@ -1157,6 +1195,7 @@ describe("prepared status", () => {
         }),
         [`Fallback: ${activeModel}`],
       );
+      expect(readUsage).toHaveBeenCalled();
     },
   );
 
@@ -1177,9 +1216,9 @@ describe("prepared status", () => {
     { error: new SessionTranscriptStorageUnavailableError(), unavailable: true },
     { error: new Error("unexpected reader failure"), unavailable: false },
   ])("catches only unavailable terminal data ($error.name)", async ({ error, unavailable }) => {
-    vi.spyOn(transcriptTail, "readSessionTranscriptBoundedMessageTailPageAsync").mockRejectedValue(
-      error,
-    );
+    const readTail = vi
+      .spyOn(transcriptTail, "readSessionTranscriptBoundedMessageTailPageAsync")
+      .mockRejectedValue(error);
     const result = prepared({
       sessionEntry: entry({
         sessionId: "projection",
@@ -1194,6 +1233,7 @@ describe("prepared status", () => {
     } else {
       await expect(result).rejects.toBe(error);
     }
+    expect(readTail).toHaveBeenCalledOnce();
   });
 
   it.each([
