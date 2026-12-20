@@ -611,37 +611,49 @@ describe.skipIf(process.platform === "win32")("package activation journal", () =
       expect(handles.every((db) => !db.isOpen)).toBe(true);
     },
   );
-  it("keeps unsafe journal link details local without changing recovery evidence", async () => {
-    const file = f.journalPath;
-    fs.linkSync(file, path.join(root, "retained-journal.sqlite"));
-    const before = journalFiles(f.anchor);
-    const observed = fs.lstatSync(file);
-    let failure: unknown;
-    try {
-      openPackageActivationJournal(f.anchor);
-    } catch (error) {
-      failure = error;
-    }
-    expect(failure).toBeInstanceOf(Error);
-    const fact = createUpdateErrorFact("package-swap", failure);
-    const expected = [
-      "Package recovery journal",
-      JSON.stringify(file),
-      `mode=0${(observed.mode & 0o777).toString(8)}`,
-      `nlink=${observed.nlink}`,
-      `uid=${observed.uid}`,
-      "expected nlink=1",
-      "openclaw doctor --fix",
-    ];
-    for (const text of expected) {
-      expect(failure).toMatchObject({ message: expect.stringContaining(text) });
-    }
-    expect(fact.code).toBe("package-recovery-permissions-unsafe");
-    expect(fact.message!.length).toBeLessThanOrEqual(200);
-    expectFilesEqual(journalFiles(f.anchor), before);
-    expect(fs.lstatSync(file)).toMatchObject({ nlink: observed.nlink, mode: observed.mode });
-  });
-
+  it.each([
+    ["journal links", false],
+    ["journal links", true],
+    ["journal mode", true],
+    ["control mode", true],
+  ] as const)(
+    "keeps unsafe %s details local without changing recovery evidence (readOnly=%s)",
+    async (change, readOnly) => {
+      const role = change === "control mode" ? "control" : "journal";
+      const file = role === "control" ? control(f.anchor) : f.journalPath;
+      if (change === "journal links") {
+        fs.linkSync(file, path.join(root, "retained-journal.sqlite"));
+      } else {
+        fs.chmodSync(file, role === "control" ? 0o750 : 0o640);
+      }
+      const before = journalFiles(f.anchor);
+      const observed = fs.lstatSync(file);
+      let failure: unknown;
+      try {
+        openPackageActivationJournal(f.anchor, readOnly ? { readOnly: true } : undefined);
+      } catch (error) {
+        failure = error;
+      }
+      expect(failure).toBeInstanceOf(Error);
+      const fact = createUpdateErrorFact("package-swap", failure);
+      const expected = [
+        `Package recovery ${role}`,
+        JSON.stringify(file),
+        `mode=0${(observed.mode & 0o777).toString(8)}`,
+        `nlink=${observed.nlink}`,
+        `uid=${observed.uid}`,
+        change === "journal links" ? "expected nlink=1" : "expected owner-only permissions",
+        "openclaw doctor --fix",
+      ];
+      for (const text of expected) {
+        expect(failure).toMatchObject({ message: expect.stringContaining(text) });
+      }
+      expect(fact.code).toBe("package-recovery-permissions-unsafe");
+      expect(fact.message!.length).toBeLessThanOrEqual(200);
+      expectFilesEqual(journalFiles(f.anchor), before);
+      expect(fs.lstatSync(file)).toMatchObject({ nlink: observed.nlink, mode: observed.mode });
+    },
+  );
   it.each([false, true])(
     "preserves a hot journal until recovery admission (replaced=%s)",
     async (replaced) => {
