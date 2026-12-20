@@ -42,6 +42,18 @@ class BatchTimeoutHarness extends MemorySyncTestHarness {
     return this.resolveBatchConfig();
   }
 
+  protected releaseProvider(): never {
+    throw new Error("Batch timeout fixture does not own embedding providers");
+  }
+
+  protected async assertNoBatchSubmissionQuarantine(): Promise<never> {
+    throw new Error("Batch timeout fixture does not submit embedding batches");
+  }
+
+  protected async commitBatchSubmissionQuarantine(): Promise<never> {
+    throw new Error("Batch timeout fixture does not submit embedding batches");
+  }
+
   protected getIndexConcurrency(): number {
     return 1;
   }
