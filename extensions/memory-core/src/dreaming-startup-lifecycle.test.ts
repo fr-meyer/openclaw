@@ -32,6 +32,7 @@ async function createStartedPlugin(
   options: {
     frequency?: string;
     getCron?: OpenClawPluginServiceContext["getCron"];
+    currentConfig?: (startup: OpenClawConfig) => OpenClawConfig;
     register?: typeof registerShortTermPromotionDreaming;
   } = {},
 ) {
@@ -58,7 +59,9 @@ async function createStartedPlugin(
   const logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() };
   const builder = createPluginRegistry({
     logger,
-    runtime: createPluginRuntimeMock({ config: { current: () => config } }),
+    runtime: createPluginRuntimeMock({
+      config: { current: () => options.currentConfig?.(config) ?? config },
+    }),
     activateGlobalSideEffects: false,
   });
   const record = createPluginRecord({ id: "memory-core", origin: "bundled", kind: "memory" });
@@ -254,6 +257,95 @@ describe("dreaming startup lifecycle", () => {
     } finally {
       await next.dispose();
       await old.dispose();
+    }
+  });
+
+  it("warns once while cron is unavailable, then installs the schedule on a regular tick", async () => {
+    const { cron, jobs } = createSharedCron();
+    let available = false;
+    const plugin = await createStartedPlugin({
+      frequency: "15 4 * * *",
+      getCron: () => (available ? cron : undefined),
+    });
+    try {
+      await vi.advanceTimersByTimeAsync(0);
+      expect(plugin.logger.debug).toHaveBeenCalledWith(
+        expect.stringContaining("cron service not yet available at service start"),
+      );
+      expect(plugin.logger.warn).not.toHaveBeenCalled();
+
+      await vi.advanceTimersByTimeAsync(120_000);
+      expect(plugin.logger.warn).toHaveBeenCalledExactlyOnceWith(
+        expect.stringContaining("cron service unavailable"),
+      );
+      expect(cron.list).not.toHaveBeenCalled();
+      expect(jobs).toEqual([]);
+
+      available = true;
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(cron.list).toHaveBeenCalledOnce();
+      expect(jobs).toEqual([
+        expect.objectContaining({
+          schedule: { kind: "cron", expr: "15 4 * * *" },
+          sessionTarget: "isolated",
+          wakeMode: "now",
+          payload: expect.objectContaining({ kind: "agentTurn" }),
+          delivery: { mode: "none" },
+        }),
+      ]);
+      expect(plugin.logger.warn).toHaveBeenCalledOnce();
+    } finally {
+      await plugin.dispose();
+    }
+  });
+
+  it("uses disabled live config on recovery and removes only its declared job", async () => {
+    const { cron, jobs } = createSharedCron();
+    let available = true;
+    let enabled = true;
+    const plugin = await createStartedPlugin({
+      frequency: "15 4 * * *",
+      getCron: () => (available ? cron : undefined),
+      currentConfig: (startup) =>
+        enabled
+          ? startup
+          : {
+              ...startup,
+              plugins: {
+                entries: { "memory-core": { config: { dreaming: { enabled: false } } } },
+              },
+            },
+    });
+    try {
+      await vi.advanceTimersByTimeAsync(0);
+      expect(jobs).toHaveLength(1);
+      const unrelated = {
+        ...jobs[0]!,
+        id: "operator",
+        declarationKey: undefined,
+        payload: { kind: "agentTurn" as const, message: "Ordinary reminder" },
+      };
+      jobs.push(unrelated);
+
+      available = false;
+      enabled = false;
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(jobs).toHaveLength(2);
+
+      vi.mocked(cron.list).mockRejectedValueOnce(new Error("synthetic cron listing failed"));
+      available = true;
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(plugin.logger.error).toHaveBeenCalledWith(
+        expect.stringContaining("synthetic cron listing failed"),
+      );
+      expect(jobs).toHaveLength(2);
+
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(jobs).toEqual([unrelated]);
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(jobs).toEqual([unrelated]);
+    } finally {
+      await plugin.dispose();
     }
   });
 

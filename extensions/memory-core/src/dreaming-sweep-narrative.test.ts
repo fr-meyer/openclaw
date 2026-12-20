@@ -4,7 +4,7 @@ import type { OpenClawConfig } from "openclaw/plugin-sdk/config-contracts";
 import { RequestScopedSubagentRuntimeError } from "openclaw/plugin-sdk/error-runtime";
 import { createDeferred } from "openclaw/plugin-sdk/extension-shared";
 import { listMemoryArtifactProvenance } from "openclaw/plugin-sdk/memory-core-host-runtime-core";
-import { MEMORY_DREAMING_SYSTEM_EVENT_TEXT } from "openclaw/plugin-sdk/memory-core-host-status";
+import * as dreamingStatus from "openclaw/plugin-sdk/memory-core-host-status";
 import type { OpenClawPluginServiceContext } from "openclaw/plugin-sdk/plugin-entry";
 import {
   createTestPluginApi,
@@ -22,18 +22,25 @@ import {
 } from "openclaw/plugin-sdk/runtime-config-snapshot";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { appendNarrativeEntry } from "./dreaming-dreams-file.js";
+import * as dreamingEvents from "./dreaming-events.js";
+import * as dreamingMarkdown from "./dreaming-markdown.js";
+import * as narrative from "./dreaming-narrative.js";
 import type { DreamingCompletion } from "./dreaming-narrative.js";
+import * as sweepPhases from "./dreaming-sweep-phases.js";
 import { registerShortTermPromotionDreaming } from "./dreaming.js";
 import { recordMemoryEntryOrigins } from "./memory-entry-origins.js";
 import { forgetMemoryEntries } from "./memory-forget.js";
+import * as promotion from "./short-term-promotion.js";
 import {
   configureMemoryCoreDreamingStateForTests,
   createMemoryCoreTestHarness,
+  createPromotionCandidateForTest,
   shortTermTestState,
 } from "./test-helpers.js";
 
 vi.mock("openclaw/plugin-sdk/memory-core-host-runtime-core", { spy: true });
 
+const { MEMORY_DREAMING_SYSTEM_EVENT_TEXT } = dreamingStatus;
 const { createTempWorkspace } = createMemoryCoreTestHarness();
 const backgroundOwners = new Set<ReturnType<typeof createPluginRegistry>>();
 const NOW_MS = Date.parse("2026-04-05T10:00:00.000Z");
@@ -511,6 +518,122 @@ describe("dreaming sweep diary publication", () => {
     expectNarrative(sweep);
     expect(diaryEntryCount(await sweep.readDreams())).toBe(1);
   });
+
+  it.each([
+    {
+      trigger: "heartbeat",
+      repairCounts: [0, 0, 0],
+      removedStaleLock: false,
+      repairSummary: "rewrote recall store",
+    },
+    {
+      trigger: "cron",
+      repairCounts: [2, 3, 4],
+      removedStaleLock: true,
+      repairSummary:
+        "rewrote recall store (-2 invalid, -3 dangling, -4 overflow), removed stale promotion lock",
+    },
+  ] as const)(
+    "keeps Dreaming reports bounded after removing the startup plugin config ($repairSummary)",
+    async ({ trigger, repairCounts, removedStaleLock, repairSummary }) => {
+      const [removedInvalidEntries, removedDanglingEntries, removedOverflowEntries] = repairCounts;
+      const workspaceDir = "/synthetic/dreaming-report";
+      const current = { agents: { entries: { main: { workspace: workspaceDir } } } };
+      const startup: OpenClawConfig = {
+        ...current,
+        plugins: { entries: { "memory-core": { config: { dreaming: { enabled: false } } } } },
+      };
+      const rejected = createPromotionCandidateForTest({
+        path: "memory/fixture-rejected.md",
+        snippet: "Synthetic rejected note.",
+      });
+      const promoted = createPromotionCandidateForTest({
+        path: "memory/fixture-promoted.md",
+        snippet: "Synthetic promoted note.",
+      });
+      vi.spyOn(dreamingStatus, "resolveMemoryDreamingWorkspaces").mockReturnValue([
+        { workspaceDir, agentIds: ["main"] },
+      ]);
+      vi.spyOn(sweepPhases, "runDreamingSweepPhases").mockResolvedValue({
+        narratives: [],
+        failed: false,
+      });
+      vi.spyOn(promotion, "repairShortTermPromotionArtifacts").mockResolvedValue({
+        changed: true,
+        rewroteStore: true,
+        removedInvalidEntries,
+        removedDanglingEntries,
+        removedOverflowEntries,
+        removedStaleLock,
+      });
+      vi.spyOn(promotion, "rankShortTermPromotionCandidates").mockResolvedValue([
+        rejected,
+        promoted,
+      ]);
+      vi.spyOn(promotion, "applyShortTermPromotions").mockResolvedValue({
+        memoryPath: path.join(workspaceDir, "MEMORY.md"),
+        applied: 1,
+        appended: 1,
+        reconciledExisting: 0,
+        appliedCandidates: [promoted],
+        rejectedCandidates: [
+          {
+            candidate: rejected,
+            reason: "Synthetic internal detail.",
+            category: "consolidation origin/session",
+          },
+        ],
+        compactedSections: 0,
+        compactedDates: [],
+      });
+      const writeFailureEvent = vi
+        .spyOn(dreamingEvents, "appendFailedDreamingEvent")
+        .mockResolvedValue(undefined);
+      const writeFallback = vi
+        .spyOn(narrative, "appendFallbackNarrativeEntry")
+        .mockResolvedValue(undefined);
+      vi.spyOn(narrative, "runDreamNarrative").mockResolvedValue({ status: "completed" });
+      const writeReport = vi
+        .spyOn(dreamingMarkdown, "writeDeepDreamingReport")
+        .mockResolvedValue(undefined);
+      const runtime = createPluginRuntimeMock({ config: { current: () => current } });
+      const on = vi.fn();
+      const logger = { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() };
+      registerShortTermPromotionDreaming(
+        createTestPluginApi({ config: startup, runtime, on, logger }),
+      );
+      const registration = on.mock.calls.find(([name]) => name === "before_agent_reply");
+      expect(registration).toBeDefined();
+      const beforeReply = registration![1] as BeforeReply;
+      expectHandled(
+        await beforeReply(
+          { cleanedBody: MEMORY_DREAMING_SYSTEM_EVENT_TEXT },
+          { trigger, workspaceDir, agentId: "main", sessionKey: "agent:main:main" },
+        ),
+      );
+
+      expect(logger.error).not.toHaveBeenCalled();
+      expect(writeFailureEvent).not.toHaveBeenCalled();
+      expect(writeFallback).not.toHaveBeenCalled();
+      expect(logger.info).toHaveBeenCalledWith(
+        `memory-core: normalized recall artifacts before dreaming (${repairSummary}) ` +
+          `[workspace=${workspaceDir}].`,
+      );
+      expect(writeReport).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({
+          workspaceDir,
+          hasContent: true,
+          bodyLines: [
+            `- Repaired recall artifacts: ${repairSummary}.`,
+            "- Ranked 2 candidate(s) for durable promotion.",
+            "- Promoted 1 candidate(s) into MEMORY.md.",
+            "- Not promoted: 1 candidate(s) (consolidation origin/session: 1).",
+          ],
+        }),
+      );
+      expect(runtime.subagent.complete).not.toHaveBeenCalled();
+    },
+  );
 
   it("does not invent a diary entry for an empty sweep", async () => {
     const sweep = await createSweep({ empty: true });
