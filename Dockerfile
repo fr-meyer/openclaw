@@ -68,6 +68,7 @@ RUN corepack enable
 WORKDIR /app
 
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml .npmrc ./
+COPY vendor/npm/npm-12.2.3-local-ghsa-g3hv-75wg-m249.tgz vendor/npm/PROVENANCE.json ./vendor/npm/
 COPY node-version.mjs ./
 COPY node-sqlite.mjs ./
 COPY node-sqlite-capabilities.mjs ./

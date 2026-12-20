@@ -50,6 +50,8 @@
     "test": "test"
   },
   "files": [
+    "vendor/npm/npm-12.2.3-local-ghsa-g3hv-75wg-m249.tgz",
+    "vendor/npm/PROVENANCE.json",
     "CHANGELOG.md",
     "LICENSE",
     "cli-invocation.mjs",
@@ -2459,6 +2461,7 @@
     "@homebridge/ciao",
     "acorn",
     "chrome-devtools-mcp",
+    "npm",
     "playwright-core"
   ],
   "dependencies": {
@@ -2516,7 +2519,7 @@
     "linkedom": "0.18.15",
     "minimatch": "10.2.6",
     "node-edge-tts": "1.2.12",
-    "npm": "12.2.1",
+    "npm": "file:./vendor/npm/npm-12.2.3-local-ghsa-g3hv-75wg-m249.tgz",
     "openai": "7.65.0",
     "p-limit": "7.3.3",
     "p-map": "7.1.1",
