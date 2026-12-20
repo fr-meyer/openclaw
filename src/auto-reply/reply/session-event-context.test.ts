@@ -1,9 +1,73 @@
+import { expectDefined } from "@openclaw/normalization-core";
 import { expect, it } from "vitest";
 import { makeCronJob } from "../../cron/delivery.test-helpers.js";
 import { TEST_SCHEDULED_OCCURRENCE } from "../../cron/scheduled-occurrence.test-support.js";
 import { projectChatDisplayMessages } from "../../gateway/chat-display-projection.js";
 import { buildGatewayRestartResumeText } from "../../gateway/session-restart-resume-prompt.js";
-import { buildSessionEventContext } from "./session-event-context.js";
+import {
+  drainSystemEventEntries,
+  enqueueSystemEventEntry,
+  peekSystemEventEntries,
+} from "../../infra/system-events.js";
+import {
+  buildSessionEventContext,
+  claimSessionEventOccurrenceInput,
+} from "./session-event-context.js";
+
+it.each([
+  ["cron", "start"],
+  ["session", "start"],
+  ["device", "start"],
+  ["device", "cancel"],
+] as const)("keeps earlier notices queued after %s occurrence %s", (source, action) => {
+  const agentId = "main";
+  const sessionKey = `agent:main:occurrence-fixture-${source}-${action}`;
+  const neighborKey = `${sessionKey}-neighbor`;
+  const isolatedKey = `${sessionKey}:heartbeat`;
+  const text = "Fixture notice";
+  try {
+    const older = expectDefined(enqueueSystemEventEntry(text, { sessionKey }), "earlier notice");
+    const neighbor = expectDefined(
+      enqueueSystemEventEntry(text, { sessionKey: neighborKey }),
+      "neighbor notice",
+    );
+    const isolated = expectDefined(
+      enqueueSystemEventEntry(text, { sessionKey: isolatedKey }),
+      "isolated notice",
+    );
+    const supplied =
+      source === "device"
+        ? expectDefined(
+            enqueueSystemEventEntry(text, { sessionKey, contextKey: "notification:fixture" }),
+            "triggering notification",
+          )
+        : undefined;
+    const claim = claimSessionEventOccurrenceInput({
+      agentId,
+      sessionKey,
+      text,
+      options: { agentId, sessionKey, source, ...(supplied ? { occurrences: [supplied] } : {}) },
+      cancel() {},
+    });
+
+    expect(claim.occurrenceId).not.toBe(older.id);
+    expect(claim.occurrences).toEqual([supplied ?? claim.occurrence]);
+    expect(claim.eventText).toBe(text);
+    expect(peekSystemEventEntries(sessionKey)).toEqual([older, claim.occurrence]);
+    if (action === "start") {
+      claim.ownership.start();
+    } else {
+      expect(claim.ownership.cancel()).toBe(true);
+    }
+    expect(peekSystemEventEntries(sessionKey)).toEqual([older]);
+    expect(peekSystemEventEntries(neighborKey)).toEqual([neighbor]);
+    expect(peekSystemEventEntries(isolatedKey)).toEqual([isolated]);
+  } finally {
+    drainSystemEventEntries(sessionKey);
+    drainSystemEventEntries(neighborKey);
+    drainSystemEventEntries(isolatedKey);
+  }
+});
 
 it.each([false, true])(
   "keeps restart input small and hidden from chat (unresolved shell: %s)",
