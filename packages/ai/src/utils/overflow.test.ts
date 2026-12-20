@@ -91,6 +91,12 @@ describe("provider overflow messages", () => {
     const text = "400 max_tokens must be at least 1, got -5.";
     expect(isContextOverflow(errorMessage(text))).toBe(false);
   });
+  it.each([
+    "400 Invalid 'reasoning_effort' value: 'off'. Supported values: none, minimal, low, medium, high, xhigh.",
+    "400 Failed to apply prompt template. The model is loaded with context length of only 4096 tokens.",
+  ])("does not treat local validation as input overflow: %s", (text) => {
+    expect(isContextOverflow(errorMessage(text), 262_144)).toBe(false);
+  });
   it("recognizes the provider input-length wording in the strict failover scope", () => {
     const text = "input length 14295 tokens exceeds the model limit";
     expect(matchesContextOverflowMessage(text, "failover-explicit")).toBe(true);

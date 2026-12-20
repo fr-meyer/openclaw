@@ -4,8 +4,11 @@ import { OPENCLAW_EMBEDDED_CONTEXT_ENGINE_HOST } from "../../../context-engine/h
 import { buildContextEngineRuntimeSettings } from "../../../context-engine/runtime-settings.js";
 import type { ContextEngine } from "../../../context-engine/types.js";
 import { getAgentRunLifecycleGeneration } from "../../../infra/agent-run-registry.js";
+import * as providerFailover from "../../../plugins/provider-failover.js";
 import { prepareSystemAgentRunAdmission } from "../../admitted-run-context.js";
 import { clearBoundaryMaintenance, isEngineCompactionDeclined } from "../../context-pressure.js";
+import { buildAssistantFailoverSignal } from "../../embedded-agent-helpers/assistant-message-failures.js";
+import { classifyFailoverSignal } from "../../failover/classify.js";
 import { SessionManager } from "../../sessions/session-manager.js";
 import { buildEmbeddedRunnerAssistant } from "../../test-helpers/embedded-agent-runner-e2e-fixtures.js";
 import { makeAttemptResult } from "../run.overflow-compaction.fixture.js";
@@ -263,6 +266,108 @@ describe("earlier-history rejection", () => {
         expect(onCompactionHookMessages).not.toHaveBeenCalled();
       },
     );
+  });
+});
+
+describe("provider overflow admission", () => {
+  const replaySafe = { replaySafe: true, hadPotentialSideEffects: false };
+
+  it.each([
+    {
+      name: "a provider input overflow",
+      errorMessage: "400 Your input exceeds the context window of this model",
+      action: "retry",
+    },
+    {
+      name: "a local model input overflow",
+      errorMessage:
+        "400 \" Trying to keep the first 15857 tokens when context the overflows. However, the model is loaded with context length of only 4096 tokens, which is not enough. Try to load the model with a larger context length, or provide a shorter input. Error Data: n/a, Additional Data: n/a\"",
+      action: "retry",
+    },
+    {
+      name: "an invalid reasoning setting",
+      errorMessage:
+        "400 Invalid 'reasoning_effort' value: 'off'. Supported values: none, minimal, low, medium, high, xhigh.",
+      action: "none",
+    },
+    {
+      name: "a prompt template rejection",
+      errorMessage:
+        "400 Failed to apply prompt template. The model is loaded with context length of only 4096 tokens.",
+      action: "none",
+    },
+    {
+      name: "a validation code named in rejected text",
+      errorMessage: "500 Unsupported parameter: context_length_exceeded",
+      errorCode: "unknown_parameter",
+      errorType: "invalid_request_error",
+      action: "none",
+    },
+    {
+      name: "a structured provider refusal",
+      errorMessage: "Anthropic refusal: prompt is too long.",
+      diagnostics: [{ type: "provider_refusal", timestamp: 1 }],
+      action: "none",
+    },
+    {
+      name: "an unrelated current prompt failure",
+      errorMessage: "400 Your input exceeds the context window of this model",
+      promptError:
+        "400 Invalid 'reasoning_effort' value: 'off'. Supported values: none, minimal, low, medium, high, xhigh.",
+      action: "none",
+    },
+  ] as const)("recovers only admitted context pressure for $name", async (scenario) => {
+    const { action, name: _name, ...fields } = scenario;
+    const { promptError, diagnostics, ...assistantFields } = {
+      promptError: undefined,
+      diagnostics: undefined,
+      ...fields,
+    };
+    const providerLookup = vi
+      .spyOn(providerFailover, "classifyProviderFailoverSignalWithPlugin")
+      .mockImplementation(() => {
+        throw new Error("Overflow recovery fixture reached the provider registry");
+      });
+    try {
+      await withRecovery(SessionManager.inMemory("/tmp/workspace"), "run-overflow", async (input) => {
+        const compact = vi.fn(async () => ({
+          ok: true,
+          compacted: true,
+          result: { summary: "done", tokensBefore: 20_000, tokensAfter: 2_000 },
+        }));
+        input.contextEngine.compact = compact;
+        const markOwnedTranscriptRetry = vi.fn();
+        const prepareCompactedTranscriptRetry = vi.fn(async () => {});
+        const message = buildEmbeddedRunnerAssistant({
+          stopReason: "error",
+          ...assistantFields,
+          ...(diagnostics ? { diagnostics: [...diagnostics] } : {}),
+        });
+        const classification = classifyFailoverSignal(buildAssistantFailoverSignal(message), {
+          providerPlugin: null,
+        });
+
+        await expect(
+          recoverEmbeddedRunOverflow({
+            ...input,
+            promptError: promptError ? new Error(promptError) : null,
+            assistantOverflowCandidate: { message, classification },
+            assistantErrorText: message.errorMessage,
+            attempt: makeAttemptResult({ replayMetadata: replaySafe }),
+            markOwnedTranscriptRetry,
+            prepareCompactedTranscriptRetry,
+          }),
+        ).resolves.toEqual({ action });
+
+        const effects = action === "retry" ? 1 : 0;
+        expect(compact).toHaveBeenCalledTimes(effects);
+        expect(markOwnedTranscriptRetry).toHaveBeenCalledTimes(effects);
+        expect(prepareCompactedTranscriptRetry).toHaveBeenCalledTimes(effects);
+      });
+      expect(providerLookup).not.toHaveBeenCalled();
+    } finally {
+      providerLookup.mockRestore();
+    }
   });
 });
 
