@@ -45,6 +45,7 @@ import {
 import * as transcriptTail from "../gateway/session-transcript-readers.js";
 import * as transcriptUsage from "../gateway/session-transcript-usage.js";
 import { clearAgentRunContext, registerAgentRunContext } from "../infra/agent-run-registry.js";
+import { createPluginMetadataSnapshotFixture } from "../plugins/plugin-metadata.test-support.js";
 import * as providerPolicySurface from "../plugins/provider-policy-surface.js";
 import * as providerPublicArtifacts from "../plugins/provider-public-artifacts.js";
 import {
@@ -53,6 +54,7 @@ import {
 } from "../plugins/provider-thinking-catalog.js";
 import { createEmptyPluginRegistry } from "../plugins/registry-empty.js";
 import * as pluginRuntime from "../plugins/runtime.js";
+import { withPluginRuntimeGenerationScope } from "../plugins/runtime/generation-scope.js";
 import { attachSessionTranscriptRunId } from "../sessions/transcript-events.js";
 import { openOpenClawAgentDatabase } from "../state/openclaw-agent-db.js";
 import {
@@ -935,6 +937,81 @@ describe("prepared status", () => {
     );
   });
 
+  it("renders the agent thinking default ahead of model and global defaults", async () => {
+    const parts = await prepared({
+      cfg: {
+        agents: {
+          defaults: {
+            thinkingDefault: "low",
+            models: { "fixture/reasoning-model": { params: { thinking: "high" } } },
+          },
+          entries: {
+            main: {
+              thinkingDefault: "minimal",
+              models: { "fixture/reasoning-model": { params: { thinking: "high" } } },
+            },
+          },
+        },
+      },
+      provider: "fixture",
+      model: "reasoning-model",
+      thinkingCatalog: [{ provider: "fixture", id: "reasoning-model", reasoning: true }],
+    });
+
+    expect(parts.text).toContain("think minimal");
+  });
+
+  it.each([
+    {
+      name: "selected auto over active fallback",
+      sessionFast: undefined,
+      expected: "auto (120 sec)",
+    },
+    { name: "session off over configured on", sessionFast: false, expected: "off" },
+  ] as const)("renders fast mode for $name", async ({ sessionFast, expected }) => {
+    const parts = await prepared({
+      cfg: {
+        agents: {
+          defaults: {
+            models: {
+              "openai/base-model": { params: { fastMode: "auto", fastAutoOnSeconds: 30 } },
+              "anthropic/selected-model": {
+                params: {
+                  fastMode: sessionFast === undefined ? "auto" : true,
+                  fastAutoOnSeconds: 120,
+                },
+              },
+            },
+          },
+        },
+      },
+      sessionEntry: entry({
+        providerOverride: "anthropic",
+        modelOverride: "selected-model",
+        ...(sessionFast === undefined
+          ? {
+              modelProvider: "openai",
+              model: "base-model",
+              fallbackNotice: {
+                kind: "active",
+                selectedModel: "anthropic/selected-model",
+                activeModel: "openai/base-model",
+                reason: "provider unavailable",
+              },
+            }
+          : { fastMode: sessionFast }),
+      }),
+      provider: "openai",
+      model: "base-model",
+    });
+
+    expect(parts.text).toContain(`fast ${expected}`);
+    if (sessionFast === undefined) {
+      expect(parts.text).toContain("Fallback: openai/base-model");
+      expect(parts.text).not.toContain("fast auto (30 sec)");
+    }
+  });
+
   it("uses the latest transcript until complete committed usage is available", async () => {
     const target = {
       agentId: "main",
@@ -1041,6 +1118,106 @@ describe("prepared status", () => {
       }
     },
   );
+
+  it("keeps an explicit model alias literal after selection", async () => {
+    const metadataSnapshot = createPluginMetadataSnapshotFixture({
+      plugins: [
+        {
+          id: "candidate",
+          providers: ["candidate"],
+          modelIdNormalization: {
+            providers: { candidate: { aliases: { entry: "middle", middle: "wrong" } } },
+          },
+        },
+      ],
+    });
+    const parts = await withPluginRuntimeGenerationScope({ metadataSnapshot }, () =>
+      prepared({
+        cfg: { agents: { defaults: { model: { primary: "candidate/entry" } } } },
+        provider: "candidate",
+        model: "entry",
+        thinkingCatalog: [modelLimits("candidate", "entry", 128_000)],
+        primaryModelLabelOverride: "candidate/middle",
+        sessionEntry: entry({ providerOverride: "candidate", modelOverride: "middle" }),
+      }),
+    );
+    await expectText(parts, ["Model: candidate/middle"], ["Model: candidate/wrong"]);
+  });
+
+  it("does not use the context overlay label as the selected model", async () => {
+    await expectText(prepared({ primaryModelLabelOverride: fallback }), [
+      "Model: deepseek/deepseek-v4-flash",
+    ]);
+  });
+
+  it("preserves a literal self-provider prefix in the model label", async () => {
+    const sessionEntry = entry({ sessionId: "selection-owner-control" });
+    const original = structuredClone(sessionEntry);
+    const parts = await prepared({
+      cfg: { agents: { defaults: { model: "deepseek/deepseek-v4-flash" } } },
+      provider: "custom",
+      model: "custom/model",
+      sessionEntry,
+      resolvedThinkLevel: "off",
+    });
+    await expectText(parts, ["Model: custom/custom/model"], ["Model: custom/model"]);
+    const table = parts.presentation.blocks.find((block) => block.type === "table");
+    expect(table?.type === "table" ? table.rows : []).toContainEqual([
+      "🧠 Model",
+      expect.stringContaining("custom/custom/model"),
+    ]);
+    expect(sessionEntry).toEqual(original);
+  });
+
+  it("renders the prepared window in plain and rich status without a cached limit", async () => {
+    const parts = await prepared({ contextTokens: 200_000 });
+    await expectText(parts, ["Context: 45k/1.0m"], ["Context: 45k/200k"]);
+    const table = parts.presentation.blocks.find((block) => block.type === "table");
+    expect(table?.type === "table" ? table.rows : []).toContainEqual([
+      "📚 Context",
+      expect.stringContaining("45k/1.0m"),
+    ]);
+  });
+
+  it.each([
+    {
+      name: "a pinned selection with stale active state",
+      modelOverrideSource: "user",
+      expected: "1.0m",
+      absent: "128k",
+    },
+    { name: "a recorded fallback", fallbackNotice, expected: "128k", absent: "1.0m" },
+  ] as const)("uses the prepared context window for $name", async (fixture) => {
+    const { expected, absent, name: _name, ...provenance } = fixture;
+    await expectText(
+      prepared({
+        sessionEntry: entry({
+          ...tokenUsage,
+          ...modelEntry(active),
+          providerOverride: selected.provider,
+          modelOverride: selected.model,
+          ...provenance,
+        }),
+      }),
+      [`Context: 45k/${expected}`],
+      [`Context: 45k/${absent}`],
+    );
+  });
+
+  it("matches a literal namespaced prepared model before its bare neighbor", async () => {
+    await expectText(
+      prepared({
+        provider: "openrouter",
+        model: "deepseek/deepseek-v4-flash",
+        thinkingCatalog: [
+          modelLimits("openrouter", "deepseek/deepseek-v4-flash", 1_000_000),
+          modelLimits("openrouter", "deepseek-v4-flash", 128_000),
+        ],
+      }),
+      ["Context: 45k/1.0m"],
+      ["Context: 45k/128k"],
+    );
+  });
 
   const assistant = (patch: Record<string, unknown> = {}, runId = "settled-run") =>
     attachSessionTranscriptRunId(

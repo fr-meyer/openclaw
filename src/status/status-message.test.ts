@@ -386,7 +386,15 @@ describe("buildStatusMessage context window", () => {
     expect(text).toContain("⏳ live switch pending");
   });
 
-  it("keeps trusted runtime context for config-backed runtime aliases", () => {
+  it.each([
+    { cap: undefined, total: 36_000, expected: "36k/1.0m", absent: "36k/200k" },
+    { cap: 256_000, total: 45_000, expected: "45k/256k", absent: "45k/1.0m" },
+  ])("keeps trusted runtime context for config-backed runtime aliases (cap=$cap)", ({
+    cap,
+    total,
+    expected,
+    absent,
+  }) => {
     cliBackendsTesting.setDepsForTest({
       resolvePluginSetupCliBackend: ({ backend }) =>
         backend === "claude-cli"
@@ -415,14 +423,17 @@ describe("buildStatusMessage context window", () => {
       config: {
         agents: { defaults: {} },
         ...providerConfig("anthropic", "https://api.anthropic.com", [
-          statusTestModel("claude-haiku-4-5", "Claude Haiku 4.5", 200_000),
+          {
+            ...statusTestModel("claude-haiku-4-5", "Claude Haiku 4.5", cap ? 1_000_000 : 200_000),
+            ...(cap === undefined ? {} : { contextTokens: cap }),
+          },
         ]),
       },
       agent: {
         model: "anthropic/claude-haiku-4-5",
       },
       runtimeContextTokens: 1_000_000,
-      sessionEntry: session(36_000, {
+      sessionEntry: session(total, {
         modelProvider: "claude-cli",
         model: "claude-haiku-4-5",
       }),
@@ -432,8 +443,8 @@ describe("buildStatusMessage context window", () => {
     });
 
     expect(text).toContain("Model: anthropic/claude-haiku-4-5");
-    expect(text).toContain("Context: 36k/1.0m");
-    expect(text).not.toContain("Context: 36k/200k");
+    expect(text).toContain(`Context: ${expected}`);
+    expect(text).not.toContain(`Context: ${absent}`);
   });
 
   it("shows auto-fallback override label when model differs from configured default", () => {
