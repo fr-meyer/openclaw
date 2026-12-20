@@ -8,7 +8,11 @@ import {
   MEMORY_EMBEDDING_CACHE_TABLE,
   MEMORY_INDEX_CHUNKS_SCHEMA_SQL,
 } from "./memory-schema-base.js";
-import { memorySchemaSource } from "./memory-schema-catalog.js";
+import {
+  LEGACY_MEMORY_CACHE_MODEL_HASH_INDEX,
+  legacyMemoryCacheSchemaSource,
+  memorySchemaSource,
+} from "./memory-schema-catalog.js";
 import { ensureMemoryRecallMetadataSchema } from "./memory-schema-recall.js";
 import {
   dropMemoryChunkFtsTriggers,
@@ -32,7 +36,11 @@ const LEGACY_CHUNK_REVISION_TRIGGERS = ["insert", "update", "delete"].map((event
     BEGIN UPDATE memory_index_state SET revision = revision + 1 WHERE id = 1; END;`,
 }));
 
-type StorageShape = "absent" | "legacy" | "binary";
+type StorageShape = "absent" | "legacy" | "legacy-any" | "binary";
+
+function isLegacyStorageShape(shape: StorageShape): boolean {
+  return shape === "legacy" || shape === "legacy-any";
+}
 
 function storageShape(
   db: DatabaseSync,
@@ -44,24 +52,32 @@ function storageShape(
   if (tableColumns.size === 0) {
     return "absent";
   }
+  const embeddingType = tableColumns.get("embedding");
   const shape =
-    tableColumns.get("embedding") === "TEXT"
+    embeddingType === "TEXT"
       ? "legacy"
-      : tableColumns.get("embedding") === "BLOB"
-        ? "binary"
-        : undefined;
+      : embeddingType === "ANY"
+        ? "legacy-any"
+        : embeddingType === "BLOB"
+          ? "binary"
+          : undefined;
   if (!shape || (chunks && tableColumns.has("chunk_rowid") !== (shape === "binary"))) {
     throw new Error(`Unsupported partial memory storage schema: ${table}`);
   }
+  const legacy = isLegacyStorageShape(shape);
   const strict =
-    shape !== "legacy" ||
+    !legacy ||
     db.prepare("SELECT strict FROM pragma_table_list WHERE schema = 'main' AND name = ?").get(table)
       ?.strict !== 0;
-  const indexes = memoryStorageIndexes(table, chunks);
+  const legacyModelHashIndex = shape === "legacy-any" && table === MEMORY_EMBEDDING_CACHE_TABLE;
+  const indexNames = memoryStorageIndexes(table, chunks).map((index) => index.name);
+  if (legacyModelHashIndex) {
+    indexNames.push(LEGACY_MEMORY_CACHE_MODEL_HASH_INDEX);
+  }
   const schema = buildMemoryStorageSchema({
     table: chunks ? table : MEMORY_EMBEDDING_CACHE_TABLE,
     chunks,
-    legacy: shape === "legacy",
+    legacy,
     strict,
     inlineRecallColumns: MEMORY_INLINE_RECALL_COLUMNS.filter(([name]) =>
       tableColumns.has(name),
@@ -70,12 +86,17 @@ function storageShape(
   assertSqliteSchemaContains(
     db,
     `memory storage ${table}`,
-    memorySchemaSource(schema, chunks ? MEMORY_EMBEDDING_CACHE_TABLE : table),
+    legacyModelHashIndex
+      ? legacyMemoryCacheSchemaSource(schema)
+      : memorySchemaSource(schema, chunks ? MEMORY_EMBEDDING_CACHE_TABLE : table),
     {
       // Current tables are not rebuilt; preserve the agent owner's compatible
       // nullable additions while refusing every extra column on conversion input.
       allowCompatibleAdditiveColumns: shape === "binary",
-      allowedMissingIndexes: indexes.map((index) => index.name),
+      allowedMissingIndexes: indexNames,
+      ...(shape === "legacy-any" && {
+        allowedColumnDefinitions: { [`${table}.embedding`]: ["embedding ANY NOT NULL"] },
+      }),
       // Legacy chunks have no chunk_rowid yet. The lazy body index can already
       // carry the canonical triggers that address it; admit that exact SQL.
       // The rebuild drops and reinstalls them after the column exists.
@@ -88,11 +109,11 @@ function storageShape(
     },
     readTable,
   );
-  if (shape === "legacy") {
+  if (legacy) {
     assertKnownRebuildDependents(
       db,
       table,
-      indexes.map((index) => index.name),
+      indexNames,
       chunks
         ? [
             ...LEGACY_CHUNK_REVISION_TRIGGERS.map((trigger) => trigger.name),
@@ -391,8 +412,8 @@ export function migrateMemoryIndexStorage(
     throw new Error("Invalid memory embedding cache table identifier");
   }
   const shapes = storageShapes(db, cacheTable);
-  const migrateChunks = shapes.chunks === "legacy";
-  const migrateCache = shapes.cache === "legacy";
+  const migrateChunks = isLegacyStorageShape(shapes.chunks);
+  const migrateCache = isLegacyStorageShape(shapes.cache);
   if (!migrateChunks && !migrateCache) {
     return;
   }
@@ -406,6 +427,11 @@ export function migrateMemoryIndexStorage(
   let cacheWarning: string | undefined;
   try {
     runSqliteImmediateTransactionSync(db, () => {
+      // Recheck the admitted shapes under the migration transaction before any writes.
+      const current = storageShapes(db, cacheTable);
+      if (current.chunks !== shapes.chunks || current.cache !== shapes.cache) {
+        throw new Error("Memory storage schema changed before migration admission");
+      }
       const renewAuthority = registerMemoryEmbeddingMigrationFunctions(db, options.renewAuthority);
       const chunkObjects = migrateChunks ? existingStorageObjects(db, "memory_index_chunks") : [];
       const cacheObjects = migrateCache ? existingStorageObjects(db, cacheTable) : [];
