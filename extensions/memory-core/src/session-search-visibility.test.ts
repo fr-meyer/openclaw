@@ -72,6 +72,55 @@ describe("filterMemorySearchHitsBySessionVisibility", () => {
     combinedSessionStore = crossAgentStore;
   });
 
+  it("refuses an already aborted search before starting visibility reads", async () => {
+    const guard = vi.spyOn(sessionVisibility, "createSessionVisibilityGuard");
+    const caller = new AbortController();
+    const reason = new Error("synthetic visibility cancellation");
+    caller.abort(reason);
+
+    await expect(
+      filter([searchHit("sessions/u1.jsonl", "sessions", "fixture")], { signal: caller.signal }),
+    ).rejects.toBe(reason);
+    expect(guard).not.toHaveBeenCalled();
+    expect(engineSessions.loadMemorySearchSessionStore).not.toHaveBeenCalled();
+  });
+
+  it.each([new Error("synthetic guard cancellation"), "synthetic guard cancellation"])(
+    "preserves the exact cancellation reason while a visibility guard is pending (%s)",
+    async (reason) => {
+      const waiting = Promise.withResolvers<
+        Awaited<ReturnType<typeof sessionVisibility.createSessionVisibilityGuard>>
+      >();
+      const guard = vi
+        .spyOn(sessionVisibility, "createSessionVisibilityGuard")
+        .mockReturnValueOnce(waiting.promise);
+      const caller = new AbortController();
+      const result = filter([searchHit("sessions/u1.jsonl", "sessions", "fixture")], {
+        signal: caller.signal,
+      }).then(
+        () => ({ kind: "fulfilled" as const }),
+        (error: unknown) => ({ kind: "rejected" as const, error }),
+      );
+      try {
+        expect(guard).toHaveBeenCalledOnce();
+        caller.abort(reason);
+        expect(
+          await Promise.race([
+            result,
+            new Promise((resolve) => setImmediate(() => resolve({ kind: "pending" }))),
+          ]),
+        ).toEqual({ kind: "rejected", error: reason });
+        expect(engineSessions.loadMemorySearchSessionStore).not.toHaveBeenCalled();
+      } finally {
+        caller.abort(reason);
+        waiting.resolve({
+          check: () => ({ allowed: false, status: "forbidden", error: "synthetic denied guard" }),
+        });
+        await result;
+      }
+    },
+  );
+
   it("drops sessions-sourced hits when requester key is missing (fail closed)", async () => {
     const hits: MemorySearchResult[] = [searchHit("sessions/u1.jsonl", "sessions", "x")];
     const filtered = await filter(hits, {
@@ -445,6 +494,57 @@ describe("reset-generation session search visibility", () => {
 
     await expect(resetFilter([hit])).resolves.toEqual([]);
   });
+
+  it.each(["pending", "settled"] as const)(
+    "withholds a reset cutoff result after cancellation (%s)",
+    async (stage) => {
+      const waiting = Promise.withResolvers<
+        Awaited<ReturnType<typeof engineSessions.readSessionResetRecallCutoff>>
+      >();
+      const entered = Promise.withResolvers<void>();
+      const cutoff = vi.mocked(engineSessions.readSessionResetRecallCutoff);
+      cutoff.mockImplementationOnce(() => {
+        entered.resolve();
+        return waiting.promise;
+      });
+      const caller = new AbortController();
+      const reason = { kind: "synthetic cutoff cancellation" };
+      const result = resetFilter([searchHit("sessions/main/current.jsonl", "sessions", "fixture")], {
+        signal: caller.signal,
+      }).then(
+        () => ({ kind: "fulfilled" as const }),
+        (error: unknown) => ({ kind: "rejected" as const, error }),
+      );
+      try {
+        expect(
+          await Promise.race([
+            entered.promise.then(() => "entered"),
+            result.then(() => "settled"),
+            new Promise((resolve) => setImmediate(() => resolve("pending"))),
+          ]),
+        ).toBe("entered");
+        if (stage === "settled") {
+          waiting.resolve({ state: "valid", cutoffLine: 5 });
+          // Let the read settle, then cancel before the visibility consumer resumes.
+          for (let turn = 0; turn < 6; turn++) {
+            await Promise.resolve();
+          }
+        }
+        caller.abort(reason);
+        expect(
+          await Promise.race([
+            result,
+            new Promise((resolve) => setImmediate(() => resolve({ kind: "pending" }))),
+          ]),
+        ).toEqual({ kind: "rejected", error: reason });
+      } finally {
+        caller.abort(reason);
+        waiting.resolve({ state: "valid", cutoffLine: 5 });
+        await result;
+      }
+      expect(cutoff).toHaveBeenCalledOnce();
+    },
+  );
 
   it("resolves the live anchor reset cutoff once per filter pass", async () => {
     vi.mocked(engineSessions.readSessionResetRecallCutoff).mockResolvedValue({

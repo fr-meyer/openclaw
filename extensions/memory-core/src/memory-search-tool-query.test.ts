@@ -48,6 +48,10 @@ it.each(["abort", "session"] as const)("withholds keyword snapshots for %s", asy
     signal: caller.signal,
     onPartialResults: snapshots,
   });
+  const outcome = query.then(
+    () => ({ kind: "fulfilled" as const }),
+    (error: unknown) => ({ kind: "rejected" as const, error }),
+  );
   try {
     await searchEntered.promise;
     expect(filterMemorySearchHitsBySessionVisibility).toHaveBeenCalledTimes(
@@ -65,6 +69,47 @@ it.each(["abort", "session"] as const)("withholds keyword snapshots for %s", asy
   } finally {
     filtering.resolve([]);
     finishSearch.resolve([]);
-    await query;
+    await outcome;
   }
+  expect(filterMemorySearchHitsBySessionVisibility).toHaveBeenCalledWith(
+    expect.objectContaining({ signal: caller.signal }),
+  );
+  expect(await outcome).toEqual(
+    event === "abort"
+      ? { kind: "rejected", error: caller.signal.reason }
+      : { kind: "fulfilled" },
+  );
 });
+
+it.each([false, true])(
+  "preserves the correct rejection when the manager fails (caller aborted=%s)",
+  async (aborted) => {
+    const failure = new Error("synthetic search backend failure");
+    const reason = { kind: "synthetic caller cancellation" };
+    const caller = new AbortController();
+    const pending = Promise.withResolvers<MemorySearchResult[]>();
+    const search = vi.fn<MemorySearchManager["search"]>().mockReturnValue(pending.promise);
+    const manager: MemorySearchManager = {
+      search,
+      status: () => ({ backend: "builtin", provider: "fixture" }),
+      readFile: async () => ({ status: "not_found", path: "", text: "" }),
+      probeEmbeddingAvailability: async () => ({ ok: true }),
+      probeVectorAvailability: async () => false,
+    };
+
+    const outcome = executeMemorySearchToolQuery({
+      initialManager: { manager },
+      query: { text: "keyword", resultLimit: 1, defaultSources: ["memory"] },
+      visibility: { cfg: {}, agentId: "main", sandboxed: false },
+      signal: caller.signal,
+    });
+    const expected = expect(outcome).rejects.toBe(aborted ? reason : failure);
+    pending.reject(failure);
+    if (aborted) {
+      caller.abort(reason);
+    }
+    await expected;
+    expect(search).toHaveBeenCalledOnce();
+    expect(filterMemorySearchHitsBySessionVisibility).not.toHaveBeenCalled();
+  },
+);

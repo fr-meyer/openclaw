@@ -253,9 +253,15 @@ describe("chat.abort queued-turn contract", () => {
     expect(waiting.input.abortSignal.aborted).toBe(true);
   });
 
-  it("aborts a queued turn by runId after active registration is gone", async () => {
+  it("aborts only the selected queued turn after active registration is gone", async () => {
     const queued = queuedTurn();
-    const context = createChatAbortContext({ sources: [["queued-1", queued]] });
+    const survivor = queuedTurn();
+    const context = createChatAbortContext({
+      sources: [
+        ["queued-1", queued],
+        ["queued-2", survivor],
+      ],
+    });
 
     const respond = await abortAsOwner({ context, runId: "queued-1" });
     const call = requireLastRespondCall(respond);
@@ -263,6 +269,14 @@ describe("chat.abort queued-turn contract", () => {
     expectAbortPayload(call[1], { aborted: true, runIds: ["queued-1"] });
     expect(queued.input.abortSignal.aborted).toBe(true);
     expect(rpcSourceTesting.has("queued-1")).toBe(false);
+    expect(survivor.input.abortSignal.aborted).toBe(false);
+    expect(rpcSourceTesting.get("queued-2")).toBe(survivor);
+
+    const later = await abortAsOwner({ context, runId: "queued-2" });
+    expect(requireLastRespondCall(later)[0]).toBe(true);
+    expectResult(later, ["queued-2"]);
+    expect(survivor.input.abortSignal.aborted).toBe(true);
+    expect(rpcSourceTesting.has("queued-2")).toBe(false);
   });
 
   it.each([

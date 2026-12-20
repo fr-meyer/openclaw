@@ -73,6 +73,7 @@ export async function executeMemorySearchToolQuery(params: {
   const runtimeDebug: MemorySearchRuntimeDebug[] = [];
   const active = params.initialManager;
   const { query, signal, visibility } = params;
+  signal.throwIfAborted();
   // Product recall may index transcripts without adding them to ordinary model search.
   // Explicit corpus selection is authorized by the tool owner before this point.
   const searchSources =
@@ -89,22 +90,22 @@ export async function executeMemorySearchToolQuery(params: {
     visibility,
     searchSources,
     startedAt,
+    signal,
   };
 
   const searchOnce = async () => {
     const searchesSessions = searchSources?.includes("sessions") === true;
     if (params.onRebuildNotice) {
-      params.onRebuildNotice(
-        captureMemoryRebuildNotice(
-          await readMemorySearchManagerStatus(active.manager, { includeCounts: false }),
-        ),
-      );
+      const status = await readMemorySearchManagerStatus(active.manager, { includeCounts: false });
+      signal.throwIfAborted();
+      params.onRebuildNotice(captureMemoryRebuildNotice(status));
     }
     // Search already bounds available hits; no inventory scan is needed before
     // reserving room for session visibility filtering or first-search bootstrap.
     const searchWindow = searchesSessions
       ? MEMORY_SEARCH_POST_FILTER_MAX_CANDIDATES
       : query.resultLimit;
+    signal.throwIfAborted();
     const candidates = await active.manager.search(query.text, {
       maxResults: searchWindow,
       minScore: query.minScore,
@@ -117,6 +118,9 @@ export async function executeMemorySearchToolQuery(params: {
       onDebug: (debug) => runtimeDebug.push(debug),
       onPartialResults: params.onPartialResults
         ? (partialCandidates) => {
+            if (signal.aborted) {
+              return;
+            }
             params.onPartialResults?.(null);
             // Session visibility can change while semantic retrieval waits. A deadline
             // cannot reuse earlier session authority, so retain only durable memory files.
@@ -144,20 +148,25 @@ export async function executeMemorySearchToolQuery(params: {
         : undefined,
       ...(searchSources ? { sources: searchSources } : {}),
     });
+    signal.throwIfAborted();
     return {
       searched: { candidates, searchWindow },
       status: await readMemorySearchManagerStatus(active.manager, { includeCounts: false }),
     };
   };
 
-  const searched = await searchOnce();
-
-  return await finalizeMemorySearchToolQuery({
-    active,
-    ...searched,
-    ...queryContext,
-    runtimeDebug,
-  });
+  try {
+    const searched = await searchOnce();
+    return await finalizeMemorySearchToolQuery({
+      active,
+      ...searched,
+      ...queryContext,
+      runtimeDebug,
+    });
+  } finally {
+    // The search or visibility work may have settled before cancellation reached this continuation.
+    signal.throwIfAborted();
+  }
 }
 
 async function finalizeMemorySearchToolQuery(params: {
@@ -169,12 +178,16 @@ async function finalizeMemorySearchToolQuery(params: {
   searchSources: MemorySource[] | undefined;
   runtimeDebug: MemorySearchRuntimeDebug[];
   startedAt: number;
+  signal: AbortSignal;
   effectiveMode?: string;
 }) {
-  const { active, searched, query, visibility, searchSources, runtimeDebug, startedAt } = params;
+  const { active, searched, query, visibility, searchSources, runtimeDebug, startedAt, signal } =
+    params;
+  signal.throwIfAborted();
   const status =
     params.status ??
     (await readMemorySearchManagerStatus(active.manager, { includeCounts: false }));
+  signal.throwIfAborted();
   const pausedIndexIdentity = resolveMemoryIndexIdentityDiagnostic(status);
   // A pending format upgrade on an otherwise matching corpus degrades to
   // keyword-only results instead of pausing memory search; every other
@@ -206,7 +219,9 @@ async function finalizeMemorySearchToolQuery(params: {
     sandboxed: visibility.sandboxed,
     hits: searched.candidates,
     conversationRecall: query.conversationRecall,
+    signal,
   });
+  signal.throwIfAborted();
   if (searchSources) {
     const allowedSources = new Set(searchSources);
     filtered = filtered.filter((hit) => allowedSources.has(hit.source));

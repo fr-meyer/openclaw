@@ -24,6 +24,7 @@ import {
   resolveSandboxSessionToolsVisibility,
 } from "openclaw/plugin-sdk/session-visibility";
 import { normalizeOptionalLowercaseString as normalizeAgentIdForCompare } from "openclaw/plugin-sdk/string-coerce-runtime";
+import { racePromiseWithAbortSignal } from "openclaw/plugin-sdk/time-runtime";
 import { isActiveMemoryRecallSessionKey } from "./active-memory-recall-session.js";
 import {
   readSessionArchiveReasonFromHitPath,
@@ -147,12 +148,16 @@ export async function filterMemorySearchHitsBySessionVisibility(params: {
   conversationRecall?: ConversationRecallContext;
   /** Trusted control-plane calls may authorize only hits already scoped to this agent. */
   trustedAgentScope?: boolean;
+  signal?: AbortSignal;
 }): Promise<MemorySearchResult[]> {
+  params.signal?.throwIfAborted();
   // Session visibility owns transcript hits only. Loading the catalog here for
   // memory-only results decodes every saved session prompt on the Gateway loop.
   if (!params.hits.some((hit) => hit.source === "sessions")) {
     return params.conversationRecall?.corpus === "sessions" ? [] : params.hits;
   }
+  const awaitRead = async <T>(read: () => Promise<T>): Promise<T> =>
+    await racePromiseWithAbortSignal(read, params.signal, (signal) => signal.reason);
   const visibility = resolveEffectiveSessionToolsVisibility({
     cfg: params.cfg,
     sandboxed: params.sandboxed,
@@ -183,31 +188,38 @@ export async function filterMemorySearchHitsBySessionVisibility(params: {
     ),
   ];
   const archives = archiveNames.length
-    ? await loadArchivedSessionsAsync({
-        agentId: scopedAgentId,
-        archiveNames,
-        storePath: resolveStorePath(params.cfg.session?.store, { agentId: scopedAgentId }),
-      })
+    ? await awaitRead(() =>
+        loadArchivedSessionsAsync({
+          agentId: scopedAgentId,
+          archiveNames,
+          storePath: resolveStorePath(params.cfg.session?.store, { agentId: scopedAgentId }),
+        }),
+      )
     : [];
+  params.signal?.throwIfAborted();
   const archivedSessionsByName = new Map(archives.map((archive) => [archive.archiveName, archive]));
-  const guard = params.requesterSessionKey
-    ? await createSessionVisibilityGuard({
-        action: "history",
-        requesterSessionKey: params.requesterSessionKey,
-        requesterAgentId,
-        mainSessionKey:
-          requesterAgentId &&
-          (!params.sandboxed || resolveSandboxSessionToolsVisibility(params.cfg) === "all")
-            ? resolveCanonicalMainSessionKey({
-                agentId: requesterAgentId,
-                mainKey: params.cfg.session?.mainKey,
-                sessionScope: params.cfg.session?.scope,
-              })
-            : undefined,
-        visibility,
-        a2aPolicy,
-      })
+  const { requesterSessionKey } = params;
+  const guard = requesterSessionKey
+    ? await awaitRead(() =>
+        createSessionVisibilityGuard({
+          action: "history",
+          requesterSessionKey,
+          requesterAgentId,
+          mainSessionKey:
+            requesterAgentId &&
+            (!params.sandboxed || resolveSandboxSessionToolsVisibility(params.cfg) === "all")
+              ? resolveCanonicalMainSessionKey({
+                  agentId: requesterAgentId,
+                  mainKey: params.cfg.session?.mainKey,
+                  sessionScope: params.cfg.session?.scope,
+                })
+              : undefined,
+          visibility,
+          a2aPolicy,
+        }),
+      )
     : null;
+  params.signal?.throwIfAborted();
 
   const conversationRecall = params.conversationRecall;
   const trustedAgentScope = Boolean(
@@ -246,14 +258,14 @@ export async function filterMemorySearchHitsBySessionVisibility(params: {
       sessionIds.add(parsedId);
     }
   }
-  const { store: combinedSessionStore, storePath } = await loadMemorySearchSessionStore(
-    params.cfg,
-    {
+  const { store: combinedSessionStore, storePath } = await awaitRead(() =>
+    loadMemorySearchSessionStore(params.cfg, {
       agentId: scopedAgentId,
       sessionKeys: [...sessionKeys],
       sessionIds: [...sessionIds],
-    },
+    }),
   );
+  params.signal?.throwIfAborted();
   const recallAgentId = anchorSessionKey
     ? resolveSessionAgentIdStrict({ sessionKey: anchorSessionKey, config: params.cfg })
     : undefined;
@@ -426,7 +438,8 @@ export async function filterMemorySearchHitsBySessionVisibility(params: {
       identity.stem === anchorSessionId &&
       normalizedOwnerAgentId === normalizeAgentIdForCompare(recallAgentId)
     ) {
-      const cutoff = await resolveAnchorResetCutoff();
+      const cutoff = await awaitRead(resolveAnchorResetCutoff);
+      params.signal?.throwIfAborted();
       allowResetAnchor = cutoff?.state === "valid" && hit.endLine < cutoff.cutoffLine;
     }
     const allowed = areSessionKeysAllowed(keys, archiveReason === "reset" || allowResetAnchor);
@@ -435,5 +448,6 @@ export async function filterMemorySearchHitsBySessionVisibility(params: {
     }
     next.push(hit);
   }
+  params.signal?.throwIfAborted();
   return next;
 }
