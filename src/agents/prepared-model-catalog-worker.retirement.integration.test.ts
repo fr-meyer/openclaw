@@ -30,11 +30,15 @@ import {
   REF_ONLY_TOKEN_ENV,
   UNRELATED_PLUGIN_ID,
   UNRELATED_PLUGIN_WORKER_MARKER_ENV,
+  writeFixtureFiles,
   writeFixturePlugin,
   writeUnrelatedFixturePlugin,
 } from "./prepared-model-catalog-worker.test-support.js";
 import { materializePreparedModelCatalogOwner } from "./prepared-model-catalog.js";
-import { loadPreparedModelRuntimeAuth } from "./prepared-model-runtime-auth.js";
+import {
+  getPreparedModelFullCatalogAuth,
+  loadPreparedModelRuntimeAuth,
+} from "./prepared-model-runtime-auth.js";
 import {
   getPreparedModelRuntimeSnapshot,
   publishPreparedModelRuntimeSnapshot,
@@ -156,6 +160,89 @@ function createScopedCatalogWorkspace(prefix: string) {
   });
   return { root, agentDir, workspaceDir, env };
 }
+it.each([
+  { slot: "memory", kind: "memory", scoped: false },
+  { slot: "contextEngine", kind: "context-engine", scoped: true },
+] as const)(
+  "discovers a manifest-declared provider without loading the selected $slot plugin",
+  async ({ slot, kind, scoped }) => {
+    const fixture = createScopedCatalogWorkspace("openclaw-manifest-synthetic-auth-");
+    const { root, agentDir, workspaceDir } = fixture;
+    const provider = "manifest-local-fixture";
+    const baseUrl = "https://manifest-fixture.invalid/v1";
+    const bundledRoot = path.join(root, "extensions");
+    const pluginDir = path.join(bundledRoot, provider);
+    const unrelatedMarker = path.join(root, "unrelated-worker-plugin.txt");
+    fs.mkdirSync(pluginDir, { recursive: true });
+    writeFixtureFiles(pluginDir, {
+      "package.json": {
+        name: provider,
+        version: "1.0.0",
+        type: "commonjs",
+        openclaw: {
+          extensions: ["./index.cjs"],
+          build: { bundledDist: false, runtimeFormat: "cjs" },
+        },
+      },
+      "index.cjs": `module.exports = {
+  id: ${JSON.stringify(provider)},
+  register(api) { api.registerProvider(require("./discovery.cjs")); },
+};`,
+      "discovery.cjs": `module.exports = {
+  id: ${JSON.stringify(provider)}, label: "Manifest fixture", auth: [],
+  resolveSyntheticAuth: ({ providerConfig }) => providerConfig
+    ? { apiKey: "local-fixture-not-real", source: "fixture", mode: "api-key" }
+    : undefined,
+  catalog: { run: () => ({ provider: {
+    api: "openai-completions", baseUrl: ${JSON.stringify(baseUrl)},
+    models: [{ id: "discovered", name: "Discovered model" }],
+  } }) },
+};`,
+      "openclaw.plugin.json": {
+        id: provider,
+        providers: [provider],
+        syntheticAuthRefs: [provider],
+        activation: { onStartup: false },
+        providerCatalogEntry: "./discovery.cjs",
+        modelCatalog: { discovery: { [provider]: "refreshable" } },
+        configSchema: { type: "object", properties: {} },
+      },
+    });
+    const unrelatedPluginFile = writeUnrelatedFixturePlugin(root, kind);
+    const config: OpenClawConfig = {
+      models: { providers: { [provider]: { api: "openai-completions", baseUrl, models: [] } } },
+      plugins: {
+        allow: [provider, UNRELATED_PLUGIN_ID],
+        entries: { [provider]: { enabled: true }, [UNRELATED_PLUGIN_ID]: { enabled: true } },
+        load: { paths: [unrelatedPluginFile] },
+        slots: { [slot]: UNRELATED_PLUGIN_ID },
+      },
+    };
+    const env = {
+      ...fixture.env,
+      OPENCLAW_BUNDLED_PLUGINS_DIR: bundledRoot,
+      OPENCLAW_TEST_TRUST_BUNDLED_PLUGINS_DIR: "1",
+      OPENCLAW_DISABLE_BUNDLED_PLUGINS: undefined,
+      [UNRELATED_PLUGIN_WORKER_MARKER_ENV]: unrelatedMarker,
+    };
+    const snapshot = await publishPreparedModelRuntimeSnapshot(
+      { agentId: "main", agentDir, inheritedAuthDir: agentDir, workspaceDir, config, env },
+      { provenance: "configured", catalogMode: "static" },
+    );
+    const catalog = expectDefined(
+      await snapshot.loadFullModelCatalog?.({
+        refresh: true,
+        wait: true,
+        ...(scoped ? { providerIds: [provider] } : {}),
+      }),
+      "completed fixture catalog",
+    );
+    expect(catalog.entries).toContainEqual(catalogEntry("discovered", { provider }));
+    expect(getPreparedModelFullCatalogAuth(catalog)?.authModes[provider]).toBe("api_key");
+    expect(fs.existsSync(unrelatedMarker)).toBe(false);
+  },
+);
+
 function expectScopedModelResponse(
   respond: RespondFn,
   provider = PROVIDER_ID,
@@ -329,6 +416,7 @@ it("keeps models.list responsive and aborts superseded held discovery", async ({
       "abort\njoined\n",
     );
     await waitForWorkers();
+    expect(fs.existsSync(unrelatedMarker)).toBe(false);
   } finally {
     fs.rmSync(hold, { force: true });
     auth.close();
