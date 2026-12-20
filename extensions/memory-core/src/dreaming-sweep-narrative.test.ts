@@ -73,6 +73,7 @@ async function createSweep(
     failRemReport?: boolean;
     narrativeGate?: Promise<void>;
     timeoutSeconds?: number | null;
+    triggerAgentId?: string;
     managedBackground?: boolean;
     remLookbackDays?: number;
   } = {},
@@ -96,6 +97,7 @@ async function createSweep(
     const phase = options.failRemReport ? "rem" : "deep";
     await fs.writeFile(path.join(workspaceDir, "memory", "dreaming", phase), "not a directory");
   }
+  const agentId = options.triggerAgentId ?? "main";
   const config: OpenClawConfig = {
     agents: {
       defaults: {
@@ -104,7 +106,10 @@ async function createSweep(
           ? {}
           : { timeoutSeconds: options.timeoutSeconds ?? 180 }),
       },
-      entries: { main: { workspace: workspaceDir } },
+      entries: {
+        main: { workspace: workspaceDir },
+        ...(agentId === "main" ? {} : { [agentId]: { workspace: workspaceDir } }),
+      },
     },
     plugins: {
       entries: {
@@ -208,12 +213,12 @@ async function createSweep(
     trigger: "heartbeat" | "cron" = "heartbeat",
     reportProgress?: (detail?: string) => void,
   ) => {
-    const sessionKey = "agent:main:main";
+    const sessionKey = `agent:${agentId}:main`;
     return await beforeReply(
       { cleanedBody: MEMORY_DREAMING_SYSTEM_EVENT_TEXT },
       {
         trigger,
-        agentId: "main",
+        agentId,
         workspaceDir,
         sessionKey,
         ...(reportProgress ? { reportProgress } : {}),
@@ -275,6 +280,34 @@ function diaryEntryCount(dreams: string): number {
 }
 
 describe("dreaming sweep diary publication", () => {
+  it.each(["heartbeat", "cron"] as const)(
+    "uses the triggering agent and configured narrative budget on a shared workspace (%s)",
+    async (trigger) => {
+      const sweep = await createSweep({
+        triggerAgentId: "researcher",
+        timeoutSeconds: 75,
+        managedBackground: trigger === "cron",
+      });
+      sweep.resolveTimeout.mockReturnValue(75_000);
+      if (trigger === "cron") {
+        await sweep.service.start(sweep.serviceContext);
+      }
+      try {
+        expectHandled(await sweep.run(trigger));
+        expect(expectNarrative(sweep)).toMatchObject({
+          agentId: "researcher",
+          timeoutMs: 75_000,
+        });
+        expect(sweep.resolveTimeout).toHaveBeenCalledWith({ cfg: sweep.config });
+      } finally {
+        if (trigger === "cron") {
+          await sweep.service.stop?.(sweep.serviceContext);
+        }
+      }
+      expect(diaryEntryCount(await sweep.readDreams())).toBe(1);
+    },
+  );
+
   it("retains the bounded consolidation timeout when agents.defaults.timeoutSeconds is absent", async () => {
     const sweep = await createSweep({ promote: true, timeoutSeconds: null });
 
