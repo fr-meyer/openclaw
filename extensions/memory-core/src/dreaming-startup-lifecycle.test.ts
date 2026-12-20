@@ -1,4 +1,5 @@
 import type { OpenClawConfig } from "openclaw/plugin-sdk/config-contracts";
+import { MEMORY_DREAMING_SYSTEM_EVENT_TEXT } from "openclaw/plugin-sdk/memory-core-host-status";
 import type { OpenClawPluginServiceContext } from "openclaw/plugin-sdk/plugin-entry";
 import { createTestPluginServiceScheduler } from "openclaw/plugin-sdk/plugin-test-api";
 import {
@@ -86,6 +87,7 @@ async function createStartedPlugin(
   });
   return {
     logger,
+    hooks,
     start: () => hooks.runGatewayStart({ port: 0 }, context),
     stop: () => service.stop?.(context),
     async dispose() {
@@ -162,6 +164,45 @@ function createSharedCron() {
 }
 
 describe("dreaming startup lifecycle", () => {
+  it("keeps ordinary reply hooks out of managed Dreaming scheduling", async () => {
+    const { cron, jobs } = createSharedCron();
+    const plugin = await createStartedPlugin({ frequency: "0 3 * * *", getCron: () => cron });
+    try {
+      await vi.advanceTimersByTimeAsync(0);
+      expect(cron.list).toHaveBeenCalledOnce();
+      expect(jobs).toEqual([
+        expect.objectContaining({
+          declarationKey: "memory-core:memory-dreaming-promotion",
+          enabled: true,
+          schedule: { kind: "cron", expr: "0 3 * * *" },
+          sessionTarget: "isolated",
+          wakeMode: "now",
+          payload: {
+            kind: "agentTurn",
+            message: MEMORY_DREAMING_SYSTEM_EVENT_TEXT,
+            lightContext: true,
+          },
+          delivery: { mode: "none" },
+        }),
+      ]);
+      const scheduled = structuredClone(jobs);
+
+      for (const trigger of ["user", "heartbeat", "cron"] as const) {
+        const context = { trigger, agentId: "main" };
+        expect(plugin.hooks.hasHooks("before_agent_reply", context)).toBe(trigger !== "user");
+        expect(
+          await plugin.hooks.runBeforeAgentReply({ cleanedBody: "ordinary reminder" }, context),
+        ).toBeUndefined();
+      }
+
+      await vi.advanceTimersByTimeAsync(1);
+      expect(cron.list).toHaveBeenCalledOnce();
+      expect(jobs).toEqual(scheduled);
+    } finally {
+      await plugin.dispose();
+    }
+  });
+
   it("orders different module generations so stale reconciliation cannot overwrite the successor", async () => {
     const { cron, jobs } = createSharedCron();
     const entered = Promise.withResolvers<void>();
