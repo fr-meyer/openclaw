@@ -205,6 +205,33 @@ describe("startGatewayEarlyRuntime", () => {
     expect(mocks.detachSkillsWatchers).not.toHaveBeenCalled();
   });
 
+  it("unregisters skills changes and joins watcher detach before process exit", async () => {
+    const earlyRuntime = await startRuntime();
+    const detached = createDeferredCore();
+    const order: string[] = [];
+    mocks.skillsChangeUnsub.mockImplementationOnce(() => {
+      order.push("unregister");
+    });
+    mocks.detachSkillsWatchers.mockImplementationOnce(() => {
+      order.push("detach");
+      return detached.promise;
+    });
+
+    const stopping = earlyRuntime.skillsChangeUnsub({ exitAfterClose: true }).then(() => {
+      order.push("stopped");
+    });
+    try {
+      await Promise.resolve();
+      expect(order).toEqual(["unregister", "detach"]);
+      expect(mocks.detachSkillsWatchers).toHaveBeenCalledOnce();
+      expect(mocks.closeSkillsWatchers).not.toHaveBeenCalled();
+    } finally {
+      detached.resolve();
+      await stopping;
+    }
+    expect(order).toEqual(["unregister", "detach", "stopped"]);
+  });
+
   it("publishes acquired discovery before a later startup failure", async () => {
     const startupError = new Error("remote skills registry failed");
     const discovery = { update: async () => {}, stop: vi.fn() };
