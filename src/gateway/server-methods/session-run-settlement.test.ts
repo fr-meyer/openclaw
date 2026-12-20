@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, expect, it, onTestFinished, vi } from "vitest";
 import { bindGatewayContextResolver } from "../../plugins/runtime/gateway-request-scope.js";
+import { withSessionTurn } from "../../sessions/session-controller.admission.js";
 import {
   beginSessionEffect,
   captureSessionTarget,
@@ -11,9 +12,13 @@ import {
   releaseSessionControllerClaim,
   retireSessionControllerInput,
 } from "../../sessions/session-controller.mailbox.js";
-import { getRpcSource } from "../../sessions/session-controller.rpc-sources.js";
+import {
+  getRpcSource,
+  isRpcSourceWaitingForTurn,
+  registerRpcSource,
+} from "../../sessions/session-controller.rpc-sources.js";
 import { registerChatAbortController } from "../chat-abort.js";
-import { claimRpcSourceForTest } from "../test-helpers.rpc-source.js";
+import { claimRpcSourceForTest, createRpcSourceForTest } from "../test-helpers.rpc-source.js";
 import { waitForTerminalSessionRunSettlement } from "./session-run-settlement.js";
 
 beforeEach(() => vi.useFakeTimers());
@@ -90,6 +95,53 @@ it("leaves live runs to the existing active-work gate", async () => {
     registration.cleanup();
     admission.release();
   }
+});
+
+it("keeps an accepted queued command when lifecycle settlement refuses live work", async () => {
+  const { target, controllerTarget, admit } = fixture();
+  const runId = "queued-command";
+  const source = createRpcSourceForTest(
+    {},
+    {
+      runId,
+      storeScope: target.storePath,
+      sessionKey: target.canonicalKey,
+      sessionId: target.sessionId,
+      agentId: target.agentId,
+      phase: "waiting",
+    },
+  );
+  registerRpcSource(runId, source);
+  const live = await admit();
+  try {
+    expect(isRpcSourceWaitingForTurn(source)).toBe(true);
+    expect(await waitForTerminalSessionRunSettlement(target)).toBe(false);
+    expect(getRpcSource(runId)).toBe(source);
+    expect(isRpcSourceWaitingForTurn(source)).toBe(true);
+    expect(source.input.custody.rpcAccepted).toBe(true);
+    expect(live.isActive()).toBe(true);
+  } finally {
+    live.release();
+  }
+
+  const execute = vi.fn();
+  const turn = withSessionTurn(
+    {
+      target: controllerTarget,
+      sessionKey: target.canonicalKey,
+      sessionId: target.sessionId,
+      controllerInput: source.input,
+    },
+    async (operation) => {
+      expect(operation).toBe(source.input.claim?.operation);
+      expect(operation?.hasOwnedSessionId(target.sessionId)).toBe(true);
+      expect(getRpcSource(runId)).toBe(source);
+      execute();
+    },
+  );
+  await vi.advanceTimersByTimeAsync(0);
+  await turn;
+  expect(execute).toHaveBeenCalledOnce();
 });
 
 it.each(["pending", "persistence"] as const)(
