@@ -188,6 +188,12 @@ describe("gateway register option collisions", () => {
       opts: { timeout: "40000" },
     },
     {
+      name: "inherits parent --port for gateway health",
+      argv: ["--port", "19083", "health", "--json"],
+      method: "health",
+      opts: { localPortOverride: 19083 },
+    },
+    {
       name: "projects gateway suspend --port and request id",
       argv: ["suspend", "--request-id", "host-operation", "--port", "19086", "--json"],
       method: "gateway.suspend.prepare",
