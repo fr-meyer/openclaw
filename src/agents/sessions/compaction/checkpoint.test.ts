@@ -5,7 +5,11 @@ import {
   type StreamFn,
 } from "@openclaw/llm-core";
 import { describe, expect, it, vi } from "vitest";
+import { createMessageEntry } from "../../../../packages/agent-core/src/harness/compaction/compaction.test-support.js";
+import { prepareCompaction } from "../../../../packages/agent-core/src/harness/compaction/compaction.js";
 import { createFileOps } from "../../../../packages/agent-core/src/harness/compaction/file-operations.js";
+import { assistant, user } from "../../../../packages/agent-core/src/harness/compaction/shard-fixtures.test-support.js";
+import { buildSessionContext } from "../../../../packages/agent-core/src/harness/session/session.js";
 import type { AgentMessage } from "../../../../packages/agent-core/src/types.js";
 import { estimateMessageTokenPressure } from "../context-token-pressure.js";
 import type { SessionEntry } from "../session-manager-types.js";
@@ -693,6 +697,80 @@ describe("checkpoint compaction", () => {
 });
 
 describe("checkpoint inputs", () => {
+  it.each([
+    undefined,
+    { kind: "external_user" },
+    { kind: "realtime_voice", sourceChannel: "talk" },
+  ] as const)(
+    "preserves the admitted human request through checkpoint replay (%j)",
+    async (provenance) => {
+      const request = "Review the fixture before continuing.";
+      const operator = Object.assign(user("Operator context.", 7), {
+        operatorMessage: { turnScoped: true },
+      });
+      const messages: AgentMessage[] = [
+        Object.assign(
+          user(request, 1, { senderId: "fixture-owner" }),
+          provenance ? { provenance } : {},
+        ),
+        assistant("Review started.", { timestamp: 2 }),
+        Object.assign(user("Worker update.", 3), { provenance: { kind: "inter_session" } }),
+        Object.assign(user("Scheduler status.", 4, { senderId: "fixture-scheduler" }), {
+          provenance: { kind: "internal_system" },
+        }),
+        Object.assign(user("Future-origin status.", 5), { provenance: { kind: "future_origin" } }),
+        Object.assign(user("Host-generated status.", 6), { synthetic: true as const }),
+        operator,
+        assistant("Waiting for review.", { timestamp: 8 }),
+      ];
+      const entries = messages.map(createMessageEntry);
+      const original = structuredClone(entries);
+      const prepared = prepareCompaction(
+        entries,
+        { enabled: true, reserveTokens: 1_000, keepRecentTokens: 1 },
+        "unresolved",
+        { requestBoundary: { entryId: "entry-0", preserve: false } },
+      );
+      if (!prepared.ok || !prepared.value) {
+        throw new Error("expected a compactable history");
+      }
+      expect(prepared.value.requestSelection).toEqual({ state: "unresolved", request });
+      expect(prepared.value.turnPrefixMessages).toEqual([operator]);
+
+      const indexed = collectCheckpointMessages(entries, prepared.value, (message) =>
+        entries.find((entry) => entry.type === "message" && entry.message === message),
+      );
+      expect(indexed.map(({ origin, text }) => [origin, text])).toEqual([
+        ["User", request],
+        ["Inter-session input", "Worker update."],
+      ]);
+      const result = await runCheckpointCompaction({
+        preparation: prepared.value,
+        source: { messages: indexed },
+        toolNames: new Set(),
+        warm: async () => reply(checkpointText({ "Pending asks": "- Review the fixture. [m:1]" })),
+        signal: new AbortController().signal,
+      });
+      expect(result.details).toMatchObject({ latestUnresolvedUserRequest: request });
+      const replay = buildSessionContext([
+        ...entries,
+        {
+          type: "compaction",
+          id: "fixture-checkpoint",
+          parentId: entries.at(-1)?.id ?? null,
+          timestamp: new Date(9).toISOString(),
+          ...result,
+        },
+      ]);
+      expect(replay.messages[0]).toMatchObject({
+        role: "compactionSummary",
+        summary: expect.stringContaining(request),
+      });
+      expect(replay.messages.at(-1)).toEqual(messages.at(-1));
+      expect(entries).toEqual(original);
+    },
+  );
+
   it("indexes external, unmarked and inter-session users but not cron or internal input", () => {
     const messages = [
       ["  \ttelegram ask\n\n", undefined],
