@@ -4,6 +4,7 @@ import {
   extractStableChangelogSection,
   findAppcastWithdrawal,
   parseStableReleaseTag,
+  verifyReleaseEvidenceChecksum,
   verifyStableMainCloseout,
 } from "../scripts/lib/stable-release-closeout.mjs";
 
@@ -311,6 +312,24 @@ describe("stable release closeout", () => {
     );
   });
 
+  it("binds release evidence checksums to one filename and its bytes", () => {
+    const assetName = "release-manifest.json";
+    const text = "fixture release evidence";
+    const assetBytes = Buffer.from(text);
+    const checksum = `${sha256(text)}  ${assetName}\n`;
+
+    expect(() => verifyReleaseEvidenceChecksum({ assetName, assetBytes, checksum })).not.toThrow();
+    for (const invalid of [
+      checksum.replace(assetName, "another-file.json"),
+      `${checksum}${checksum}`,
+      `${sha256("different fixture evidence")}  ${assetName}\n`,
+    ]) {
+      expect(() =>
+        verifyReleaseEvidenceChecksum({ assetName, assetBytes, checksum: invalid }),
+      ).toThrow(`Release evidence checksum must bind exactly ${assetName} and its bytes.`);
+    }
+  });
+
   it("rejects replay with a noncanonical recorded appcast hash", () => {
     const { manifest, params } = shippedSeptemberReplayFixture;
     rejects(
@@ -318,6 +337,21 @@ describe("stable release closeout", () => {
       appcastEvidenceError,
     );
   });
+
+  it.each(["stableSoakWaiver", "laneWaiver"] as const)(
+    "refuses replay of a historical %s receipt",
+    (field) => {
+      const { manifest, params } = shippedSeptemberReplayFixture;
+      const existingManifest = { ...manifest, [field]: "historical fixture waiver" };
+      const recorded = JSON.stringify(existingManifest);
+
+      rejects(
+        { ...params, existingManifest },
+        "Historical waiver-bearing closeout receipt replay is unsupported. Preserve the recorded manifest and checksum; a fresh validation run cannot replace their published binding.",
+      );
+      expect(JSON.stringify(existingManifest)).toBe(recorded);
+    },
+  );
 
   describe("withdrawn macOS appcast", () => {
     const version = thinVersion;

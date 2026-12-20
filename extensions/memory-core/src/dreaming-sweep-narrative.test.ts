@@ -91,8 +91,8 @@ async function createSweep(
   await configureMemoryCoreDreamingStateForTests();
   vi.spyOn(Date, "now").mockReturnValue(NOW_MS);
   vi.mocked(listMemoryArtifactProvenance).mockResolvedValue([]);
-  await fs.mkdir(path.join(workspaceDir, "memory"), { recursive: true });
   if (!options.empty) {
+    await fs.mkdir(path.join(workspaceDir, "memory"), { recursive: true });
     await fs.writeFile(
       path.join(workspaceDir, "memory", `${DAY}.md`),
       `# ${DAY}\n\n- ${FRAGMENT}\n`,
@@ -596,7 +596,8 @@ describe("dreaming sweep diary publication", () => {
       const writeReport = vi
         .spyOn(dreamingMarkdown, "writeDeepDreamingReport")
         .mockResolvedValue(undefined);
-      const runtime = createPluginRuntimeMock({ config: { current: () => current } });
+      const currentConfig = vi.fn(() => current);
+      const runtime = createPluginRuntimeMock({ config: { current: currentConfig } });
       const on = vi.fn();
       const logger = { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() };
       registerShortTermPromotionDreaming(
@@ -612,6 +613,7 @@ describe("dreaming sweep diary publication", () => {
         ),
       );
 
+      expect(currentConfig).toHaveBeenCalled();
       expect(logger.error).not.toHaveBeenCalled();
       expect(writeFailureEvent).not.toHaveBeenCalled();
       expect(writeFallback).not.toHaveBeenCalled();
@@ -635,12 +637,17 @@ describe("dreaming sweep diary publication", () => {
     },
   );
 
-  it("does not invent a diary entry for an empty sweep", async () => {
+  it("does not create workspace memory or a diary for an empty sweep", async () => {
     const sweep = await createSweep({ empty: true });
     expectHandled(await sweep.run());
     expect(sweep.narratives).toHaveLength(0);
-    const dreams = await sweep.readDreams();
-    expect(diaryEntryCount(dreams)).toBe(0);
+    expect(sweep.logger.error).not.toHaveBeenCalled();
+    await expect(fs.access(path.join(sweep.workspaceDir, "memory"))).rejects.toMatchObject({
+      code: "ENOENT",
+    });
+    await expect(fs.access(path.join(sweep.workspaceDir, "DREAMS.md"))).rejects.toMatchObject({
+      code: "ENOENT",
+    });
   });
 
   it("reports semantic progress across ingestion, phases, and workspace completion when provided", async () => {
