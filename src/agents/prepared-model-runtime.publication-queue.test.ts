@@ -3,6 +3,7 @@ import {
   createSqliteReadOnlyWorkerScope,
   readOnlyWorkerScope,
 } from "../infra/sqlite-readonly-worker-context.js";
+import { PreparedModelRuntimePublicationSupersededError } from "./prepared-model-runtime.errors.js";
 import { PreparedModelRuntimePublicationQueue } from "./prepared-model-runtime.publication-queue.js";
 
 test("queued model publication does not inherit the caller's temporary SQLite readers", async () => {
@@ -25,4 +26,20 @@ test("queued model publication does not inherit the caller's temporary SQLite re
     unblock.resolve();
     await Promise.all([first, publication, queue.settle()]);
   }
+});
+
+test("rejects a joined refresh that loses its claim before publication completes", async () => {
+  const queue = new PreparedModelRuntimePublicationQueue();
+  const publication = Promise.withResolvers<void>();
+  let isCurrent = true;
+  const joined = queue.complete(publication.promise, () => isCurrent, {
+    joinSupersedingPublication: true,
+  });
+  const rejected = expect(joined).rejects.toBeInstanceOf(
+    PreparedModelRuntimePublicationSupersededError,
+  );
+
+  isCurrent = false;
+  publication.resolve();
+  await rejected;
 });
