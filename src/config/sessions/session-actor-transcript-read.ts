@@ -69,6 +69,7 @@ export function captureSessionActorTranscriptRead(
         throw new Error("Session transcript window is unavailable");
       }
       let actor: SessionActor | undefined;
+      let result: SessionActorMemoryHistoryReads[Key]["output"];
       try {
         actor = direct
           ? selected.actor
@@ -81,15 +82,20 @@ export function captureSessionActorTranscriptRead(
         if (!actor) {
           throw new Error("Session transcript window is unavailable");
         }
-        return await actor.storage!.read(
+        authority.assertCurrent();
+        result = await actor.storage!.read(
           { type, input: { admission, ...input, sessionId: target.sessionId } },
           authority,
         );
+        actor.assertReadable();
       } finally {
         if (actor && !direct) {
           await actor.release();
         }
       }
+      // A borrowed sibling can finish releasing after the captured authority is revoked.
+      authority.assertCurrent();
+      return result;
     },
   };
 }

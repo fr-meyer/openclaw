@@ -21,6 +21,7 @@ import { formatHelpExamples } from "../help-format.js";
 import { parseOptionalPositiveInteger } from "../parse-positive-integer.js";
 import { parseTimeoutMsWithFallback } from "../parse-timeout.js";
 import { setCommandJsonMode } from "../program/json-mode.js";
+import { callGatewayVerifiedRead } from "./call.js";
 import type { GatewayDiscoverOpts } from "./discover.js";
 import { gatewayAction } from "./gateway-action.js";
 import { isGatewayMachineOutput } from "./output-mode.js";
@@ -63,11 +64,15 @@ async function callGatewayReadOnlyCliUnlessAborted(
   method: string,
   opts: GatewayRpcOpts,
   params?: unknown,
+  verifiedBootId?: string,
 ): Promise<{ result: unknown } | undefined> {
   const signal = getAsyncWorkSignal();
   let result: unknown;
   try {
-    result = await callGatewayReadOnlyCli(method, opts, params);
+    result =
+      verifiedBootId === undefined
+        ? await callGatewayReadOnlyCli(method, opts, params)
+        : await callGatewayVerifiedRead(method, opts, params, verifiedBootId);
   } catch (error) {
     if (!signal?.aborted) {
       throw error;
@@ -265,6 +270,10 @@ export function registerGatewayCli(program: Command) {
         "--expect-url <url>",
         "Fail if the resolved Gateway URL differs; preserves configured authentication",
       )
+      .option(
+        "--verified-read <boot-id>",
+        "Require this Gateway boot ID for a read-only call. Requires --expect-url",
+      )
       .option("--params <json>", "JSON object string for params", "{}")
       .option(
         "--admin",
@@ -286,8 +295,12 @@ export function registerGatewayCli(program: Command) {
           // print a reply that lands after it. Generic calls can execute writes,
           // so their settlement receipt is preserved during cleanup.
           const abortable = isReadOnlyGatewayCliCall(method, params);
+          const verifiedBootId: string | undefined = opts.verifiedRead;
+          if (verifiedBootId !== undefined && (!abortable || rpcOpts.admin)) {
+            throw new Error("--verified-read requires a supported read-only method without --admin.");
+          }
           const reply = abortable
-            ? await callGatewayReadOnlyCliUnlessAborted(method, rpcOpts, params)
+            ? await callGatewayReadOnlyCliUnlessAborted(method, rpcOpts, params, verifiedBootId)
             : { result: await callGatewayReadOnlyCli(method, rpcOpts, params) };
           if (!reply) {
             return;
@@ -298,8 +311,9 @@ export function registerGatewayCli(program: Command) {
             return;
           }
           const rich = isRich();
+          const label = verifiedBootId === undefined ? "Gateway call" : "Gateway verified read";
           defaultRuntime.log(
-            `${colorize(rich, theme.heading, "Gateway call")}: ${colorize(rich, theme.muted, String(method))}`,
+            `${colorize(rich, theme.heading, label)}: ${colorize(rich, theme.muted, String(method))}`,
           );
           defaultRuntime.writeJson(result);
         }, "Gateway call failed"),

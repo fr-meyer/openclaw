@@ -281,6 +281,28 @@ describe("gateway register option collisions", () => {
     expectCliError("Use either --url or --port, not both.");
   });
 
+  it.each([
+    { method: "gateway.workerNamespace.get", options: [] },
+    { method: "cron.add", options: [] },
+    { method: "health", options: ["--admin"] },
+  ])("refuses unsupported verified read arguments for $method without dispatch", async ({
+    method,
+    options,
+  }) => {
+    await parse(
+      "call",
+      method,
+      ...options,
+      "--verified-read",
+      "fixture-boot",
+      "--expect-url",
+      "ws://localhost",
+    );
+
+    expect(callGatewayCli).not.toHaveBeenCalled();
+    expectCliError(expect.stringContaining("--verified-read requires a supported read-only method"));
+  });
+
   it("uses the effective local port and timeout for gateway health auth diagnostics", async () => {
     const authError = new Error("gateway auth required");
     callGatewayCli.mockRejectedValueOnce(authError);

@@ -16,6 +16,8 @@ export type GatewayRpcExtraOptions = {
   mode?: Parameters<typeof callGateway>[0]["mode"];
   deviceIdentity?: Parameters<typeof callGateway>[0]["deviceIdentity"];
   signal?: Parameters<typeof callGateway>[0]["signal"];
+  onHelloOk?: Parameters<typeof callGateway>[0]["onHelloOk"];
+  assertDispatchCurrent?: Parameters<typeof callGateway>[0]["assertDispatchCurrent"];
   expectFinal?: boolean;
   progress?: boolean;
   scopes?: Parameters<typeof callGateway>[0]["scopes"];
@@ -99,6 +101,8 @@ export async function callGatewayFromCliRuntime<T = Record<string, unknown>>(
         password: opts.password,
         method,
         onResponse: extra?.onResponse,
+        onHelloOk: extra?.onHelloOk,
+        assertDispatchCurrent: extra?.assertDispatchCurrent,
         params,
         deviceIdentity: extra?.deviceIdentity,
         beforeDeviceIdentityLoad: prepareCliGatewayStateAccess,
