@@ -267,59 +267,63 @@ it("delivers a burst of workspace changes without exhausting row preparation", a
   );
 });
 
-it("publishes lifecycle rows after their producer drains and before publication shutdown", async () => {
-  const cfg = { agents: { entries: { main: {} } } };
-  setRuntimeConfigSnapshot(cfg);
-  const sessionKey = "agent:main:lifecycle-publication";
-  const projection = createSessionRowProjectionFixture({
-    cfg,
-    storePath: "/synthetic/lifecycle-publication.sqlite",
-    store: { [sessionKey]: { sessionId: "lifecycle-session", updatedAt: 1, label: "Collector A" } },
-  });
-  const entered = createDeferredCore();
-  const release = createDeferredCore();
-  projection.withPreparedExactRows = async (queries, consume) => {
-    entered.resolve();
-    await release.promise;
-    return readPreparedSessionRows(projection, () => true, queries, consume);
-  };
-  const order: string[] = [];
-  const broadcastToConnIds = vi.fn(() => order.push("publication"));
-  const handler = createLifecycleEventBroadcastHandler({
-    broadcastToConnIds,
-    sessionEventSubscribers: { getAll: () => new Set(["viewer"]) },
-    getSessionRowProjection: () => projection,
-  });
-  const producer = new AsyncWorkScope();
-  const publication = producer.run(() => handler({ sessionKey, reason: "rename" }));
-  onTestFinished(async () => {
-    release.resolve();
-    await Promise.allSettled([publication]);
+it.each(["rename", "subagent-status"] as const)(
+  "publishes %s lifecycle rows after their producer drains and before publication shutdown",
+  async (reason) => {
+    const cfg = { agents: { entries: { main: {} } } };
+    setRuntimeConfigSnapshot(cfg);
+    const sessionKey = "agent:main:lifecycle-publication";
+    const projection = createSessionRowProjectionFixture({
+      cfg,
+      storePath: "/synthetic/lifecycle-publication.sqlite",
+      store: { [sessionKey]: { sessionId: "lifecycle-session", updatedAt: 1, label: "Collector A" } },
+    });
+    const entered = createDeferredCore();
+    const release = createDeferredCore();
+    projection.withPreparedExactRows = async (queries, consume) => {
+      entered.resolve();
+      await release.promise;
+      return readPreparedSessionRows(projection, () => true, queries, consume);
+    };
+    const order: string[] = [];
+    const broadcastToConnIds = vi.fn(() => order.push("publication"));
+    const handler = createLifecycleEventBroadcastHandler({
+      broadcastToConnIds,
+      sessionEventSubscribers: { getAll: () => new Set(["viewer"]) },
+      getSessionRowProjection: () => projection,
+    });
+    const producer = new AsyncWorkScope();
+    const publication = producer.run(() => handler({ sessionKey, reason }));
+    onTestFinished(async () => {
+      release.resolve();
+      await Promise.allSettled([publication]);
+      await producer.drain();
+      await drainSessionEventPublications(projection);
+      projection.dispose();
+    });
+    await entered.promise;
+    const drain = drainSessionEventPublications(projection).then(() => order.push("drained"));
     await producer.drain();
-    await drainSessionEventPublications(projection);
-    projection.dispose();
-  });
-  await entered.promise;
-  const drain = drainSessionEventPublications(projection).then(() => order.push("drained"));
-  await producer.drain();
-  release.resolve();
-  await Promise.all([publication, drain]);
-  expect(broadcastToConnIds).toHaveBeenCalledExactlyOnceWith(
-    "sessions.changed",
-    expect.objectContaining({
-      sessionKey,
-      reason: "rename",
-      session: expect.objectContaining({ sessionId: "lifecycle-session", label: "Collector A" }),
-    }),
-    new Set(["viewer"]),
-    {
-      dropIfSlow: true,
-      sessionEventSubscriptionKeys: [sessionKey],
-      prepareSessionProjection: expect.any(Function),
-    },
-  );
-  expect(order).toEqual(["publication", "drained"]);
-});
+    expect(order).toEqual([]);
+    release.resolve();
+    await Promise.all([publication, drain]);
+    expect(broadcastToConnIds).toHaveBeenCalledExactlyOnceWith(
+      "sessions.changed",
+      expect.objectContaining({
+        sessionKey,
+        reason,
+        session: expect.objectContaining({ sessionId: "lifecycle-session", label: "Collector A" }),
+      }),
+      new Set(["viewer"]),
+      {
+        dropIfSlow: reason === "rename",
+        sessionEventSubscriptionKeys: [sessionKey],
+        prepareSessionProjection: expect.any(Function),
+      },
+    );
+    expect(order).toEqual(["publication", "drained"]);
+  },
+);
 
 it("rejects asynchronous prepared consumers", async () => {
   const projection = createSessionRowProjectionFixture({ cfg: {}, store: {} });
