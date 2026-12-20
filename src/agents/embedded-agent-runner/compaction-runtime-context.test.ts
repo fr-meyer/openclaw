@@ -134,7 +134,7 @@ describe("compaction runtime context", () => {
       currentThreadTs: "thread-9",
       currentMessageId: "msg-42",
       authProfileId: "openai:p1",
-      workspaceDir: "/tmp/workspace",
+      workspaceDir: "/tmp/openclaw-workspace",
       bootstrapWorkspaceDir: "/tmp/agent-workspace",
       cwd: "/tmp/task-repo",
       requireWorkspaceOnly: true,
