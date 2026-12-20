@@ -446,6 +446,136 @@ describe("stable release closeout", () => {
     });
   });
 
+  describe("late Linux publication", () => {
+    const asset = (name: string, digit: string) => ({ name, digest: `sha256:${digit.repeat(64)}` });
+    const selectorError =
+      "New or changed Linux updater selector requires a validated observation bound to this carrier and asset digest.";
+    const immutableError =
+      "Late immutable Linux metadata requires a validated exact-name and digest observation.";
+
+    function publication(tag = "v2026.9.4", carried = false) {
+      const version = tag.slice(1);
+      const evidence = asset(`openclaw-${version}-postpublish-evidence.json`, "a");
+      const appImage = asset(`OpenClaw-${version}-amd64.AppImage`, "b");
+      const previousSelector = asset("latest.json", "c");
+      const selector = asset("latest.json", "d");
+      const before = {
+        ...versionParams("2026.9.4"),
+        tag,
+        rollbackDrillDate: "2026-09-01",
+        nowMs: Date.parse("2026-09-12T00:00:00Z"),
+        release: {
+          ...release,
+          tagName: tag,
+          assets: carried ? [evidence, previousSelector] : [evidence],
+        },
+        ...(carried
+          ? {
+              linuxUpdaterObservation: {
+                carrierTag: tag,
+                manifestSha256: previousSelector.digest.slice(7),
+                sourceVersion: "2026.9.3",
+              },
+            }
+          : {}),
+      };
+      const after = {
+        ...before,
+        release: {
+          ...before.release,
+          assets: [
+            evidence,
+            appImage,
+            asset(`OpenClaw-${version}-amd64.deb`, "e"),
+            asset("SHA256SUMS.linux-app.txt", "f"),
+            selector,
+          ],
+        },
+        linuxUpdaterObservation: {
+          carrierTag: tag,
+          manifestSha256: selector.digest.slice(7),
+          sourceVersion: version,
+        },
+      };
+      return { before, after, evidence, appImage };
+    }
+
+    function withChangedDigest(release: typeof validCloseoutParams.release, name: string) {
+      return {
+        ...release,
+        assets: release.assets.map((entry) => (entry.name === name ? asset(name, "0") : entry)),
+      };
+    }
+
+    it.each([
+      { tag: "v2026.9.4", carried: false },
+      { tag: "v2026.9.4", carried: true },
+      { tag: "v2026.9.4-1", carried: true },
+    ])("replays $tag byte-for-byte after late assets (carried=$carried)", ({ tag, carried }) => {
+      const { before, after, evidence } = publication(tag, carried);
+      const existingManifest = succeeds(before);
+      expect(existingManifest?.appPlatforms).toEqual({
+        macos: "pending",
+        android: "pending",
+        windows: "pending",
+      });
+      expectReplay({ ...after, existingManifest }, existingManifest);
+      rejects(
+        { ...after, existingManifest, release: withChangedDigest(after.release, evidence.name) },
+        `Recorded release asset changed or disappeared: ${evidence.name}.`,
+      );
+    });
+
+    it("rejects an updated recorded Linux bundle", () => {
+      const { after, appImage } = publication();
+      const existingManifest = succeeds(after);
+      rejects(
+        { ...after, existingManifest, release: withChangedDigest(after.release, appImage.name) },
+        `Recorded release asset changed or disappeared: ${appImage.name}.`,
+      );
+    });
+
+    it("requires a matching observation for a late immutable Linux manifest", () => {
+      const { before, after } = publication();
+      const existingManifest = succeeds(before);
+      const immutable = asset(`OpenClaw-${after.tag.slice(1)}-linux.json`, "7");
+      const replay = {
+        ...after,
+        existingManifest,
+        release: { ...after.release, assets: [...after.release.assets, immutable] },
+      };
+      const linuxUpdaterObservation = {
+        ...after.linuxUpdaterObservation,
+        immutableManifest: { name: immutable.name, sha256: immutable.digest.slice(7) },
+      };
+      expectReplay({ ...replay, linuxUpdaterObservation }, existingManifest);
+      rejects(replay, immutableError);
+      rejects(
+        {
+          ...replay,
+          linuxUpdaterObservation,
+          release: withChangedDigest(replay.release, immutable.name),
+        },
+        immutableError,
+      );
+    });
+
+    it("refuses a late selector without an observation matching this release", () => {
+      const { before, after } = publication();
+      const existingManifest = succeeds(before);
+      const observation = after.linuxUpdaterObservation;
+      for (const linuxUpdaterObservation of [
+        undefined,
+        { ...observation, carrierTag: "v2026.9.3" },
+        { ...observation, manifestSha256: "0".repeat(64) },
+        { ...observation, sourceVersion: "2026.9.5" },
+        { ...observation, sourceVersion: undefined },
+      ]) {
+        rejects({ ...after, existingManifest, linuxUpdaterObservation }, selectorError);
+      }
+    });
+  });
+
   it.each([
     ["OpenClaw-2026.6.8.zip", null, "macos", "pending"],
     ["OpenClaw-Android.apk", `sha256:${"D".repeat(64)}`, "android", "verified"],
