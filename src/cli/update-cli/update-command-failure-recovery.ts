@@ -11,6 +11,7 @@ import { hasCommandProcessCleanupError } from "../../process/exec-result.js";
 import { withCommandProcessScope } from "../../process/exec-spawn.js";
 import { defaultRuntime } from "../../runtime.js";
 import type { UpdateCommandOptions } from "./shared.js";
+import type { FinishUpdateParams } from "./update-command-finish-types.js";
 import { appendPluginUpdateWarnings } from "./update-command-plugins-internals.js";
 import { UpdateCommandRecoveryPendingError } from "./update-command-recovery-error.js";
 import type {
@@ -36,6 +37,7 @@ export async function verifyUpdateFailureRecovery(params: {
   env?: NodeJS.ProcessEnv;
   timeoutMs?: number;
   mutationStarted?: boolean;
+  failure?: FinishUpdateParams["failure"];
   serviceStopped?: boolean;
   gatewayStartAttempted?: "install" | "restart";
   definitionRecovery?: UpdateServiceDefinitionRecovery;
@@ -96,6 +98,15 @@ export async function verifyUpdateFailureRecovery(params: {
   result.rollbackOutcome ??= recorded?.verification.rollbackOutcome ?? undefined;
   result.verification = {};
   const rollback = previousRecovery?.packageRollbackVerified;
+  // A readable installed version cannot verify a Git mutation that threw.
+  const unverifiedGitMutationFailure =
+    result.status === "error" &&
+    result.mode === "git" &&
+    params.mutationStarted === true &&
+    params.failure !== undefined &&
+    params.preManagedServiceStop?.stopped === true &&
+    params.preManagedServiceStop.serviceUpdateVerdict?.kind === "owned" &&
+    previousRecovery?.serviceRestartSafe !== true;
   let restartAttempted = false;
   try {
     await withCommandProcessScope(async () => {
@@ -184,6 +195,7 @@ export async function verifyUpdateFailureRecovery(params: {
         params.preManagedServiceStop.serviceMutationAllowed !== false &&
         params.preManagedServiceStop.serviceUpdateVerdict?.kind === "owned" &&
         result.verification?.serviceRunning === false &&
+        !unverifiedGitMutationFailure &&
         !(previousRecovery?.serviceRestartSafe === false && previousRecovery.dataAtRisk)
       ) {
         restartAttempted =
@@ -205,14 +217,17 @@ export async function verifyUpdateFailureRecovery(params: {
         gatewayPort,
         expectedVersion: version,
         expectedBuildId: buildId ?? undefined,
+        ...(unverifiedGitMutationFailure ? { preserveGitReleaseTrial: true } : {}),
         timeoutMs: params.timeoutMs,
         waitForStartup: params.opts.restart === false ? false : params.waitForStartup,
         assertCurrent: params.assertCurrent,
       });
       params.assertCurrent?.();
       Object.assign(result, appendPluginUpdateWarnings(result, validation.pluginWarnings ?? []));
-      // Observed health cannot override an owner's unsafe restart verdict.
-      const restartUnsafe = previousRecovery?.serviceRestartSafe === false && !restartAttempted;
+      // Serving health cannot settle a thrown Git mutation without a verified recovery verdict.
+      const restartUnsafe =
+        unverifiedGitMutationFailure ||
+        (previousRecovery?.serviceRestartSafe === false && !restartAttempted);
       result.recovery =
         validation.ok && !restartUnsafe
           ? {

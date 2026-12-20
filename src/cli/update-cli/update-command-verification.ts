@@ -376,6 +376,8 @@ export async function verifyUpdatedGateway(
     onVerified?: (verifiedAtMs: number) => void;
     unverifiedGitHandoff?: { incumbentPid?: number; waitStartedAtMs?: number };
     purpose?: "recovery" | "package-replacement";
+    /** Recovery may observe a serving Gateway while leaving an unverified Git trial intact. */
+    preserveGitReleaseTrial?: true;
     /** A rollback refusal, so failure advice must not offer the old version. */
     rollbackBlockedReason?: FinishUpdateParams["rollbackBlockedReason"];
   },
@@ -443,7 +445,9 @@ export async function verifyUpdatedGateway(
       params.unverifiedGitHandoff.waitStartedAtMs ?? startedAtMs,
     );
   const observed = updateGatewayHealthFacts(health, params.gatewayPort, readyz, http?.coreReady);
-  if (handoffPending) {
+  const preserveGitReleaseTrial =
+    params.purpose === "recovery" && params.preserveGitReleaseTrial === true;
+  if (handoffPending || preserveGitReleaseTrial) {
     observed.settled = false; // Preserve the actual PID, build, and endpoint observations.
   }
   assertCurrent();
@@ -532,7 +536,9 @@ export async function verifyUpdatedGateway(
     const verifiedAtMs = Date.now();
     params.onVerified?.(verifiedAtMs);
     // A verified Git release ends its trial even when it predates the Gateway's own settlement.
-    await settleGitReleaseTrial(params.result.root ?? null).catch(() => {});
+    if (!preserveGitReleaseTrial) {
+      await settleGitReleaseTrial(params.result.root ?? null).catch(() => {});
+    }
     assertCurrent();
     recordVerificationStep(undefined, undefined, undefined, verifiedAtMs);
 
