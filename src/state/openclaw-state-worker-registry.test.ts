@@ -82,6 +82,22 @@ it("loads only the requested domain and routes exact operation names after prepa
   expect(read).toHaveBeenCalledExactlyOnceWith(command.input, context);
 });
 
+it.each([
+  "tasks.managedFlows.capacitySnapshot",
+  "tasks.managedFlows.get",
+  "tasks.managedFlows.list",
+  "tasks.runs.get",
+  "tasks.runs.list",
+  "tasks.managedFlows.create",
+  "tasks.managedFlows.mutate",
+  "tasks.managedFlows.reserve",
+] as const)("leaves deferred managed TaskFlow operation %s unavailable", (type) => {
+  const preparation = stateWorkerRegistry.prepare(type);
+  void preparation?.catch(() => {});
+  expect(preparation).toBeUndefined();
+  expect(stateWorkerRegistry.has({ type })).toBe(false);
+});
+
 it("prepares exact operations before their namespace fallback", async () => {
   type Operations = {
     "session.read": { input: string; output: string };
