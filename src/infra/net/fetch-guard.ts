@@ -351,12 +351,29 @@ function rewriteRedirectInit(params: {
   };
 }
 
-export async function fetchWithSsrFGuard(params: GuardedFetchOptions): Promise<GuardedFetchResult> {
+type AssertFinalBody = (bytes: Uint8Array) => void;
+
+function withoutPrivateGuardOptions(params: GuardedFetchOptions): GuardedFetchOptions {
   const { managedProxyBypass: _ignoredManagedProxyBypass, ...publicParams } =
     params as GuardedFetchOptions & {
       managedProxyBypass?: unknown;
     };
-  return await fetchWithSsrFGuardInternal(publicParams);
+  return publicParams;
+}
+
+export async function fetchWithSsrFGuard(params: GuardedFetchOptions): Promise<GuardedFetchResult> {
+  return await fetchWithSsrFGuardInternal(withoutPrivateGuardOptions(params));
+}
+
+/** For a host already authorized to issue this request. Checks each actual outbound body. */
+export async function fetchWithSsrFGuardAndRequiredBody(
+  params: GuardedFetchOptions,
+  assertFinalBody: AssertFinalBody,
+): Promise<GuardedFetchResult> {
+  if (typeof assertFinalBody !== "function") {
+    throw new Error("Required outbound body check is unavailable");
+  }
+  return await fetchWithSsrFGuardInternal(withoutPrivateGuardOptions(params), assertFinalBody);
 }
 
 export async function fetchConfiguredLocalOriginWithSsrFGuard({
@@ -376,6 +393,7 @@ export async function fetchConfiguredLocalOriginWithSsrFGuard({
 
 async function fetchWithSsrFGuardInternal(
   params: GuardedFetchInternalOptions,
+  assertFinalBody?: AssertFinalBody,
 ): Promise<GuardedFetchResult> {
   const assertCurrent = captureGuardedFetchRequestAuthority();
   const envProxyOptions = params.proxyEnv && {
@@ -641,7 +659,9 @@ async function fetchWithSsrFGuardInternal(
           ? AbortSignal.any([signal, requestController.signal])
           : requestController.signal,
       };
-      let captureBody = currentInit?.body ?? null;
+      // A required body is verified for transport only. Keep request bytes out of debug capture.
+      const captureRequestBody = assertFinalBody === undefined;
+      let captureBody = captureRequestBody ? (currentInit?.body ?? null) : undefined;
       if (init.body instanceof Blob) {
         // Node 24.16–24.19 Blob streams pin the request's async context. Fresh per-hop
         // bytes also avoid Fetch's unused body tee while preserving immutable replay.
@@ -658,7 +678,9 @@ async function fetchWithSsrFGuardInternal(
         // nosemgrep: security.opengrep.ghsa-p536-vvpp-9mc8.openclaw.web-fetch-or-media-unbounded-response-read
         const bytes = new Uint8Array(await body.arrayBuffer());
         init.body = bytes;
-        captureBody = captureAdmission.capture ? Buffer.from(bytes) : captureBody;
+        if (captureRequestBody && captureAdmission.capture) {
+          captureBody = Buffer.from(bytes);
+        }
       }
 
       // Explicit caller stubs and test-installed fetch mocks should win.
@@ -672,7 +694,7 @@ async function fetchWithSsrFGuardInternal(
         signal: process.versions.bun ? (init.signal ?? undefined) : undefined,
         requestHeaders:
           captureAdmission.capture && init.headers ? new Headers(init.headers) : undefined,
-        requestBody: captureBody,
+        ...(captureRequestBody ? { requestBody: captureBody } : {}),
         transport: "http" as const,
         flowId: params.capture === false ? undefined : params.capture?.flowId,
         meta: {
@@ -692,6 +714,25 @@ async function fetchWithSsrFGuardInternal(
           if (isPromiseLike(beforeRequestResult)) {
             void Promise.resolve(beforeRequestResult).catch(() => undefined);
             throw new TypeError("beforeRequest must be synchronous.");
+          }
+          if (assertFinalBody) {
+            const body = init.body;
+            const bytes =
+              typeof body === "string"
+                ? new TextEncoder().encode(body)
+                : body instanceof Uint8Array
+                  ? Uint8Array.from(body)
+                  : undefined;
+            if (!bytes) {
+              throw new Error("Required outbound body is unavailable");
+            }
+            // Keep the wire snapshot private from both the caller and the verifier.
+            const result: unknown = assertFinalBody(Uint8Array.from(bytes));
+            if (isPromiseLike(result)) {
+              void Promise.resolve(result).catch(() => undefined);
+              throw new TypeError("Required outbound body check must be synchronous");
+            }
+            init.body = typeof body === "string" ? body : bytes;
           }
           assertCurrent?.();
           initiated = true;

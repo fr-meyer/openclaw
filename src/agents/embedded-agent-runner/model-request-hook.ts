@@ -8,6 +8,7 @@ import type { Context, Model } from "openclaw/plugin-sdk/llm";
 import type { PluginHookModelRequestKind } from "../../plugins/hook-model.types.js";
 import { getGlobalHookRunner } from "../../plugins/hook-runner-global.js";
 import type { PluginHookAgentContext } from "../../plugins/hook-types.js";
+import type { createHookRunnerWithModelRequestReceipt } from "../../plugins/hooks.js";
 import type { StreamFn } from "../runtime/index.js";
 import { wrapStreamFnWithProviderPromptState } from "./provider-prompt-state.js";
 import { buildEmbeddedAgentHookContext } from "./run/agent-hook-context.js";
@@ -76,6 +77,32 @@ function collectContextSpans(messages: Context["messages"]) {
   });
 }
 
+function createModelRequestEvent(
+  payload: unknown,
+  model: Model,
+  context: Context,
+  requestKind: PluginHookModelRequestKind,
+) {
+  const contextSpans = collectContextSpans(context.messages);
+  return {
+    runtime: "embedded" as const,
+    requestKind,
+    payload,
+    provider: model.provider,
+    model: model.id,
+    messages: structuredClone(context.messages),
+    ...(contextSpans.length ? { contextSpans } : {}),
+  };
+}
+
+function assertProtectedFields(payload: unknown, admitted: string): void {
+  if (readProtectedFields(payload) !== admitted) {
+    throw new Error(
+      "before_model_request must not change the provider tool surface, model, or access programs",
+    );
+  }
+}
+
 /** Policy sees final provider bytes and a detached copy of host message provenance. */
 function createModelRequestTransformer(
   hookContext: PluginHookAgentContext,
@@ -88,26 +115,58 @@ function createModelRequestTransformer(
     }
     // Snapshot before dispatch: handlers receive the payload by reference and may mutate it.
     const admitted = readProtectedFields(payload);
-    const contextSpans = collectContextSpans(context.messages);
     const result = await hooks.runBeforeModelRequest(
-      {
-        runtime: "embedded",
-        requestKind,
-        payload,
-        provider: model.provider,
-        model: model.id,
-        messages: structuredClone(context.messages),
-        ...(contextSpans.length ? { contextSpans } : {}),
-      },
+      createModelRequestEvent(payload, model, context, requestKind),
       hookContext,
     );
     const effective = result ? result.payload : payload;
-    if (readProtectedFields(effective) !== admitted) {
-      throw new Error(
-        "before_model_request must not change the provider tool surface, model, or access programs",
-      );
-    }
+    assertProtectedFields(effective, admitted);
     return effective;
+  };
+}
+
+type RunModelRequestWithReceipt = ReturnType<
+  typeof createHookRunnerWithModelRequestReceipt
+>["runBeforeModelRequestWithReceipt"];
+
+type RequiredModelRequestPolicy = Readonly<{
+  runWithReceipt: RunModelRequestWithReceipt;
+  binding: Parameters<RunModelRequestWithReceipt>[2];
+}>;
+
+/** For an admitted host sender that can initiate the wire request in a synchronous handoff. */
+export function createRequiredModelRequestSendGate(
+  hookContext: PluginHookAgentContext,
+  requestKind: PluginHookModelRequestKind,
+  required: RequiredModelRequestPolicy,
+) {
+  return async <T>(request: {
+    payload: unknown;
+    model: Model;
+    context: Context;
+    signal?: AbortSignal;
+    encode: (payload: unknown) => Uint8Array | Promise<Uint8Array>;
+    startSend: (
+      bytes: Uint8Array<ArrayBuffer>,
+      assertFinalBody: (actual: Uint8Array) => void,
+    ) => T;
+  }): Promise<Awaited<T>> => {
+    request.signal?.throwIfAborted();
+    const admitted = readProtectedFields(request.payload);
+    const receipt = await required.runWithReceipt(
+      createModelRequestEvent(request.payload, request.model, request.context, requestKind),
+      hookContext,
+      required.binding,
+    );
+    assertProtectedFields(receipt.payload, admitted);
+    const body = Uint8Array.from(await request.encode(receipt.payload));
+    const assertFinalBody = (actual: Uint8Array) => {
+      request.signal?.throwIfAborted();
+      receipt.assertSendable(actual);
+    };
+    assertFinalBody(body);
+    // A guarded sender checks each hop after transport preparation. Retries enter a new gate.
+    return await request.startSend(body, assertFinalBody);
   };
 }
 
