@@ -453,13 +453,13 @@ export async function resumeMarkedSessions(
 
 async function resumeRestartStore(
   { context, signal, log }: RestartResumeParams,
-  { target, entries, orphaned, outOfScope, windows, sessions }: PreparedRestartStore,
+  { target, entries, orphaned, outOfScope, windows, sessions, recoveryIncomplete }: PreparedRestartStore,
   deferred: Map<string, () => Promise<void>>,
   background: { turn: Promise<void>; drained: Deferred },
   predecessors: ReadonlyMap<string, PreparedRestartSession>,
   previousCustody: Map<string, () => Promise<RestartCompletionCustody>>,
 ): Promise<boolean> {
-  let completed = true;
+  let completed = !recoveryIncomplete;
   const summary = createRestartResumeSummary("startup");
   const entriesByKey = new Map(entries.map((row) => [row.sessionKey, row.entry]));
   const queuedByKey = new Map(orphaned.map((row) => [row.sessionKey, row]));

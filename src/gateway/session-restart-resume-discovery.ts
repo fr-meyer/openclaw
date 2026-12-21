@@ -41,6 +41,7 @@ export type PreparedRestartStore = {
   windows?: GatewayRestartResumeWindow[];
   entries: Awaited<ReturnType<typeof readSessionEntrySummariesInWorker>>;
   orphaned: Awaited<ReturnType<typeof listOrphanedSessionPendingInputTargets>>;
+  recoveryIncomplete?: true;
   /** Orphaned sessions whose queued input belongs to another restart resume scope. */
   outOfScope: Set<string>;
   sessions: Map<string, PreparedRestartSession>;
@@ -85,14 +86,15 @@ async function prepareRestartStore(
   target: RestartStoreTarget,
 ): Promise<PreparedRestartStore | undefined> {
   const { signal, log } = params;
-  let orphaned: PreparedRestartStore["orphaned"] = [];
+  let discoveredOrphaned: PreparedRestartStore["orphaned"] | undefined;
   try {
-    orphaned = await listOrphanedSessionPendingInputTargets(target);
+    discoveredOrphaned = await listOrphanedSessionPendingInputTargets(target);
     signal.throwIfAborted();
   } catch (error) {
     signal.throwIfAborted();
     log.warn(`Skipped queued input recovery for agent ${target.agentId}: ${String(error)}`);
   }
+  const orphaned = discoveredOrphaned ?? [];
   const orphanedKeys = new Set(orphaned.map(({ sessionKey }) => sessionKey));
   let selected: Pick<PreparedRestartStore, "entries" | "outOfScope">;
   try {
@@ -158,6 +160,7 @@ async function prepareRestartStore(
     target,
     ...selected,
     orphaned,
+    ...(discoveredOrphaned === undefined ? { recoveryIncomplete: true as const } : {}),
     sessions: new Map(
       [...selected.entries, ...orphaned].map(({ sessionKey }) => [
         sessionKey,
