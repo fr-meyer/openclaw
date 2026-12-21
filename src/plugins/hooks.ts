@@ -32,7 +32,7 @@ import {
   clonePromptHookEvent,
   HookIsolationError,
 } from "./hook-isolation.js";
-import { createModelHookBindings } from "./hook-model.js";
+import { createModelHookBindings, createModelRequestReceiptRunner } from "./hook-model.js";
 import { createPluginSystemContextLimiter, mergeAgentTurnPrepare } from "./hook-prompt-context.js";
 import { getHooksForName, getHooksForNameAndPlugin } from "./hook-registration-select.js";
 import type { GlobalHookRunnerRegistry } from "./hook-registry.types.js";
@@ -137,6 +137,14 @@ type SyncHookMessage = PluginHookToolResultPersistEvent["message"];
 type SyncMessageHookStepResult = { message?: SyncHookMessage; block?: true };
 
 export function createHookRunner(
+  registry: GlobalHookRunnerRegistry,
+  options: HookRunnerOptions = {},
+) {
+  return createHookRunnerWithModelRequestReceipt(registry, options).runner;
+}
+
+/** Native host only. The optional runner surface does not carry the required-policy bridge. */
+export function createHookRunnerWithModelRequestReceipt(
   registry: GlobalHookRunnerRegistry,
   options: HookRunnerOptions = {},
 ) {
@@ -1026,7 +1034,7 @@ export function createHookRunner(
     return result ?? {};
   }
 
-  return {
+  const runner = {
     runBeforeModelResolve: bindModifyingHook("before_model_resolve", {
       mergeResults: (acc, next) => ({
         // Keep the first defined override so higher-priority hooks win, including [].
@@ -1169,6 +1177,14 @@ export function createHookRunner(
       ),
     getHookCount: (hookName: PluginHookName): number =>
       registry.typedHooks.filter((h) => h.hookName === hookName).length,
+  };
+  return {
+    runner,
+    runBeforeModelRequestWithReceipt: createModelRequestReceiptRunner(
+      (event, ctx, policy) => runModifyingHook("before_model_request", event, ctx, policy),
+      (registration, ctx) =>
+        getHooksForName(registry, "before_model_request", ctx).includes(registration),
+    ),
   };
 }
 
