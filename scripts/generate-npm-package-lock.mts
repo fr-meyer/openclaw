@@ -1390,7 +1390,57 @@ function resolveLockDependencyPath(
   return null;
 }
 
-function requestedSpecMatchesSelector(requestedSpec: string, selectorRange: string) {
+function isHostedGitSpec(spec: string) {
+  try {
+    const url = new URL(spec);
+    const hostname = url.hostname.replace(/^www\./u, "");
+    const segments = url.pathname.split("/").filter(Boolean);
+    const protocolAllowed = (...protocols: string[]) => protocols.includes(url.protocol);
+    if (hostname === "github.com") {
+      return (
+        protocolAllowed("git:", "http:", "https:", "ssh:", "git+ssh:", "git+https:") &&
+        Boolean(segments[0] && segments[1]) &&
+        (!segments[2] || segments[2] === "tree")
+      );
+    }
+    if (hostname === "bitbucket.org") {
+      return (
+        protocolAllowed("https:", "ssh:", "git+ssh:", "git+https:") &&
+        Boolean(segments[0] && segments[1]) &&
+        segments[2] !== "get"
+      );
+    }
+    if (hostname === "gitlab.com") {
+      return (
+        protocolAllowed("https:", "ssh:", "git+ssh:", "git+https:") &&
+        segments.length >= 2 &&
+        !url.pathname.includes("/-/") &&
+        !url.pathname.includes("/archive.tar.gz")
+      );
+    }
+    if (hostname === "gist.github.com") {
+      return (
+        protocolAllowed("git:", "https:", "ssh:", "git+ssh:", "git+https:") &&
+        segments.length >= 1 &&
+        segments[2] !== "raw"
+      );
+    }
+    return (
+      hostname === "git.sr.ht" &&
+      protocolAllowed("https:", "git+ssh:") &&
+      Boolean(segments[0] && segments[1]) &&
+      segments[2] !== "archive"
+    );
+  } catch {
+    return false;
+  }
+}
+
+function requestedSpecMatchesSelector(
+  requestedSpec: string,
+  selectorRange: string,
+  localRootName?: string,
+) {
   if (selectorRange === "*") {
     return true;
   }
@@ -1398,12 +1448,55 @@ function requestedSpecMatchesSelector(requestedSpec: string, selectorRange: stri
   const versionSpec = alias
     ? requestedSpec.slice(requestedSpec.lastIndexOf("@") + 1)
     : requestedSpec;
+  const invalidEdge = () =>
+    new Error(`unsupported incoming npm override edge: ${requestedSpec}`);
+  if (requestedSpec.includes("?") || (alias && !isOverridePackageName(alias.name))) {
+    throw invalidEdge();
+  }
+  if (versionSpec.trim() && semver.validRange(versionSpec) !== null) {
+    return semver.intersects(versionSpec, selectorRange, { includePrerelease: true });
+  }
+  // Only compare ordinary root references by name. Artifact admission is separate.
+  if (
+    localRootName &&
+    /^[a-zA-Z0-9][a-zA-Z0-9._~-]*$/u.test(localRootName) &&
+    (requestedSpec === `../${localRootName}` || requestedSpec === `file:./${localRootName}.tgz`)
+  ) {
+    return true;
+  }
+
+  // Classify the complete source before interpreting a Git semver fragment.
+  // URL.pathname alone hides queries and normalizes ambiguous paths.
   const marker = "#semver:";
-  const markerIndex = versionSpec.indexOf(marker);
-  const range = markerIndex < 0 ? versionSpec : versionSpec.slice(markerIndex + marker.length);
-  if (semver.validRange(range) === null) {
-    // Do not silently exempt an edge whose qualified policy cannot be established.
-    throw new Error(`unsupported incoming npm override edge: ${requestedSpec}`);
+  const markerIndex = requestedSpec.indexOf(marker);
+  const source = markerIndex < 0 ? requestedSpec : requestedSpec.slice(0, markerIndex);
+  const shorthand = /^[a-zA-Z0-9][a-zA-Z0-9-]*\/[a-zA-Z0-9][a-zA-Z0-9._-]*$/u.test(source);
+  const remote =
+    /^(?:(?:git\+)?https?|git|git\+ssh):\/\/[a-z0-9.-]+(?::\d+)?(?:\/[a-zA-Z0-9_~-][a-zA-Z0-9._~-]*)+$/u;
+  const url = remote.test(source) ? URL.parse(source) : null;
+  const validLabel = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/u;
+  if (
+    !shorthand &&
+    (!url || url.href !== source || !url.hostname.split(".").every((label) => validLabel.test(label)))
+  ) {
+    throw invalidEdge();
+  }
+  const git = shorthand || isHostedGitSpec(source) || url?.protocol.startsWith("git");
+  if (/\.(?:tgz|tar\.gz)$/u.test(source)) {
+    if (git || markerIndex >= 0 || url?.protocol !== "https:") {
+      throw invalidEdge();
+    }
+    return true;
+  }
+  if (!git) {
+    throw invalidEdge();
+  }
+  if (markerIndex < 0) {
+    return false;
+  }
+  const range = requestedSpec.slice(markerIndex + marker.length);
+  if (!range.trim() || semver.validRange(range) === null) {
+    throw invalidEdge();
   }
   return semver.intersects(range, selectorRange, { includePrerelease: true });
 }
@@ -1413,6 +1506,7 @@ function matchOverridePolicy(
   installedVersion: string | undefined,
   requestedSpec: string | undefined,
   policies: OverrideMap[],
+  localRootName?: string,
 ) {
   for (const policy of policies) {
     for (const [selector, spec] of Object.entries(policy)) {
@@ -1425,7 +1519,7 @@ function matchOverridePolicy(
       const matches = parsed
         ? parsed.name === packageName &&
           (requestedSpec !== undefined
-            ? requestedSpecMatchesSelector(requestedSpec, parsed.version)
+            ? requestedSpecMatchesSelector(requestedSpec, parsed.version, localRootName)
             : installedVersion !== undefined &&
               ((targetSpec !== null &&
                 semver.satisfies(installedVersion, targetSpec, { includePrerelease: true })) ||
@@ -1620,7 +1714,17 @@ function collectUnallowedOverrideViolations(
             expectedSpec: directArtifact.artifact.version,
             policies: [directArtifact.policy, ...current.policies],
           }
-        : matchOverridePolicy(dependencyName, installedVersion, requestedSpec, current.policies);
+        : matchOverridePolicy(
+            dependencyName,
+            installedVersion,
+            requestedSpec,
+            current.policies,
+            current.path === "" &&
+            !artifactContext &&
+            dependencyName !== APPROVED_NPM_ARCHIVE.name
+              ? dependencyName
+              : undefined,
+          );
       const matches = [matched];
       let childPolicies = matched.policies;
       // Edge rules use the physical install name. A validated alias target may
