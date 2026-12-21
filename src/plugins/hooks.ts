@@ -35,6 +35,7 @@ import {
 import { createModelHookBindings, createModelRequestReceiptRunner } from "./hook-model.js";
 import { createPluginSystemContextLimiter, mergeAgentTurnPrepare } from "./hook-prompt-context.js";
 import { getHooksForName, getHooksForNameAndPlugin } from "./hook-registration-select.js";
+import { isRequiredPolicyModelRequestRegistration } from "./required-policy-model-request-registration.js";
 import type { GlobalHookRunnerRegistry } from "./hook-registry.types.js";
 import { acceptPluginReplyPayload, toPluginReplyPayload } from "./hook-reply-payload.js";
 import { projectHookRequesterDevice } from "./hook-requester-device.js";
@@ -1173,7 +1174,9 @@ export function createHookRunnerWithModelRequestReceipt(
     hasHooks: <K extends PluginHookName>(hookName: K, ctx?: Partial<HookContext<K>>): boolean =>
       registry.typedHooks.some(
         (hook) =>
-          hook.hookName === hookName && (ctx === undefined || isHookContextEligible(hook, ctx)),
+          hook.hookName === hookName &&
+          !isRequiredPolicyModelRequestRegistration(hook) &&
+          (ctx === undefined || isHookContextEligible(hook, ctx)),
       ),
     getHookCount: (hookName: PluginHookName): number =>
       registry.typedHooks.filter((h) => h.hookName === hookName).length,

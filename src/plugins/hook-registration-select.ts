@@ -1,6 +1,7 @@
 import { isHookContextEligible } from "./hook-context-eligibility.js";
 import type { HookRunnerRegistry } from "./hook-registry.types.js";
 import type { PluginHookName, PluginHookRegistration } from "./hook-types.js";
+import { isRequiredPolicyModelRequestRegistration } from "./required-policy-model-request-registration.js";
 import {
   createPluginToolMatcherScope,
   pluginToolMatcherCoversTool,
@@ -16,7 +17,12 @@ export function getHooksForName<K extends PluginHookName>(
 ): PluginHookRegistration<K>[] {
   // SAFETY: the hookName filter below keeps only registrations for K.
   return (registry.typedHooks as PluginHookRegistration<K>[])
-    .filter((hook) => hook.hookName === hookName && isHookContextEligible(hook, ctx))
+    .filter(
+      (hook) =>
+        hook.hookName === hookName &&
+        !isRequiredPolicyModelRequestRegistration(hook) &&
+        isHookContextEligible(hook, ctx),
+    )
     .filter((hook) => toolName === undefined || pluginToolMatcherCoversTool(hook.matcher, toolName))
     .toSorted((a, b) => (b.priority ?? 0) - (a.priority ?? 0));
 }

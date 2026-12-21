@@ -22,11 +22,11 @@ import {
   resolveModelRequestAllowed,
   resolvePromptInjectionAllowed,
 } from "./hook-policy-decisions.js";
-import { PLUGIN_HOOK_METADATA } from "./hook-types.js";
+import { PLUGIN_HOOK_METADATA, type PluginHookRegistration } from "./hook-types.js";
 import { registerPluginInteractiveHandlerInRegistry } from "./interactive-registry.js";
 import { recordPluginLoadDiagnostic } from "./load-diagnostics.js";
 import type { PluginDiagnostic } from "./manifest-types.js";
-import { getPluginInstance } from "./plugin-instance-scope.js";
+import { getPluginInstance, getPluginValueInstance } from "./plugin-instance-scope.js";
 import { hasHostDistributedToolEntry } from "./plugin-runtime-artifact-binding.js";
 import { createHostRegistrars } from "./registry-registrars-host.js";
 import { createMemoryRegistrars } from "./registry-registrars-memory.js";
@@ -42,6 +42,8 @@ import type {
   PluginAgentToolResultMiddlewareRegistration,
   PluginRecord,
 } from "./registry-types.js";
+import { markRequiredPolicyModelRequestRegistration } from "./required-policy-model-request-registration.js";
+import { getPluginRuntimeGenerationRegistry } from "./runtime/generation-state.js";
 import { defaultSlotIdForKey } from "./slots.js";
 import { normalizePluginToolContractNames, normalizePluginToolNames } from "./tool-contracts.js";
 import { normalizePluginToolMatcher } from "./tool-hook-matcher.js";
@@ -529,6 +531,7 @@ export function createPluginRegistrars(state: PluginRegistryState) {
     handler: PluginHookHandlerMap[K],
     opts?: PluginHookRegistrationOptions<K>,
     policy?: PluginTypedHookPolicy,
+    onAccepted?: (registration: PluginHookRegistration<K>) => void,
   ) => {
     if (!isPluginHookName(hookName)) {
       reportRegistrationWarning(record, `unknown typed hook "${String(hookName)}" ignored`);
@@ -588,7 +591,7 @@ export function createPluginRegistrars(state: PluginRegistryState) {
       reportRegistrationWarning(record, `typed hook "${hookName}" ignores tool matcher`);
     }
     record.hookCount += 1;
-    registry.typedHooks.push({
+    const registration: PluginHookRegistration<K> = {
       pluginId: record.id,
       ...(opts?.registrationId ? { registrationId: opts.registrationId } : {}),
       hookName,
@@ -606,7 +609,39 @@ export function createPluginRegistrars(state: PluginRegistryState) {
         ? { conversationAccessAllowed: true }
         : {}),
       source: record.source,
+    };
+    onAccepted?.(registration);
+    registry.typedHooks.push(registration);
+  };
+
+  // Private host entry. The public plugin API only exposes registerTypedHook.
+  const registerRequiredPolicyModelRequestHook = (
+    record: PluginRecord,
+    handler: PluginHookHandlerMap["before_model_request"],
+    policy?: PluginTypedHookPolicy,
+  ): PluginHookRegistration<"before_model_request"> | undefined => {
+    const instance = getPluginInstance(record);
+    if (
+      record.id !== "policy" ||
+      record.origin !== "bundled" ||
+      !record.enabled ||
+      record.status !== "loaded" ||
+      getPluginRuntimeGenerationRegistry() !== registry ||
+      !registry.plugins.includes(record) ||
+      !instance ||
+      instance.owner?.registry !== registry ||
+      !instance.acceptingCalls ||
+      instance.lifecycle.signal.aborted ||
+      getPluginValueInstance(handler) !== instance
+    ) {
+      return undefined;
+    }
+    let accepted: PluginHookRegistration<"before_model_request"> | undefined;
+    registerTypedHook(record, "before_model_request", handler, undefined, policy, (registration) => {
+      markRequiredPolicyModelRequestRegistration(registration);
+      accepted = registration;
     });
+    return accepted;
   };
 
   return {
@@ -617,6 +652,7 @@ export function createPluginRegistrars(state: PluginRegistryState) {
     registerTool,
     registerHook,
     registerTypedHook,
+    registerRequiredPolicyModelRequestHook,
     ...createNetworkRegistrars(state),
     ...providers,
     ...createOperationRegistrars(state),

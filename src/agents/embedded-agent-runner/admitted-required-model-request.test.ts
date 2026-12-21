@@ -1,10 +1,21 @@
+import { getHealthCheck } from "openclaw/plugin-sdk/health";
 import type { Context, Model } from "openclaw/plugin-sdk/llm";
 import { expect, it } from "vitest";
+import policyPlugin from "../../../extensions/policy/index.js";
+import { CHECK_IDS } from "../../../extensions/policy/src/doctor/check-ids.js";
+import {
+  policyChecksEnabled,
+  policySettings,
+} from "../../../extensions/policy/src/doctor/policy-runtime.js";
 import type { PluginHookHandlerMap, PluginHookRegistration } from "../../plugins/hook-types.js";
+import { createHookRunner } from "../../plugins/hooks.js";
 import { PluginInstance } from "../../plugins/plugin-instance.js";
 import { revokePluginRecord } from "../../plugins/registry-lifecycle.js";
 import { createPluginRegistrars } from "../../plugins/registry-registrars.js";
-import { createPluginRegistryState } from "../../plugins/registry-state.js";
+import {
+  createPluginRegistryState,
+  type PluginTypedHookPolicy,
+} from "../../plugins/registry-state.js";
 import { withPluginRuntimeGenerationRegistryScope } from "../../plugins/runtime/generation-state.js";
 import { createPluginRecord } from "../../plugins/status.test-helpers.js";
 import { createAdmittedEmbeddedTurnSendGate } from "./admitted-required-model-request.js";
@@ -31,6 +42,11 @@ function setup(
     conversation?: boolean;
     prompt?: boolean;
     register?: boolean;
+    isolated?: boolean;
+    recordId?: string;
+    wrongInstance?: boolean;
+    outsideGeneration?: boolean;
+    legacyEntry?: { hooks?: PluginTypedHookPolicy };
     changeField?: "tool_choice" | "model" | "access_programs";
   } = {},
 ) {
@@ -39,10 +55,13 @@ function setup(
     runtime: {} as Parameters<typeof createPluginRegistryState>[0]["runtime"],
     activateGlobalSideEffects: false,
   });
-  const record = createPluginRecord({ id: "fixture-mask-owner", origin: "workspace" });
+  const record = createPluginRecord({
+    id: options.recordId ?? (options.isolated ? "policy" : "fixture-mask-owner"),
+    origin: options.isolated ? "bundled" : "workspace",
+  });
   state.registry.plugins.push(record);
   const instance = new PluginInstance(record.id, { record, registry: state.registry });
-  const { registerTypedHook } = createPluginRegistrars(state);
+  const { registerTypedHook, registerRequiredPolicyModelRequestHook } = createPluginRegistrars(state);
   let entered = 0;
   const handler: PluginHookHandlerMap["before_model_request"] = ({ payload, requestKind, runtime }) => {
     expect(requestKind).toBe("turn");
@@ -59,24 +78,41 @@ function setup(
       },
     };
   };
+  const policy = options.legacyEntry
+    ? options.legacyEntry.hooks
+    : {
+        allowModelRequest: options.allow !== false,
+        allowConversationAccess: options.conversation !== false,
+        allowPromptModification: options.prompt !== false,
+      };
   const register = () =>
     registerTypedHook(
       record,
       "before_model_request",
       instance.wrap(handler),
       { registrationId: "fixture-mask" },
-      {
-        allowModelRequest: options.allow !== false,
-        allowConversationAccess: options.conversation !== false,
-        allowPromptModification: options.prompt !== false,
-      },
+      policy,
     );
-  if (options.register !== false) {
+  const selectRegistration = (): PluginHookRegistration<"before_model_request"> | undefined => {
+    if (options.register === false) {
+      return undefined;
+    }
+    if (options.isolated) {
+      const registerIsolated = () =>
+        registerRequiredPolicyModelRequestHook(
+          record,
+          options.wrongInstance ? handler : instance.wrap(handler),
+          policy,
+        );
+      return options.outsideGeneration
+        ? registerIsolated()
+        : withPluginRuntimeGenerationRegistryScope(state.registry, registerIsolated);
+    }
     register();
-  }
-  const registration = state.registry.typedHooks[0] as
-    | PluginHookRegistration<"before_model_request">
-    | undefined;
+    // The ordinary fixture owns the only registration created by register().
+    return state.registry.typedHooks[0] as PluginHookRegistration<"before_model_request"> | undefined;
+  };
+  const registration = selectRegistration();
   const lifetime = new AbortController();
   const encode = (payload: unknown) => new TextEncoder().encode(JSON.stringify(payload));
   const wire: string[] = [];
@@ -125,6 +161,7 @@ function setup(
     registry: state.registry,
     record,
     register,
+    registration,
     within,
     wire,
     request,
@@ -231,4 +268,110 @@ it("protects native tool, model and access fields before send", async () => {
     });
     expect(fixture.wire).toEqual([]);
   }
+});
+
+
+it("keeps the nominated policy outside ordinary native hook dispatch", async () => {
+  const fixture = setup({ isolated: true });
+  expect(Boolean(fixture.registration)).toBe(true);
+  const runner = createHookRunner(fixture.registry);
+  expect(runner.hasHooks("before_model_request")).toBe(false);
+  const copiedRegistry = {
+    ...fixture.registry,
+    typedHooks: fixture.registry.typedHooks.map((hook) => ({ ...hook })),
+  };
+  expect(createHookRunner(copiedRegistry).hasHooks("before_model_request")).toBe(false);
+  await fixture.within(async () => {
+    for (const [runtime, requestKind] of [
+      ["embedded", "turn"],
+      ["embedded", "compaction"],
+      ["embedded", "side_question"],
+      ["cli", "turn"],
+    ] as const) {
+      await runner.runBeforeModelRequest(
+        {
+          runtime,
+          requestKind,
+          payload: payloadFor(freshRow),
+          provider: model.provider,
+          model: model.id,
+          messages: [],
+        },
+        { sessionKey: "fixture-session" },
+      );
+    }
+  });
+  expect(fixture.entered()).toBe(0);
+  expect(fixture.wire).toEqual([]);
+});
+
+it("refuses the nominated policy at an unqualified final sender before invocation", async () => {
+  const fixture = setup({ isolated: true });
+  expect(Boolean(fixture.registration)).toBe(true);
+  await fixture.within(async () => {
+    await expect(
+      fixture.request(fixture.bind(), payloadFor(JSON.parse(encodedRow))),
+    ).rejects.toThrow(refusedReceipt);
+  });
+  expect(fixture.entered()).toBe(0);
+  expect(fixture.wire).toEqual([]);
+});
+
+it("keeps each native denial and rejects a different policy owner or a plain handler", () => {
+  for (const options of [
+    { allow: false },
+    { prompt: false },
+    { conversation: false },
+    { recordId: "fixture-not-policy" },
+    { wrongInstance: true },
+    { outsideGeneration: true },
+  ]) {
+    const fixture = setup({ isolated: true, ...options });
+    expect(fixture.registry.typedHooks).toHaveLength(0);
+    expect(fixture.registration).toBe(undefined);
+    expect(fixture.entered()).toBe(0);
+    expect(fixture.wire).toEqual([]);
+  }
+});
+
+
+it("keeps legacy Policy CLI and Doctor enabled without admitting a required mask", async () => {
+  const legacyEntry: {
+    enabled: boolean;
+    config: { enabled: boolean };
+    hooks?: PluginTypedHookPolicy;
+  } = {
+    enabled: true,
+    config: { enabled: true },
+  };
+  const cfg = { plugins: { entries: { policy: legacyEntry } } };
+  const doctorContext = { cfg } as Parameters<typeof policySettings>[0];
+  const fixture = setup({ isolated: true, legacyEntry });
+
+  const commands: string[] = [];
+  const api: Pick<
+    Parameters<typeof policyPlugin.register>[0],
+    "config" | "pluginConfig" | "registerCli" | "on"
+  > = {
+    config: cfg,
+    pluginConfig: legacyEntry.config,
+    registerCli(_load, registration) {
+      commands.push(...(registration?.descriptors ?? []).map(({ name }) => name));
+    },
+    on() {
+      throw new Error("Legacy Policy registration unexpectedly added a typed hook");
+    },
+  };
+  policyPlugin.register(api as Parameters<typeof policyPlugin.register>[0]);
+
+  expect(commands).toEqual(["policy"]);
+  expect(getHealthCheck(CHECK_IDS.policyMissingFile)?.source).toBe("policy");
+  expect(policyChecksEnabled(doctorContext, policySettings(doctorContext))).toBe(true);
+  expect(fixture.registration).toBe(undefined);
+  expect(fixture.registry.typedHooks).toHaveLength(0);
+  await expect(
+    fixture.within(async () => fixture.request(fixture.bind(), payloadFor(freshRow))),
+  ).rejects.toThrow(refusedOwner);
+  expect(fixture.entered()).toBe(0);
+  expect(fixture.wire).toEqual([]);
 });
