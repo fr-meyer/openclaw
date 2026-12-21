@@ -1,5 +1,6 @@
 import {
   fetchWithSsrFGuard,
+  fetchWithSsrFGuardAndRequiredBody,
   type GuardedFetchOptions,
   type GuardedFetchResult,
 } from "../infra/net/fetch-guard.js";
@@ -8,15 +9,29 @@ import { setProviderTransportDispatcherPoolActive } from "./provider-runtime-lif
 
 let activePool: PinnedDispatcherPool | undefined;
 
-/** Reuse provider connections without exposing their lifecycle-owned pool to callers. */
-export function fetchWithProviderHttpGuard(
-  options: Omit<GuardedFetchOptions, "dispatcherPool">,
-): Promise<GuardedFetchResult> {
-  return fetchWithSsrFGuard({
+type ProviderHttpGuardOptions = Omit<GuardedFetchOptions, "dispatcherPool">;
+
+function withProviderDispatcherPool(options: ProviderHttpGuardOptions): GuardedFetchOptions {
+  return {
     ...options,
     outboundHttpFamily: options.outboundHttpFamily ?? "provider",
     dispatcherPool: getProviderTransportDispatcherPool(),
-  });
+  };
+}
+
+/** Reuse provider connections without exposing their lifecycle-owned pool to callers. */
+export function fetchWithProviderHttpGuard(
+  options: ProviderHttpGuardOptions,
+): Promise<GuardedFetchResult> {
+  return fetchWithSsrFGuard(withProviderDispatcherPool(options));
+}
+
+/** Use the same leased provider connection and verify the final body before each send. */
+export function fetchWithProviderHttpGuardAndRequiredBody(
+  options: ProviderHttpGuardOptions,
+  assertFinalBody: Parameters<typeof fetchWithSsrFGuardAndRequiredBody>[1],
+): Promise<GuardedFetchResult> {
+  return fetchWithSsrFGuardAndRequiredBody(withProviderDispatcherPool(options), assertFinalBody);
 }
 
 /** Returns the current process-lifecycle provider dispatcher pool generation. */

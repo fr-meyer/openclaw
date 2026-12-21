@@ -1,6 +1,6 @@
 import { getHealthCheck } from "openclaw/plugin-sdk/health";
 import type { Context, Model } from "openclaw/plugin-sdk/llm";
-import { expect, it } from "vitest";
+import { afterEach, expect, it } from "vitest";
 import policyPlugin from "../../../extensions/policy/index.js";
 import { CHECK_IDS } from "../../../extensions/policy/src/doctor/check-ids.js";
 import {
@@ -18,7 +18,10 @@ import {
 } from "../../plugins/registry-state.js";
 import { withPluginRuntimeGenerationRegistryScope } from "../../plugins/runtime/generation-state.js";
 import { createPluginRecord } from "../../plugins/status.test-helpers.js";
+import { closeProviderTransportDispatcherPool } from "../provider-transport-dispatcher-pool.js";
 import { createAdmittedEmbeddedTurnSendGate } from "./admitted-required-model-request.js";
+
+afterEach(closeProviderTransportDispatcherPool);
 
 const model = { id: "fixture", provider: "fixture" } as Model;
 const freshRow = {

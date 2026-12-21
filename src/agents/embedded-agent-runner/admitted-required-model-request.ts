@@ -1,13 +1,11 @@
-import {
-  fetchWithSsrFGuardAndRequiredBody,
-  type GuardedFetchOptions,
-} from "../../infra/net/fetch-guard.js";
+import type { GuardedFetchOptions } from "../../infra/net/fetch-guard.js";
 import type { PluginHookAgentContext, PluginHookRegistration } from "../../plugins/hook-types.js";
 import { createHookRunnerWithModelRequestReceipt } from "../../plugins/hooks.js";
 import { getPluginInstance, getPluginValueInstance } from "../../plugins/plugin-instance-scope.js";
 import { capturePluginLifecycleAuthority } from "../../plugins/registry-lifecycle.js";
 import type { PluginRecord } from "../../plugins/registry-types.js";
 import { getPluginRuntimeGenerationRegistry } from "../../plugins/runtime/generation-state.js";
+import { fetchWithProviderHttpGuardAndRequiredBody } from "../provider-transport-dispatcher-pool.js";
 import { createRequiredModelRequestSendGate } from "./model-request-hook.js";
 
 type RequiredTurnOwner = Readonly<{
@@ -21,7 +19,7 @@ type RequiredTurnRequest = Omit<
   Parameters<ReturnType<typeof createRequiredModelRequestSendGate>>[0],
   "startSend"
 >;
-type RequiredTurnTransport = Omit<GuardedFetchOptions, "init" | "signal"> & {
+type RequiredTurnTransport = Omit<GuardedFetchOptions, "dispatcherPool" | "init" | "signal"> & {
   init?: Omit<RequestInit, "body" | "signal">;
 };
 
@@ -85,7 +83,7 @@ export function createAdmittedEmbeddedTurnSendGate(
     send({
       ...request,
       startSend: (body, assertFinalBody) =>
-        fetchWithSsrFGuardAndRequiredBody(
+        fetchWithProviderHttpGuardAndRequiredBody(
           {
             ...transport,
             signal: request.signal,
