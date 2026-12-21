@@ -267,6 +267,7 @@ async function executeRecoveryCompaction(
                 operatorAuthority: readRunOperatorAuthority(runParams),
                 requestBudget: input.state.compactionRequestBudget,
                 requestFromEntryId,
+                pendingUserEntryId: recovery.trigger === "budget" ? undefined : requestFromEntryId,
                 pendingRequestState: "unresolved",
                 ...(recovery.minimumTail ? { minimumTail: true } : {}),
                 memoryTranscript: owner.sessionManager

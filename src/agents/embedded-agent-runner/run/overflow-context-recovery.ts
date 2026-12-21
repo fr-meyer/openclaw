@@ -76,6 +76,10 @@ type EmbeddedRunOverflowRecoveryInput = EmbeddedRunCompactionRecoveryInput & {
     classification: FailoverClassification | null;
   };
   attemptCompactionCount: number;
+  prepareOverflowRetry?: (
+    requiresTranscriptContinuation: boolean,
+    assertActive: () => void,
+  ) => Promise<(() => void) | undefined>;
   prepareCurrentTranscriptRetry: () => void;
   markOwnedTranscriptRetry: () => void;
 };
@@ -107,6 +111,10 @@ async function recoverRejectedEarlierHistory(
     return { action: "none" };
   }
   input.assertRecoveryActive();
+  const applyRetry = await input.prepareOverflowRetry?.(false, input.assertRecoveryActive);
+  if (input.prepareOverflowRetry && !applyRetry) {
+    return { action: "none" };
+  }
   input.state.rejectedHistoryCompactionAttempted = true;
   const { provider, model } = input.modelSelection;
   log.warn(
@@ -132,7 +140,11 @@ async function recoverRejectedEarlierHistory(
   }
   input.onCompactionHookMessages({ phase: "after", messages: [REJECTED_HISTORY_NOTICE] });
   input.markOwnedTranscriptRetry();
-  await input.prepareCompactedTranscriptRetry(input.assertRecoveryActive);
+  if (applyRetry) {
+    applyRetry();
+  } else {
+    await input.prepareCompactedTranscriptRetry(input.assertRecoveryActive);
+  }
   input.assertRecoveryActive();
   return { action: "retry" };
 }
@@ -355,9 +367,21 @@ export async function recoverEmbeddedRunOverflow(
     return surface(isCompactionFailure ? "compaction_failure" : "context_overflow", overflowText);
   }
   input.state.overflowRecoveryAttempted = true;
+  const applyRetry = await input.prepareOverflowRetry?.(
+    requiresTranscriptContinuation,
+    input.assertRecoveryActive,
+  );
+  if (input.prepareOverflowRetry && !applyRetry) {
+    return surface(
+      "context_overflow",
+      "Context overflow: could not verify the active request for retry.",
+    );
+  }
   const retry = async (): Promise<EmbeddedRunOverflowRecoveryOutcome> => {
     input.markOwnedTranscriptRetry();
-    if (requiresTranscriptContinuation) {
+    if (applyRetry) {
+      applyRetry();
+    } else if (requiresTranscriptContinuation) {
       input.prepareCurrentTranscriptRetry();
     } else {
       await input.prepareCompactedTranscriptRetry(input.assertRecoveryActive);

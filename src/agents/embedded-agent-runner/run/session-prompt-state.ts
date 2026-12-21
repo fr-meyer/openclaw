@@ -1,4 +1,5 @@
 import type { SessionAdmissionTransition } from "../../../config/sessions/session-admission-transition.types.js";
+import { sameSessionTranscriptStorePath } from "../../../config/sessions/transcript-store-identity.js";
 import { runWithoutOwnedSessionTranscriptWrites } from "../../../config/sessions/transcript-write-context-store.js";
 import {
   withOwnedSessionTranscriptWrites,
@@ -389,6 +390,41 @@ export async function createEmbeddedRunSessionPromptState(input: {
     },
     onUserMessagePersisted,
     waitForCurrentUserMessagePersistence,
+    prepareOverflowRetry: async (
+      requiresTranscriptContinuation: boolean,
+      assertActive: () => void,
+    ): Promise<(() => void) | undefined> => {
+      await waitForCurrentUserMessagePersistence();
+      assertActive();
+      const recorder = params.userTurnTranscriptRecorder;
+      if (
+        !requiresTranscriptContinuation &&
+        !activePrompt.persisted &&
+        !activePrompt.internal &&
+        recorder?.hasPersisted() !== true
+      ) {
+        // The next attempt already carries the original prompt.
+        return () => {};
+      }
+      const admission = recorder?.getAdmissionReceipt();
+      if (
+        !canReplayCurrentUserTurn() ||
+        !admission?.entryId ||
+        admission.agentId !== sessionAgentId ||
+        admission.sessionKey !== resolvedSessionKey ||
+        !sameSessionTranscriptStorePath(admission.storePath, activeSessionTarget?.storePath)
+      ) {
+        return;
+      }
+      return () => {
+        activePrompt.replayCurrentTranscript = {
+          requireCurrentRequest: true,
+          ...(activePrompt.includeToolFailureInstruction
+            ? { includeToolFailureInstruction: true }
+            : {}),
+        };
+      };
+    },
     prepareCompactedTranscriptRetry: async (assertActive: () => void) => {
       await waitForCurrentUserMessagePersistence();
       assertActive();

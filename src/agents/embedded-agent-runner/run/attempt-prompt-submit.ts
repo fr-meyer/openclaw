@@ -6,6 +6,7 @@ import {
 } from "../../../config/sessions/session-source-authority.js";
 import type { ImageContent, UserMessage } from "../../../llm/types.js";
 import { readModelPromptProjection } from "../../../sessions/user-turn-transcript.message.js";
+import { CONTEXT_OVERFLOW_ERROR_MESSAGE } from "../../../shared/assistant-error-format.js";
 import type { createTrajectoryRuntimeRecorder } from "../../../trajectory/runtime.js";
 import { isTextContentBlock } from "../../content-blocks.js";
 import type { Agent, AgentMessage } from "../../runtime/index.js";
@@ -125,19 +126,26 @@ export async function submitEmbeddedAttemptPrompt(input: {
     attempt.skipPreparedUserTurnMessage !== true && userTurnRecorder?.hasPersisted() === true
       ? (userTurnRecorder.getPersistedMessage?.() ?? userTurnRecorder.message)?.idempotencyKey
       : undefined;
-  // An in-place resend reuses the admitted turn from context. When context lost it (a
-  // compaction summarized it, or a context engine returned its own copy), appending the
-  // prompt again under that key would re-admit the turn and, after the turn's completed
-  // tool calls, read as a new request; the attempt continues from the transcript instead.
-  const continueFromTranscript =
-    attempt.replayCurrentTranscript !== undefined &&
+  const replay = attempt.replayCurrentTranscript;
+  const requiresCurrentRequest = typeof replay === "object";
+  const hasCurrentTranscriptRequest =
+    replay !== undefined &&
     currentUserIdempotencyKey !== undefined &&
-    !activeSession.messages.some(
+    activeSession.messages.some(
       (message) =>
         message.role === "user" &&
         "idempotencyKey" in message &&
         message.idempotencyKey === currentUserIdempotencyKey,
     );
+  if (requiresCurrentRequest && !hasCurrentTranscriptRequest) {
+    attempt.abortSignal?.throwIfAborted();
+    input.assertHostActive?.();
+    throw new Error(CONTEXT_OVERFLOW_ERROR_MESSAGE);
+  }
+  // Other retries may continue from an unsettled transcript without re-admitting
+  // the original input. Overflow retries require that exact input in the view.
+  const continueFromTranscript =
+    replay !== undefined && currentUserIdempotencyKey !== undefined && !hasCurrentTranscriptRequest;
   const persistedUserIdempotencyKey = continueFromTranscript
     ? undefined
     : currentUserIdempotencyKey;
@@ -146,7 +154,8 @@ export async function submitEmbeddedAttemptPrompt(input: {
     : input.transcriptPrompt;
 
   const replayInstruction =
-    attempt.replayCurrentTranscript === "with_tool_failure_instruction"
+    replay === "with_tool_failure_instruction" ||
+    (requiresCurrentRequest && replay.includeToolFailureInstruction)
       ? {
           role: "user" as const,
           content: TOOL_FAILURE_INSTRUCTION,

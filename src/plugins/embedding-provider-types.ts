@@ -68,3 +68,12 @@ export type RegisteredEmbeddingProvider = {
   adapter: EmbeddingProviderAdapter;
   ownerPluginId?: string;
 };
+
+// Preserve the internal type import paths while the registry moves to the runtime owner.
+export type {
+  EmbeddingInput,
+  EmbeddingProvider,
+  EmbeddingProviderCallOptions,
+  EmbeddingProviderIndexIdentity,
+  EmbeddingProviderRuntime,
+} from "./embedding-provider-runtime-types.js";

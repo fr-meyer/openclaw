@@ -657,6 +657,7 @@ export async function recoverEmbeddedRunAttempt(input: {
       ? { message: assistantOverflowCandidate, classification: assistantOverflowClassification }
       : undefined,
     attemptCompactionCount,
+    prepareOverflowRetry: sessionPromptState.prepareOverflowRetry,
     prepareCurrentTranscriptRetry: sessionPromptState.continueFromCurrentTranscript,
     markOwnedTranscriptRetry: sessionPromptState.markOwnedTranscriptRetry,
   });
