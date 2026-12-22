@@ -155,8 +155,10 @@ const prepared = (patch: Partial<Params> = {}) =>
       ...patch,
     }),
   );
+type RenderedStatus = string | Awaited<ReturnType<typeof prepared>>;
+
 async function expectText(
-  result: string | Promise<string | Awaited<ReturnType<typeof prepared>>>,
+  result: RenderedStatus | Promise<RenderedStatus>,
   contains: string[],
   absent: string[] = [],
 ) {

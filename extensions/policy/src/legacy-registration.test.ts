@@ -1,4 +1,4 @@
-import { getHealthCheck } from "openclaw/plugin-sdk/health";
+import { getHealthCheck, type HealthCheckContext } from "openclaw/plugin-sdk/health";
 import { expect, it } from "vitest";
 import policyPlugin from "../index.js";
 import { CHECK_IDS } from "./doctor/check-ids.js";
@@ -7,7 +7,15 @@ import { policyChecksEnabled, policySettings } from "./doctor/policy-runtime.js"
 it("keeps legacy Policy CLI and Doctor enabled without registering a typed hook", () => {
   const legacyEntry = { enabled: true, config: { enabled: true } };
   const cfg = { plugins: { entries: { policy: legacyEntry } } };
-  const doctorContext = { cfg } as Parameters<typeof policySettings>[0];
+  const doctorContext: HealthCheckContext = {
+    mode: "lint",
+    runtime: {
+      log() {},
+      error() {},
+      exit() {},
+    },
+    cfg,
+  };
   const commands: string[] = [];
   const api: Pick<
     Parameters<typeof policyPlugin.register>[0],

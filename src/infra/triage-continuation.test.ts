@@ -19,7 +19,8 @@ vi.mock("./update-managed-service-handoff-lease.js", async (original) => ({
   prepareManagedHandoffLeaseStore: mocks.prepare,
 }));
 vi.mock("node:fs", async (original) => {
-  const fs = await original<typeof import("node:fs")>();
+  type NodeFs = typeof import("node:fs");
+  const fs = await original<NodeFs & { default: NodeFs }>();
   return {
     ...fs,
     default: { ...fs.default, readFileSync: mocks.readMembership },
