@@ -420,7 +420,12 @@ function expandScopedOverrideChildren(overrides: OverrideMap): OverrideMap {
         ) {
           return [parentSelector, nestedOverrides];
         }
-        return [parentSelector, expandScopedOverrideValue(overrides, parentName, exactVersion)];
+        const expanded = expandScopedOverrideValue(overrides, parentName, exactVersion);
+        if (isRecord(expanded) && nestedOverrides.startsWith("npm:")) {
+          // The version selects the children, but npm needs the full alias for the package itself.
+          mergeOverrideEntry(expanded, ".", nestedOverrides);
+        }
+        return [parentSelector, expanded];
       })
       .toSorted(([left], [right]) => left.localeCompare(right)),
   );
