@@ -50,6 +50,7 @@ overrides:
   "baileys>sharp": "-"
   "baileys>audio-decode": 3.12.0
   # Keep mail authentication on the corrected address parser; mailparser is already newer.
+  "mailauth@7.3.1>joi": 18.3.1
   "mailauth@7.3.1>nodemailer": 10.1.4
   "mailauth@7.3.1>undici": 8.14.1
   "chevrotain>lodash-es": 4.18.1

@@ -50,7 +50,7 @@
     "markdown-it-cjk-friendly": "3.0.0",
     "markdown-it-emoji": "3.1.0",
     "mediabunny": "1.66.5",
-    "parse5": "8.0.1",
+    "parse5": "8.1.1",
     "qrcode": "1.5.4",
     "remend": "1.5.1",
     "solid-js": "2.0.5",
@@ -70,7 +70,7 @@
     "pako": "3.0.3",
     "playwright": "1.64.1",
     "postcss": "8.5.33",
-    "vite": "8.3.5",
+    "vite": "8.3.7",
     "vitest": "5.0.5"
   }
 }

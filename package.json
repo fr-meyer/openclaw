@@ -2523,7 +2523,7 @@
     "openai": "7.65.0",
     "p-limit": "7.3.3",
     "p-map": "7.1.1",
-    "parse5": "8.0.1",
+    "parse5": "8.1.1",
     "partial-json": "0.1.7",
     "pg": "8.23.1",
     "playwright-core": "1.64.1",
@@ -2601,7 +2601,7 @@
     "tsx": "4.23.15",
     "typescript": "7.1.0-dev.20261028.1",
     "unrun": "0.3.1",
-    "vite": "8.3.5",
+    "vite": "8.3.7",
     "vitest": "5.0.5"
   },
   "optionalDependencies": {
