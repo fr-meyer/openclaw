@@ -37,6 +37,12 @@ verifyDepsBeforeRun: false
 blockExoticSubdeps: true
 
 overrides:
+  "@discord/embedded-app-sdk@2.5.0>zod": 4.6.7
+  "eslint-plugin-solid@0.18.1>@typescript-eslint/utils": 8.73.0
+  "@typescript-eslint/project-service@8.73.0>@typescript-eslint/types": 8.73.0
+  "@typescript-eslint/project-service@8.73.0>@typescript-eslint/tsconfig-utils": 8.73.0
+  "re2js@>=2.2.0 <2.8.7": 2.8.7
+  "werift-ice@0.2.2>ip": "npm:neoip@3.1.0"
   # Azure Identity already resolves MSAL 7.1.2; move only the remaining Teams credential edge.
   "@microsoft/teams.apps@2.1.1>@azure/msal-node": 7.1.2
   # Memory LanceDB supplies vectors; WhatsApp prepares thumbnails with Rastermill.
@@ -74,7 +80,10 @@ overrides:
   file-type: 22.3.0
   form-data: 4.0.6
   ip-address: 10.7.6
-  minimatch: 10.2.6
+  minimatch: 11.0.13
+  "make-fetch-happen@16.0.1>cacache": 21.0.2
+  "cacache@21.0.2>glob": 14.0.6
+  "make-fetch-happen@16.0.1>http-cache-semantics": 4.3.0
   path-to-regexp: 8.4.2
   proxy-addr: 2.0.8
   qs: 6.17.1
@@ -128,7 +137,7 @@ packageExtensions:
 patchedDependencies:
   "@discord/embedded-app-sdk@2.5.0": patches/@discord__embedded-app-sdk@2.5.0.patch
   "@shinyoshiaki/binary-data@0.6.1": patches/@shinyoshiaki__binary-data@0.6.1.patch
-  "@openclaw/crabline@0.2.0": patches/@openclaw__crabline@0.2.0.patch
+  "@openclaw/crabline@0.2.1": patches/@openclaw__crabline@0.2.1.patch
   playwright-core@1.64.1: patches/playwright-core@1.64.1.patch
   minizlib@3.1.0: patches/minizlib@3.1.0.patch
   "baileys@7.0.0-rc14": patches/baileys@7.0.0-rc14.patch
@@ -142,3 +151,4 @@ patchedDependencies:
   "@clawdbot/lobster@2026.10.1": patches/@clawdbot__lobster@2026.10.1.patch
   acorn@8.19.0: patches/acorn@8.19.0.patch
   tinyglobby@0.2.17: patches/tinyglobby@0.2.17.patch
+  "zod@4.6.7": patches/zod@4.6.7.patch

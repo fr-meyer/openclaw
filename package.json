@@ -2517,7 +2517,7 @@
     "jszip": "3.10.2",
     "kysely": "0.29.9",
     "linkedom": "0.18.15",
-    "minimatch": "10.2.6",
+    "minimatch": "11.0.13",
     "node-edge-tts": "1.2.12",
     "npm": "file:./vendor/npm/npm-12.2.3-local-ghsa-g3hv-75wg-m249.tgz",
     "openai": "7.65.0",
@@ -2545,7 +2545,7 @@
     "@copilotkit/aimock": "1.48.1",
     "@mdx-js/mdx": "3.1.1",
     "@mistralai/mistralai": "3.5.0",
-    "@openclaw/crabline": "0.2.0",
+    "@openclaw/crabline": "0.2.1",
     "@openclaw/fs-safe-captured-0.27.1": "npm:@openclaw/fs-safe@0.27.1",
     "@openclaw/session-url-contract": "workspace:*",
     "@opentelemetry/sdk-node": "0.223.0",
@@ -2608,7 +2608,7 @@
     "sqlite-vec": "0.1.9"
   },
   "engines": {
-    "node": ">=24.16.0 <25 || >=26.1.0"
+    "node": ">=24.22.1 <25 || >=26.12.1"
   },
   "packageManager": "pnpm@12.15.0+sha512.b3951d6d6ff4a9f13dc7cf56cd28d2b8eb37dbcc9c68e52e1e1191873ea9f82a017287ab50baadc5ccc494f036c67c0e47eb13608c2fa36f47711b61ea128e61"
 }

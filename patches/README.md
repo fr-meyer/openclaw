@@ -2,6 +2,16 @@
 
 Keep existing insertion anchors when extending these patches: pnpm 12 can apply a zero-context, zero-length insertion one line early. After regeneration and installation, verify installed files against the patch's target blob hashes before testing.
 
+The `zod@4.6.7` patch covers the `zod/v3` compatibility parser in its ESM,
+CommonJS and TypeScript files. It checks configured upper bounds on arrays
+and sets before visiting their elements. It adds no size limit to unbounded
+schemas. Keep the Discord SDK's separate Zod 3 dependency and vendored
+runtime patch independent. Verify the installed target blobs and both
+`zod/v3` entry points before retiring this mitigation.
+
+Patch SHA-256
+`9fe4b383c96309498941cafec0f003951e8c68447c668202dc6f122cc4029be2`.
+
 `@discord/embedded-app-sdk@2.5.0` has an approved patch for its vendored Zod 3
 runtime in both ESM and CJS. The upstream release backport is `0c38cbb44b5e`.
 Configured array and set upper bounds reject before traversing elements; valid
@@ -250,9 +260,12 @@ covers all numeric codec wire bytes and fragmented transactional reads, plus a
 real werift DTLS handshake and encrypted application-data exchange over an
 in-memory datagram transport, with string compilation disabled throughout.
 
-`@openclaw/crabline@0.2.0` uses fixed generated protobuf codecs for Feishu frames instead of building codecs from a reflected schema on first use. The protobuf wire format, required fields, decimal uint64 IDs, object conversion, and private schema ownership are unchanged. The runtime imports only `protobufjs/minimal.js`; no dynamic-code-generation setting is required.
+`@openclaw/crabline@0.2.1` uses fixed generated protobuf codecs for Feishu frames instead of building codecs from a reflected schema on first use. The protobuf wire format, required fields, decimal uint64 IDs, object conversion, and private schema ownership are unchanged. The runtime imports only `protobufjs/minimal.js`; no dynamic-code-generation setting is required.
 
 The patch includes the canonical `dist/src/servers/feishu-wire.proto` plus `dist/src/servers/generate-feishu-wire.mjs`. Regenerate in the extracted package with `node dist/src/servers/generate-feishu-wire.mjs` (the generator uses pinned protobufjs-cli 2.7.0 and protobufjs 8.8.0 at build time). The original reflection source map is removed with its source-map reference rather than shipping incorrect debugger mappings. Existing public declarations remain unchanged; the new codec is an internal JavaScript module.
+
+Patch SHA-256
+`87093d75728e71110a39bd4729df86642a7974ebbbd2155fec2e074ce9a90f3d`.
 
 Remove this patch and its registration when an upstream release passes `extensions/qa-lab/src/crabline-feishu-wire.test.ts`, including the real installed dependency round trip under Node's string-code-generation ban. The synthetic fixtures cover uint64 values beyond JavaScript's safe-integer range, negative int32, UTF-8 headers, arbitrary payload bytes, optional fields, unknown fields, malformed/truncated frames, and invalid IDs. They make no live Feishu or Gateway request.
 
