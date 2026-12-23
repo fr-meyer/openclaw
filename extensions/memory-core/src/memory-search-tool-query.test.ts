@@ -75,9 +75,7 @@ it.each(["abort", "session"] as const)("withholds keyword snapshots for %s", asy
     expect.objectContaining({ signal: caller.signal }),
   );
   expect(await outcome).toEqual(
-    event === "abort"
-      ? { kind: "rejected", error: caller.signal.reason }
-      : { kind: "fulfilled" },
+    event === "abort" ? { kind: "rejected", error: caller.signal.reason } : { kind: "fulfilled" },
   );
 });
 
