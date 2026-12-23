@@ -369,25 +369,40 @@ suite.define(() => {
         sessionKey: "agent:main:main",
         state: "delta",
       });
-      const streamingBubble = page.locator(".chat-bubble.streaming", {
-        hasText: "Terminal response paragraph 1.",
-      });
+      const streamSelector = ".chat-bubble.streaming";
+      const streamText = "Terminal response paragraph 1.";
+      const streamingBubble = page.locator(streamSelector, { hasText: streamText });
       await streamingBubble.waitFor();
-      const steerBubble = page.locator(".chat-group.user", { hasText: steerText }).last();
-      const steerElement = await steerBubble.elementHandle();
-      // Scrolling between separate protocol reads can make adjacent rows appear to overlap.
-      const [steerBounds, streamingBounds] = await streamingBubble.evaluate(
-        (streaming, steer) =>
-          [steer, streaming].map((element) => {
+      // Resolve the current rows and read both rectangles in the same DOM snapshot.
+      const pair = await page.waitForFunction(
+        ({ steerSelector, steerText, streamSelector, streamText }) => {
+          const normalize = (text: string) => text.replace(/\s+/g, " ").trim().toLowerCase();
+          const matching = (selector: string, text: string) =>
+            Array.from(document.querySelectorAll(selector)).filter((element) =>
+              normalize(element.textContent ?? "").includes(normalize(text)),
+            );
+          const steer = matching(steerSelector, steerText).at(-1);
+          const streams = matching(streamSelector, streamText);
+          if (streams.length !== 1) {
+            return null;
+          }
+          const bounds = (element: Element | undefined) => {
             if (!element?.isConnected || element.getClientRects().length === 0) {
               return null;
             }
-            const { y, height } = element.getBoundingClientRect();
-            return { y, height };
-          }),
-        steerElement,
+            const { y, height, width } = element.getBoundingClientRect();
+            return height > 0 && width > 0 ? { y, height } : null;
+          };
+          const steerBounds = bounds(steer);
+          const streamingBounds = bounds(streams[0]);
+          return steerBounds && streamingBounds ? { steerBounds, streamingBounds } : null;
+        },
+        { steerSelector: ".chat-group.user", steerText, streamSelector, streamText },
+        { timeout: 10_000 },
       );
-      await steerElement?.dispose();
+      const snapshot = await pair.jsonValue().finally(() => pair.dispose().catch(() => {}));
+      const steerBounds = snapshot?.steerBounds ?? null;
+      const streamingBounds = snapshot?.streamingBounds ?? null;
       expect(steerBounds).not.toBeNull();
       expect(streamingBounds).not.toBeNull();
       expect(streamingBounds!.y).toBeGreaterThanOrEqual(steerBounds!.y + steerBounds!.height - 1);
@@ -892,6 +907,7 @@ suite.define(() => {
     const page = await context.newPage();
     const gateway = await installMockGateway(page, {
       sessionInfo: { hasActiveRun: false, status: "done" },
+      sessions: [{ key: "agent:main:main", label: "Main", kind: "direct", updatedAt: Date.now() }],
       methodResponses: {
         "sessions.list": {
           cases: [
