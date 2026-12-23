@@ -3,6 +3,8 @@ import path from "node:path";
 import type { Locator, Page } from "playwright";
 import { expect, it } from "vitest";
 import { createControlUiE2eArtifactDir } from "../test-helpers/control-ui-e2e-artifacts.ts";
+import type { MockGatewayWindow } from "../test-helpers/control-ui-e2e-contract.ts";
+import { rethrowWithControlUiE2eFailureFacts } from "../test-helpers/control-ui-e2e-diagnostics.ts";
 import { waitForControlUiGatewayReconnecting } from "../test-helpers/control-ui-e2e-readiness.ts";
 import { takeControlUiScreenshotFrame } from "../test-helpers/control-ui-e2e-screenshot.ts";
 import {
@@ -905,7 +907,49 @@ suite.define(() => {
     try {
       await page.goto(`${suite.server.baseUrl}settings/appearance`);
       await page.locator("[data-settings-follow-up-mode]").selectOption("queue");
-      await page.goto(`${suite.server.baseUrl}chat`);
+      try {
+        await page.goto(`${suite.server.baseUrl}chat`);
+      } catch (error) {
+        let publicFacts: object | null = null;
+        try {
+          await rethrowWithControlUiE2eFailureFacts(
+            page,
+            error,
+            "queuedChatRosterFactsRead",
+            async () => {
+              const facts = await page.evaluate(() => {
+                const readiness = window.openclawControlUi?.snapshot();
+                const list = (window as MockGatewayWindow).openclawControlUiE2eGateway
+                  ?.sessionListResponseFacts;
+                const ordinary = list?.replies.filter((reply) => !reply.child) ?? [];
+                const child = list?.replies.filter((reply) => reply.child) ?? [];
+                return {
+                  booted: readiness?.booted ?? null,
+                  routeReady: readiness?.routeReady ?? null,
+                  rosterReady: readiness?.rosterReady ?? null,
+                  ready: readiness?.ready ?? null,
+                  gatewayPhase:
+                    ["connecting", "connected", "reconnecting", "offline", "reload-required"].find(
+                      (phase) => phase === readiness?.gatewayPhase,
+                    ) ?? null,
+                  mockPresent: list !== undefined,
+                  ordinaryReplyCount: ordinary.length,
+                  ordinaryReplyRows: ordinary.map((reply) => reply.rows),
+                  childReplyCount: child.length,
+                  childReplyRows: child.map((reply) => reply.rows),
+                  unavailableReplies: list?.unavailableReplies ?? null,
+                  truncated: list?.truncated ?? null,
+                };
+              });
+              publicFacts = facts;
+              return { queuedChatRosterFacts: facts };
+            },
+          );
+        } finally {
+          // Only fixed fields and the bounded mock reply ring are emitted; never raw browser state.
+          console.error("[control-ui-e2e] queued chat roster", JSON.stringify(publicFacts));
+        }
+      }
 
       const composer = page.locator(".agent-chat__composer-combobox textarea");
       const initialText = "keep this run active until session state settles it";

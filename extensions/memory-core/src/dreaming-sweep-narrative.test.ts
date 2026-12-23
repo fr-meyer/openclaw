@@ -319,8 +319,8 @@ describe("dreaming sweep diary publication", () => {
     const sweep = await createSweep({ promote: true, timeoutSeconds: null });
 
     expectHandled(await sweep.run());
-    const narrative = expectNarrative(sweep, "openai/gpt-5.4");
-    expect(narrative).toMatchObject({ timeoutMs: 180_000 });
+    const result = expectNarrative(sweep, "openai/gpt-5.4");
+    expect(result).toMatchObject({ timeoutMs: 180_000 });
     expect(sweep.consolidations).toHaveLength(1);
     expect(sweep.consolidations[0]).toMatchObject({ timeoutMs: 60_000 });
   });
@@ -339,8 +339,8 @@ describe("dreaming sweep diary publication", () => {
         });
       }
       expectHandled(await sweep.run());
-      const narrative = expectNarrative(sweep, promote ? "openai/gpt-5.4" : "xai/grok-4.1-fast");
-      expect(narrative).toMatchObject({ agentId: "main", timeoutMs: 180_000 });
+      const result = expectNarrative(sweep, promote ? "openai/gpt-5.4" : "xai/grok-4.1-fast");
+      expect(result).toMatchObject({ agentId: "main", timeoutMs: 180_000 });
       if (promote) {
         expect(sweep.consolidations).toHaveLength(1);
         expect(sweep.consolidations[0]).toMatchObject({ timeoutMs: 180_000 });
@@ -348,9 +348,9 @@ describe("dreaming sweep diary publication", () => {
         expect(sweep.consolidations).toHaveLength(0);
       }
       expect(sweep.resolveTimeout).toHaveBeenCalledWith({ cfg: sweep.config });
-      expect(narrative?.message).toContain(`Current sweep: ${DAY}`);
+      expect(result?.message).toContain(`Current sweep: ${DAY}`);
       if (!promote) {
-        expect(narrative?.message).toContain(previousEntry);
+        expect(result?.message).toContain(previousEntry);
       }
       const dreams = await sweep.readDreams();
       expect(diaryEntryCount(dreams)).toBe(promote ? 1 : 2);
