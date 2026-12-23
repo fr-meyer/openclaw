@@ -434,7 +434,9 @@ it.for([false, true])(
           }
           const replaced = await withinTest(
             published((result) =>
-              result.models.some((row) => row.provider === provider && row.id === replacementModelId),
+              result.models.some(
+                (row) => row.provider === provider && row.id === replacementModelId,
+              ),
             ),
             signal,
           );

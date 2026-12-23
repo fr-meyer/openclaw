@@ -402,11 +402,13 @@ describe("createPtyAdapter", () => {
     const originalPlatform = Object.getOwnPropertyDescriptor(process, "platform");
     Object.defineProperty(process, "platform", { value: "linux", configurable: true });
     const statSync = fs.statSync.bind(fs);
-    const shell = vi.spyOn(fs, "statSync").mockImplementation((target, options) =>
-      String(target) === "/bin/sh"
-        ? ({ isFile: () => true } as Stats)
-        : statSync(target, options as never),
-    );
+    const shell = vi
+      .spyOn(fs, "statSync")
+      .mockImplementation((target, options) =>
+        String(target) === "/bin/sh"
+          ? ({ isFile: () => true } as Stats)
+          : statSync(target, options as never),
+      );
     vi.resetModules();
     try {
       const { createPtyAdapter: createLinuxPtyAdapter } = await import("./pty.js");

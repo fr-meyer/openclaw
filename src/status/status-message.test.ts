@@ -389,63 +389,61 @@ describe("buildStatusMessage context window", () => {
   it.each([
     { cap: undefined, total: 36_000, expected: "36k/1.0m", absent: "36k/200k" },
     { cap: 256_000, total: 45_000, expected: "45k/256k", absent: "45k/1.0m" },
-  ])("keeps trusted runtime context for config-backed runtime aliases (cap=$cap)", ({
-    cap,
-    total,
-    expected,
-    absent,
-  }) => {
-    cliBackendsTesting.setDepsForTest({
-      resolvePluginSetupCliBackend: ({ backend }) =>
-        backend === "claude-cli"
-          ? {
-              pluginId: "anthropic",
-              backend: {
-                id: "claude-cli",
-                modelProvider: "anthropic",
-                config: { command: "claude" },
-                bundleMcp: false,
-              },
-            }
-          : undefined,
-      resolvePluginSetupRegistry: () => {
-        throw new Error("setup registry should not load for a targeted runtime alias");
-      },
-      resolveRuntimeCliBackends: () => [],
-    });
+  ])(
+    "keeps trusted runtime context for config-backed runtime aliases (cap=$cap)",
+    ({ cap, total, expected, absent }) => {
+      cliBackendsTesting.setDepsForTest({
+        resolvePluginSetupCliBackend: ({ backend }) =>
+          backend === "claude-cli"
+            ? {
+                pluginId: "anthropic",
+                backend: {
+                  id: "claude-cli",
+                  modelProvider: "anthropic",
+                  config: { command: "claude" },
+                  bundleMcp: false,
+                },
+              }
+            : undefined,
+        resolvePluginSetupRegistry: () => {
+          throw new Error("setup registry should not load for a targeted runtime alias");
+        },
+        resolveRuntimeCliBackends: () => [],
+      });
 
-    const text = buildStatusMessage({
-      ...displayParams,
-      modelRefs: statusModelRefs(
-        { provider: "anthropic", model: "claude-haiku-4-5" },
-        { provider: "claude-cli", model: "claude-haiku-4-5" },
-      ),
-      config: {
-        agents: { defaults: {} },
-        ...providerConfig("anthropic", "https://api.anthropic.com", [
-          {
-            ...statusTestModel("claude-haiku-4-5", "Claude Haiku 4.5", cap ? 1_000_000 : 200_000),
-            ...(cap === undefined ? {} : { contextTokens: cap }),
-          },
-        ]),
-      },
-      agent: {
-        model: "anthropic/claude-haiku-4-5",
-      },
-      runtimeContextTokens: 1_000_000,
-      sessionEntry: session(total, {
-        modelProvider: "claude-cli",
-        model: "claude-haiku-4-5",
-      }),
-      queue: { mode: "collect", depth: 0 },
-      modelAuth: "oauth",
-      activeModelAuth: "oauth",
-    });
+      const text = buildStatusMessage({
+        ...displayParams,
+        modelRefs: statusModelRefs(
+          { provider: "anthropic", model: "claude-haiku-4-5" },
+          { provider: "claude-cli", model: "claude-haiku-4-5" },
+        ),
+        config: {
+          agents: { defaults: {} },
+          ...providerConfig("anthropic", "https://api.anthropic.com", [
+            {
+              ...statusTestModel("claude-haiku-4-5", "Claude Haiku 4.5", cap ? 1_000_000 : 200_000),
+              ...(cap === undefined ? {} : { contextTokens: cap }),
+            },
+          ]),
+        },
+        agent: {
+          model: "anthropic/claude-haiku-4-5",
+        },
+        runtimeContextTokens: 1_000_000,
+        sessionEntry: session(total, {
+          modelProvider: "claude-cli",
+          model: "claude-haiku-4-5",
+        }),
+        queue: { mode: "collect", depth: 0 },
+        modelAuth: "oauth",
+        activeModelAuth: "oauth",
+      });
 
-    expect(text).toContain("Model: anthropic/claude-haiku-4-5");
-    expect(text).toContain(`Context: ${expected}`);
-    expect(text).not.toContain(`Context: ${absent}`);
-  });
+      expect(text).toContain("Model: anthropic/claude-haiku-4-5");
+      expect(text).toContain(`Context: ${expected}`);
+      expect(text).not.toContain(`Context: ${absent}`);
+    },
+  );
 
   it("shows auto-fallback override label when model differs from configured default", () => {
     const text = cloudStatus(

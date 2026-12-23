@@ -41,7 +41,13 @@ it("keeps phone and Wear release notes tied to legacy builds with mixed-width up
   const sourceRef = ref("2026.9.4-2026090401").ref;
   expectPlan({
     snapshot: snapshot(publicTracks(), [
-      202603080, 202603081, 2026031500, 2026041590, 1, 20260107, ...codes,
+      202603080,
+      202603081,
+      2026031500,
+      2026041590,
+      1,
+      20260107,
+      ...codes,
     ]),
   }).toMatchObject({
     schemaVersion: 2,

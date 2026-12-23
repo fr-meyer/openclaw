@@ -273,11 +273,14 @@ for (const { specifier, file, sha256 } of identities) {
     expect(collectPackagePatchViolations(dir).length).toBeGreaterThan(0);
   });
 
-  it.each(["pnpm-workspace.yaml", "pnpm-lock.yaml"])(`rejects duplicate ${specifier} in %s`, (name) => {
-    const dir = makeRegisteredRepo();
-    const input = path.join(dir, name);
-    const value = name === "pnpm-lock.yaml" ? sha256 : file;
-    writeFileSync(input, readFileSync(input, "utf8") + `  "${specifier}": "${value}"\n`);
-    expect(() => collectPackagePatchViolations(dir)).toThrow(/unique|duplicate/iu);
-  });
+  it.each(["pnpm-workspace.yaml", "pnpm-lock.yaml"])(
+    `rejects duplicate ${specifier} in %s`,
+    (name) => {
+      const dir = makeRegisteredRepo();
+      const input = path.join(dir, name);
+      const value = name === "pnpm-lock.yaml" ? sha256 : file;
+      writeFileSync(input, readFileSync(input, "utf8") + `  "${specifier}": "${value}"\n`);
+      expect(() => collectPackagePatchViolations(dir)).toThrow(/unique|duplicate/iu);
+    },
+  );
 }

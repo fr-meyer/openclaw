@@ -32,9 +32,8 @@ it.each([
 });
 
 it.each([undefined, -1, Number.NaN])("omits a missing or invalid estimate (%s)", (value) => {
-  const estimate = value === undefined
-    ? undefined
-    : contextBudgetStatusFixture({ estimatedPromptTokens: value });
+  const estimate =
+    value === undefined ? undefined : contextBudgetStatusFixture({ estimatedPromptTokens: value });
 
   expect(formatEstimatedContextBudgetTokens(estimate, 400)).toBeNull();
 });

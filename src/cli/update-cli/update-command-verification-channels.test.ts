@@ -5,7 +5,10 @@ import { gatewayHealthResponse } from "../../gateway/health-response.test-suppor
 import { settleGitReleaseTrial } from "../../infra/git-release.js";
 import { readPackageReleaseSlotSync } from "../../infra/package-release-slot-path.js";
 import type { PackageUpdateTransaction } from "../../infra/package-update-swap-contract.js";
-import { updateRunStepsFromResultStep, updateRunWarningMessages } from "../../infra/update-run-step.js";
+import {
+  updateRunStepsFromResultStep,
+  updateRunWarningMessages,
+} from "../../infra/update-run-step.js";
 import type { UpdateRunResult } from "../../infra/update-runner-types.js";
 import { defaultRuntime } from "../../runtime.js";
 import {
