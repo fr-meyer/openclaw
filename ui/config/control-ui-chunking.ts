@@ -9,6 +9,7 @@ import {
   resolvedLocaleConfigHintsModulePrefix,
   resolvedLocaleNamespaceModulePrefix,
 } from "./control-ui-locales.ts";
+import { isControlUiHtmlDocumentDecoder } from "./control-ui-module-identity.ts";
 
 const configDir = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(configDir, "../..");
@@ -592,6 +593,12 @@ export function controlUiStableChunkName(id: string): string | undefined {
   }
   if (moduleIdIncludesPackage(id, "remend")) {
     return "chat-transcript-runtime";
+  }
+  // parse5 8.1.1 is the only locked consumer of entities 9. Keep this decoder
+  // with HTML document consumers, not in the Markdown chunk loaded by Chat.
+  // Revisit this exact split when parse5 or Markdown's decoder dependency changes.
+  if (isControlUiHtmlDocumentDecoder(id)) {
+    return "html-document-decoder";
   }
   if (
     moduleIdIncludesPackage(id, "dompurify") ||
