@@ -882,7 +882,7 @@ describe("runtime config capability", () => {
 });
 
 describe("runtime config load subscriptions", () => {
-  it("clears a settled load when an observer throws so an explicit retry can read again", async () => {
+  it("clears a settled load when an observer throws so an ensure can retry after cooldown", async () => {
     const request = vi.fn().mockRejectedValueOnce(new Error("temporarily unavailable"));
     request.mockResolvedValue({ config: {}, hash: "ready", valid: true, issues: [] });
     const { gateway } = createGatewayHarness({ request } as unknown as GatewayBrowserClient);
@@ -892,15 +892,21 @@ describe("runtime config load subscriptions", () => {
         throw new Error("observer failed");
       }
     });
+    vi.useFakeTimers({ toFake: ["Date"] });
     try {
       await expect(runtimeConfig.ensureLoaded()).rejects.toThrow("observer failed");
       unsubscribe();
+      await runtimeConfig.ensureLoaded();
+      expect(request).toHaveBeenCalledTimes(1);
+
+      vi.setSystemTime(Date.now() + 5_000);
       await runtimeConfig.ensureLoaded();
       expect(request).toHaveBeenCalledTimes(2);
       expect(runtimeConfig.state.configSnapshot?.hash).toBe("ready");
     } finally {
       unsubscribe();
       runtimeConfig.dispose();
+      vi.useRealTimers();
     }
   });
 

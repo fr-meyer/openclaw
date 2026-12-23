@@ -105,51 +105,80 @@ describe("runtime config schema access", () => {
     }
   });
 
-  it("retains the previous schema when its mandatory refresh fails after replacement", async () => {
-    const configRefresh = deferred<void>();
-    const requestA = vi.fn(async (method: string) =>
-      method === "config.get"
-        ? makeSnapshot({ config: { endpoint: "initial" }, hash: "hash-initial" })
-        : { schema: {}, uiHints: {}, version: "schema-initial" },
-    );
-    const requestB = vi.fn(async (method: string) => {
-      if (method === "config.get") {
-        await configRefresh.promise;
-        return makeSnapshot({ config: { endpoint: "current" }, hash: "hash-current" });
-      }
-      throw new Error(`unknown method: ${method}`);
-    });
-    const clientA = { request: requestA } as unknown as GatewayBrowserClient;
-    const clientB = { request: requestB } as unknown as GatewayBrowserClient;
-    const { gateway, publish } = createGatewayHarness(clientA);
-    const runtimeConfig = createRuntimeConfigCapability(gateway);
-    try {
-      await runtimeConfig.ensureLoaded();
-      await runtimeConfig.ensureSchemaLoaded();
-
-      publish(false);
-      publish(true, clientB, {
-        type: "hello-ok",
-        protocol: 1,
-        auth: { role: "operator", scopes: ["operator.admin", "operator.read"] },
-        features: { methods: ["config.get"] },
-      } as GatewayHelloOk);
-
-      await vi.waitFor(() => expect(runtimeConfig.state.configLoading).toBe(true));
-      configRefresh.resolve();
-      await vi.waitFor(() => {
-        expect(runtimeConfig.state.configSnapshot?.hash).toBe("hash-current");
-        expect(runtimeConfig.state.lastError).toContain("unknown method: config.schema");
+  it.each(["before", "after"] as const)(
+    "retains the previous schema when a replacement schema refresh fails %s config settles",
+    async (timing) => {
+      const configRefresh = deferred<void>();
+      const schemaRefresh = deferred<void>();
+      const requestA = vi.fn(async (method: string) =>
+        method === "config.get"
+          ? makeSnapshot({ config: { endpoint: "initial" }, hash: "hash-initial" })
+          : { schema: {}, uiHints: {}, version: "schema-initial" },
+      );
+      const requestB = vi.fn(async (method: string) => {
+        if (method === "config.get") {
+          await configRefresh.promise;
+          return makeSnapshot({ config: { endpoint: "current" }, hash: "hash-current" });
+        }
+        if (method === "config.schema") {
+          await schemaRefresh.promise;
+        }
+        throw new Error(`unknown method: ${method}`);
       });
-      expect(runtimeConfig.state.configForm).toEqual({ endpoint: "current" });
-      expect(runtimeConfig.state.configSchemaVersion).toBe("schema-initial");
-      expect(requestB.mock.calls.filter(([method]) => method === "config.get")).toHaveLength(1);
-      expect(requestB.mock.calls.filter(([method]) => method === "config.schema")).toHaveLength(1);
-    } finally {
-      configRefresh.resolve();
-      runtimeConfig.dispose();
-    }
-  });
+      const clientA = { request: requestA } as unknown as GatewayBrowserClient;
+      const clientB = { request: requestB } as unknown as GatewayBrowserClient;
+      const { gateway, publish } = createGatewayHarness(clientA);
+      const runtimeConfig = createRuntimeConfigCapability(gateway);
+      try {
+        await runtimeConfig.ensureLoaded();
+        await runtimeConfig.ensureSchemaLoaded();
+        expect(runtimeConfig.state.configSchemaVersion).toBe("schema-initial");
+
+        publish(false);
+        publish(true, clientB, {
+          type: "hello-ok",
+          protocol: 1,
+          auth: { role: "operator", scopes: ["operator.admin", "operator.read"] },
+          features: { methods: ["config.get"] },
+        } as GatewayHelloOk);
+
+        await vi.waitFor(() => {
+          expect(runtimeConfig.state.configLoading).toBe(true);
+          expect(requestB).toHaveBeenCalledWith("config.schema", {});
+        });
+        const receipt = runtimeConfig.schemaRead;
+        expect(receipt).not.toBeNull();
+        const finishSchema = async () => {
+          schemaRefresh.resolve();
+          expect(await receipt).toMatchObject({ ok: false });
+          expect(runtimeConfig.state.lastError).toContain("unknown method: config.schema");
+        };
+        if (timing === "before") {
+          await finishSchema();
+          expect(runtimeConfig.state.configLoading).toBe(true);
+        }
+
+        configRefresh.resolve();
+        await vi.waitFor(() => {
+          expect(runtimeConfig.state.configSnapshot?.hash).toBe("hash-current");
+          expect(runtimeConfig.state.configLoading).toBe(false);
+        });
+        if (timing === "after") {
+          await finishSchema();
+        }
+        expect(runtimeConfig.state.configForm).toEqual({ endpoint: "current" });
+        expect(runtimeConfig.state.configSchemaVersion).toBe("schema-initial");
+        expect(requestB.mock.calls.filter(([method]) => method === "config.get")).toHaveLength(1);
+        expect(requestB.mock.calls.filter(([method]) => method === "config.schema")).toHaveLength(
+          1,
+        );
+      } finally {
+        schemaRefresh.resolve();
+        configRefresh.resolve();
+        runtimeConfig.dispose();
+      }
+    },
+  );
 
   it("loads the schema for a legacy hello without scopes or an advertised method list", async () => {
     const schema = {
