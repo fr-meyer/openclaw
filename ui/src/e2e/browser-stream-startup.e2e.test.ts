@@ -81,7 +81,7 @@ suite.define(() => {
       const requestedPaths: string[] = [];
       page.on("request", (request) => requestedPaths.push(new URL(request.url()).pathname));
       const browserPanelModule = controlUiE2eBuiltModuleRequest(
-        "ui/src/components/browser/browser-panel.ts",
+        "ui/src/components/browser/browser-panel-registration.tsx",
       );
       const browserTabListModule = controlUiE2eBuiltModuleRequest(
         "ui/src/components/browser/browser-session-tab-list.ts",
