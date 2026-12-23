@@ -19,13 +19,14 @@ export function legacyMemoryCacheSchemaSource(schemaSql: string): SqliteSchemaSo
   if (!cache || !primaryKey) {
     throw new Error("Legacy memory schema is missing the canonical cache primary key.");
   }
-  const terms = ["model", "hash", null].map((name, seqno) => {
+  const terms: (typeof primaryKey.terms)[number][] = [];
+  for (const [seqno, name] of ["model", "hash", null].entries()) {
     const term = primaryKey.terms.find((candidate) => candidate.name === name);
     if (!term) {
       throw new Error("Legacy memory schema is missing a canonical cache index term.");
     }
-    return { ...term, seqno };
-  });
+    terms.push({ ...term, seqno });
+  }
   const index = {
     name: LEGACY_MEMORY_CACHE_MODEL_HASH_INDEX,
     origin: "c",
@@ -34,12 +35,11 @@ export function legacyMemoryCacheSchemaSource(schemaSql: string): SqliteSchemaSo
     sql: `CREATE INDEX ${LEGACY_MEMORY_CACHE_MODEL_HASH_INDEX} ON ${MEMORY_EMBEDDING_CACHE_TABLE}(model, hash)`,
     terms,
   };
-  return {
-    ...catalog,
-    tables: catalog.tables.map((table) =>
-      table === cache ? { ...table, indexes: [...table.indexes, index] } : table,
-    ),
-  };
+  const tables: (typeof catalog.tables)[number][] = [];
+  for (const table of catalog.tables) {
+    tables.push(table === cache ? { ...table, indexes: [...table.indexes, index] } : table);
+  }
+  return { ...catalog, tables };
 }
 
 /** Deprecated custom cache identifiers use the same generated facts as the canonical table. */
