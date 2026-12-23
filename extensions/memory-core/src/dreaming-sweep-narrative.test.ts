@@ -368,13 +368,13 @@ describe("dreaming sweep diary publication", () => {
         }),
       ]);
       if (promote) {
-        expect(narrative?.message).toContain(LASTING);
+        expect(result?.message).toContain(LASTING);
         expect(await fs.readFile(path.join(sweep.workspaceDir, "MEMORY.md"), "utf8")).toContain(
           FRAGMENT,
         );
         expect(await sweep.readReport("deep")).toContain("Promoted 1 candidate(s)");
       } else {
-        expect(narrative?.message).not.toContain(LASTING);
+        expect(result?.message).not.toContain(LASTING);
       }
     },
   );
