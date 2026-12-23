@@ -375,14 +375,19 @@ suite.define(() => {
       await streamingBubble.waitFor();
       // Resolve the current rows and read both rectangles in the same DOM snapshot.
       const pair = await page.waitForFunction(
-        ({ steerSelector, steerText, streamSelector, streamText }) => {
+        ({
+          steerSelector,
+          steerText: targetText,
+          streamSelector: liveSelector,
+          streamText: liveText,
+        }) => {
           const normalize = (text: string) => text.replace(/\s+/g, " ").trim().toLowerCase();
           const matching = (selector: string, text: string) =>
             Array.from(document.querySelectorAll(selector)).filter((element) =>
               normalize(element.textContent ?? "").includes(normalize(text)),
             );
-          const steer = matching(steerSelector, steerText).at(-1);
-          const streams = matching(streamSelector, streamText);
+          const steer = matching(steerSelector, targetText).at(-1);
+          const streams = matching(liveSelector, liveText);
           if (streams.length !== 1) {
             return null;
           }
@@ -400,7 +405,13 @@ suite.define(() => {
         { steerSelector: ".chat-group.user", steerText, streamSelector, streamText },
         { timeout: 10_000 },
       );
-      const snapshot = await pair.jsonValue().finally(() => pair.dispose().catch(() => {}));
+      const pendingSnapshot = pair.jsonValue();
+      let snapshot: Awaited<typeof pendingSnapshot>;
+      try {
+        snapshot = await pendingSnapshot;
+      } finally {
+        await pair.dispose().catch(() => {});
+      }
       const steerBounds = snapshot?.steerBounds ?? null;
       const streamingBounds = snapshot?.streamingBounds ?? null;
       expect(steerBounds).not.toBeNull();
