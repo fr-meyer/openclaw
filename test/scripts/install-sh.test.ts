@@ -2449,7 +2449,7 @@ EOF
       const pkg = JSON.parse(readFileSync("package.json", "utf8")) as {
         engines?: { node?: string };
       };
-      expect(pkg.engines?.node).toBe(">=24.16.0 <25 || >=26.1.0");
+      expect(pkg.engines?.node).toBe(">=24.22.1 <25 || >=26.12.1");
       const result = runInstallShell(
         [
           `source "scripts/${installer}"`,

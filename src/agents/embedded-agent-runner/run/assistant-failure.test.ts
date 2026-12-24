@@ -937,7 +937,7 @@ describe("assistant failure fallback guards", () => {
       // Observe the source even if the guard regresses and stops watching it.
       void failure.catch(() => {});
       const releaseMark = vi.fn();
-      const target = { warn() {} };
+      const target = { warn(this: void) {} };
       const originalWarn = target.warn;
       const warn = vi.spyOn(target, "warn");
       const guarded = (async () => {

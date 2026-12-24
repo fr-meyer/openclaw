@@ -3,6 +3,8 @@ import path from "node:path";
 import type { Locator, Page } from "playwright";
 import { expect, it } from "vitest";
 import { createControlUiE2eArtifactDir } from "../test-helpers/control-ui-e2e-artifacts.ts";
+import type { MockGatewayWindow } from "../test-helpers/control-ui-e2e-contract.ts";
+import { rethrowWithControlUiE2eFailureFacts } from "../test-helpers/control-ui-e2e-diagnostics.ts";
 import { waitForControlUiGatewayReconnecting } from "../test-helpers/control-ui-e2e-readiness.ts";
 import { takeControlUiScreenshotFrame } from "../test-helpers/control-ui-e2e-screenshot.ts";
 import {
@@ -229,9 +231,9 @@ suite.define(() => {
       const configPatchesBefore = (await gateway.getRequests("config.patch")).length;
       await page.locator("[data-settings-follow-up-mode]").selectOption("queue");
       await waitForRequests(gateway, "config.patch", configPatchesBefore + 1);
-      const shortcut = page.locator("[data-settings-send-shortcut]");
-      await shortcut.selectOption("enter");
-      expect(await shortcut.inputValue()).toBe("enter");
+      const shortcut = page.locator('[data-test-id="send-shortcut-enter"]');
+      await shortcut.click();
+      expect(await shortcut.locator("input").isChecked()).toBe(true);
       await page.goto(`${suite.server.baseUrl}chat`);
 
       const composer = page.locator(".agent-chat__composer-combobox textarea");
@@ -367,25 +369,51 @@ suite.define(() => {
         sessionKey: "agent:main:main",
         state: "delta",
       });
-      const streamingBubble = page.locator(".chat-bubble.streaming", {
-        hasText: "Terminal response paragraph 1.",
-      });
+      const streamSelector = ".chat-bubble.streaming";
+      const streamText = "Terminal response paragraph 1.";
+      const streamingBubble = page.locator(streamSelector, { hasText: streamText });
       await streamingBubble.waitFor();
-      const steerBubble = page.locator(".chat-group.user", { hasText: steerText }).last();
-      const steerElement = await steerBubble.elementHandle();
-      // Scrolling between separate protocol reads can make adjacent rows appear to overlap.
-      const [steerBounds, streamingBounds] = await streamingBubble.evaluate(
-        (streaming, steer) =>
-          [steer, streaming].map((element) => {
+      // Resolve the current rows and read both rectangles in the same DOM snapshot.
+      const pair = await page.waitForFunction(
+        ({
+          steerSelector,
+          steerText: targetText,
+          streamSelector: liveSelector,
+          streamText: liveText,
+        }) => {
+          const normalize = (text: string) => text.replace(/\s+/g, " ").trim().toLowerCase();
+          const matching = (selector: string, text: string) =>
+            Array.from(document.querySelectorAll(selector)).filter((element) =>
+              normalize(element.textContent ?? "").includes(normalize(text)),
+            );
+          const steer = matching(steerSelector, targetText).at(-1);
+          const streams = matching(liveSelector, liveText);
+          if (streams.length !== 1) {
+            return null;
+          }
+          const bounds = (element: Element | undefined) => {
             if (!element?.isConnected || element.getClientRects().length === 0) {
               return null;
             }
-            const { y, height } = element.getBoundingClientRect();
-            return { y, height };
-          }),
-        steerElement,
+            const { y, height, width } = element.getBoundingClientRect();
+            return height > 0 && width > 0 ? { y, height } : null;
+          };
+          const steerBounds = bounds(steer);
+          const streamingBounds = bounds(streams[0]);
+          return steerBounds && streamingBounds ? { steerBounds, streamingBounds } : null;
+        },
+        { steerSelector: ".chat-group.user", steerText, streamSelector, streamText },
+        { timeout: 10_000 },
       );
-      await steerElement?.dispose();
+      const pendingSnapshot = pair.jsonValue();
+      let snapshot: Awaited<typeof pendingSnapshot>;
+      try {
+        snapshot = await pendingSnapshot;
+      } finally {
+        await pair.dispose().catch(() => {});
+      }
+      const steerBounds = snapshot?.steerBounds ?? null;
+      const streamingBounds = snapshot?.streamingBounds ?? null;
       expect(steerBounds).not.toBeNull();
       expect(streamingBounds).not.toBeNull();
       expect(streamingBounds!.y).toBeGreaterThanOrEqual(steerBounds!.y + steerBounds!.height - 1);
@@ -834,7 +862,9 @@ suite.define(() => {
     try {
       await page.goto(`${suite.server.baseUrl}settings/appearance`);
       await page.locator("[data-settings-follow-up-mode]").selectOption("steer");
-      await page.locator("[data-settings-send-shortcut]").selectOption("enter");
+      const shortcut = page.locator('[data-test-id="send-shortcut-enter"]');
+      await shortcut.click();
+      expect(await shortcut.locator("input").isChecked()).toBe(true);
       await page.goto(`${suite.server.baseUrl}chat`);
 
       const composer = page.locator(".agent-chat__composer-combobox textarea");
@@ -888,6 +918,7 @@ suite.define(() => {
     const page = await context.newPage();
     const gateway = await installMockGateway(page, {
       sessionInfo: { hasActiveRun: false, status: "done" },
+      sessions: [{ key: "agent:main:main", label: "Main", kind: "direct", updatedAt: Date.now() }],
       methodResponses: {
         "sessions.list": {
           cases: [
@@ -903,7 +934,49 @@ suite.define(() => {
     try {
       await page.goto(`${suite.server.baseUrl}settings/appearance`);
       await page.locator("[data-settings-follow-up-mode]").selectOption("queue");
-      await page.goto(`${suite.server.baseUrl}chat`);
+      try {
+        await page.goto(`${suite.server.baseUrl}chat`);
+      } catch (error) {
+        let publicFacts: object | null = null;
+        try {
+          await rethrowWithControlUiE2eFailureFacts(
+            page,
+            error,
+            "queuedChatRosterFactsRead",
+            async () => {
+              const facts = await page.evaluate(() => {
+                const readiness = window.openclawControlUi?.snapshot();
+                const list = (window as MockGatewayWindow).openclawControlUiE2eGateway
+                  ?.sessionListResponseFacts;
+                const ordinary = list?.replies.filter((reply) => !reply.child) ?? [];
+                const child = list?.replies.filter((reply) => reply.child) ?? [];
+                return {
+                  booted: readiness?.booted ?? null,
+                  routeReady: readiness?.routeReady ?? null,
+                  rosterReady: readiness?.rosterReady ?? null,
+                  ready: readiness?.ready ?? null,
+                  gatewayPhase:
+                    ["connecting", "connected", "reconnecting", "offline", "reload-required"].find(
+                      (phase) => phase === readiness?.gatewayPhase,
+                    ) ?? null,
+                  mockPresent: list !== undefined,
+                  ordinaryReplyCount: ordinary.length,
+                  ordinaryReplyRows: ordinary.map((reply) => reply.rows),
+                  childReplyCount: child.length,
+                  childReplyRows: child.map((reply) => reply.rows),
+                  unavailableReplies: list?.unavailableReplies ?? null,
+                  truncated: list?.truncated ?? null,
+                };
+              });
+              publicFacts = facts;
+              return { queuedChatRosterFacts: facts };
+            },
+          );
+        } finally {
+          // Only fixed fields and the bounded mock reply ring are emitted; never raw browser state.
+          console.error("[control-ui-e2e] queued chat roster", JSON.stringify(publicFacts));
+        }
+      }
 
       const composer = page.locator(".agent-chat__composer-combobox textarea");
       const initialText = "keep this run active until session state settles it";

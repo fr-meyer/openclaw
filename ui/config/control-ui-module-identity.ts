@@ -44,6 +44,15 @@ function installedPnpmPackage(id: string): { name: string; version: string } | u
   return undefined;
 }
 
+export function isControlUiHtmlDocumentDecoder(id: string): boolean {
+  const physical = id.replace(/\\/g, "/");
+  if (!physical.includes("/node_modules/entities/")) {
+    return false;
+  }
+  const provenance = installedPnpmPackage(id);
+  return provenance?.name === "entities" && provenance.version === "9.0.0";
+}
+
 export function createControlUiModuleKey(ids: Iterable<string>, moduleKey: ModuleKey): ModuleKey {
   const groups = new Map<string, Set<string>>();
   for (const id of ids) {

@@ -375,7 +375,8 @@ describe("dreaming startup lifecycle", () => {
       });
     }
     const before = structuredClone(jobs);
-    const [operatorBefore, , , ambiguousBefore] = before;
+    const operatorBefore = before[0];
+    const ambiguousBefore = before[3];
     const plugin = await createStartedPlugin({
       frequency: "0 3 * * *",
       timezone: "America/Los_Angeles",

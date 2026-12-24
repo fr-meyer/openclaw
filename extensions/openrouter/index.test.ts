@@ -872,9 +872,9 @@ describe("openrouter provider hooks", () => {
       "google/gemini-2.5-pro",
       "openrouter/google/gemini-3.1-pro-preview",
     ])("recognizes the live upstream cacheable model reference %s", async (modelId) => {
-      const provider = await registerSingleProviderPlugin(openrouterPlugin);
+      const ttlHooks = await registerSingleProviderPlugin(openrouterPlugin);
 
-      expect(provider.isCacheTtlEligible?.({ provider: "openrouter", modelId } as never)).toBe(
+      expect(ttlHooks.isCacheTtlEligible?.({ provider: "openrouter", modelId } as never)).toBe(
         true,
       );
     });
@@ -889,9 +889,9 @@ describe("openrouter provider hooks", () => {
     ])(
       "does not infer provider cache support for unrelated model reference %s",
       async (modelId) => {
-        const provider = await registerSingleProviderPlugin(openrouterPlugin);
+        const ttlHooks = await registerSingleProviderPlugin(openrouterPlugin);
 
-        expect(provider.isCacheTtlEligible?.({ provider: "openrouter", modelId } as never)).toBe(
+        expect(ttlHooks.isCacheTtlEligible?.({ provider: "openrouter", modelId } as never)).toBe(
           false,
         );
       },
