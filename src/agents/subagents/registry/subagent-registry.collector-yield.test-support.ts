@@ -1,4 +1,4 @@
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import { createDeferred } from "../../../../test/helpers/promise.js";
 import {
   createSessionEntry,
@@ -48,6 +48,7 @@ export function registerSubagentForcedCollectorYieldCompletionTests({
         yielded: true,
         livenessState: "paused",
       };
+      vi.setSystemTime(terminal.startedAt);
       const waitResult = createDeferred<Record<string, unknown>>();
       let completionCaptureEntered = false;
       const settleRootWork = observeRootWork();
