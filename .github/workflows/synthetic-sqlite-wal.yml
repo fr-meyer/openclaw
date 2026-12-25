@@ -1,0 +1,368 @@
+name: Synthetic SQLite WAL bind smoke
+on:
+  push:
+    branches: ["validation/openai-embedding-256"]
+    paths: [".github/workflows/synthetic-sqlite-wal.yml"]
+permissions: {}
+jobs:
+  smoke:
+    if: >-
+      github.repository == 'fr-meyer/openclaw' && github.repository_id == '1309456040' &&
+      github.event.repository.private == false && github.event.before == '999da335bcae1af3649c5d318d0e893665379bda' &&
+      github.event.after == github.sha && github.workflow_sha == github.sha &&
+      github.run_attempt == 1 && !github.event.forced && !github.event.created && !github.event.deleted
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Read synthetic SQLite files through private ext4 file binds
+        shell: bash
+        env:
+          HOST_KIND: ${{ runner.environment }}
+        run: |
+          set -euo pipefail
+          test "$HOST_KIND" = github-hosted
+          test "$RUNNER_OS/$RUNNER_ARCH" = Linux/X64
+          sudo -n /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C \
+            /usr/bin/timeout --kill-after=5s 150s /usr/bin/unshare --mount --net \
+            --propagation private --fork --kill-child=KILL -- /usr/bin/python3 -I -B - <<'PY'
+          import os
+          import re
+          import sqlite3
+          import stat
+          import subprocess
+          import sys
+          import tempfile
+          import time
+          from pathlib import Path
+
+
+          FLAGS = {"ro", "nosuid", "nodev", "noexec", "noatime", "nosymfollow"}
+          PHASES = set(("START ENV INVENTORY SOURCE STAGE BIND_DB VERIFY_DB BIND_WAL VERIFY_WAL "
+                        "OPEN_RO READ_BEGIN QUICK INTEGRITY EXTRA RECHECK CLOSE UNMOUNT_WAL UNMOUNT_DB").split())
+
+
+          def require(ok):
+              if not ok:
+                  raise ValueError()
+
+
+          def clean_failure(phase, exc):
+              phase = phase if phase in PHASES else "START"
+              if isinstance(exc, subprocess.CalledProcessError):
+                  return (phase, "COMMAND", int(exc.returncode))
+              if isinstance(exc, (TimeoutError, subprocess.TimeoutExpired)):
+                  return (phase, "TIMEOUT", 0)
+              if isinstance(exc, sqlite3.Error):
+                  return (phase, "SQLITE", int(getattr(exc, "sqlite_errorcode", 0) or 0))
+              if isinstance(exc, OSError):
+                  return (phase, "OS", int(exc.errno or 0))
+              return (phase, "CHECK", 0)
+
+
+          def unescape(p):
+              return re.sub(rb'\\([0-7]{3})', lambda x: bytes([int(x.group(1), 8)]), p)
+
+
+          def mounts():
+              rows = []
+              for line in Path("/proc/self/mountinfo").read_bytes().splitlines():
+                  left, right = line.split(b" - ", 1)
+                  x = left.split()
+                  rows.append((Path(os.fsdecode(unescape(x[4]))), x[2].decode(),
+                               set(x[5].decode().split(",")), right.split()[0].decode()))
+              return rows
+
+
+          def at(p):
+              matches = [r for r in mounts() if r[0] == p]
+              require(len(matches) == 1)
+              return matches[0]
+
+
+          def sensor(dev):
+              return f"{os.major(dev)}:{os.minor(dev)}"
+
+
+          def literal_path(p):
+              p = Path(p)
+              require(p.is_absolute() and p != Path("/") and ".." not in p.parts)
+              for ancestor in (*reversed(p.parents), p):
+                  require(not stat.S_ISLNK(ancestor.lstat().st_mode))
+              return p
+
+
+          def environment(device, root, agents, scratch):
+              require(os.geteuid() == 0 and sys.platform == "linux")
+              require(sqlite3.sqlite_version_info >= (3, 37, 0))
+              require(not os.path.samefile("/proc/self/ns/mnt", "/proc/1/ns/mnt"))
+              root, agents, scratch = map(literal_path, (root, agents, scratch))
+              for line in Path("/proc/self/mountinfo").read_bytes().splitlines():
+                  fields = line.split(b" - ", 1)[0].split()
+                  if Path(os.fsdecode(unescape(fields[4]))) in (root, scratch):
+                      require(not any(x.startswith((b"shared:", b"master:")) for x in fields[6:]))
+              part = os.stat(device)
+              require(stat.S_ISBLK(part.st_mode))
+              dev = part.st_rdev
+              require(root.stat().st_dev == dev and dev != os.stat("/").st_dev)
+              require(root in agents.parents and agents.is_dir() and agents.stat().st_dev == dev)
+              _, actual, options, kind = at(root)
+              require(kind == "ext4" and actual == sensor(dev) and FLAGS <= options)
+              require(not any(root in path.parents for path, *_ in mounts()))
+              _, _, opts, kind = at(scratch)
+              st = scratch.stat()
+              require(kind == "tmpfs" and {"rw", "nosuid", "nodev", "noexec"} <= opts)
+              require(st.st_dev != dev and st.st_uid == 0 and stat.S_IMODE(st.st_mode) == 0o700)
+              require(not any(scratch.iterdir()))
+              cap = os.statvfs(scratch)
+              require(0 < cap.f_frsize * cap.f_blocks <= 128 * 1024**2)
+              os.environ["SQLITE_TMPDIR"] = str(scratch)
+              return dev
+
+
+          def stamp(p, dev, optional=False):
+              try:
+                  st = p.lstat()
+              except FileNotFoundError:
+                  if optional:
+                      return None
+                  raise
+              require(stat.S_ISREG(st.st_mode) and st.st_nlink == 1 and st.st_dev == dev)
+              return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+
+          def side(p, suffix):
+              return p.with_name(p.name + suffix)
+
+
+          def inspect(p, dev):
+              db, wal, shm, journal = [stamp(side(p, ext), dev, bool(ext))
+                                       for ext in ("", "-wal", "-shm", "-journal")]
+              require(db[2] >= 100 and (journal is None or journal[2] == 0))
+              with p.open("rb") as f:
+                  h = f.read(20)
+              require(h[:16] == b"SQLite format 3\0" and h[18:20] in (b"\1\1", b"\2\2"))
+              uses_wal = h[18:20] == b"\2\2"
+              require(wal is not None or shm is None)
+              require(uses_wal or (wal is None and shm is None))
+              return (db, wal, shm, journal, uses_wal)
+
+
+          class FileBinds:
+              """Bind only pre-created regular file targets in a private namespace."""
+              @staticmethod
+              def command(args):
+                  subprocess.run(args, check=True, timeout=15, stdin=subprocess.DEVNULL,
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                 env={"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C"})
+
+              def bind(self, source, target):
+                  self.command(["/usr/bin/mount", "-i", "--bind", "--", str(source), str(target)])
+
+              def verify(self, source, target):
+                  _, major_minor, flags, kind = at(target)
+                  require(kind == "ext4" and FLAGS <= flags and "rw" not in flags)
+                  require(major_minor == sensor(source.stat().st_dev))
+                  require(os.path.samefile(source, target))
+                  require(os.statvfs(target).f_flag & os.ST_RDONLY)
+
+              def release(self, target):
+                  # Also inspect the target after a timeout or partial mount command failure.
+                  if any(r[0] == target for r in mounts()):
+                      self.command(["/usr/bin/umount", "-i", "--", str(target)])
+                  require(not any(r[0] == target for r in mounts()))
+
+
+          def connect_ro(p):
+              return sqlite3.connect(p.as_uri() + "?mode=ro&cache=private", uri=True,
+                                     timeout=2, isolation_level=None)
+
+
+          class Probe:
+              def __init__(self, scratch, dev, seconds):
+                  self.scratch, self.dev = scratch, dev
+                  self.deadline = time.monotonic() + seconds
+                  self.binds = FileBinds()
+                  self.connect = connect_ro
+                  self.primary, self.secondary = None, []
+                  self.checked = self.quick = self.full = self.wals = self.staged = 0
+                  self.phase = "START"
+
+              def step(self, name):
+                  require(name in PHASES)
+                  self.phase = name
+                  if time.monotonic() >= self.deadline:
+                      raise TimeoutError()
+
+              def cleanup(self, phase, fn, *args):
+                  try:
+                      fn(*args)
+                  except BaseException as exc:
+                      self.secondary.append(clean_failure(phase, exc))
+
+              def one(self, p, extra):
+                  bound, conn = [], None
+                  try:
+                      self.step("SOURCE")
+                      record = inspect(p, self.dev)
+                      _, wal, _, _, uses_wal = record
+                      db = p
+                      if uses_wal:
+                          # Rebuild WAL shared memory in a new writable directory. Never trust a
+                          # restored WAL index or treat a missing WAL as proof of freshness.
+                          self.step("STAGE")
+                          self.staged += 1
+                          work = Path(tempfile.mkdtemp(dir=self.scratch))
+                          db = work / "db"
+                          self.wals += int(wal is not None)
+                          for suffix, label in (("", "DB"), ("-wal", "WAL")):
+                              if suffix and wal is None:
+                                  continue
+                              source, target = side(p, suffix), side(db, suffix)
+                              target.touch(mode=0o600, exist_ok=False)
+                              bound.append((target, label))
+                              self.step("BIND_" + label)
+                              self.binds.bind(source, target)
+                              self.step("VERIFY_" + label)
+                              self.binds.verify(source, target)
+                      self.step("OPEN_RO")
+                      conn = self.connect(db)
+                      conn.set_progress_handler(lambda: int(time.monotonic() >= self.deadline), 20000)
+                      for setting in ("query_only=ON", "trusted_schema=OFF", "mmap_size=0",
+                                      "cache_size=-16384", "temp_store=FILE"):
+                          conn.execute("PRAGMA " + setting).fetchall()
+                      require(conn.execute("PRAGMA query_only").fetchone() == (1,))
+                      require(conn.execute("PRAGMA trusted_schema").fetchone() == (0,))
+                      self.step("READ_BEGIN")
+                      conn.execute("BEGIN")
+                      require(conn.execute("SELECT count(*) FROM sqlite_schema WHERE type='table'").fetchone()[0] > 0)
+                      require((conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal") == uses_wal)
+                      self.step("QUICK")
+                      require(conn.execute("PRAGMA quick_check(1)").fetchall() == [("ok",)])
+                      self.quick += 1
+                      self.step("INTEGRITY")
+                      require(conn.execute("PRAGMA integrity_check(1)").fetchall() == [("ok",)])
+                      self.full += 1
+                      self.step("EXTRA")
+                      if extra is not None:
+                          require(extra(conn) is True)
+                      self.step("RECHECK")
+                      require(inspect(p, self.dev) == record)
+                  except BaseException as exc:
+                      self.primary = clean_failure(self.phase, exc)
+                  finally:
+                      if conn is not None:
+                          self.cleanup("CLOSE", conn.close)
+                      for target, label in reversed(bound):
+                          self.cleanup("UNMOUNT_" + label, self.binds.release, target)
+                  if self.primary or self.secondary:
+                      return False
+                  self.checked += 1
+                  emit(f"CHECKED={self.checked} EXPECTED={COUNT}")
+                  return True
+
+          from contextlib import ExitStack, closing
+          from hashlib import sha256
+
+          CASES = ("stale", "absent", "base")
+          COUNT = len(CASES)
+
+          def emit(text):
+              print(text, flush=True)
+
+          def seed(folder):
+              db = folder / "fixture"
+              with closing(sqlite3.connect(db)) as c:
+                  require(c.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",))
+                  c.execute("PRAGMA wal_autocheckpoint=0")
+                  c.execute("CREATE TABLE t(n INTEGER PRIMARY KEY) STRICT")
+                  c.execute("INSERT INTO t VALUES(1)")
+                  c.commit()
+                  require(c.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone() == (0, 0, 0))
+                  c.execute("INSERT INTO t VALUES(2)")
+                  c.commit()
+                  for name in CASES:
+                      dest = folder / name
+                      dest.write_bytes(db.read_bytes())
+                      if name != "base":
+                          side(dest, "-wal").write_bytes(side(db, "-wal").read_bytes())
+                  side(folder / "stale", "-shm").write_bytes(b"stale")
+
+          def hashes(folder):
+              return {p.name: sha256(p.read_bytes()).digest() for p in folder.iterdir()}
+
+          def check_case(conn, name, scratch):
+              path = Path(conn.execute("PRAGMA database_list").fetchone()[2])
+              require(path.parent.parent == scratch)
+              rows = conn.execute("SELECT n FROM t ORDER BY n").fetchall()
+              require(rows == ([(1,)] if name == "base" else [(1,), (2,)]))
+              if name != "base":
+                  shm = side(path, "-shm").lstat()
+                  require(stat.S_ISREG(shm.st_mode) and shm.st_dev == scratch.stat().st_dev and shm.st_size > 0)
+              return True
+
+          def exercise(root, folder, scratch, device):
+              emit("STEP=ENV")
+              dev = environment(device, root, folder, scratch)
+              before = hashes(folder)
+              probe = Probe(scratch, dev, 60)
+              for name in CASES:
+                  ok = probe.one(folder / name, lambda c: check_case(c, name, scratch))
+                  if not ok:
+                      if probe.primary:
+                          emit("PRIMARY=%s CLASS=%s CODE=%d" % probe.primary)
+                      for err in probe.secondary:
+                          emit("CLEANUP=%s CLASS=%s CODE=%d" % err)
+                      raise ValueError()
+                  require(not any(scratch in point.parents for point, *_ in mounts()))
+              require(probe.quick == probe.full == probe.checked == probe.staged == COUNT and probe.wals == 2)
+              require(hashes(folder) == before)
+
+          def smoke():
+              os.umask(0o077)
+              require(os.geteuid() == 0 and not os.path.samefile("/proc/self/ns/mnt", "/proc/1/ns/mnt"))
+              require(not os.path.samefile("/proc/self/ns/net", "/proc/1/ns/net"))
+              require(not any("shared:" in line or "master:" in line
+                              for line in Path("/proc/self/mountinfo").read_text().splitlines()
+                              if line.split()[4] == "/"))
+              cmd = FileBinds.command
+              with ExitStack() as cleanup:
+                  base = Path(tempfile.mkdtemp(prefix="sqlite-smoke-", dir="/tmp"))
+                  cleanup.callback(base.rmdir)
+                  def mount(target, *args):
+                      cmd(["/usr/bin/mount", "-i", *args, str(target)])
+                      cleanup.callback(cmd, ["/usr/bin/umount", "-i", "--", str(target)])
+
+                  emit("STEP=TMPFS")
+                  mount(base, "-t", "tmpfs", "-o", "size=64m,mode=0700,nodev,nosuid,noexec", "tmpfs")
+                  root, scratch, image = base / "source", base / "scratch", base / "blank.img"
+                  root.mkdir()
+                  scratch.mkdir()
+                  mount(scratch, "-t", "tmpfs", "-o", "size=8m,mode=0700,nodev,nosuid,noexec", "tmpfs")
+                  require(not image.exists() and at(base)[3] == "tmpfs")
+                  emit("STEP=FORMAT_SYNTHETIC_FILE")
+                  cmd(["/usr/sbin/mkfs.ext4", "-q", str(image), "32M"])
+                  require(stat.S_ISREG(image.lstat().st_mode) and image.stat().st_size == 32 * 1024**2)
+                  opts = "nosuid,nodev,noexec,noatime,nosymfollow"
+                  emit("STEP=LOOP_MOUNT")
+                  mount(root, "-t", "ext4", "-o", "loop," + opts, str(image))
+                  dev = root.stat().st_dev
+                  require(os.major(dev) == 7)
+                  device = Path("/dev") / ("loop" + str(os.minor(dev)))
+                  folder = root / "fixtures"
+                  folder.mkdir()
+                  emit("STEP=SEED")
+                  seed(folder)
+                  emit("STEP=REMOUNT")
+                  cmd(["/usr/bin/mount", "-i", "-o", "remount,ro," + opts, str(root)])
+                  require(os.statvfs(root).f_flag & os.ST_RDONLY)
+                  exercise(root, folder, scratch, device)
+                  emit("STEP=TEARDOWN")
+              require(not any(point == base or base in point.parents for point, *_ in mounts()))
+
+          try:
+              smoke()
+          except BaseException:
+              emit("SYNTHETIC_BIND_FAILED")
+              sys.exit(1)
+          emit("SYNTHETIC_BIND_PASS WAL_ROWS=2 BASE_ROWS=1")
+          PY
