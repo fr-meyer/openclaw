@@ -7,6 +7,9 @@ export type EmbeddingBatchChunk = {
 export type EmbeddingBatchOptions = {
   agentId: string;
   chunks: EmbeddingBatchChunk[];
+  /** Require one managed LiteLLM target for OpenAI document batches. */
+  openaiLiteLLMManaged?: boolean;
+  openaiLiteLLMBaseUrl?: string;
   wait: boolean;
   concurrency: number;
   pollIntervalMs: number;

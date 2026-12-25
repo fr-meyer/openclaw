@@ -31,6 +31,8 @@ export const MemorySearchSchema = z
         batch: z
           .strictObject({
             enabled: z.boolean().optional(),
+            openaiLiteLLMManaged: z.boolean().optional(),
+            openaiLiteLLMBaseUrl: z.string().optional(),
           })
           .optional(),
       })

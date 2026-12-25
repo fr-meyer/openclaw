@@ -350,6 +350,8 @@ export const FIELD_LABELS: Record<string, string> = {
   "memory.search.remote.apiKey": "Remote Embedding API Key",
   "memory.search.remote.headers": "Remote Embedding Headers",
   "memory.search.remote.batch.enabled": "Remote Batch Embedding Enabled",
+  "memory.search.remote.batch.openaiLiteLLMManaged": "Require Managed OpenAI Batches via LiteLLM",
+  "memory.search.remote.batch.openaiLiteLLMBaseUrl": "Pinned LiteLLM Embedding Base URL",
   "memory.search.model": "Memory Search Model",
   "memory.search.inputType": "Memory Search Input Type",
   "memory.search.queryInputType": "Memory Search Query Input Type",

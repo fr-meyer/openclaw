@@ -155,6 +155,22 @@ export abstract class MemoryManagerEmbeddingOps extends MemoryManagerEmbeddingCa
     }
     const provider = options?.forceFtsOnly ? null : this.provider;
     const runtime = provider ? this.providerRuntime : undefined;
+    const managed = this.settings.remote?.batch?.openaiLiteLLMManaged;
+    if (managed) {
+      if (
+        provider?.id !== "openai" ||
+        provider.model !== "text-embedding-3-small" ||
+        this.settings.outputDimensionality !== 256
+      ) {
+        throw new Error("Managed LiteLLM indexing requires the configured OpenAI model and width.");
+      }
+      if (!runtime?.batchEmbed) {
+        throw new Error("Managed LiteLLM indexing requires the OpenAI batchEmbed capability.");
+      }
+      if (!this.batch.enabled) {
+        throw new Error("Managed LiteLLM indexing requires enabled document batching.");
+      }
+    }
     const identities = resolveMemoryIndexProviderIdentities({
       provider,
       cacheKeyData: runtime?.cacheKeyData,
@@ -168,6 +184,7 @@ export abstract class MemoryManagerEmbeddingOps extends MemoryManagerEmbeddingCa
     const generation = {
       database,
       databaseRevision: readMemoryDatabaseRevision(database.db),
+      ...(managed ? { embeddingDimensions: this.settings.outputDimensionality } : {}),
       cacheWritesInvalidated: false,
       providerKey,
       identities,
@@ -213,6 +230,10 @@ export abstract class MemoryManagerEmbeddingOps extends MemoryManagerEmbeddingCa
   ): Promise<number[][]> {
     const provider = generation.provider;
     const batchEmbed = generation.runtime?.batchEmbed;
+    const managed = this.settings.remote?.batch?.openaiLiteLLMManaged;
+    if (managed && (!this.batch.enabled || !batchEmbed || provider.id !== "openai")) {
+      throw new Error("Managed LiteLLM document batch unavailable.");
+    }
     if (!batchEmbed) {
       return this.embedChunksInBatches(candidates, generation, EMBEDDING_BATCH_MAX_TOKENS);
     }
@@ -228,11 +249,18 @@ export abstract class MemoryManagerEmbeddingOps extends MemoryManagerEmbeddingCa
     const missingChunks = missingCandidates.map((candidate) => candidate.chunk);
     const batchResult = this.batch.enabled
       ? await runMemoryEmbeddingBatchTimeoutRetry({
+          retryTimeout: !managed,
           onRetry: () =>
             log.warn(`memory embeddings: ${provider.id} batch timed out; retrying once`),
           run: () =>
             batchEmbed({
               agentId: this.agentId,
+              ...(managed
+                ? {
+                    openaiLiteLLMManaged: true,
+                    openaiLiteLLMBaseUrl: this.settings.remote?.batch?.openaiLiteLLMBaseUrl,
+                  }
+                : {}),
               chunks: resolveEmbeddingInputFormatVersion(provider.model)
                 ? missingChunks.map((chunk) => ({
                     ...chunk,
@@ -257,6 +285,14 @@ export abstract class MemoryManagerEmbeddingOps extends MemoryManagerEmbeddingCa
             }),
         })
       : null;
+    if (managed) {
+      if (batchResult?.kind === "failure") {
+        throw batchResult.error;
+      }
+      if (!batchResult?.value) {
+        throw new Error("Managed LiteLLM document batch returned no result.");
+      }
+    }
     let batchEmbeddings: number[][];
     // Completion accounting is synchronous: concurrent batches cannot interleave updates.
     if (batchResult?.kind === "success") {
@@ -305,6 +341,10 @@ export abstract class MemoryManagerEmbeddingOps extends MemoryManagerEmbeddingCa
   ): Promise<number[][]> {
     if (inputs.length === 0) {
       return [];
+    }
+    // The inline document path also serves disabled batches and per-file indexing.
+    if (this.settings.remote?.batch?.openaiLiteLLMManaged) {
+      throw new Error("Managed LiteLLM indexing forbids synchronous document embeddings.");
     }
     const provider = generation?.provider ?? this.provider;
     if (!provider) {

@@ -11,6 +11,8 @@ export async function postJsonWithRetry<T>(params: {
   ssrfPolicy?: SsrFPolicy;
   fetchImpl?: typeof fetch;
   retryImpl?: typeof retryAsync;
+  /** A managed job creation can succeed even if its response is lost. */
+  retryCreate?: boolean;
   body: unknown;
   errorPrefix: string;
 }): Promise<T> {
@@ -23,7 +25,7 @@ export async function postJsonWithRetry<T>(params: {
       });
     },
     {
-      attempts: 3,
+      attempts: params.retryCreate === false ? 1 : 3,
       minDelayMs: 300,
       maxDelayMs: 2000,
       jitter: 0.2,

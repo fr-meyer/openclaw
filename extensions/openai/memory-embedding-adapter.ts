@@ -57,6 +57,8 @@ export const openAiMemoryEmbeddingProviderAdapter: MemoryEmbeddingProviderAdapte
             await import("./embedding-batch.js");
           const byCustomId = await runOpenAiEmbeddingBatches({
             openAi: client,
+            openaiLiteLLMManaged: batch.openaiLiteLLMManaged,
+            openaiLiteLLMBaseUrl: batch.openaiLiteLLMBaseUrl,
             agentId: batch.agentId,
             requests: batch.chunks.map((chunk, index) => ({
               custom_id: String(index),

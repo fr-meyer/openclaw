@@ -147,6 +147,37 @@ function produceMemorySearchConfig(cfg: OpenClawConfig, agentId: string) {
     normalizeProviderId(provider) !== "none" && fallback && fallback !== "none"
       ? getConfiguredMemoryEmbeddingProvider(fallback, cfg)
       : undefined;
+  // Resolve the opt-in before local providers can discard remote settings.
+  const managed =
+    overrideRemote?.batch?.openaiLiteLLMManaged ?? defaultRemote?.batch?.openaiLiteLLMManaged;
+  const batchEnabled = overrideRemote?.batch?.enabled ?? defaultRemote?.batch?.enabled ?? false;
+  const baseUrl = overrideRemote?.baseUrl ?? defaultRemote?.baseUrl;
+  const pin =
+    overrideRemote?.batch?.openaiLiteLLMBaseUrl ?? defaultRemote?.batch?.openaiLiteLLMBaseUrl;
+  const configuredModel = overrides?.model ?? defaults?.model;
+  const outputDimensionality = overrides?.outputDimensionality ?? defaults?.outputDimensionality;
+  if (managed) {
+    const endpoint = pin && URL.parse(pin);
+    if (
+      rawProvider !== "openai" ||
+      configuredModel !== "text-embedding-3-small" ||
+      outputDimensionality !== 256 ||
+      !batchEnabled ||
+      fallback !== "none" ||
+      !endpoint ||
+      pin !== baseUrl ||
+      endpoint.href !== pin ||
+      !["https:", "http:"].includes(endpoint.protocol) ||
+      endpoint.href !== endpoint.origin + endpoint.pathname ||
+      !endpoint.pathname.endsWith("/v1") ||
+      endpoint.hostname.toLowerCase().replace(/\.+$/, "") === "api.openai.com"
+    ) {
+      throw new Error(
+        "Managed LiteLLM batches require provider openai, model text-embedding-3-small, " +
+          "256 dimensions, enabled batching, no fallback and a matching pinned proxy /v1 URL.",
+      );
+    }
+  }
   const hasRemoteConfig = [overrideRemote, defaultRemote].some(
     (remote) => remote?.baseUrl || remote?.apiKey || remote?.headers,
   );
@@ -156,11 +187,12 @@ function produceMemorySearchConfig(cfg: OpenClawConfig, agentId: string) {
     fallbackAdapter?.transport === "remote";
   const remote = includeRemote
     ? {
-        baseUrl: overrideRemote?.baseUrl ?? defaultRemote?.baseUrl,
+        baseUrl,
         apiKey: overrideRemote?.apiKey ?? defaultRemote?.apiKey,
         headers: overrideRemote?.headers ?? defaultRemote?.headers,
         batch: {
-          enabled: overrideRemote?.batch?.enabled ?? defaultRemote?.batch?.enabled ?? false,
+          enabled: batchEnabled,
+          ...(managed ? { openaiLiteLLMManaged: true, openaiLiteLLMBaseUrl: pin } : {}),
           wait: true,
           concurrency: 2,
           pollIntervalMs: 2_000,
@@ -168,13 +200,12 @@ function produceMemorySearchConfig(cfg: OpenClawConfig, agentId: string) {
         },
       }
     : undefined;
-  const model = overrides?.model ?? defaults?.model ?? primaryAdapter?.defaultModel ?? "";
+  const model = configuredModel ?? primaryAdapter?.defaultModel ?? "";
   const inputType = overrides?.inputType?.trim() || defaults?.inputType?.trim() || undefined;
   const queryInputType =
     overrides?.queryInputType?.trim() || defaults?.queryInputType?.trim() || undefined;
   const documentInputType =
     overrides?.documentInputType?.trim() || defaults?.documentInputType?.trim() || undefined;
-  const outputDimensionality = overrides?.outputDimensionality ?? defaults?.outputDimensionality;
   const multimodal = normalizeMemoryMultimodalSettings({
     enabled: overrides?.multimodal?.enabled ?? defaults?.multimodal?.enabled,
     modalities: overrides?.multimodal?.modalities ?? defaults?.multimodal?.modalities,

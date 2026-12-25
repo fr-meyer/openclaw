@@ -232,6 +232,10 @@ export const MODEL_FIELD_HELP: Record<string, string> = {
     "Adds custom HTTP headers to remote embedding requests, merged with provider defaults. Use this for proxy auth and tenant routing headers, and keep values minimal to avoid leaking sensitive metadata.",
   "memory.search.remote.batch.enabled":
     "Enables provider batch APIs for embedding jobs when supported (OpenAI/Gemini), improving throughput on larger index runs. Keep this enabled unless debugging provider batch failures or running very small workloads.",
+  "memory.search.remote.batch.openaiLiteLLMManaged":
+    "Require managed LiteLLM uploads for OpenAI text-embedding-3-small at 256 dimensions. Enable remote batching and set fallback to none. A failed job stops document indexing.",
+  "memory.search.remote.batch.openaiLiteLLMBaseUrl":
+    "Pin the approved LiteLLM API base URL ending in /v1. It must exactly match the resolved remote.baseUrl for managed OpenAI document batches. Keep credentials out of the URL.",
   "memory.search.local.modelPath":
     "Specifies the local embedding model source for local memory search, such as a GGUF file path or `hf:` URI. Use this only when provider is `local`, and verify model compatibility before large index rebuilds.",
   "memory.search.store.vector.enabled":

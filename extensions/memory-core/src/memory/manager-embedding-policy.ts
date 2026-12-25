@@ -17,6 +17,7 @@ type MemoryBatchRetryResult =
   | { kind: "failure"; error: unknown; attempts: 1 | 2 };
 
 export async function runMemoryEmbeddingBatchTimeoutRetry(params: {
+  retryTimeout?: boolean;
   onRetry: () => void;
   run: () => Promise<number[][] | null>;
 }): Promise<MemoryBatchRetryResult> {
@@ -25,7 +26,11 @@ export async function runMemoryEmbeddingBatchTimeoutRetry(params: {
     try {
       return { kind: "success", value: await params.run() };
     } catch (error) {
-      if (attempts === 2 || !/timed out|timeout/i.test(formatErrorMessage(error))) {
+      if (
+        params.retryTimeout === false ||
+        attempts === 2 ||
+        !/timed out|timeout/i.test(formatErrorMessage(error))
+      ) {
         return { kind: "failure", error, attempts };
       }
     }

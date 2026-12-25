@@ -14,6 +14,8 @@ import {
 export async function uploadBatchJsonlFile(params: {
   client: BatchHttpClientConfig;
   requests: unknown[];
+  /** Single validated model selected by the OpenAI adapter for managed uploads. */
+  targetModelName?: string;
   errorPrefix: string;
   maxResponseBytes?: number;
   signal?: AbortSignal;
@@ -21,6 +23,9 @@ export async function uploadBatchJsonlFile(params: {
   const jsonl = params.requests.map((request) => JSON.stringify(request)).join("\n");
   const form = new FormData();
   form.append("purpose", "batch");
+  if (params.targetModelName !== undefined) {
+    form.append("target_model_names", params.targetModelName);
+  }
   form.append(
     "file",
     new Blob([jsonl], { type: "application/jsonl" }),

@@ -34,6 +34,7 @@ type OpenAiBatchRequest = {
   body: {
     model: string;
     input: string;
+    dimensions?: number;
   };
 };
 
@@ -57,10 +58,12 @@ async function submitOpenAiBatch(params: {
   openAi: OpenAiEmbeddingClient;
   requests: OpenAiBatchRequest[];
   agentId: string;
+  targetModelName?: string;
 }): Promise<OpenAiBatchStatus> {
   const inputFileId = await uploadBatchJsonlFile({
     client: params.openAi,
     requests: params.requests,
+    targetModelName: params.targetModelName,
     errorPrefix: "openai batch file upload failed",
   });
 
@@ -78,6 +81,7 @@ async function submitOpenAiBatch(params: {
         agent: params.agentId,
       },
     },
+    retryCreate: params.targetModelName === undefined,
     errorPrefix: "openai batch create failed",
   });
 }
@@ -184,9 +188,45 @@ export async function runOpenAiEmbeddingBatches(
     agentId: string;
     requests: OpenAiBatchRequest[];
     maxJsonlBytes?: number;
+    openaiLiteLLMManaged?: boolean;
+    openaiLiteLLMBaseUrl?: string;
   } & EmbeddingBatchExecutionParams,
 ): Promise<Map<string, number[]>> {
-  return await runEmbeddingBatches({
+  const { model, outputDimensionality } = params.openAi;
+  const managed = params.openaiLiteLLMManaged === true;
+  if (managed) {
+    const endpoint = URL.parse(params.openAi.baseUrl);
+    if (
+      !endpoint ||
+      !params.openaiLiteLLMBaseUrl ||
+      params.openAi.baseUrl !== params.openaiLiteLLMBaseUrl ||
+      endpoint.href !== params.openaiLiteLLMBaseUrl ||
+      !["https:", "http:"].includes(endpoint.protocol) ||
+      endpoint.href !== endpoint.origin + endpoint.pathname ||
+      !endpoint.pathname.endsWith("/v1") ||
+      endpoint.hostname.toLowerCase().replace(/\.+$/, "") === "api.openai.com"
+    ) {
+      throw new Error("Managed LiteLLM batches require the configured proxy base URL.");
+    }
+    // Validate every row before the runner can upload even the first split group.
+    if (
+      model !== "text-embedding-3-small" ||
+      outputDimensionality !== 256 ||
+      params.requests.some(
+        ({ body }) => body.model !== model || body.dimensions !== outputDimensionality,
+      )
+    ) {
+      throw new Error("Managed LiteLLM batch target or dimensions do not match the client.");
+    }
+  }
+  const checkIdentity = (status: OpenAiBatchStatus) => {
+    if (managed && "model" in status && status.model !== model) {
+      throw new Error("Managed LiteLLM batch status reported an unexpected model.");
+    }
+    return status;
+  };
+  const result = await runEmbeddingBatches({
+    expectedModel: managed ? model : undefined,
     provider: "openai",
     ...buildEmbeddingBatchGroupOptions(params, {
       maxRequests: OPENAI_BATCH_MAX_REQUESTS,
@@ -203,7 +243,12 @@ export async function runOpenAiEmbeddingBatches(
       });
     },
     submit: (group) =>
-      submitOpenAiBatch({ openAi: params.openAi, requests: group, agentId: params.agentId }),
+      submitOpenAiBatch({
+        openAi: params.openAi,
+        requests: group,
+        agentId: params.agentId,
+        targetModelName: managed ? model : undefined,
+      }).then(checkIdentity),
     readError: (errorFileId) => readOpenAiBatchError({ openAi: params.openAi, errorFileId }),
     readOutput: (fileId, parse) =>
       fetchOpenAiBatchResource({
@@ -233,7 +278,10 @@ export async function runOpenAiEmbeddingBatches(
             path: `/batches/${batchId}`,
             label: "openai.batch-status",
             signal,
-            parse: (res) => readProviderJsonResponse<OpenAiBatchStatus>(res, "openai.batch-status"),
+            parse: async (res) =>
+              checkIdentity(
+                await readProviderJsonResponse<OpenAiBatchStatus>(res, "openai.batch-status"),
+              ),
           }),
         resolveTimeoutMs: () =>
           resolveProviderOperationTimeoutMs({ deadline, defaultTimeoutMs: timeoutMs }),
@@ -249,4 +297,12 @@ export async function runOpenAiEmbeddingBatches(
       });
     },
   });
+  if (managed && outputDimensionality !== undefined) {
+    for (const vector of result.values()) {
+      if (vector.length !== outputDimensionality) {
+        throw new Error("Managed LiteLLM batch returned the wrong embedding dimensions.");
+      }
+    }
+  }
+  return result;
 }

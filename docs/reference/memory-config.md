@@ -528,7 +528,23 @@ Prevents re-embedding unchanged text during reindex or transcript updates.
 
 Available for `gemini`, `openai`, and `voyage`. OpenAI batch is typically fastest and cheapest for large backfills.
 
-Batch enablement is the only remote batching setting. Concurrency, polling, and timeout behavior are provider-owned.
+Concurrency, polling, and timeout behavior are provider-owned.
+
+### Managed OpenAI batches through LiteLLM
+
+For a single agent, set `remote.batch.openaiLiteLLMManaged` to `true` in its
+`memory.search` settings. This option defaults to off. Set `provider` to
+`openai`, `model` to `text-embedding-3-small`, `outputDimensionality` to `256`,
+`fallback` to `none` and `remote.batch.enabled` to `true`.
+
+Set `remote.batch.openaiLiteLLMBaseUrl` to the approved LiteLLM API base URL
+ending in `/v1`. It must exactly match `remote.baseUrl`. Use a canonical URL
+without credentials, a query or a fragment. Verify the endpoint and model
+permissions before indexing. Each file targets the configured model only.
+
+If a managed job fails or reports a different model, document indexing stops.
+Interactive queries are unaffected. Check the existing job before restarting
+an interrupted run. A restart can submit the same work again and incur charges.
 
 ---
 

@@ -86,6 +86,147 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
+describe("OpenAI managed embedding uploads", () => {
+  it.each([false, true])("binds only explicitly managed batches (%s)", async (managed) => {
+    const fetchImpl = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = fetchInputUrl(input);
+      if (url.endsWith("/files")) {
+        const form = init?.body as FormData;
+        expect(form.getAll("purpose")).toEqual(["batch"]);
+        expect(form.getAll("target_model_names")).toEqual(managed ? ["text-embedding-3-small"] : []);
+        const file = form.get("file") as Blob;
+        expect(JSON.parse(await file.text()).body).toMatchObject({
+          model: "text-embedding-3-small",
+          dimensions: 256,
+        });
+        return Response.json({ id: "synthetic-input" });
+      }
+      if (url.endsWith("/batches")) {
+        expect(parseStringBody(init)).toMatchObject({
+          endpoint: "/v1/embeddings",
+          input_file_id: "synthetic-input",
+        });
+        return Response.json({ id: "job", status: "completed", output_file_id: "out" });
+      }
+      expect(url).toMatch(/\/files\/out\/content$/);
+      return Response.json({
+        custom_id: "0",
+        response: { status_code: 200, body: { data: [{ embedding: Array(256).fill(0.25) }] } },
+      });
+    });
+    const params = singleRequestBatchParams(fetchImpl, 1, 1000);
+    if (managed) {
+      params.openaiLiteLLMManaged = true;
+      params.openaiLiteLLMBaseUrl = "https://openai-compatible.example/v1";
+    } else {
+      params.openAi.baseUrl = "https://api.openai.com/v1";
+    }
+    params.openAi.outputDimensionality = 256;
+    params.requests[0]!.body.dimensions = 256;
+    expect((await runOpenAiEmbeddingBatches(params)).get("0")).toHaveLength(256);
+    expect(fetchImpl).toHaveBeenCalledTimes(3);
+  });
+
+  const row = { object: "embedding", index: 0, embedding: Array(256).fill(0.25) };
+  const success = { object: "list", model: "text-embedding-3-small", data: [row] };
+
+  async function readOutput(response: unknown, managed: boolean, error: unknown = null) {
+    const fetchImpl = vi.fn(async (input: RequestInfo | URL) => {
+      const url = fetchInputUrl(input);
+      if (url.endsWith("/files")) {
+        return Response.json({ id: "input" });
+      }
+      if (url.endsWith("/batches")) {
+        return Response.json({ id: "job", status: "completed", output_file_id: "out" });
+      }
+      expect(url).toMatch(/\/files\/out\/content$/);
+      return Response.json({ custom_id: "0", response, error });
+    });
+    const params = singleRequestBatchParams(fetchImpl, 1, 1000);
+    params.openaiLiteLLMManaged = managed;
+    params.openaiLiteLLMBaseUrl = "https://openai-compatible.example/v1";
+    params.openAi.outputDimensionality = 256;
+    params.requests[0]!.body.dimensions = 256;
+    return runOpenAiEmbeddingBatches(params);
+  }
+
+  it("accepts a successful single managed result with a null error", async () => {
+    const result = await readOutput({ status_code: 200, body: success }, true);
+    expect(result.get("0")).toEqual(row.embedding);
+  });
+
+  it.each([
+    { reason: "missing status", response: { body: success }, expected: /successful response/ },
+    {
+      reason: "redirect",
+      response: { status_code: 302, body: success },
+      expected: /successful response/,
+    },
+    {
+      reason: "extra vector",
+      response: { status_code: 200, body: { ...success, data: [row, row] } },
+      expected: /exactly one embedding/,
+    },
+    {
+      reason: "body error",
+      response: { status_code: 200, body: { ...success, error: { message: "fixture" } } },
+      expected: /reported an error/,
+    },
+  ])("rejects $reason in managed mode only", async ({ response, expected }) => {
+    await expect(readOutput(response, true)).rejects.toThrow(expected);
+    expect((await readOutput(response, false)).get("0")).toEqual(row.embedding);
+  });
+
+  it("rejects an error object even without a message", async () => {
+    await expect(readOutput({ status_code: 200, body: success }, true, {})).rejects.toThrow(
+      /reported an error/,
+    );
+  });
+
+  it("rejects a different response model even with 256 valid numbers", async () => {
+    const fetchImpl = vi.fn(async (input: RequestInfo | URL) => {
+      const url = fetchInputUrl(input);
+      if (url.endsWith("/files")) {
+        return Response.json({ id: "input" });
+      }
+      if (url.endsWith("/batches")) {
+        return Response.json({ id: "job", status: "completed", output_file_id: "out" });
+      }
+      return Response.json({
+        custom_id: "0",
+        response: {
+          status_code: 200,
+          body: { model: "other", data: [{ embedding: Array(256).fill(0.25) }] },
+        },
+      });
+    });
+    const params = singleRequestBatchParams(fetchImpl, 1, 1000);
+    params.openaiLiteLLMManaged = true;
+    params.openaiLiteLLMBaseUrl = "https://openai-compatible.example/v1";
+    params.openAi.outputDimensionality = 256;
+    params.requests[0]!.body.dimensions = 256;
+    await expect(runOpenAiEmbeddingBatches(params)).rejects.toThrow(/unexpected model/);
+    expect(fetchImpl).toHaveBeenCalledTimes(3);
+  });
+
+  it("rejects mixed model groups before the first file is sent", async () => {
+    const fetchImpl = vi.fn(async () => Response.error());
+    const params = singleRequestBatchParams(fetchImpl, 1, 1000);
+    params.openaiLiteLLMBaseUrl = "https://openai-compatible.example/v1";
+    params.openAi.outputDimensionality = 256;
+    params.requests[0]!.body.dimensions = 256;
+    params.requests.push({
+      ...params.requests[0]!,
+      custom_id: "1",
+      body: { model: "other", input: "synthetic", dimensions: 256 },
+    });
+    await expect(
+      runOpenAiEmbeddingBatches({ ...params, openaiLiteLLMManaged: true, maxJsonlBytes: 1 }),
+    ).rejects.toThrow(/target/);
+    expect(fetchImpl).not.toHaveBeenCalled();
+  });
+});
+
 describe("OpenAI embedding batch output", () => {
   it("preserves configured query parameters through real batch upload, create, status, and output", async () => {
     const received: Array<{ url: string; authorization: string | undefined }> = [];

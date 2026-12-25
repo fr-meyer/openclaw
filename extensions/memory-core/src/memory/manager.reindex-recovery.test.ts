@@ -5,6 +5,7 @@ import { DatabaseSync } from "node:sqlite";
 import { setImmediate as yieldToEventLoop } from "node:timers/promises";
 import { createDeferred } from "openclaw/plugin-sdk/extension-shared";
 import {
+  resolveMemorySearchConfig,
   resolveSessionTranscriptsDirForAgent,
   type OpenClawConfig,
 } from "openclaw/plugin-sdk/memory-core-host-engine-foundation";
@@ -69,10 +70,10 @@ describe("memory manager reindex recovery", () => {
     registerEmbeddingProvider({
       id: "openai",
       transport: "remote",
-      create: async () => ({
+      create: async ({ model }) => ({
         provider: {
           id: "openai",
-          model: "mock-embed",
+          model,
           maxInputTokens: 8192,
           embed: async () => [0, 1, 0],
           embedBatch: async (inputs) => {
@@ -172,6 +173,57 @@ describe("memory manager reindex recovery", () => {
     manager = result.manager as unknown as MemoryIndexManager;
     return manager;
   }
+
+  it("rejects a managed flag even when a local adapter would drop remote settings", () => {
+    registerEmbeddingProvider({
+      id: "fixture-managed-local",
+      transport: "local",
+      create: async () => ({ provider: null }),
+    });
+    const cfg = createCfg({ provider: "fixture-managed-local" });
+    const resolve = () => resolveMemorySearchConfig(cfg, "main");
+    expect(resolve()?.remote).toBeUndefined();
+    cfg.memory!.search!.remote = { batch: { openaiLiteLLMManaged: false } };
+    expect(resolve()?.remote).toBeUndefined();
+    cfg.memory!.search!.remote = { batch: { openaiLiteLLMManaged: true } };
+    expect(resolve).toThrow(/Managed LiteLLM/);
+  });
+
+  it("preserves published session rows when managed batching is unavailable", async () => {
+    const sessionsDir = resolveSessionTranscriptsDirForAgent("main");
+    await fs.mkdir(sessionsDir, { recursive: true });
+    const transcript = path.join(sessionsDir, "managed.jsonl.deleted.2026-09-01T00-00-00.000Z");
+    const source = JSON.stringify({ type: "message", message: { role: "user", content: "fixture" } });
+    await fs.writeFile(transcript, source + "\n");
+    const first = await openManager(createCfg({ provider: "none", sources: ["sessions"] }));
+    await first.sync({ force: true });
+    await first.close();
+    manager = null;
+
+    const cfg = createCfg({ sources: ["sessions"] });
+    cfg.memory!.search!.model = "text-embedding-3-small";
+    cfg.memory!.search!.outputDimensionality = 256;
+    cfg.memory!.search!.remote = {
+      baseUrl: "https://proxy.example/v1",
+      batch: {
+        enabled: true,
+        openaiLiteLLMManaged: true,
+        openaiLiteLLMBaseUrl: "https://proxy.example/v1",
+      },
+    };
+    const next = await openManager(cfg);
+    // The fixture's OpenAI provider only has inline document embeddings.
+    await expect(next.sync({ force: true })).rejects.toThrow(
+      /^Managed LiteLLM indexing requires the OpenAI batchEmbed capability\.$/,
+    );
+    const { db, provider } = next as unknown as ReindexHarness;
+    expect(provider).toMatchObject({ id: "openai", model: "text-embedding-3-small" });
+    expect(embeddingCalls).toHaveLength(0);
+    expect(db.prepare("SELECT text FROM memory_index_chunks WHERE source='sessions'").all()).toEqual([
+      { text: "User: fixture" },
+    ]);
+    expect(await fs.readFile(transcript, "utf8")).toBe(source + "\n");
+  });
 
   it("retries both sources without force after a late shadow failure", async () => {
     const sessionsDir = resolveSessionTranscriptsDirForAgent("main");

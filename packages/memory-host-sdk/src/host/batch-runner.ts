@@ -141,6 +141,29 @@ export function buildEmbeddingBatchGroupOptions<TRequest>(
   };
 }
 
+function validateManagedEmbeddingOutput(line: ProviderBatchOutputLine, expectedModel: string) {
+  const response = line.response;
+  const status = response?.status_code;
+  if (typeof status !== "number" || !Number.isInteger(status) || status < 200 || status >= 300) {
+    throw new Error("Managed embedding batch requires a successful response status.");
+  }
+  const body = response?.body;
+  const data = body && typeof body === "object" ? body.data : undefined;
+  if (!Array.isArray(data) || data.length !== 1) {
+    throw new Error("Managed embedding batch requires exactly one embedding per request.");
+  }
+  for (const item of [line, response, body, data[0]]) {
+    if (item && typeof item === "object") {
+      if ("error" in item && item.error !== null && item.error !== undefined) {
+        throw new Error("Managed embedding batch response reported an error.");
+      }
+      if ("model" in item && item.model !== expectedModel) {
+        throw new Error("Embedding batch response reported an unexpected model.");
+      }
+    }
+  }
+}
+
 /** Run compatible batch jobs while providers retain submission, polling, and HTTP ownership. */
 export async function runEmbeddingBatches<
   TRequest extends { custom_id: string },
@@ -148,6 +171,7 @@ export async function runEmbeddingBatches<
 >(
   params: Omit<Parameters<typeof runEmbeddingBatchGroups<TRequest>>[0], "runGroup"> & {
     provider: string;
+    expectedModel?: string;
     submit: (group: TRequest[]) => Promise<TStatus>;
     waitForBatch: (
       status: TStatus & { id: string },
@@ -195,6 +219,9 @@ export async function runEmbeddingBatches<
           onRecord: (line) => {
             // Only the first response for a submitted id may mutate results.
             if (line.custom_id && remaining.has(line.custom_id)) {
+              if (params.expectedModel !== undefined) {
+                validateManagedEmbeddingOutput(line, params.expectedModel);
+              }
               applyEmbeddingBatchOutputLine({ line, remaining, errors, byCustomId });
             }
             return errors.length === 0 && remaining.size > 0;
