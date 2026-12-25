@@ -17,9 +17,7 @@ it.for(dependencyNodeSuites)("runs the native dependency suite %s", async (suite
     undefined,
     { signal },
   );
-  if (error) {
-    throw error;
-  }
+  expect(error).toBeUndefined();
   expect(status, stdout + stderr).toBe(0);
   expect(stdout).toMatch(/^# pass [1-9]\d*$/m);
 });

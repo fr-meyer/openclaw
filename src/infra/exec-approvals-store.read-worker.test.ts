@@ -578,9 +578,7 @@ it("retains an unknown native launch through close and permits policy changes af
     undefined,
     { signal },
   );
-  if (result.error) {
-    throw result.error;
-  }
+  expect(result.error).toBeUndefined();
   expect(result.status, result.stderr).toBe(0);
   expect(result.stdout).toContain("policy custody retained");
   openOpenClawStateDatabase({ env });
