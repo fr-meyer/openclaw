@@ -1,9 +1,10 @@
 import { resolveSafeTimeoutDelayMs } from "../../../gateway-client/src/timeouts.js";
 import { formatBatchErrorDetail } from "./batch-error-utils.js";
-import { applyEmbeddingBatchOutputLine, readEmbeddingBatchJsonl } from "./batch-output.js";
+import { readEmbeddingBatchJsonl } from "./batch-output.js";
 import type { EmbeddingBatchStatus, ProviderBatchOutputLine } from "./batch-provider-common.js";
+import { getBatchResponseError } from "./batch-response-error.js";
 import {
-  resolveCompletedBatchResult,
+  resolveBatchCompletionFromStatus,
   throwIfBatchCompletionError,
   type BatchCompletionResult,
 } from "./batch-status.js";
@@ -16,7 +17,6 @@ export type EmbeddingBatchExecutionParams = {
   pollIntervalMs: number;
   timeoutMs: number;
   concurrency: number;
-  signal?: AbortSignal;
   debug?: (message: string, data?: Record<string, unknown>) => void;
 };
 
@@ -27,7 +27,6 @@ type EmbeddingBatchGroupRunArgs<TRequest> = {
   byCustomId: Map<string, number[]>;
   pollIntervalMs: number;
   timeoutMs: number;
-  signal?: AbortSignal;
 };
 
 type EmbeddingBatchSplitArgs<TRequest> = {
@@ -63,7 +62,6 @@ export async function runEmbeddingBatchGroups<TRequest>(params: {
   pollIntervalMs: EmbeddingBatchExecutionParams["pollIntervalMs"];
   timeoutMs: EmbeddingBatchExecutionParams["timeoutMs"];
   concurrency: EmbeddingBatchExecutionParams["concurrency"];
-  signal?: EmbeddingBatchExecutionParams["signal"];
   debugLabel: string;
   debug?: EmbeddingBatchExecutionParams["debug"];
   shouldSplitGroupOnError?: (error: unknown, group: TRequest[]) => boolean;
@@ -80,7 +78,6 @@ export async function runEmbeddingBatchGroups<TRequest>(params: {
   const byCustomId = new Map<string, number[]>();
   const pollIntervalMs = resolveEmbeddingBatchPollIntervalMs(params);
   const runGroup = async (group: TRequest[], groupIndex: number, depth = 0): Promise<void> => {
-    params.signal?.throwIfAborted();
     try {
       await params.runGroup({
         group,
@@ -89,10 +86,8 @@ export async function runEmbeddingBatchGroups<TRequest>(params: {
         byCustomId,
         pollIntervalMs,
         timeoutMs: params.timeoutMs,
-        ...(params.signal ? { signal: params.signal } : {}),
       });
     } catch (error) {
-      params.signal?.throwIfAborted();
       if (group.length <= 1 || !params.shouldSplitGroupOnError?.(error, group)) {
         throw error;
       }
@@ -107,7 +102,6 @@ export async function runEmbeddingBatchGroups<TRequest>(params: {
         depth,
       });
       for (const part of parts) {
-        params.signal?.throwIfAborted();
         await runGroup(part, groupIndex, depth + 1);
       }
     }
@@ -143,7 +137,6 @@ export function buildEmbeddingBatchGroupOptions<TRequest>(
     pollIntervalMs,
     timeoutMs: params.timeoutMs,
     concurrency: params.concurrency,
-    ...(params.signal ? { signal: params.signal } : {}),
     debug: params.debug,
     debugLabel: options.debugLabel,
   };
@@ -187,13 +180,28 @@ export async function runEmbeddingBatches<
         status,
         readError: params.readError,
       });
-      const completed = await resolveCompletedBatchResult({
-        provider: params.provider,
-        status,
-        wait: params.wait,
-        waitForBatch: () =>
-          params.waitForBatch({ ...status, id: batchId }, pollIntervalMs, timeoutMs),
-      });
+      let completed: BatchCompletionResult;
+      if (status.status === "completed") {
+        completed = resolveBatchCompletionFromStatus({
+          provider: params.provider,
+          batchId,
+          status,
+        });
+      } else {
+        if (!params.wait) {
+          throw new Error(
+            `${params.provider} batch ${batchId} submitted; enable remote.batch.wait to await completion`,
+          );
+        }
+        completed = await params.waitForBatch(
+          { ...status, id: batchId },
+          pollIntervalMs,
+          timeoutMs,
+        );
+        if (!completed.outputFileId) {
+          throw new Error(`${params.provider} batch ${batchId} completed without output file`);
+        }
+      }
       const errors: string[] = [];
       const remaining = new Set(group.map((request) => request.custom_id));
       await params.readOutput(completed.outputFileId, async (response) => {
@@ -202,9 +210,41 @@ export async function runEmbeddingBatches<
           maxRecords: group.length,
           onRecord: (line) => {
             // Only the first response for a submitted id may mutate results.
-            if (line.custom_id && remaining.has(line.custom_id)) {
-              applyEmbeddingBatchOutputLine({ line, remaining, errors, byCustomId });
+            const customId = line.custom_id;
+            if (!customId || !remaining.has(customId)) {
+              return errors.length === 0 && remaining.size > 0;
             }
+            remaining.delete(customId);
+
+            const errorMessage = line.error?.message;
+            if (errorMessage) {
+              errors.push(`${customId}: ${errorMessage}`);
+              return false;
+            }
+
+            const batchResponse = line.response;
+            const statusCode = batchResponse?.status_code ?? 0;
+            if (statusCode >= 400) {
+              errors.push(
+                `${customId}: ${getBatchResponseError(batchResponse) || "unknown error"}`,
+              );
+              return false;
+            }
+
+            const data =
+              batchResponse?.body && typeof batchResponse.body === "object"
+                ? (batchResponse.body.data ?? [])
+                : [];
+            const embedding = data[0]?.embedding ?? [];
+            if (
+              !Array.isArray(embedding) ||
+              embedding.length === 0 ||
+              !embedding.every(Number.isFinite)
+            ) {
+              errors.push(`${customId}: ${embedding?.length ? "invalid" : "empty"} embedding`);
+              return false;
+            }
+            byCustomId.set(customId, embedding);
             return errors.length === 0 && remaining.size > 0;
           },
         });

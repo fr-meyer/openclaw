@@ -12,7 +12,7 @@ import {
   resolvePluginConversationBindingApproval,
 } from "openclaw/plugin-sdk/conversation-runtime";
 import { isApprovalNotFoundError } from "openclaw/plugin-sdk/error-runtime";
-import { logVerbose, sleepWithAbort } from "openclaw/plugin-sdk/runtime-env";
+import { logVerbose } from "openclaw/plugin-sdk/runtime-env";
 import { normalizeOptionalString } from "openclaw/plugin-sdk/string-coerce-runtime";
 import type { TelegramApprovalCallback } from "./approval-callback-data.js";
 import {
@@ -27,10 +27,12 @@ import {
 } from "./bot-handlers.message-context.js";
 import type { TelegramMessagePipeline } from "./bot-handlers.message-pipeline.js";
 import type { RegisterTelegramHandlerParams } from "./bot-handlers.types.js";
+import type { TelegramChannelIngressResolver } from "./bot-message-context.types.js";
 import {
   createTelegramSpooledReplayDeferredParticipant,
   getTelegramSpooledReplayDeferredParticipant,
   isTelegramSpooledReplayUpdate,
+  resolveTelegramUpdateReceivedAtSeconds,
 } from "./bot-processing-outcome.js";
 import { withResolvedTelegramForumFlag } from "./bot/helpers.js";
 import type { TelegramContext } from "./bot/types.js";
@@ -81,12 +83,11 @@ type LegacyApprovalCallback = NonNullable<ReturnType<typeof parseExecApprovalCom
 
 export function createTelegramCallbackApprovalRuntime(params: {
   accountId: RegisterTelegramHandlerParams["accountId"];
-  telegramDeps: RegisterTelegramHandlerParams["telegramDeps"];
   runtimeCfg: OpenClawConfig;
   senderId: string;
   actions: TelegramCallbackMessageActions;
 }) {
-  const { accountId, telegramDeps, runtimeCfg, senderId, actions } = params;
+  const { accountId, runtimeCfg, senderId, actions } = params;
   const { clearCallbackButtons, editCallbackMessage, replyToCallbackChat } = actions;
 
   const resolveAuthorizedApprovalKinds = (): ChannelApprovalKind[] => {
@@ -145,12 +146,10 @@ export function createTelegramCallbackApprovalRuntime(params: {
     receipt: Parameters<typeof buildTelegramLegacyApprovalTerminalText>[0],
   ) => await terminalizeApprovalMessage(buildTelegramLegacyApprovalTerminalText(receipt));
 
-  const resolveApproval = telegramDeps.resolveApproval ?? resolveApprovalOverGateway;
-
   const resolveCanonicalApproval = async (
     approvalCallback: TelegramApprovalCallback,
   ): Promise<ApprovalResolveResult> =>
-    (await resolveApproval({
+    await resolveApprovalOverGateway({
       cfg: runtimeCfg,
       approvalId: approvalCallback.approvalId,
       approvalKind: approvalCallback.approvalKind,
@@ -158,7 +157,7 @@ export function createTelegramCallbackApprovalRuntime(params: {
       channel: "telegram",
       accountId,
       senderId,
-    })) as ApprovalResolveResult;
+    });
 
   const terminalizeCanonicalApproval = async (
     approvalCallback: TelegramApprovalCallback,
@@ -232,7 +231,7 @@ export function createTelegramCallbackApprovalRuntime(params: {
       };
       try {
         // Legacy callbacks lack an owner. Probe only adapters this sender may use.
-        await resolveApproval({
+        await resolveApprovalOverGateway({
           cfg: runtimeCfg,
           approvalId: approvalCallback.approvalId,
           decision: approvalCallback.decision,
@@ -263,7 +262,7 @@ export function createTelegramCallbackApprovalRuntime(params: {
               throw new TelegramRetryableCallbackError(canonicalError);
             }
             logVerbose(
-              `telegram: canonical approval lookup failed after stale legacy callback ` +
+              `telegram: recorded approval lookup failed after stale legacy callback ` +
                 `${approvalCallback.approvalId}: ${String(canonicalError)}`,
             );
             await terminalizeLegacyApproval({
@@ -296,8 +295,6 @@ const MULTI_SELECT_PREFIX = "OC_MULTI|";
 const MULTI_SELECT_TOGGLE_PREFIX = `${MULTI_SELECT_PREFIX}toggle|`;
 const SELECT_PREFIX = "OC_SELECT|";
 const SELECTED_PREFIX = "✅ ";
-const TELEGRAM_PLUGIN_CALLBACK_SUBMIT_RETRY_DELAYS_MS = [250, 1000, 2500] as const;
-const REPLY_SESSION_INIT_CONFLICT_MESSAGE_RE = /reply session initialization conflicted for \S+/u;
 
 type TelegramManagedSelectCallback =
   | { type: "multi-toggle"; value: string }
@@ -342,13 +339,11 @@ const isSelectedMultiButton = (button: TelegramCallbackButton): boolean =>
   /^✅\s*/.test(button.text);
 const isMultiToggleButton = (button: TelegramCallbackButton): boolean =>
   button.callback_data.startsWith(MULTI_SELECT_TOGGLE_PREFIX);
-const isReplySessionInitConflictError = (err: unknown): boolean =>
-  REPLY_SESSION_INIT_CONFLICT_MESSAGE_RE.test(String(err instanceof Error ? err.message : err));
 
 export async function handleTelegramInteractiveCallback(params: {
   accountId: RegisterTelegramHandlerParams["accountId"];
   callback: CallbackQuery;
-  ctx: Pick<TelegramContext, "me" | "getFile">;
+  ctx: Pick<TelegramContext, "me" | "getFile" | "update">;
   callbackMessage: Message;
   data: string;
   pluginCallbackData: string;
@@ -359,6 +354,8 @@ export async function handleTelegramInteractiveCallback(params: {
   isGroup: boolean;
   isForum: boolean;
   storeAllowFrom: string[];
+  /** The pressing sender, admitted by the router and bound to the turn a submit starts. */
+  channelIngress: TelegramChannelIngressResolver;
   actions: TelegramCallbackMessageActions;
   messageRuntime: TelegramCallbackMessageRuntime;
   authorizeCallback: () => Promise<boolean>;
@@ -377,6 +374,7 @@ export async function handleTelegramInteractiveCallback(params: {
     isGroup,
     isForum,
     storeAllowFrom,
+    channelIngress,
     actions,
     messageRuntime,
     authorizeCallback,
@@ -394,54 +392,41 @@ export async function handleTelegramInteractiveCallback(params: {
       base: withResolvedTelegramForumFlag(callbackMessage, isForum),
       from: callback.from,
       text,
+      date: resolveTelegramUpdateReceivedAtSeconds(ctx.update),
     });
     return { ctx: buildSyntheticContext(ctx, message), message };
   };
-  const processSubmitText = async (text: string): Promise<"completed" | "skipped"> => {
+  const processSubmitText = async (text: string): Promise<"completed" | "skipped" | "dropped"> => {
     const synthetic = buildSynthetic(text);
     const participant = isTelegramSpooledReplayUpdate(synthetic.ctx.update)
       ? (getTelegramSpooledReplayDeferredParticipant() ??
         createTelegramSpooledReplayDeferredParticipant(`plugin-callback-submit:${callback.id}`) ??
         undefined)
       : undefined;
-    const waitForRetry = (delayMs: number) => {
-      logVerbose(
-        `telegram plugin callback submitText hit active reply session; retrying in ${delayMs}ms`,
-      );
-      return sleepWithAbort(delayMs, participant?.abortSignal);
-    };
-    for (let attempt = 0; ; attempt++) {
-      try {
-        const result = await processMessageWithReplyChain({
-          ctx: synthetic.ctx,
-          msg: synthetic.message,
-          allMedia: [],
-          storeAllowFrom,
-          options: {
-            spooledReplay: true,
-            isolateSpooledReplaySettlement: true,
-            forceWasMentioned: true,
-            messageIdOverride: callback.id,
-          },
-          spooledReplayAbortSignal: participant?.abortSignal,
-        });
-        if (result.kind === "completed" || result.kind === "skipped") {
-          participant?.settle(result);
-          return result.kind;
-        }
-        const retryDelayMs = TELEGRAM_PLUGIN_CALLBACK_SUBMIT_RETRY_DELAYS_MS[attempt];
-        if (!isReplySessionInitConflictError(result.error) || retryDelayMs === undefined) {
-          throw new TelegramRetryableCallbackError(result.error);
-        }
-        await waitForRetry(retryDelayMs);
-      } catch (err) {
-        const retryDelayMs = TELEGRAM_PLUGIN_CALLBACK_SUBMIT_RETRY_DELAYS_MS[attempt];
-        if (!isReplySessionInitConflictError(err) || retryDelayMs === undefined) {
-          participant?.settle({ kind: "failed-retryable", error: err });
-          throw err;
-        }
-        await waitForRetry(retryDelayMs);
+    try {
+      const result = await processMessageWithReplyChain({
+        ctx: synthetic.ctx,
+        msg: synthetic.message,
+        allMedia: [],
+        storeAllowFrom,
+        options: {
+          spooledReplay: true,
+          isolateSpooledReplaySettlement: true,
+          forceWasMentioned: true,
+          messageIdOverride: callback.id,
+          channelIngressResolvers: [channelIngress],
+        },
+        spooledReplayAbortSignal: participant?.abortSignal,
+      });
+      if (result.kind !== "failed-retryable") {
+        participant?.settle(result);
+        return result.kind;
       }
+      // The core session initializer owns conflict retries for this inbound path.
+      throw new TelegramRetryableCallbackError(result.error);
+    } catch (err) {
+      participant?.settle({ kind: "failed-retryable", error: err });
+      throw err;
     }
   };
 
@@ -509,7 +494,7 @@ export async function handleTelegramInteractiveCallback(params: {
         return;
       }
       const submitText = normalizeOptionalString(result?.submitText);
-      if (!submitText || (await processSubmitText(submitText)) === "skipped") {
+      if (!submitText || (await processSubmitText(submitText)) !== "completed") {
         return;
       }
       await clearCallbackButtons().catch((err: unknown) => {
@@ -579,7 +564,11 @@ export async function handleTelegramInteractiveCallback(params: {
     msg: synthetic.message,
     allMedia: [],
     storeAllowFrom,
-    options: { forceWasMentioned: true, messageIdOverride: callback.id },
+    options: {
+      forceWasMentioned: true,
+      messageIdOverride: callback.id,
+      channelIngressResolvers: [channelIngress],
+    },
   });
   return true;
 }

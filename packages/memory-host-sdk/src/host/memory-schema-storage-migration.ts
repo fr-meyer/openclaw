@@ -2,72 +2,45 @@ import type { DatabaseSync, SQLInputValue } from "node:sqlite";
 import { decodeMemoryEmbedding, encodeMemoryEmbedding } from "./embedding-vector.js";
 import {
   buildMemoryEmbeddingCacheSchema,
+  buildMemoryStorageSchema,
+  memoryStorageIndexes,
+  MEMORY_INLINE_RECALL_COLUMNS,
   MEMORY_EMBEDDING_CACHE_TABLE,
   MEMORY_INDEX_CHUNKS_SCHEMA_SQL,
 } from "./memory-schema-base.js";
+import {
+  LEGACY_MEMORY_CACHE_MODEL_HASH_INDEX,
+  legacyMemoryCacheSchemaSource,
+  memorySchemaSource,
+} from "./memory-schema-catalog.js";
+import { ensureMemoryRecallMetadataSchema } from "./memory-schema-recall.js";
 import {
   dropMemoryChunkFtsTriggers,
   ensureMemoryChunkFtsTriggers,
   MEMORY_INDEX_FTS_TABLE,
   MEMORY_CHUNK_FTS_TRIGGER_DEFINITIONS,
   rebuildMemoryChunkFts,
-} from "./memory-schema-fts.js";
-import { ensureMemoryRecallMetadataSchema } from "./memory-schema-recall.js";
-import {
   assertSqliteSchemaContains,
   canReuseSqliteSchemaInTransaction,
   createSqliteTableContractReader,
   runSqliteImmediateTransactionSync,
+  tableExists,
   type SqliteTableContractReader,
 } from "./openclaw-runtime-sqlite.js";
 
-// Frozen pre-binary contract, including the older non-STRICT spelling below.
-const LEGACY_CHUNK_SCHEMA = `
-  CREATE TABLE IF NOT EXISTS memory_index_chunks (
-    id TEXT PRIMARY KEY,
-    path TEXT NOT NULL,
-    source TEXT NOT NULL DEFAULT 'memory',
-    start_line INTEGER NOT NULL,
-    end_line INTEGER NOT NULL,
-    hash TEXT NOT NULL,
-    model TEXT NOT NULL,
-    text TEXT NOT NULL,
-    embedding TEXT NOT NULL,
-    updated_at INTEGER NOT NULL
-  ) STRICT;
-`;
-
-function legacyCacheSchema(table: string): string {
-  return `CREATE TABLE IF NOT EXISTS ${table} (
-    provider TEXT NOT NULL,
-    model TEXT NOT NULL,
-    provider_key TEXT NOT NULL,
-    hash TEXT NOT NULL,
-    embedding TEXT NOT NULL,
-    dims INTEGER,
-    updated_at INTEGER NOT NULL,
-    PRIMARY KEY (provider, model, provider_key, hash)
-  ) STRICT;`;
-}
-
-const CHUNK_INDEXES = [
-  { name: "idx_memory_index_chunks_path_source", columns: "path, source" },
-  { name: "idx_memory_index_chunks_path", columns: "path" },
-  { name: "idx_memory_index_chunks_source", columns: "source" },
-];
-const CHUNK_REVISION_TRIGGERS = ["insert", "update", "delete"].map((event) => ({
+// Pre-v23 rebuild admission still recognizes the triggers installed by shipped schemas.
+const LEGACY_CHUNK_REVISION_TRIGGERS = ["insert", "update", "delete"].map((event) => ({
   name: `memory_index_chunks_revision_after_${event}`,
   sql: `CREATE TRIGGER IF NOT EXISTS memory_index_chunks_revision_after_${event}
     AFTER ${event.toUpperCase()} ON memory_index_chunks
     BEGIN UPDATE memory_index_state SET revision = revision + 1 WHERE id = 1; END;`,
 }));
-const INLINE_RECALL_COLUMNS = [
-  ["importance", "importance INTEGER CHECK (importance IS NULL OR importance BETWEEN 1 AND 10)"],
-  ["triggers", "triggers TEXT"],
-  ["project_key", "project_key TEXT"],
-] as const;
 
 type StorageShape = "absent" | "legacy" | "legacy-any" | "binary";
+
+function isLegacyStorageShape(shape: StorageShape): boolean {
+  return shape === "legacy" || shape === "legacy-any";
+}
 
 function storageShape(
   db: DatabaseSync,
@@ -79,79 +52,58 @@ function storageShape(
   if (tableColumns.size === 0) {
     return "absent";
   }
+  const embeddingType = tableColumns.get("embedding");
   const shape =
-    tableColumns.get("embedding") === "TEXT"
+    embeddingType === "TEXT"
       ? "legacy"
-      : tableColumns.get("embedding") === "ANY"
+      : embeddingType === "ANY"
         ? "legacy-any"
-        : tableColumns.get("embedding") === "BLOB"
+        : embeddingType === "BLOB"
           ? "binary"
           : undefined;
   if (!shape || (chunks && tableColumns.has("chunk_rowid") !== (shape === "binary"))) {
     throw new Error(`Unsupported partial memory storage schema: ${table}`);
   }
-  const legacy = shape === "legacy" || shape === "legacy-any";
-  let schema = chunks
-    ? legacy
-      ? LEGACY_CHUNK_SCHEMA
-      : MEMORY_INDEX_CHUNKS_SCHEMA_SQL
-    : legacy
-      ? legacyCacheSchema(table)
-      : buildMemoryEmbeddingCacheSchema(table);
-  if (shape === "legacy-any") {
-    // Some deployed stores used STRICT ANY for the retired JSON representation.
-    // Keep the exact table contract while converting values one row at a time;
-    // non-JSON values retain the existing regeneration or cache-skip policy.
-    schema = schema.replace("embedding TEXT NOT NULL", "embedding ANY NOT NULL");
-  }
-  if (chunks) {
-    const inline = INLINE_RECALL_COLUMNS.filter(([name]) => tableColumns.has(name));
-    if (inline.length > 0) {
-      schema = schema.replace(
-        "updated_at INTEGER NOT NULL",
-        `updated_at INTEGER NOT NULL,\n${inline.map(([, declaration]) => declaration).join(",\n")}`,
-      );
-    }
-  }
-  if (
-    legacy &&
+  const legacy = isLegacyStorageShape(shape);
+  const strict =
+    !legacy ||
     db.prepare("SELECT strict FROM pragma_table_list WHERE schema = 'main' AND name = ?").get(table)
-      ?.strict === 0
-  ) {
-    schema = schema.replace(") STRICT;", ");");
+      ?.strict !== 0;
+  const legacyModelHashIndex = shape === "legacy-any" && table === MEMORY_EMBEDDING_CACHE_TABLE;
+  const indexNames = memoryStorageIndexes(table, chunks).map((index) => index.name);
+  if (legacyModelHashIndex) {
+    indexNames.push(LEGACY_MEMORY_CACHE_MODEL_HASH_INDEX);
   }
-  const indexes = chunks
-    ? CHUNK_INDEXES
-    : [
-        {
-          name:
-            table === MEMORY_EMBEDDING_CACHE_TABLE
-              ? "idx_memory_embedding_cache_updated_at"
-              : "idx_embedding_cache_updated_at",
-          columns: "updated_at",
-        },
-        ...(shape === "legacy-any" && table === MEMORY_EMBEDDING_CACHE_TABLE
-          ? [{ name: "idx_memory_embedding_cache_model_hash", columns: "model, hash" }]
-          : []),
-      ];
-  schema += indexes
-    .map((index) => `CREATE INDEX ${index.name} ON ${table}(${index.columns});`)
-    .join("\n");
+  const schema = buildMemoryStorageSchema({
+    table: chunks ? table : MEMORY_EMBEDDING_CACHE_TABLE,
+    chunks,
+    legacy,
+    strict,
+    inlineRecallColumns: MEMORY_INLINE_RECALL_COLUMNS.filter(([name]) =>
+      tableColumns.has(name),
+    ).map(([name]) => name),
+  });
   assertSqliteSchemaContains(
     db,
     `memory storage ${table}`,
-    schema,
+    legacyModelHashIndex
+      ? legacyMemoryCacheSchemaSource(schema)
+      : memorySchemaSource(schema, chunks ? MEMORY_EMBEDDING_CACHE_TABLE : table),
     {
       // Current tables are not rebuilt; preserve the agent owner's compatible
       // nullable additions while refusing every extra column on conversion input.
       allowCompatibleAdditiveColumns: shape === "binary",
-      allowedMissingIndexes: indexes.map((index) => index.name),
+      allowedMissingIndexes: indexNames,
+      ...(shape === "legacy-any" && {
+        allowedColumnDefinitions: { [`${table}.embedding`]: ["embedding ANY NOT NULL"] },
+      }),
+      // Legacy chunks have no chunk_rowid yet. The lazy body index can already
+      // carry the canonical triggers that address it; admit that exact SQL.
+      // The rebuild drops and reinstalls them after the column exists.
       optionalCanonicalTriggerGroups: chunks
         ? [
-            { tableName: table, triggers: CHUNK_REVISION_TRIGGERS },
-            ...(shape === "binary"
-              ? [{ tableName: table, triggers: MEMORY_CHUNK_FTS_TRIGGER_DEFINITIONS }]
-              : []),
+            { tableName: table, triggers: LEGACY_CHUNK_REVISION_TRIGGERS },
+            { tableName: table, triggers: MEMORY_CHUNK_FTS_TRIGGER_DEFINITIONS },
           ]
         : [],
     },
@@ -161,8 +113,13 @@ function storageShape(
     assertKnownRebuildDependents(
       db,
       table,
-      indexes.map((index) => index.name),
-      chunks ? CHUNK_REVISION_TRIGGERS.map((trigger) => trigger.name) : [],
+      indexNames,
+      chunks
+        ? [
+            ...LEGACY_CHUNK_REVISION_TRIGGERS.map((trigger) => trigger.name),
+            ...MEMORY_CHUNK_FTS_TRIGGER_DEFINITIONS.map((trigger) => trigger.name),
+          ]
+        : [],
     );
   }
   return shape;
@@ -280,6 +237,11 @@ function markInvalidMemoryEmbeddings(db: DatabaseSync, sql: string): void {
       VALUES ('memory_vector_rebuild_v1', '1')
       ON CONFLICT(key) DO UPDATE SET value = excluded.value;
     `);
+    // Standalone legacy schemas can predate the revision table. Admitted
+    // databases invalidate retained corpus facts in this same transaction.
+    if (tableExists(db, "memory_index_state")) {
+      db.exec("UPDATE main.memory_index_state SET revision = revision + 1 WHERE id = 1");
+    }
   }
 }
 
@@ -361,12 +323,8 @@ export function registerMemoryEmbeddingMigrationFunctions(
     if (!renewAuthority) {
       return;
     }
-    const now = performance.now();
-    if (now - renewedAt >= 1_000) {
+    if (performance.now() - renewedAt >= 1_000) {
       renewAuthority();
-      // Renewal can itself block on the shared state database. Measure the next
-      // interval from completion so successive embedding rows do not immediately
-      // repeat a slow authority check.
       renewedAt = performance.now();
     }
   };
@@ -413,15 +371,17 @@ export function markInvalidImportedMemoryEmbeddings(db: DatabaseSync, schema: st
   if (!/^[A-Za-z_][A-Za-z0-9_]*$/u.test(schema)) {
     throw new Error("Invalid legacy memory schema identifier");
   }
-  markInvalidMemoryEmbeddings(
-    db,
-    `
+  runSqliteImmediateTransactionSync(db, () =>
+    markInvalidMemoryEmbeddings(
+      db,
+      `
     SELECT chunk.rowid AS storage_rowid,
            openclaw_memory_embedding_json_valid(legacy.embedding) AS valid
     FROM ${schema}.chunks AS legacy
     JOIN main.memory_index_chunks AS chunk ON chunk.id = legacy.id
     WHERE length(chunk.embedding) = 0
   `,
+    ),
   );
 }
 
@@ -452,8 +412,8 @@ export function migrateMemoryIndexStorage(
     throw new Error("Invalid memory embedding cache table identifier");
   }
   const shapes = storageShapes(db, cacheTable);
-  const migrateChunks = shapes.chunks === "legacy" || shapes.chunks === "legacy-any";
-  const migrateCache = shapes.cache === "legacy" || shapes.cache === "legacy-any";
+  const migrateChunks = isLegacyStorageShape(shapes.chunks);
+  const migrateCache = isLegacyStorageShape(shapes.cache);
   if (!migrateChunks && !migrateCache) {
     return;
   }
@@ -467,6 +427,7 @@ export function migrateMemoryIndexStorage(
   let cacheWarning: string | undefined;
   try {
     runSqliteImmediateTransactionSync(db, () => {
+      // Recheck the admitted shapes under the migration transaction before any writes.
       const current = storageShapes(db, cacheTable);
       if (current.chunks !== shapes.chunks || current.cache !== shapes.cache) {
         throw new Error("Memory storage schema changed before migration admission");
@@ -474,13 +435,16 @@ export function migrateMemoryIndexStorage(
       const renewAuthority = registerMemoryEmbeddingMigrationFunctions(db, options.renewAuthority);
       const chunkObjects = migrateChunks ? existingStorageObjects(db, "memory_index_chunks") : [];
       const cacheObjects = migrateCache ? existingStorageObjects(db, cacheTable) : [];
-      if (current.chunks === "binary") {
+      if (shapes.chunks === "binary") {
         assertBinaryEmbeddings(db, "memory_index_chunks");
       }
-      if (current.cache === "binary") {
+      if (shapes.cache === "binary") {
         assertBinaryEmbeddings(db, cacheTable);
       }
       if (migrateChunks) {
+        // Later DDL in this transaction reparses triggers. Drop the admitted
+        // body triggers before that, then reinstall them on the converted table.
+        dropMemoryChunkFtsTriggers(db);
         ensureMemoryRecallMetadataSchema(db);
         // Keep text and provenance searchable, but never invent a vector from
         // malformed legacy JSON. Source sync owns regeneration of these rows.
@@ -492,7 +456,6 @@ export function migrateMemoryIndexStorage(
           FROM memory_index_chunks
         `,
         );
-        dropMemoryChunkFtsTriggers(db);
         db.exec(
           MEMORY_INDEX_CHUNKS_SCHEMA_SQL.replace(
             "CREATE TABLE IF NOT EXISTS",

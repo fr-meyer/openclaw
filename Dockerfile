@@ -7,27 +7,29 @@
 # The dependency manifest stages extract only package.json files, so the main
 # build layer is not invalidated by unrelated source changes.
 #
-# Build stages use full bookworm; the runtime image is always bookworm-slim.
+# Build stages use full trixie; the runtime image is always trixie-slim.
+ARG OPENCLAW_RUNTIME_ASSETS=runtime-assets
+ARG OPENCLAW_INSTALLED_RUNTIME_INPUT=installed-runtime-directory-input
 ARG OPENCLAW_EXTENSIONS=""
 ARG OPENCLAW_BUNDLED_PLUGIN_DIR=extensions
 ARG OPENCLAW_DOCKER_BUILD_NODE_OPTIONS="--max-old-space-size=8192"
 ARG OPENCLAW_DOCKER_BUILD_TSDOWN_MAX_OLD_SPACE_MB=""
 ARG OPENCLAW_DOCKER_BUILD_SKIP_DTS=1
-ARG OPENCLAW_NODE_BOOKWORM_IMAGE="docker.io/library/node:24.22.1-bookworm@sha256:6449e19d8184d84062525b6a7524def03146c2cb04a7f08b076680d0e8e4240a"
-ARG OPENCLAW_NODE_BOOKWORM_SLIM_IMAGE="docker.io/library/node:24.22.1-bookworm-slim@sha256:55fb5f5a527ea2c5c4a95f963e48ef90aa38c7b346054fdc8ee9957a2b55d205"
-ARG OPENCLAW_NODE_BOOKWORM_SLIM_DIGEST="sha256:55fb5f5a527ea2c5c4a95f963e48ef90aa38c7b346054fdc8ee9957a2b55d205"
-# Keep in sync with .github/actions/setup-node-env/action.yml bun-version.
+ARG OPENCLAW_NODE_TRIXIE_IMAGE="docker.io/library/node:24.22.1-trixie@sha256:e8bc2eedd0e82fb45a4d9a68aff03d1fbe478fc5794a67d7dc06b72a2caaa2ec"
+ARG OPENCLAW_NODE_TRIXIE_SLIM_IMAGE="docker.io/library/node:24.22.1-trixie-slim@sha256:43b9ba1142b8dcf33fa8f922ca1be85714adc444e0586c7cf7726daaeabc1bea"
+ARG OPENCLAW_NODE_TRIXIE_SLIM_DIGEST="sha256:43b9ba1142b8dcf33fa8f922ca1be85714adc444e0586c7cf7726daaeabc1bea"
+# Keep in sync with .github/actions/setup-node-env/action.yml and seed-bun-from-image.mjs.
 # To update: docker buildx imagetools inspect docker.io/oven/bun:<version> and use the manifest-list digest.
-ARG OPENCLAW_BUN_IMAGE="docker.io/oven/bun:1.4.2@sha256:9114c058aeae42162ee16dd5084b95fe9473970bb6bcb5b232ab1630f0546895"
+ARG OPENCLAW_BUN_IMAGE="docker.io/oven/bun:1.4.4@sha256:1d22548f177f4ff38e0c15baa3c2c46c6c2060ba2d1bc573bb4720b407548f1d"
 
 # Base images are pinned to SHA256 digests for reproducible builds.
-# Dependabot refreshes these blessed digests; release builds consume the
-# reviewed base snapshot instead of mutating distro state on every build.
-# To update, run: docker buildx imagetools inspect docker.io/library/node:24-bookworm and
-# docker.io/library/node:24-bookworm-slim (or podman) and replace the digests below with the
+# Dependabot refreshes these reviewed base snapshots; runtime stages apply
+# current Debian security updates separately.
+# To update, run: docker buildx imagetools inspect docker.io/library/node:24-trixie and
+# docker.io/library/node:24-trixie-slim (or podman) and replace the digests above with the
 # current multi-arch manifest list entries.
 
-FROM ${OPENCLAW_NODE_BOOKWORM_IMAGE} AS workspace-deps
+FROM ${OPENCLAW_NODE_TRIXIE_IMAGE} AS workspace-deps
 ARG OPENCLAW_EXTENSIONS
 ARG OPENCLAW_BUNDLED_PLUGIN_DIR
 # Frozen installs validate every lockfile importer's manifest, including unselected plugins.
@@ -42,7 +44,7 @@ COPY package.json /tmp/package.json
 COPY packages /tmp/packages
 COPY examples /tmp/examples
 COPY ${OPENCLAW_BUNDLED_PLUGIN_DIR} /tmp/${OPENCLAW_BUNDLED_PLUGIN_DIR}
-RUN --network=none mkdir -p /out/packages /out/examples "/out/${OPENCLAW_BUNDLED_PLUGIN_DIR}" && \
+RUN mkdir -p /out/packages /out/examples "/out/${OPENCLAW_BUNDLED_PLUGIN_DIR}" && \
     for manifest in /tmp/packages/*/package.json /tmp/examples/*/package.json "/tmp/${OPENCLAW_BUNDLED_PLUGIN_DIR}"/*/package.json; do \
       [ -f "$manifest" ] || continue; \
       manifest_path="${manifest#/tmp/}"; \
@@ -56,98 +58,65 @@ RUN --network=none mkdir -p /out/packages /out/examples "/out/${OPENCLAW_BUNDLED
     node /tmp/docker-plugin-selection.mjs "/tmp/${OPENCLAW_BUNDLED_PLUGIN_DIR}" "$OPENCLAW_EXTENSIONS" \
       --required-bundled /tmp/package.json > /out/openclaw-workspace-plugin-dirs
 
-# Every RUN declares its network mode. Build with --network=default so the
-# three acquisition steps can connect; all other RUNs explicitly use none.
-# Networked acquisition sees manifests and patches, never candidate scripts.
-# Keep the lockfile, integrity hashes, cooldown policy and platform selection intact.
-FROM ${OPENCLAW_NODE_BOOKWORM_IMAGE} AS dependency-acquisition
+# Shared manifest-only inputs. Both installs start without node_modules so pnpm
+# never has to rename a dependency directory inherited from an OverlayFS layer.
+FROM ${OPENCLAW_NODE_TRIXIE_IMAGE} AS dependency-inputs
 ARG OPENCLAW_BUNDLED_PLUGIN_DIR
-ENV COREPACK_HOME=/usr/local/share/corepack
+
+RUN corepack enable
 
 WORKDIR /app
 
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml .npmrc ./
+COPY vendor/npm/npm-12.2.3-local-ghsa-g3hv-75wg-m249.tgz vendor/npm/PROVENANCE.json ./vendor/npm/
+COPY node-version.mjs ./
+COPY node-sqlite.mjs ./
+COPY node-sqlite-capabilities.mjs ./
+COPY runtime-process-bootstrap.generated.mjs ./
+COPY runtime-process-scripts.generated.mjs ./
+COPY node-runtime-update.mjs ./
+COPY node-runtime-recovery.mjs ./
+COPY cli-parent-lifetime.mjs ./
+COPY node-runtime-env.mjs ./
+COPY cli-invocation.mjs ./
+COPY cli-root-options.mjs gateway-run-argv.mjs gateway-shutdown-budget.mjs ./
+COPY node-host-launcher.mjs ./
+COPY node-compile-cache.mjs ./
+COPY docker-entrypoint.mjs ./
+COPY openclaw.mjs release-launcher-forward.mjs ./
 COPY ui/package.json ./ui/package.json
+COPY tools/solid-lint/package.json ./tools/solid-lint/package.json
 COPY patches ./patches
+COPY scripts/postinstall-bundled-plugins.mjs scripts/preinstall-package-manager-warning.mjs scripts/windows-cmd-helpers.mjs scripts/prepare-git-hooks.mjs scripts/check-install-dependency-ownership.mjs ./scripts/
+COPY scripts/lib/package-dist-imports.mjs ./scripts/lib/package-dist-imports.mjs
+COPY scripts/lib/javascript-statements.mjs ./scripts/lib/javascript-statements.mjs
+COPY scripts/lib/package-lifecycle-marker.mjs ./scripts/lib/package-lifecycle-marker.mjs
+COPY scripts/lib/fs-safe-prebuild.mjs ./scripts/lib/fs-safe-prebuild.mjs
+COPY scripts/lib/fs-safe-npm-cli-preload.generated.mjs ./scripts/lib/fs-safe-npm-cli-preload.generated.mjs
+COPY scripts/lib/fs-safe-npm-cli-protocol.mjs ./scripts/lib/fs-safe-npm-cli-protocol.mjs
+COPY scripts/docker/verify-fs-safe-native.mjs ./scripts/docker/verify-fs-safe-native.mjs
+COPY scripts/docker/verify-native-addons.sh ./scripts/docker/verify-native-addons.sh
+
 COPY --from=workspace-deps /out/packages/ ./packages/
 COPY --from=workspace-deps /out/examples/ ./examples/
 COPY --from=workspace-deps /out/${OPENCLAW_BUNDLED_PLUGIN_DIR}/ ./${OPENCLAW_BUNDLED_PLUGIN_DIR}/
 COPY --from=workspace-deps /out/openclaw-workspace-plugin-dirs /tmp/openclaw-workspace-plugin-dirs
 COPY --from=workspace-deps /out/openclaw-selected-plugin-dirs /tmp/openclaw-selected-plugin-dirs
 COPY --from=workspace-deps /out/openclaw-required-platform-packages /tmp/openclaw-required-platform-packages
-RUN --network=default --mount=type=cache,id=openclaw-pnpm-store,target=/root/.local/share/pnpm/store,sharing=locked \
-    set -eu; \
-    install -d -m 0755 "$COREPACK_HOME"; \
-    corepack enable; \
-    pnpm_spec="$(node -p "require('./package.json').packageManager")"; \
-    for attempt in 1 2 3 4 5; do \
-      if corepack prepare "$pnpm_spec" --activate; then \
-        break; \
-      fi; \
-      if [ "$attempt" -eq 5 ]; then \
-        exit 1; \
-      fi; \
-      sleep $((attempt * 2)); \
-    done; \
-    sha256sum pnpm-lock.yaml pnpm-workspace.yaml > /tmp/openclaw-fetch-inputs.sha256; \
-    NODE_OPTIONS=--max-old-space-size=2048 pnpm fetch --ignore-pnpmfile --config.ignoreScripts=true \
-      --config.supportedArchitectures.os=linux \
-      --config.supportedArchitectures.cpu="$(node -p 'process.arch')" \
-      --config.supportedArchitectures.libc=glibc; \
-    sha256sum -c /tmp/openclaw-fetch-inputs.sha256; \
-    matrix_arch="$(node -p 'process.arch')"; \
-    case "$matrix_arch" in \
-      x64) matrix_sha256=aeb21029ac6bb29cd06493f67b19a5a75b3d0371a1ab452fe59f78249350f0f7 ;; \
-      arm64) matrix_sha256=c43c347f39786ee9f2d11b5ae3088d182c1a81636f2b68dc2297fe6716be2891 ;; \
-      *) echo "Unsupported Matrix crypto acquisition architecture: $matrix_arch" >&2; exit 1 ;; \
-    esac; \
-    matrix_asset="matrix-sdk-crypto.linux-${matrix_arch}-gnu.node"; \
-    install -d -m 0755 /opt/openclaw-native-assets; \
-    curl --fail --location --proto '=https' --tlsv1.2 --connect-timeout 10 --max-time 120 --retry 3 \
-      "https://github.com/matrix-org/matrix-rust-sdk-crypto-nodejs/releases/download/v0.6.6/$matrix_asset" \
-      --output "/opt/openclaw-native-assets/$matrix_asset"; \
-    printf '%s  %s\n' "$matrix_sha256" "/opt/openclaw-native-assets/$matrix_asset" | sha256sum -c -; \
-    rm -rf node_modules; \
-    chmod -R a+rX "$COREPACK_HOME"
-
-# Both native installs start without node_modules so pnpm never has to rename
-# a dependency directory inherited from an OverlayFS layer. Lifecycle scripts
-# run only here, with acquisition complete and execution networking disabled.
-FROM dependency-acquisition AS dependency-inputs
-ENV COREPACK_ENABLE_NETWORK=0
-COPY node-version.mjs ./
-COPY node-sqlite.mjs ./
-COPY node-runtime-update.mjs ./
-COPY node-runtime-recovery.mjs ./
-COPY node-runtime-env.mjs ./
-COPY cli-root-options.mjs gateway-run-argv.mjs gateway-shutdown-budget.mjs ./
-COPY node-host-launcher.mjs ./
-COPY node-compile-cache.mjs ./
-COPY docker-entrypoint.mjs ./
-COPY openclaw.mjs ./
-COPY scripts/postinstall-bundled-plugins.mjs scripts/preinstall-package-manager-warning.mjs scripts/windows-cmd-helpers.mjs scripts/prepare-git-hooks.mjs scripts/check-install-dependency-ownership.mjs ./scripts/
-COPY scripts/lib/package-dist-imports.mjs ./scripts/lib/package-dist-imports.mjs
-COPY scripts/lib/javascript-statements.mjs ./scripts/lib/javascript-statements.mjs
-COPY scripts/lib/package-lifecycle-marker.mjs ./scripts/lib/package-lifecycle-marker.mjs
-COPY scripts/lib/fs-safe-prebuild.mjs ./scripts/lib/fs-safe-prebuild.mjs
-COPY scripts/docker/verify-fs-safe-native.mjs ./scripts/docker/verify-fs-safe-native.mjs
-COPY scripts/docker/verify-native-addons.sh ./scripts/docker/verify-native-addons.sh
-COPY scripts/docker/run-with-matrix-crypto-cache.mjs ./scripts/docker/run-with-matrix-crypto-cache.mjs
 
 # ── Production dependencies ────────────────────────────────────
 FROM dependency-inputs AS production-deps
-RUN --network=none --mount=type=cache,id=openclaw-pnpm-store,target=/root/.local/share/pnpm/store,sharing=locked \
+ARG OPENCLAW_BUNDLED_PLUGIN_DIR
+RUN --mount=type=cache,id=openclaw-pnpm-store,target=/root/.local/share/pnpm/store,sharing=locked \
     set -eu; set -- --filter . --filter ./ui --filter './packages/*'; \
     while IFS= read -r ext; do \
       set -- "$@" --filter "./${OPENCLAW_BUNDLED_PLUGIN_DIR}/$ext"; \
     done < /tmp/openclaw-workspace-plugin-dirs; \
-    NODE_OPTIONS=--max-old-space-size=2048 node scripts/docker/run-with-matrix-crypto-cache.mjs \
-      "/opt/openclaw-native-assets/matrix-sdk-crypto.linux-$(node -p 'process.arch')-gnu.node" -- \
-      pnpm install --frozen-lockfile --offline --prod "$@" \
+    NODE_OPTIONS=--max-old-space-size=2048 pnpm install --frozen-lockfile --prod "$@" \
       --config.supportedArchitectures.os=linux \
       --config.supportedArchitectures.cpu="$(node -p 'process.arch')" \
       --config.supportedArchitectures.libc=glibc
-RUN --network=none sh scripts/docker/verify-native-addons.sh
+RUN sh scripts/docker/verify-native-addons.sh
 
 # ── Build ──────────────────────────────────────────────────────
 FROM ${OPENCLAW_BUN_IMAGE} AS bun-binary
@@ -165,20 +134,17 @@ COPY --from=bun-binary /usr/local/bin/bun /usr/local/bin/bun
 # Docker builds on small VMs may otherwise fail with "Killed" (exit 137).
 # Source asset preparation builds external plugins before runtime pruning.
 # Its build dependencies stay in this disposable stage; production remains filtered.
-RUN --network=none --mount=type=cache,id=openclaw-pnpm-store,target=/root/.local/share/pnpm/store,sharing=locked \
-    NODE_OPTIONS=--max-old-space-size=2048 node scripts/docker/run-with-matrix-crypto-cache.mjs \
-      "/opt/openclaw-native-assets/matrix-sdk-crypto.linux-$(node -p 'process.arch')-gnu.node" -- \
-      pnpm install --frozen-lockfile --offline \
+RUN --mount=type=cache,id=openclaw-pnpm-store,target=/root/.local/share/pnpm/store,sharing=locked \
+    NODE_OPTIONS=--max-old-space-size=2048 pnpm install --frozen-lockfile \
       --config.supportedArchitectures.os=linux \
       --config.supportedArchitectures.cpu="$(node -p 'process.arch')" \
       --config.supportedArchitectures.libc=glibc
 
-RUN --network=none sh scripts/docker/verify-native-addons.sh
+RUN sh scripts/docker/verify-native-addons.sh
 
 # Public source provenance supplied by release automation or local setup. Keep
 # these after the dependency layer so a new timestamp does not invalidate install.
 ARG GIT_COMMIT=""
-ARG OPENCLAW_PARITY_IMAGE=0
 ARG OPENCLAW_BUILD_TIMESTAMP=""
 ARG OPENCLAW_DOCKER_BUILD_VERSION=""
 ENV GIT_COMMIT=${GIT_COMMIT} \
@@ -186,42 +152,24 @@ ENV GIT_COMMIT=${GIT_COMMIT} \
 
 COPY . .
 
-# Package the separately installed publisher as inert content with a file hash
-# manifest. A parity build must name the exact source commit.
-RUN --network=none if [ "$OPENCLAW_PARITY_IMAGE" = "1" ]; then \
-      test -n "$GIT_COMMIT" || exit 1; \
-    fi && \
-    node scripts/docker/package-current-publisher.mjs \
-      --source scripts/docker/runtime-plugins/mergeguez-pr-lifecycle \
-      --out /tmp/openclaw-publisher-package --commit "$GIT_COMMIT"
-
 # The build stage also backs non-root live-test containers. Build contexts preserve
 # host modes, so normalize copied source readability without re-walking installed deps.
-RUN --network=none find /app -path /app/node_modules -prune -o -exec chmod a+rX {} +
+RUN find /app -path /app/node_modules -prune -o -exec chmod a+rX {} +
 
 # Normalize extension paths now so runtime COPY preserves safe modes
 # without adding a second full extensions layer.
-RUN --network=none for dir in /app/${OPENCLAW_BUNDLED_PLUGIN_DIR} /app/.agent /app/.agents; do \
+RUN for dir in /app/${OPENCLAW_BUNDLED_PLUGIN_DIR} /app/.agent /app/.agents; do \
       if [ -d "$dir" ]; then \
         find "$dir" -type d -exec chmod 755 {} +; \
         find "$dir" -type f -exec chmod 644 {} +; \
       fi; \
     done
 
-# A2UI bundle may fail under QEMU cross-compilation (e.g. building amd64
-# on Apple Silicon). CI builds natively per-arch so this is a no-op there.
-# Stub it so local cross-arch builds still succeed.
-RUN --network=none pnpm_config_verify_deps_before_run=false pnpm canvas:a2ui:bundle || \
-    (echo "A2UI bundle: creating stub (non-fatal)" && \
-     mkdir -p extensions/canvas/src/host/a2ui && \
-     echo "/* A2UI bundle unavailable in this build */" > extensions/canvas/src/host/a2ui/a2ui.bundle.js && \
-     echo "stub" > extensions/canvas/src/host/a2ui/.bundle.hash && \
-     rm -rf vendor/a2ui apps/shared/OpenClawKit/Tools/CanvasA2UI)
 # Force pnpm for UI build (Bun may fail on ARM/Synology architectures)
 ENV OPENCLAW_PREFER_PNPM=1
 # Correction-release sources keep the base package version; official images
 # stamp the complete release version before generating their build metadata.
-RUN --network=none set -eu; \
+RUN set -eu; \
     selected_plugin_dirs="$(cat /tmp/openclaw-selected-plugin-dirs)"; \
     if [ -n "$OPENCLAW_DOCKER_BUILD_VERSION" ]; then \
       pnpm pkg set "version=$OPENCLAW_DOCKER_BUILD_VERSION"; \
@@ -233,9 +181,9 @@ RUN --network=none set -eu; \
     if grep -qx 'qa-lab' /tmp/openclaw-selected-plugin-dirs; then \
       export OPENCLAW_BUILD_PRIVATE_QA=1 OPENCLAW_ENABLE_PRIVATE_QA_CLI=1; \
     fi; \
-    OPENCLAW_INTERNAL_DOCKER_BUILD_PLUGIN_IDS="$selected_plugin_dirs" OPENCLAW_RUN_NODE_SKIP_DTS_BUILD="$OPENCLAW_DOCKER_BUILD_SKIP_DTS" OPENCLAW_TSDOWN_SERIAL_DOCKER_RUNTIME_BUILDS=1 OPENCLAW_TSDOWN_MAX_OLD_SPACE_MB="$OPENCLAW_DOCKER_BUILD_TSDOWN_MAX_OLD_SPACE_MB" NODE_OPTIONS="$OPENCLAW_DOCKER_BUILD_NODE_OPTIONS" pnpm_config_verify_deps_before_run=false pnpm build:docker; \
+    OPENCLAW_INTERNAL_DOCKER_BUILD=1 OPENCLAW_INTERNAL_DOCKER_BUILD_PLUGIN_IDS="$selected_plugin_dirs" OPENCLAW_RUN_NODE_SKIP_DTS_BUILD="$OPENCLAW_DOCKER_BUILD_SKIP_DTS" OPENCLAW_TSDOWN_MAX_OLD_SPACE_MB="$OPENCLAW_DOCKER_BUILD_TSDOWN_MAX_OLD_SPACE_MB" NODE_OPTIONS="$OPENCLAW_DOCKER_BUILD_NODE_OPTIONS" pnpm_config_verify_deps_before_run=false pnpm build:docker; \
     pnpm_config_verify_deps_before_run=false pnpm ui:build
-RUN --network=none if grep -qx 'qa-lab' /tmp/openclaw-selected-plugin-dirs; then \
+RUN if grep -qx 'qa-lab' /tmp/openclaw-selected-plugin-dirs; then \
       pnpm_config_verify_deps_before_run=false pnpm qa:lab:build && \
       mkdir -p dist/extensions/qa-lab/web && \
       rm -rf dist/extensions/qa-lab/web/dist && \
@@ -246,8 +194,13 @@ RUN --network=none if grep -qx 'qa-lab' /tmp/openclaw-selected-plugin-dirs; then
 # dependency trees before merging the build output into the production install.
 FROM build AS runtime-build-output
 ARG OPENCLAW_BUNDLED_PLUGIN_DIR
-RUN --network=none rm -rf node_modules ui/node_modules && \
+RUN rm -rf node_modules ui/node_modules && \
     find packages "${OPENCLAW_BUNDLED_PLUGIN_DIR}" -name node_modules -prune -exec rm -rf {} +
+# Private QA scenarios execute plugin test sources; normal runtime images do not.
+# Prune only this runtime overlay so the build stage remains usable for tests.
+RUN if ! grep -qx 'qa-lab' /tmp/openclaw-selected-plugin-dirs; then \
+      find "${OPENCLAW_BUNDLED_PLUGIN_DIR}" -type f -name '*.test.ts' -delete; \
+    fi
 
 # Inherit production dependencies instead of copying their full tree again.
 # The build overlay also carries the stamped release package.json.
@@ -259,7 +212,7 @@ COPY --from=runtime-build-output /app/ ./
 # plugin-local dependencies under dist/extensions/<id> after package lifecycle
 # cleanup so the packaged roots keep them. Keep SDK-native binaries only for
 # selected plugins that explicitly require them.
-RUN --network=none node scripts/postinstall-bundled-plugins.mjs && \
+RUN node scripts/postinstall-bundled-plugins.mjs && \
     OPENCLAW_EXTENSIONS="$(cat /tmp/openclaw-selected-plugin-dirs)" OPENCLAW_BUNDLED_PLUGIN_DIR="$OPENCLAW_BUNDLED_PLUGIN_DIR" node scripts/prune-docker-plugin-dist.mjs && \
     find dist -type f \( -name '*.d.ts' -o -name '*.d.mts' -o -name '*.d.cts' -o -name '*.map' \) -delete && \
     if [ -L /app/node_modules/@openclaw/ai ]; then \
@@ -280,21 +233,48 @@ RUN --network=none node scripts/postinstall-bundled-plugins.mjs && \
     fi && \
     node --input-type=module -e 'await import("grammy")' && \
     node scripts/check-package-dist-imports.mjs /app && \
-    node scripts/docker/copy-bootstrap-scripts.mjs /app/.runtime-bootstrap
+    node scripts/docker/copy-bootstrap-scripts.mjs /app/.runtime-bootstrap && \
+    mkdir -p /app/.runtime-bootstrap/scripts/docker && \
+    cp scripts/docker/verify-fs-safe-native.mjs /app/.runtime-bootstrap/scripts/docker/ && \
+    cp scripts/lib/guard-inventory-utils.mjs /app/.runtime-bootstrap/scripts/lib/
+
+# Only installed assets and pinned helpers feed this route, never source builds.
+FROM ${OPENCLAW_NODE_TRIXIE_IMAGE} AS installed-runtime-directory-input
+WORKDIR /app
+COPY --from=openclaw_installed_runtime /app/ /app/
+
+# Archive recipes admit the exact artifact here, after Docker snapshots the context.
+FROM ${OPENCLAW_NODE_TRIXIE_IMAGE} AS installed-runtime-archive-input
+ARG OPENCLAW_INSTALLED_RUNTIME_SHA256
+WORKDIR /app
+COPY --from=openclaw_installed_runtime /installed-runtime.tgz /tmp/installed-runtime.tgz
+RUN --network=none test "${#OPENCLAW_INSTALLED_RUNTIME_SHA256}" -eq 64 && \
+    case "$OPENCLAW_INSTALLED_RUNTIME_SHA256" in *[!0-9a-f]*) exit 1;; esac && \
+    printf "%s  /tmp/installed-runtime.tgz\n" "$OPENCLAW_INSTALLED_RUNTIME_SHA256" | sha256sum -c - && \
+    tar -xzf /tmp/installed-runtime.tgz -C / && rm /tmp/installed-runtime.tgz
+
+FROM ${OPENCLAW_INSTALLED_RUNTIME_INPUT} AS installed-runtime-assets
+ARG OPENCLAW_EXTENSIONS
+COPY pnpm-lock.yaml docker-entrypoint.mjs /app/
+RUN --network=none cp -R .runtime-bootstrap/scripts/. scripts/ && \
+    mkdir -p qa && \
+    node .runtime-bootstrap/scripts/finalize-installed-runtime.mjs /app
+
+FROM ${OPENCLAW_RUNTIME_ASSETS} AS selected-runtime-assets
 
 # ── Runtime base image ──────────────────────────────────────────
-FROM ${OPENCLAW_NODE_BOOKWORM_SLIM_IMAGE} AS base-runtime
-ARG OPENCLAW_NODE_BOOKWORM_SLIM_DIGEST
-LABEL org.opencontainers.image.base.name="docker.io/library/node:24.22.1-bookworm-slim" \
-  org.opencontainers.image.base.digest="${OPENCLAW_NODE_BOOKWORM_SLIM_DIGEST}"
+FROM ${OPENCLAW_NODE_TRIXIE_SLIM_IMAGE} AS base-runtime
+ARG OPENCLAW_NODE_TRIXIE_SLIM_DIGEST
+LABEL org.opencontainers.image.base.name="docker.io/library/node:24.22.1-trixie-slim" \
+  org.opencontainers.image.base.digest="${OPENCLAW_NODE_TRIXIE_SLIM_DIGEST}"
 
 # ── Stage 3: Runtime ────────────────────────────────────────────
-FROM base-runtime
+FROM base-runtime AS openclaw-runtime
 ARG OPENCLAW_BUNDLED_PLUGIN_DIR
 
 # OCI base-image metadata for downstream image consumers.
 # If you change these annotations, also update:
-# - docs/install/docker.md ("Base image metadata" section)
+# - docs/install/docker/compose-operations.md ("Base image metadata" section)
 # - https://docs.openclaw.ai/install/docker
 LABEL org.opencontainers.image.source="https://github.com/openclaw/openclaw" \
   org.opencontainers.image.url="https://openclaw.ai" \
@@ -305,27 +285,27 @@ LABEL org.opencontainers.image.source="https://github.com/openclaw/openclaw" \
 
 WORKDIR /app
 
-# Install missing runtime utilities and the OpenMP library required by llama-server.
-# `ca-certificates` ships in `bookworm` (full) but not in `bookworm-slim`,
+# Install runtime utilities, SQLite NOCOW repair tools, and llama-server OpenMP.
+# `ca-certificates` ships in `trixie` (full) but not in `trixie-slim`,
 # so it must be installed explicitly here. Without it `/etc/ssl/certs/`
 # stays empty and every HTTPS outbound dies at TLS handshake with
 # `error setting certificate file`.
 # The runtime image must include the SSH client because the sandbox backend
-# spawns `ssh` directly, and bookworm-slim does not provide it.
+# spawns `ssh` directly, and trixie-slim does not provide it.
 # Apply current Debian point-release security fixes even when the pinned base
 # digest predates them, without waiting for a base-digest refresh.
-RUN --network=default --mount=type=cache,id=openclaw-bookworm-apt-cache,target=/var/cache/apt,sharing=locked \
-    --mount=type=cache,id=openclaw-bookworm-apt-lists,target=/var/lib/apt,sharing=locked \
+RUN --mount=type=cache,id=openclaw-trixie-apt-cache,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,id=openclaw-trixie-apt-lists,target=/var/lib/apt,sharing=locked \
     apt-get update && \
     DEBIAN_FRONTEND=noninteractive apt-get dist-upgrade -y && \
     DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-      ca-certificates curl git hostname libgomp1 lsof openssh-client openssl procps python3 tini && \
+      acl ca-certificates curl e2fsprogs git hostname libgomp1 lsof openssh-client openssl procps psmisc python3 tini && \
     update-ca-certificates
 
 # Keep npm as an operator-facing capability while replacing the base image's
 # bundled CLI dependency tree with the current release. The published package
 # omits its dev tools, so hide their metadata during the script-free refresh.
-RUN --network=default npm install --global npm@latest --ignore-scripts && \
+RUN npm install --global npm@latest && \
     npm_dir="$(npm root --global)/npm" && \
     cp "$npm_dir/package.json" /tmp/npm-package.json && \
     node -e 'const fs = require("node:fs"); const file = process.argv[1]; const packageJson = JSON.parse(fs.readFileSync(file, "utf8")); delete packageJson.devDependencies; fs.writeFileSync(file, `${JSON.stringify(packageJson, null, 2)}\n`);' "$npm_dir/package.json" && \
@@ -333,53 +313,66 @@ RUN --network=default npm install --global npm@latest --ignore-scripts && \
     mv /tmp/npm-package.json "$npm_dir/package.json" && \
     npm cache clean --force
 
-RUN --network=none chown node:node /app
+RUN chown node:node /app
+# The image owns this installation: `openclaw update` names the image update instead of
+# replacing code in a container layer that recreation discards.
+RUN printf '%s\n' '{"schemaVersion":1,"owner":"container-image","displayName":"the OpenClaw container image","updateHint":"Pull the new image and recreate the container to update this Gateway."}' > /app/openclaw-install-owner.json && \
+    chown node:node /app/openclaw-install-owner.json
 
-# Reuse the integrity-pinned pnpm distribution before copying candidate payload.
-# The non-root runtime must not need a first-run toolchain download.
-ENV COREPACK_HOME=/usr/local/share/corepack
-COPY --from=dependency-acquisition /usr/local/share/corepack /usr/local/share/corepack
-RUN --network=none corepack enable
-
-COPY --from=runtime-assets --chown=node:node /app/dist ./dist
-COPY --from=runtime-assets --chown=node:node /app/node_modules ./node_modules
-COPY --from=runtime-assets --chown=node:node /app/package.json .
-COPY --from=runtime-assets --chown=node:node /app/pnpm-lock.yaml .
-COPY --from=runtime-assets --chown=node:node /app/pnpm-workspace.yaml .
-COPY --from=runtime-assets --chown=node:node /app/patches ./patches
-COPY --from=runtime-assets --chown=node:node /app/node-version.mjs .
-COPY --from=runtime-assets --chown=node:node /app/node-sqlite.mjs .
-COPY --from=runtime-assets --chown=node:node /app/node-runtime-update.mjs .
-COPY --from=runtime-assets --chown=node:node /app/node-runtime-recovery.mjs .
-COPY --from=runtime-assets --chown=node:node /app/node-runtime-env.mjs .
-COPY --from=runtime-assets --chown=node:node /app/cli-root-options.mjs /app/gateway-run-argv.mjs /app/gateway-shutdown-budget.mjs ./
-COPY --from=runtime-assets --chown=node:node /app/node-host-launcher.mjs .
-COPY --from=runtime-assets --chown=node:node /app/node-compile-cache.mjs .
-COPY --from=runtime-assets --chown=node:node /app/docker-entrypoint.mjs .
-COPY --from=runtime-assets --chown=node:node /app/openclaw.mjs .
-COPY --from=runtime-assets --chown=node:node /app/.runtime-bootstrap/scripts ./scripts
-COPY --from=runtime-assets --chown=node:node /app/scripts/lib/guard-inventory-utils.mjs ./scripts/lib/
-COPY --from=runtime-assets --chown=node:node /app/${OPENCLAW_BUNDLED_PLUGIN_DIR} ./${OPENCLAW_BUNDLED_PLUGIN_DIR}
-COPY --from=runtime-assets --chown=node:node /app/skills ./skills
-COPY --from=runtime-assets --chown=node:node /app/docs ./docs
-COPY --from=runtime-assets --chown=node:node /app/qa ./qa
-COPY --from=build --chown=node:node /tmp/openclaw-publisher-package/ ./runtime-plugins/
-RUN --network=none node ./runtime-plugins/verify-package.mjs --verify ./runtime-plugins
-RUN --network=none --mount=from=dependency-inputs,source=/app/scripts/docker/verify-fs-safe-native.mjs,target=/tmp/verify-fs-safe-native.mjs \
-    node /tmp/verify-fs-safe-native.mjs --package-root /app --mode require
+COPY --from=selected-runtime-assets --chown=node:node /app/dist ./dist
+COPY --from=selected-runtime-assets --chown=node:node /app/node_modules ./node_modules
+COPY --from=selected-runtime-assets --chown=node:node /app/package.json .
+COPY --from=selected-runtime-assets --chown=node:node /app/pnpm-lock.yaml .
+COPY --from=selected-runtime-assets --chown=node:node /app/pnpm-workspace.yaml .
+COPY --from=selected-runtime-assets --chown=node:node /app/patches ./patches
+COPY --from=selected-runtime-assets --chown=node:node /app/node-version.mjs .
+COPY --from=selected-runtime-assets --chown=node:node /app/node-sqlite.mjs .
+COPY --from=selected-runtime-assets --chown=node:node /app/node-sqlite-capabilities.mjs .
+COPY --from=selected-runtime-assets --chown=node:node /app/runtime-process-bootstrap.generated.mjs .
+COPY --from=selected-runtime-assets --chown=node:node /app/runtime-process-scripts.generated.mjs .
+COPY --from=selected-runtime-assets --chown=node:node /app/node-runtime-update.mjs .
+COPY --from=selected-runtime-assets --chown=node:node /app/node-runtime-recovery.mjs .
+COPY --from=selected-runtime-assets --chown=node:node /app/cli-parent-lifetime.mjs .
+COPY --from=selected-runtime-assets --chown=node:node /app/node-runtime-env.mjs .
+COPY --from=selected-runtime-assets --chown=node:node /app/cli-invocation.mjs .
+COPY --from=selected-runtime-assets --chown=node:node /app/cli-root-options.mjs /app/gateway-run-argv.mjs /app/gateway-shutdown-budget.mjs ./
+COPY --from=selected-runtime-assets --chown=node:node /app/node-host-launcher.mjs .
+COPY --from=selected-runtime-assets --chown=node:node /app/node-compile-cache.mjs .
+COPY --from=selected-runtime-assets --chown=node:node /app/docker-entrypoint.mjs .
+COPY --from=selected-runtime-assets --chown=node:node /app/openclaw.mjs /app/release-launcher-forward.mjs ./
+COPY --from=selected-runtime-assets --chown=node:node /app/.runtime-bootstrap/scripts ./scripts
+COPY --from=selected-runtime-assets --chown=node:node /app/${OPENCLAW_BUNDLED_PLUGIN_DIR} ./${OPENCLAW_BUNDLED_PLUGIN_DIR}
+COPY --from=selected-runtime-assets --chown=node:node /app/skills ./skills
+COPY --from=selected-runtime-assets --chown=node:node /app/docs ./docs
+COPY --from=selected-runtime-assets --chown=node:node /app/qa ./qa
+RUN node /app/scripts/docker/verify-fs-safe-native.mjs --package-root /app --mode require
 
 # Validate the three version surfaces in every release-built runtime variant.
 ARG OPENCLAW_DOCKER_BUILD_VERSION
-RUN --network=none if [ -n "$OPENCLAW_DOCKER_BUILD_VERSION" ]; then \
+RUN if [ -n "$OPENCLAW_DOCKER_BUILD_VERSION" ]; then \
       test "$(node -p "require(\"/app/package.json\").version")" = "$OPENCLAW_DOCKER_BUILD_VERSION"; \
       test "$(node -p "require(\"/app/dist/build-info.json\").version")" = "$OPENCLAW_DOCKER_BUILD_VERSION"; \
       test "$(node /app/openclaw.mjs --version | cut -d ' ' -f 2)" = "$OPENCLAW_DOCKER_BUILD_VERSION"; \
     fi
 
-# Check the copied toolchain against the actual packaged manifest offline.
-RUN --network=none \
+# Keep pnpm available in the runtime image for container-local workflows.
+# Use a shared Corepack home so the non-root `node` user does not need a
+# first-run network fetch when invoking pnpm. Warm in /app to also record
+# its pinned toolchain metadata before offline runtime use.
+ENV COREPACK_HOME=/usr/local/share/corepack
+RUN install -d -m 0755 "$COREPACK_HOME" && \
+    corepack enable && \
     pnpm_spec="$(node -p "require('./package.json').packageManager")" && \
-    COREPACK_ENABLE_NETWORK=0 corepack "$pnpm_spec" --version && \
+    for attempt in 1 2 3 4 5; do \
+      if corepack prepare "$pnpm_spec" --activate; then \
+        break; \
+      fi; \
+      if [ "$attempt" -eq 5 ]; then \
+        exit 1; \
+      fi; \
+      sleep $((attempt * 2)); \
+    done && \
+    corepack "$pnpm_spec" --version && \
     chmod a+r /app/pnpm-lock.yaml && \
     chmod -R a+rX "$COREPACK_HOME"
 
@@ -389,8 +382,8 @@ RUN --network=none \
 ARG OPENCLAW_IMAGE_APT_PACKAGES
 ARG OPENCLAW_DOCKER_APT_PACKAGES=""
 ENV PATH="/home/node/.local/bin:${PATH}"
-RUN --network=none --mount=type=cache,id=openclaw-bookworm-apt-cache,target=/var/cache/apt,sharing=locked \
-    --mount=type=cache,id=openclaw-bookworm-apt-lists,target=/var/lib/apt,sharing=locked \
+RUN --mount=type=cache,id=openclaw-trixie-apt-cache,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,id=openclaw-trixie-apt-lists,target=/var/lib/apt,sharing=locked \
     packages="${OPENCLAW_IMAGE_APT_PACKAGES:-$OPENCLAW_DOCKER_APT_PACKAGES}"; \
     if [ -n "$packages" ]; then \
       apt-get update && \
@@ -400,8 +393,8 @@ RUN --network=none --mount=type=cache,id=openclaw-bookworm-apt-cache,target=/var
 # Install additional Python packages needed by your plugins or skills.
 # Example: docker build --build-arg OPENCLAW_IMAGE_PIP_PACKAGES="requests humanize" .
 ARG OPENCLAW_IMAGE_PIP_PACKAGES=""
-RUN --network=none --mount=type=cache,id=openclaw-bookworm-apt-cache,target=/var/cache/apt,sharing=locked \
-    --mount=type=cache,id=openclaw-bookworm-apt-lists,target=/var/lib/apt,sharing=locked \
+RUN --mount=type=cache,id=openclaw-trixie-apt-cache,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,id=openclaw-trixie-apt-lists,target=/var/lib/apt,sharing=locked \
     if [ -n "$OPENCLAW_IMAGE_PIP_PACKAGES" ]; then \
       if ! python3 -m pip --version >/dev/null 2>&1; then \
         apt-get update && \
@@ -410,22 +403,27 @@ RUN --network=none --mount=type=cache,id=openclaw-bookworm-apt-cache,target=/var
       python3 -m pip install --no-cache-dir --break-system-packages $OPENCLAW_IMAGE_PIP_PACKAGES; \
     fi
 
-# Optionally install Chromium and Xvfb for browser automation.
-# Build with: docker build --build-arg OPENCLAW_INSTALL_BROWSER=1 ...
-# Adds ~300MB but eliminates the 60-90s Playwright install on every container start.
+# Optionally install Chromium distributions for browser automation.
+# Legacy 1 keeps full Chromium and headless shell; explicit chromium or
+# headless-shell installs only that distribution; managed shell use requires an
+# explicit executablePath on a separate headless browser profile.
 # Must run after node_modules COPY so playwright-core is available.
 ARG OPENCLAW_INSTALL_BROWSER=""
 ENV PLAYWRIGHT_BROWSERS_PATH=/home/node/.cache/ms-playwright
-RUN --network=none --mount=type=cache,id=openclaw-bookworm-apt-cache,target=/var/cache/apt,sharing=locked \
-    --mount=type=cache,id=openclaw-bookworm-apt-lists,target=/var/lib/apt,sharing=locked \
-    if [ -n "$OPENCLAW_INSTALL_BROWSER" ]; then \
-      apt-get update && \
-      DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends xvfb && \
-      install -d -m 0755 -o node -g node "$(dirname "$PLAYWRIGHT_BROWSERS_PATH")" && \
-      mkdir -p "$PLAYWRIGHT_BROWSERS_PATH" && \
-      node /app/node_modules/playwright-core/cli.js install --with-deps chromium && \
-      chown -R node:node "$PLAYWRIGHT_BROWSERS_PATH"; \
-    fi
+RUN --mount=type=cache,id=openclaw-trixie-apt-cache,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,id=openclaw-trixie-apt-lists,target=/var/lib/apt,sharing=locked \
+    set -eu; \
+    case "$OPENCLAW_INSTALL_BROWSER" in \
+      ""|0) exit 0 ;; \
+      1) set -- ;; \
+      chromium) set -- --no-shell ;; \
+      headless-shell) set -- --only-shell ;; \
+      *) echo 'OPENCLAW_INSTALL_BROWSER must be empty, 0, 1, chromium, or headless-shell' >&2; exit 1 ;; \
+    esac; \
+    install -d -m 0755 -o node -g node "$(dirname "$PLAYWRIGHT_BROWSERS_PATH")" && \
+    mkdir -p "$PLAYWRIGHT_BROWSERS_PATH" && \
+    node /app/node_modules/playwright-core/cli.js install --with-deps "$@" chromium && \
+    chown -R node:node "$PLAYWRIGHT_BROWSERS_PATH"
 
 # Optionally install Docker CLI for sandbox container management.
 # Build with: docker build --build-arg OPENCLAW_INSTALL_DOCKER_CLI=1 ...
@@ -433,8 +431,8 @@ RUN --network=none --mount=type=cache,id=openclaw-bookworm-apt-cache,target=/var
 # Required for agents.defaults.sandbox to function in Docker deployments.
 ARG OPENCLAW_INSTALL_DOCKER_CLI=""
 ARG OPENCLAW_DOCKER_GPG_FINGERPRINT="9DC858229FC7DD38854AE2D88D81803C0EBFCD88"
-RUN --network=none --mount=type=cache,id=openclaw-bookworm-apt-cache,target=/var/cache/apt,sharing=locked \
-    --mount=type=cache,id=openclaw-bookworm-apt-lists,target=/var/lib/apt,sharing=locked \
+RUN --mount=type=cache,id=openclaw-trixie-apt-cache,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,id=openclaw-trixie-apt-lists,target=/var/lib/apt,sharing=locked \
     if [ -n "$OPENCLAW_INSTALL_DOCKER_CLI" ]; then \
       apt-get update && \
       DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
@@ -460,7 +458,7 @@ RUN --network=none --mount=type=cache,id=openclaw-bookworm-apt-cache,target=/var
       gpg --dearmor -o /etc/apt/keyrings/docker.gpg /tmp/docker.gpg.asc && \
       rm -f /tmp/docker.gpg.asc && \
       chmod a+r /etc/apt/keyrings/docker.gpg && \
-      printf 'deb [arch=%s signed-by=/etc/apt/keyrings/docker.gpg] https://download.docker.com/linux/debian bookworm stable\n' \
+      printf 'deb [arch=%s signed-by=/etc/apt/keyrings/docker.gpg] https://download.docker.com/linux/debian trixie stable\n' \
         "$(dpkg --print-architecture)" > /etc/apt/sources.list.d/docker.list && \
       apt-get update && \
       DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
@@ -468,15 +466,16 @@ RUN --network=none --mount=type=cache,id=openclaw-bookworm-apt-cache,target=/var
     fi
 
 # Expose the CLI binary without requiring npm global writes as non-root.
-RUN --network=none ln -sf /app/openclaw.mjs /usr/local/bin/openclaw \
+RUN ln -sf /app/openclaw.mjs /usr/local/bin/openclaw \
  && chmod 755 /app/openclaw.mjs
 
 # Pre-create default named-volume mount points so first-run Docker volumes copy
 # node ownership from the image instead of starting as root-owned directories.
 # NOTE: /home/node/.config must be created with node ownership first so that
 # the leaf /home/node/.config/openclaw inherits the correct parent permissions.
-# Without this, install -d leaves /home/node/.config as root:root (issue #85968).
-RUN --network=none install -d -m 0755 -o node -g node /home/node/.config && \
+# Without this, install -d leaves /home/node/.config as root:root.
+RUN chmod 0755 /home/node
+RUN install -d -m 0755 -o node -g node /home/node/.config && \
     install -d -m 0700 -o node -g node \
       /home/node/.openclaw \
       /home/node/.openclaw/workspace \
@@ -487,28 +486,31 @@ RUN --network=none install -d -m 0755 -o node -g node /home/node/.config && \
     stat -c '%U:%G %a' /home/node/.config/openclaw | grep -qx 'node:node 700'
 
 ENV NODE_ENV=production
+# Limit glibc arena fragmentation; container environment overrides remain authoritative.
+ENV MALLOC_ARENA_MAX=2
 
 # Security hardening: Run as non-root user
-# The node:24-bookworm image includes a 'node' user (uid 1000)
+# The node:24-trixie image includes a 'node' user (uid 1000)
 # This reduces the attack surface by preventing container escape via root privileges
 USER node
 
 # Verify the shipped toolchain needs no privileged writes or first-run downloads.
-RUN --network=none COREPACK_ENABLE_NETWORK=0 PNPM_CONFIG_OFFLINE=true pnpm --version
+RUN COREPACK_ENABLE_NETWORK=0 PNPM_CONFIG_OFFLINE=true pnpm --version
 
 # Start gateway server with default config.
-# Binds to loopback (127.0.0.1) by default for security.
-#
-# IMPORTANT: With Docker bridge networking (-p 18789:18789), loopback bind
-# makes the gateway unreachable from the host. Either:
-#   - Use --network host, OR
-#   - Override --bind to "lan" (0.0.0.0) and set auth credentials
+# In a detected container, an unset gateway.bind defaults to auto (0.0.0.0)
+# so port forwarding and container-network ingress can reach it; Tailscale
+# Serve/Funnel instead forces loopback. Non-loopback startup still requires
+# configured authentication. The image defines no host port publication;
+# actual reachability depends on the runtime and network
+# topology. Peers on the same container network and hosts with a route to its
+# address can reach the listener. Set gateway.bind to loopback explicitly for a
+# loopback-only listener; host networking changes what that interface represents.
 #
 # Built-in probe endpoints for container health checks:
 #   - GET /healthz (liveness), GET /startupz (startup/traffic admission),
 #     and GET /readyz (channel-aware readiness)
 #   - aliases: /health, /startup, and /ready
-# For external access from host/ingress, override bind to "lan" and set auth.
 HEALTHCHECK --interval=3m --timeout=10s --start-period=15s --retries=3 \
   CMD ["node", "dist/docker-healthcheck.js"]
 ENTRYPOINT ["tini", "-s", "--", "node", "/app/docker-entrypoint.mjs"]

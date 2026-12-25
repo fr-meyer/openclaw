@@ -5,7 +5,7 @@ import {
 } from "openclaw/plugin-sdk/config-mutation";
 import {
   loadCronStore,
-  resolveCronStorePath,
+  resolveCronStorePathAsync,
   saveCronStore,
 } from "openclaw/plugin-sdk/cron-store-runtime";
 import { asObjectRecord } from "openclaw/plugin-sdk/runtime-doctor-migrations";
@@ -15,6 +15,7 @@ import {
   normalizeTelegramChatId,
   normalizeTelegramLookupTarget,
   parseTelegramTarget,
+  replaceTelegramTargetChatId,
 } from "./targets.js";
 
 const writebackLogger = createSubsystemLogger("telegram/target-writeback");
@@ -87,14 +88,7 @@ export async function maybePersistResolvedTelegramTarget(params: {
     return;
   }
   const sourceTarget = raw;
-  const resolvedTarget =
-    parsed.directMessagesTopicId != null
-      ? `${resolvedChatId}:direct-topic:${parsed.directMessagesTopicId}`
-      : parsed.messageThreadId == null
-        ? resolvedChatId
-        : raw.includes(":topic:")
-          ? `${resolvedChatId}:topic:${parsed.messageThreadId}`
-          : `${resolvedChatId}:${parsed.messageThreadId}`;
+  const resolvedTarget = replaceTelegramTargetChatId(raw, resolvedChatId);
   const hasGatewayAdminScope = params.gatewayClientScopes?.includes(TELEGRAM_ADMIN_SCOPE) === true;
   const trustedInternalWriteback =
     params.gatewayClientScopes === undefined && params.trustedInternalWriteback === true;
@@ -131,7 +125,7 @@ export async function maybePersistResolvedTelegramTarget(params: {
   }
 
   try {
-    const storePath = resolveCronStorePath();
+    const storePath = await resolveCronStorePathAsync();
     const store = await loadCronStore(storePath);
     let cronChanged = false;
     for (const job of store.jobs) {

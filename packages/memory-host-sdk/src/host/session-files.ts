@@ -1,231 +1,579 @@
+import fsSync from "node:fs";
 import path from "node:path";
+import { isMainThread } from "node:worker_threads";
+import { safeStatSync } from "@openclaw/fs-safe/path";
+import { sha256Hex } from "@openclaw/normalization-core/node-crypto";
 import { normalizeComparablePath, readRegularFile, statRegularFile } from "./fs-utils.js";
-import { hashText } from "./hash.js";
-import {
-  type SessionFileEntry,
-  type SessionEntrySnapshot,
-  type BuildSessionEntryOptions,
-  SessionEntryNoRestoreError,
-  captureSessionProjectionOptions,
-  assertNoRestoreLocalProjection,
-  readSessionEntryResetRecallCutoff,
-  attachSessionEntryResetRecallCutoff,
-  shouldSkipTranscriptFileForDreaming,
-  isUsageCountedSessionArchiveTranscriptPath,
-  isDreamingNarrativeGeneratedRecord,
-  isCronRunGeneratedRecord,
-  classifySessionTranscriptFromSessionStore,
-  sessionPathForFile,
-  sqliteSessionFileState,
-  sanitizeSessionText,
-  isRecalledMemoryMessage,
-  resolveSessionEntryParseYieldLines,
-  yieldSessionEntryParseIfNeeded,
-} from "./memory-sessions-entry-support.js";
-import {
-  captureSensitiveTextRedactionSnapshot,
-  createSensitiveTextRedactor,
-  createSubsystemLogger,
-  getSecretRedactionRegistryRevision,
-  redactSensitiveText,
-} from "./openclaw-runtime-io.js";
+import { createSubsystemLogger } from "./openclaw-runtime-io.js";
+import { isCronRunSessionKey } from "./openclaw-runtime-paths.js";
 import {
   captureIncognitoMemoryReader,
-  captureSessionTranscriptStorageEnvironment,
   isDreamingNarrativeSessionStoreKey,
-  hasInterSessionUserProvenance,
-  isCronRunSessionKey,
-  isIncognitoOpenClawAgentSqlitePath,
-  isIncognitoSessionKey,
-  materializeSessionArchiveForRead,
-  prepareSessionEntryInWorker,
-  prepareOwnedSessionEntryProjectionInWorker,
+  extractAgentIdFromSessionPath,
+  extractAgentIdFromSessionsDir,
+  isCompactionCheckpointTranscriptFileName,
+  isSessionArchiveArtifactName,
+  isUsageCountedSessionTranscriptFileName,
+  readSessionArchiveText,
+  parseUsageCountedSessionIdFromFileName,
   readRestoredSessionTranscript,
-  readTranscriptExportSnapshotReadOnlySync,
+  readTranscriptStatsAsync,
+  readTranscriptStatsSync,
+  resolveSessionTranscriptsDirForAgent,
   SessionTranscriptColdError,
+  type SessionEntrySnapshot,
+  streamSessionEntriesInWorker,
+  warnPluginSdkDeprecation,
 } from "./openclaw-runtime-session.js";
 import { retryTransientMemoryRead } from "./read-retry.js";
 import {
-  collectRawSessionText,
-  hashSessionEntrySnapshot,
-  parseSessionTimestampMs,
-  projectSessionEntryRecord,
-  renderSessionExportLines,
-} from "./session-entry-projection.js";
-import { resolveBuildSessionSqliteIdentity } from "./session-entry-source.js";
-import { classifySessionMessageOrigin } from "./session-provenance.js";
-import { resolveSessionResetRecallCutoff } from "./session-reset-recall.js";
-import type { MemoryEntryProvenance, MemoryOriginClass } from "./types.js";
-
-export {
-  type SessionFileEntry,
-  type SessionFileState,
-  type SessionEntrySnapshot,
-  type BuildSessionEntryOptions,
-  SessionEntryNoRestoreError,
+  attachSessionEntryResetRecallCutoff,
+  isUsageCountedSessionArchiveTranscriptPath,
   readSessionEntryResetRecallCutoff,
-  matchesSessionEntryPrefixHash,
-  sessionPathForFile,
-  sessionPathForSessionIdentity,
-  parseCanonicalSessionSyncTargetFromPath,
-  statSessionEntrySync,
-} from "./memory-sessions-entry-support.js";
+  renderSessionEntry,
+  renderSessionEntrySnapshot,
+  sqliteSessionFileState,
+  type SessionEntryRenderSink,
+  type SessionEntryRenderedPage,
+} from "./session-entry-render.js";
+import { resolveBuildSessionSqliteIdentity } from "./session-entry-source.js";
+import { assertBoundIncognitoMemorySyncAccess } from "./session-memory-authority.js";
+import {
+  listSessionTranscriptCorpusEntriesForAgent,
+  type SessionTranscriptCorpusEntry,
+} from "./session-transcript-corpus.js";
+import type {
+  MemorySessionSyncTarget,
+  MemoryEntryProvenance,
+  MemoryOriginClass,
+  MemorySessionKind,
+} from "./types.js";
 
+export { sessionPathForSessionIdentity } from "./session-entry-render.js";
 export {
   listSessionTranscriptCorpusEntriesForAgent,
   type SessionTranscriptCorpusEntry,
   type SessionTranscriptCorpusOptions,
 } from "./session-transcript-corpus.js";
-export { readTranscriptStatsBatchReadOnlySync } from "./openclaw-runtime-session.js";
+export { readTranscriptStatsBatchReadOnlyAsync } from "./openclaw-runtime-session.js";
+export { readTranscriptStatsBatchReadOnlySync } from "./session-transcript-stats-read.js";
 
-async function buildOwnedNoRestoreEntry(
-  absPath: string,
-  opts: BuildSessionEntryOptions,
-): Promise<SessionFileEntry | null> {
+export type SessionFileEntry = {
+  path: string;
+  absPath: string;
+  mtimeMs: number;
+  /** Canonical SQLite mutation watermark, independent of source activity. */
+  revisionMs?: number;
+  size: number;
+  hash: string;
+  content: string;
+  /** Maps each content line (0-indexed) to its 1-indexed JSONL source line. */
+  lineMap: number[];
+  /** Maps each content line (0-indexed) to epoch ms; 0 means unknown timestamp. */
+  messageTimestampsMs: number[];
+  /** Provenance aligned one-for-one with exported content lines. */
+  lineProvenance: MemoryEntryProvenance[];
+  /** True when this transcript belongs to an internal dreaming narrative run. */
+  generatedByDreamingNarrative?: boolean;
+  /** True when this transcript belongs to an isolated cron run session. */
+  generatedByCronRun?: boolean;
+  sessionKind: MemorySessionKind;
+};
+
+export type SessionFileState = Pick<
+  SessionFileEntry,
+  "path" | "absPath" | "mtimeMs" | "revisionMs" | "size"
+>;
+
+/** Consecutive exported lines; `startLine` is the zero-based index of the first. */
+export type SessionEntryPage = {
+  startLine: number;
+  lines: string[];
+  /** Memory text at page offsets where it differs from the original ingestion receipt line. */
+  corpusLines?: Record<number, string>;
+  /** 1-indexed JSONL source line per exported line. */
+  lineMap: number[];
+  /** Original transcript entry ID for each line, when present on the record. */
+  entryIds?: Array<string | null>;
+  /** Epoch ms per exported line; 0 means unknown timestamp. */
+  messageTimestampsMs: number[];
+  lineProvenance: MemoryEntryProvenance[];
+};
+
+/** A streamed export without its content; the reset recall cutoff is attached like entries. */
+export type SessionEntrySummary = SessionFileState &
+  Pick<
+    SessionFileEntry,
+    "hash" | "generatedByDreamingNarrative" | "generatedByCronRun" | "sessionKind"
+  > & {
+    lineCount: number;
+    /** Distinct origin classes of the exported lines. */
+    lineOriginClasses: MemoryOriginClass[];
+    /** Hash of the first `prefixLineCount` lines, when the export had that many. */
+    prefixHash?: string;
+  };
+
+export type SessionEntryStream = {
+  /** Also compute `prefixHash` over the first N exported lines. */
+  prefixLineCount?: number;
+  /** Receives bounded pages; the next page is requested only after this settles. */
+  onPage?: (page: SessionEntryPage) => void | Promise<void>;
+  /** Earlier pages no longer belong to the export; pages restart at line 0. */
+  onReset?: () => void | Promise<void>;
+};
+
+export type { SessionEntrySnapshot } from "./openclaw-runtime-session.js";
+
+export type BuildSessionEntryOptions = {
+  /** Optional preclassification from a caller-managed dreaming transcript lookup. */
+  generatedByDreamingNarrative?: boolean;
+  /** Optional preclassification from a caller-managed cron transcript lookup. */
+  generatedByCronRun?: boolean;
+  sessionKind?: MemorySessionKind;
+  /** Session key for identity-backed transcript readers. */
+  sessionKey?: string;
+  /** Direct SQLite identity for live runtime transcripts. */
+  agentId?: string;
+  sessionId?: string;
+  storePath?: string;
+  /** Activity timestamp for transcript sources that do not have filesystem stats. */
+  updatedAtMs?: number;
+  /** Preserve released checkpoints and receipt coordinates when scanning for new corpus lines. */
+  forIngestion?: boolean;
+  /** Override for tests or specialized callers that need a tighter parse yield cadence. */
+  parseYieldEveryLines?: number;
+  /** Observe persisted messages before memory indexing drops tool-only content. */
+  onTranscriptMessage?: (message: unknown, observedAt: number) => void;
+};
+
+type SessionTranscriptClassification = {
+  dreamingNarrativeTranscriptPaths: ReadonlySet<string>;
+  cronRunTranscriptPaths: ReadonlySet<string>;
+};
+
+type SessionTranscriptStoreEntry = {
+  sessionFile?: unknown;
+  sessionId?: unknown;
+};
+
+function shouldSkipTranscriptFileForDreaming(absPath: string): boolean {
+  const fileName = path.basename(absPath);
+  // Compaction checkpoints are always skipped: they are derived snapshots of an
+  // active session and would double-index the same content.
+  if (isCompactionCheckpointTranscriptFileName(fileName)) {
+    return true;
+  }
+  // Legacy backups and `.jsonl.bak.<iso>` rotations are opaque pre-archive
+  // copies, not a user-facing session artifact; skip them too.
+  if (
+    isSessionArchiveArtifactName(fileName) &&
+    !isUsageCountedSessionTranscriptFileName(fileName)
+  ) {
+    return true;
+  }
+  // Usage-counted archives (`.jsonl.reset.<iso>` / `.jsonl.deleted.<iso>`) are
+  // the rotated-but-retained copies of real sessions and must stay indexed so
+  // `memory_search` can surface hits on post-reset / post-delete history.
+  return false;
+}
+
+function resolveSessionStoreTranscriptResolvedPath(
+  sessionsDir: string,
+  entry: SessionTranscriptStoreEntry | undefined,
+): string | null {
+  if (typeof entry?.sessionFile === "string" && entry.sessionFile.trim().length > 0) {
+    const sessionFile = entry.sessionFile.trim();
+    return path.isAbsolute(sessionFile) ? sessionFile : path.resolve(sessionsDir, sessionFile);
+  }
+  if (typeof entry?.sessionId === "string" && entry.sessionId.trim().length > 0) {
+    return path.join(sessionsDir, `${entry.sessionId.trim()}.jsonl`);
+  }
+  return null;
+}
+
+function isCanonicalSessionsDirForAgent(sessionsDir: string, agentId: string): boolean {
+  return (
+    normalizeComparablePath(sessionsDir) ===
+    normalizeComparablePath(resolveSessionTranscriptsDirForAgent(agentId))
+  );
+}
+
+async function loadSessionTranscriptClassificationForSessionsDir(
+  sessionsDir: string,
+): Promise<SessionTranscriptClassification> {
+  const agentId = extractAgentIdFromSessionsDir(sessionsDir);
+  if (agentId && isCanonicalSessionsDirForAgent(sessionsDir, agentId)) {
+    return classifySessionTranscriptCorpusEntries(
+      await listSessionTranscriptCorpusEntriesForAgent(agentId, { includeContentRevision: false }),
+    );
+  }
+  const storePath = path.join(sessionsDir, "sessions.json");
+  const store = readSessionTranscriptClassificationStore(storePath);
+  const dreamingTranscriptPaths = new Set<string>();
+  const cronRunTranscriptPaths = new Set<string>();
+  for (const [sessionKey, entry] of Object.entries(store)) {
+    const resolved = resolveSessionStoreTranscriptResolvedPath(sessionsDir, entry);
+    if (!resolved) {
+      continue;
+    }
+    const transcriptPath = normalizeComparablePath(resolved);
+    if (isDreamingNarrativeSessionStoreKey(sessionKey)) {
+      dreamingTranscriptPaths.add(transcriptPath);
+    }
+    if (isCronRunSessionKey(sessionKey)) {
+      cronRunTranscriptPaths.add(transcriptPath);
+    }
+  }
+  return {
+    dreamingNarrativeTranscriptPaths: dreamingTranscriptPaths,
+    cronRunTranscriptPaths,
+  };
+}
+
+function readSessionTranscriptClassificationStore(
+  storePath: string,
+): Record<string, SessionTranscriptStoreEntry> {
   try {
-    if (
-      !opts.agentId ||
-      !opts.sessionId ||
-      !opts.storePath ||
-      !opts.sessionKey ||
-      normalizeComparablePath(path.resolve(absPath)) !==
-        normalizeComparablePath(path.resolve(opts.storePath))
-    ) {
-      throw new SessionEntryNoRestoreError("unsupported-sqlite-custody");
+    const parsed = JSON.parse(fsSync.readFileSync(storePath, "utf-8")) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return {};
     }
-    if (
-      opts.onTranscriptMessage ||
-      opts.generatedByCronRun !== undefined ||
-      opts.generatedByDreamingNarrative !== undefined ||
-      opts.sessionKind !== undefined ||
-      opts.updatedAtMs !== undefined
-    ) {
-      throw new SessionEntryNoRestoreError("opaque-reader");
-    }
-    const env = captureSessionTranscriptStorageEnvironment(process.env);
-    const { sessionKey } = opts;
-    for (let attempt = 0; attempt < 2; attempt++) {
-      const redaction = captureSensitiveTextRedactionSnapshot();
-      const result = await prepareOwnedSessionEntryProjectionInWorker(
-        absPath,
-        {
-          agentId: opts.agentId,
-          sessionId: opts.sessionId,
-          storePath: opts.storePath,
-          sessionKey,
-          parseYieldEveryLines: opts.parseYieldEveryLines,
-        },
-        env,
-      );
-      if (result.registryRevision !== redaction.registryRevision) {
-        continue;
-      }
-      const entry = result.entry;
-      if (!entry) {
-        throw new SessionEntryNoRestoreError("unprojectable");
-      }
-      attachSessionEntryResetRecallCutoff(entry, result.resetRecallCutoff);
-      if (redaction.registryRevision === getSecretRedactionRegistryRevision()) {
-        return entry;
-      }
-    }
-    throw new SessionEntryNoRestoreError("native-read");
-  } catch (error) {
-    if (error instanceof SessionEntryNoRestoreError) {
-      throw error;
-    }
-    throw new SessionEntryNoRestoreError("native-read");
+    return parsed as Record<string, SessionTranscriptStoreEntry>;
+  } catch {
+    return {};
   }
 }
 
+function classifySessionTranscriptCorpusEntries(
+  corpusEntries: readonly SessionTranscriptCorpusEntry[],
+): SessionTranscriptClassification {
+  const dreamingTranscriptPaths = new Set<string>();
+  const cronRunTranscriptPaths = new Set<string>();
+  for (const entry of corpusEntries) {
+    if (entry.transcriptSource === "sqlite") {
+      continue;
+    }
+    const normalizedPath = normalizeComparablePath(entry.sessionFile);
+    if (entry.generatedByDreamingNarrative) {
+      dreamingTranscriptPaths.add(normalizedPath);
+    }
+    if (entry.generatedByCronRun) {
+      cronRunTranscriptPaths.add(normalizedPath);
+    }
+  }
+  return {
+    dreamingNarrativeTranscriptPaths: dreamingTranscriptPaths,
+    cronRunTranscriptPaths,
+  };
+}
+
+async function classifySessionTranscriptFromSessionStore(absPath: string): Promise<{
+  generatedByDreamingNarrative: boolean;
+  generatedByCronRun: boolean;
+}> {
+  const sessionsDir = path.dirname(absPath);
+  const normalizedAbsPath = normalizeComparablePath(absPath);
+  const primarySessionId = parseUsageCountedSessionIdFromFileName(path.basename(absPath));
+  const normalizedPrimaryPath =
+    primarySessionId && isSessionArchiveArtifactName(path.basename(absPath))
+      ? normalizeComparablePath(path.join(sessionsDir, `${primarySessionId}.jsonl`))
+      : null;
+  const classification = await loadSessionTranscriptClassificationForSessionsDir(sessionsDir);
+  const hasClassifiedPath = (paths: ReadonlySet<string>) =>
+    paths.has(normalizedAbsPath) ||
+    (normalizedPrimaryPath !== null && paths.has(normalizedPrimaryPath));
+  return {
+    generatedByDreamingNarrative: hasClassifiedPath(
+      classification.dreamingNarrativeTranscriptPaths,
+    ),
+    generatedByCronRun: hasClassifiedPath(classification.cronRunTranscriptPaths),
+  };
+}
+
+export function sessionPathForFile(absPath: string): string {
+  const agentId = extractAgentIdFromSessionPath(absPath);
+  return path
+    .join("sessions", ...(agentId ? [agentId] : []), path.basename(absPath))
+    .replace(/\\/g, "/");
+}
+
+/**
+ * Parses a deprecated path-shaped memory sync hint only when it points at an
+ * OpenClaw-owned usage-counted transcript in the canonical agent sessions dir.
+ */
+export function parseCanonicalSessionSyncTargetFromPath(
+  sessionFile: string,
+): MemorySessionSyncTarget | null {
+  const trimmed = sessionFile.trim();
+  if (!trimmed) {
+    return null;
+  }
+  const resolved = path.resolve(trimmed);
+  const fileName = path.basename(resolved);
+  const sessionId = parseUsageCountedSessionIdFromFileName(fileName);
+  if (!sessionId || !isUsageCountedSessionTranscriptFileName(fileName)) {
+    return null;
+  }
+  const agentId = extractAgentIdFromSessionPath(resolved);
+  if (!agentId) {
+    return null;
+  }
+  const canonicalSessionsDir = normalizeComparablePath(
+    resolveSessionTranscriptsDirForAgent(agentId),
+  );
+  if (normalizeComparablePath(path.dirname(resolved)) !== canonicalSessionsDir) {
+    return null;
+  }
+  return { agentId, sessionId };
+}
+
+/** @deprecated Await statSessionEntry. Final compatibility day: 2026-12-31; prepared statistics do not read SQLite. Removal in the first January 2027 stable release. */
+export function statSessionEntrySync(
+  absPath: string,
+  opts: BuildSessionEntryOptions = {},
+  transcriptStats?: ReturnType<typeof readTranscriptStatsSync>,
+): SessionFileState | null {
+  const sqliteIdentity = resolveBuildSessionSqliteIdentity(absPath, opts);
+  if (sqliteIdentity) {
+    if (!transcriptStats) {
+      if (isMainThread) {
+        warnPluginSdkDeprecation({
+          family: "session-store",
+          method: "statSessionEntrySync",
+          replacement: "statSessionEntry",
+        });
+      }
+      assertBoundIncognitoMemorySyncAccess(
+        sqliteIdentity,
+        "statSessionEntrySync",
+        "statSessionEntry",
+      );
+    }
+    const stats = transcriptStats ?? readTranscriptStatsSync(sqliteIdentity);
+    return sqliteSessionFileState(absPath, sqliteIdentity, stats, opts.updatedAtMs);
+  }
+  const stat = safeStatSync(absPath);
+  return stat?.isFile()
+    ? {
+        absPath,
+        path: sessionPathForFile(absPath),
+        mtimeMs: stat.mtimeMs,
+        size: stat.size,
+      }
+    : null;
+}
+
+/** Read transcript metadata through its worker without loading transcript bodies. */
+export async function statSessionEntry(
+  absPath: string,
+  opts: BuildSessionEntryOptions = {},
+  transcriptStats?: ReturnType<typeof readTranscriptStatsSync>,
+): Promise<SessionFileState | null> {
+  const identity = resolveBuildSessionSqliteIdentity(absPath, opts);
+  if (!identity) {
+    return statSessionEntrySync(absPath, opts);
+  }
+  const stats = transcriptStats ?? (await readTranscriptStatsAsync(identity));
+  return sqliteSessionFileState(absPath, identity, stats, opts.updatedAtMs);
+}
+
+type SessionEntryStreamInput = {
+  absPath: string;
+  options?: BuildSessionEntryOptions;
+  stream?: SessionEntryStream;
+};
+
+function renderSink(stream: SessionEntryStream | undefined): SessionEntryRenderSink {
+  return {
+    prefixLineCount: stream?.prefixLineCount,
+    page: stream?.onPage ? (page) => stream.onPage!(page) : undefined,
+    reset: stream?.onReset,
+  };
+}
+
+/**
+ * Stream one transcript's memory export in bounded pages. The summary carries the persisted
+ * entry hash; pages delivered before an `onReset` no longer belong to the export.
+ */
+export async function streamSessionEntry(
+  absPath: string,
+  opts: BuildSessionEntryOptions = {},
+  stream?: SessionEntryStream,
+): Promise<SessionEntrySummary | null> {
+  const [summary] = await streamSessionEntries([{ absPath, options: opts, stream }]);
+  return summary ?? null;
+}
+
+/** Stream a bounded group through one background transcript-worker request. */
+export async function streamSessionEntries(
+  inputs: readonly SessionEntryStreamInput[],
+): Promise<(SessionEntrySummary | null)[]> {
+  const results: (SessionEntrySummary | null)[] = inputs.map(() => null);
+  const workerIndexes: number[] = [];
+  const otherEntries: Promise<void>[] = [];
+  for (const [index, input] of inputs.entries()) {
+    const options = input.options ?? {};
+    const identity = resolveBuildSessionSqliteIdentity(input.absPath, options);
+    const incognito = identity && captureIncognitoMemoryReader(identity);
+    if (identity && !incognito) {
+      workerIndexes.push(index);
+      continue;
+    }
+    otherEntries.push(
+      (incognito
+        ? incognito.memoryEntry(input.absPath, options, renderSink(input.stream))
+        : buildSessionEntryFromSource(input.absPath, options, renderSink(input.stream))
+      ).then((summary) => {
+        results[index] = summary;
+      }),
+    );
+  }
+  const streamWorkerEntries = async (indexes: readonly number[]) => {
+    const workerInputs = indexes.map((index) => inputs[index]!);
+    // Legacy observers cannot retract callbacks. Retain only their original messages until
+    // this entry settles; ordinary page consumers remain bounded and receive resets directly.
+    const pendingMessages = workerInputs.map(
+      (): NonNullable<SessionEntryRenderedPage["messages"]> => [],
+    );
+    return await streamSessionEntriesInWorker(
+      workerInputs.map(({ absPath, options = {}, stream }) => {
+        const { onTranscriptMessage, ...rest } = options;
+        return {
+          absPath,
+          options: { ...rest, ...resolveBuildSessionSqliteIdentity(absPath, options)! },
+          pages: Boolean(stream?.onPage),
+          messages: Boolean(onTranscriptMessage),
+          ...(stream?.prefixLineCount !== undefined
+            ? { prefixLineCount: stream.prefixLineCount }
+            : {}),
+        };
+      }),
+      async (offset, update) => {
+        const { options, stream } = workerInputs[offset]!;
+        if ("value" in update) {
+          if ("summary" in update.value && update.value.summary) {
+            for (const { message, observedAt } of pendingMessages[offset]!) {
+              options?.onTranscriptMessage?.(message, observedAt);
+            }
+          }
+          pendingMessages[offset] = [];
+          return;
+        }
+        if ("reset" in update) {
+          if (update.resetMessages) {
+            pendingMessages[offset] = [];
+          }
+          await stream?.onReset?.();
+          return;
+        }
+        const { messages, ...page } = update.page;
+        for (const message of messages ?? []) {
+          pendingMessages[offset]!.push(message);
+        }
+        if (page.lines.length > 0) {
+          await stream?.onPage?.(page);
+        }
+      },
+    );
+  };
+  const prepareWorkerEntries = async () => {
+    if (workerIndexes.length === 0) {
+      return;
+    }
+    const prepared = await streamWorkerEntries(workerIndexes);
+    // Cold transcripts restore one at a time; the worker reset any pages it delivered first.
+    for (const [offset, result] of prepared.entries()) {
+      const index = workerIndexes[offset]!;
+      if (!("cold" in result)) {
+        // Structured clone drops the summary's non-enumerable reset boundary.
+        results[index] =
+          result.summary &&
+          attachSessionEntryResetRecallCutoff(result.summary, result.resetRecallCutoff);
+        continue;
+      }
+      const input = inputs[index]!;
+      const identity = resolveBuildSessionSqliteIdentity(input.absPath, input.options ?? {})!;
+      results[index] = await readRestoredSessionTranscript(identity, async () => {
+        const [restored] = await streamWorkerEntries([index]);
+        if (!restored || "cold" in restored) {
+          throw new SessionTranscriptColdError(identity.sessionId);
+        }
+        return (
+          restored.summary &&
+          attachSessionEntryResetRecallCutoff(restored.summary, restored.resetRecallCutoff)
+        );
+      });
+    }
+  };
+  await Promise.all([...otherEntries, prepareWorkerEntries()]);
+  return results;
+}
+
+/** Collects a streamed export into the complete entry shape. */
+function collectSessionEntry() {
+  let content: string[] = [];
+  let lineMap: number[] = [];
+  let messageTimestampsMs: number[] = [];
+  let lineProvenance: MemoryEntryProvenance[] = [];
+  return {
+    stream: {
+      onPage(page: SessionEntryPage) {
+        content.push(page.lines.join("\n"));
+        for (let index = 0; index < page.lines.length; index++) {
+          lineMap.push(page.lineMap[index]!);
+          messageTimestampsMs.push(page.messageTimestampsMs[index]!);
+          lineProvenance.push(page.lineProvenance[index]!);
+        }
+      },
+      onReset() {
+        content = [];
+        lineMap = [];
+        messageTimestampsMs = [];
+        lineProvenance = [];
+      },
+    } satisfies SessionEntryStream,
+    finish(summary: SessionEntrySummary | null): SessionFileEntry | null {
+      if (!summary) {
+        return null;
+      }
+      const {
+        lineCount: _lineCount,
+        lineOriginClasses: _lineOriginClasses,
+        prefixHash: _prefixHash,
+        ...state
+      } = summary;
+      return attachSessionEntryResetRecallCutoff(
+        {
+          ...state,
+          content: content.join("\n"),
+          lineMap,
+          messageTimestampsMs,
+          lineProvenance,
+        },
+        readSessionEntryResetRecallCutoff(summary),
+      );
+    },
+  };
+}
+
+/** Builds the complete export; memory owners stream pages with `streamSessionEntry` instead. */
 export async function buildSessionEntry(
   absPath: string,
   opts: BuildSessionEntryOptions = {},
-  source?: {
-    memoryEntry(
-      absPath: string,
-      options: BuildSessionEntryOptions,
-    ): Promise<SessionFileEntry | null>;
-  },
 ): Promise<SessionFileEntry | null> {
-  const projectionOptions = captureSessionProjectionOptions(opts);
-  if (projectionOptions.readPolicy === "no-restore") {
-    if (source) {
-      throw new SessionEntryNoRestoreError("opaque-reader");
-    }
-    if (
-      projectionOptions.agentId !== undefined ||
-      projectionOptions.sessionId !== undefined ||
-      projectionOptions.storePath !== undefined
-    ) {
-      return await buildOwnedNoRestoreEntry(absPath, projectionOptions);
-    }
-    assertNoRestoreLocalProjection(absPath, projectionOptions);
-    return await buildSessionEntryInProcess(absPath, projectionOptions);
-  }
-  if (source) {
-    return source.memoryEntry(absPath, projectionOptions);
-  }
-  const identity = resolveBuildSessionSqliteIdentity(absPath, projectionOptions);
-  const incognito = identity && captureIncognitoMemoryReader(identity);
-  if (incognito) {
-    return incognito.memoryEntry(absPath, projectionOptions);
-  }
-  const prepare = async () => {
-    // Unbound private stores retain their native owner until the atomic cutover.
-    if (
-      identity &&
-      !projectionOptions.onTranscriptMessage &&
-      projectionOptions.parseYieldEveryLines === undefined &&
-      !isIncognitoSessionKey(projectionOptions.sessionKey) &&
-      !isIncognitoOpenClawAgentSqlitePath(identity.storePath, { agentId: identity.agentId })
-    ) {
-      const options = { ...projectionOptions, ...identity };
-      for (let attempt = 0; attempt < 2; attempt++) {
-        const redaction = captureSensitiveTextRedactionSnapshot();
-        const prepared = await prepareSessionEntryInWorker(absPath, options, redaction);
-        if (redaction.registryRevision === getSecretRedactionRegistryRevision()) {
-          return prepared.entry
-            ? attachSessionEntryResetRecallCutoff(prepared.entry, prepared.resetRecallCutoff)
-            : null;
-        }
-      }
-      throw new Error(
-        "Session transcript redaction changed during preparation; retry the operation.",
-      );
-    }
-    return buildSessionEntryInProcess(absPath, projectionOptions);
-  };
-  try {
-    return await prepare();
-  } catch (error) {
-    if (!(error instanceof SessionTranscriptColdError) || identity?.sessionId !== error.sessionId) {
-      throw error;
-    }
-    return readRestoredSessionTranscript(identity, prepare);
-  }
+  const [entry] = await buildSessionEntries([{ absPath, options: opts }]);
+  return entry ?? null;
 }
 
-/** The shared transcript worker runs the same projection with task-local redaction. */
-export async function buildSessionEntryInProcess(
-  absPath: string,
-  opts: BuildSessionEntryOptions = {},
-  redactText: (text: string) => string = (text) => redactSensitiveText(text, { mode: "tools" }),
-): Promise<SessionFileEntry | null> {
-  if (opts.readPolicy === "no-restore" && arguments.length > 2) {
-    throw new SessionEntryNoRestoreError("opaque-reader");
-  }
-  const projectionOptions = captureSessionProjectionOptions(opts);
-  if (
-    projectionOptions.readPolicy === "no-restore" &&
-    (projectionOptions.agentId !== undefined ||
-      projectionOptions.sessionId !== undefined ||
-      projectionOptions.storePath !== undefined)
-  ) {
-    return await buildOwnedNoRestoreEntry(absPath, projectionOptions);
-  }
-  assertNoRestoreLocalProjection(absPath, projectionOptions);
-  return buildSessionEntryFromSource(absPath, projectionOptions, redactText);
+/** Builds complete exports for a bounded group through one background transcript-worker request. */
+export async function buildSessionEntries(
+  inputs: readonly { absPath: string; options?: BuildSessionEntryOptions }[],
+): Promise<(SessionFileEntry | null)[]> {
+  const collectors = inputs.map(() => collectSessionEntry());
+  const summaries = await streamSessionEntries(
+    inputs.map((input, index) => ({ ...input, stream: collectors[index]!.stream })),
+  );
+  return summaries.map((summary, index) => collectors[index]!.finish(summary));
 }
 
 /** Project an actor-owned snapshot without reopening its physical store on the caller. */
@@ -238,325 +586,93 @@ export async function buildSessionEntryFromSnapshot(
   },
   snapshot: SessionEntrySnapshot,
   assertCurrent: () => void,
-): Promise<SessionFileEntry | null> {
-  captureSessionProjectionOptions(opts);
-  if (opts.readPolicy === "no-restore") {
-    throw new SessionEntryNoRestoreError("opaque-reader");
-  }
-  assertCurrent();
+  sink: SessionEntryRenderSink = {},
+): Promise<SessionEntrySummary | null> {
   const { onTranscriptMessage, ...options } = opts;
-  const result = await buildSessionEntryFromSource(
+  const result = await renderSessionEntrySnapshot(
     absPath,
     {
-      ...structuredClone(options),
+      ...options,
       ...(onTranscriptMessage
         ? {
             onTranscriptMessage(message, observedAt) {
               assertCurrent();
               onTranscriptMessage(message, observedAt);
-              assertCurrent();
             },
           }
         : {}),
     },
-    (text) => redactSensitiveText(text, { mode: "tools" }),
     snapshot,
+    {
+      ...sink,
+      // Each page and reset is a disclosure; a consumer may revoke authority mid-stream.
+      page: sink.page
+        ? (page) => {
+            assertCurrent();
+            return sink.page!(page);
+          }
+        : undefined,
+      reset: sink.reset
+        ? () => {
+            assertCurrent();
+            return sink.reset!();
+          }
+        : undefined,
+    },
   );
   assertCurrent();
   return result;
 }
 
-/** @internal Pure compute DATA only. Never an owner receipt; producer must admit before enqueue. */
-export async function computeSessionEntryProjectionData(
-  absPath: string,
-  options: Pick<
-    BuildSessionEntryOptions,
-    "agentId" | "sessionId" | "storePath" | "parseYieldEveryLines"
-  >,
-  snapshot: SessionEntrySnapshot,
-  redaction: ReturnType<typeof captureSensitiveTextRedactionSnapshot>,
-) {
-  const entry = await buildSessionEntryFromSource(
-    absPath,
-    {
-      agentId: options.agentId,
-      sessionId: options.sessionId,
-      storePath: options.storePath,
-      parseYieldEveryLines: options.parseYieldEveryLines,
-      readPolicy: "no-restore",
-    },
-    createSensitiveTextRedactor(redaction),
-    { ...snapshot, events: snapshot.events.map(projectSessionEntryRecord) },
-  );
-  if (!entry) {
-    throw new SessionEntryNoRestoreError("unprojectable");
-  }
-  return { entry, resetRecallCutoff: readSessionEntryResetRecallCutoff(entry) };
-}
-
+/** Archived and foreign JSONL transcripts render in-process from their file. */
 async function buildSessionEntryFromSource(
   absPath: string,
   opts: BuildSessionEntryOptions,
-  redactText: (text: string) => string,
-  preparedSnapshot?: SessionEntrySnapshot,
-): Promise<SessionFileEntry | null> {
-  const sqliteIdentity = resolveBuildSessionSqliteIdentity(absPath, opts);
+  sink: SessionEntryRenderSink,
+): Promise<SessionEntrySummary | null> {
+  let source: Parameters<typeof renderSessionEntry>[2];
   try {
-    const snapshot =
-      preparedSnapshot ??
-      (sqliteIdentity
-        ? readTranscriptExportSnapshotReadOnlySync(sqliteIdentity, {
-            // Observers require original messages and run only after the snapshot closes.
-            projectEvent: opts.onTranscriptMessage ? undefined : projectSessionEntryRecord,
-          })
-        : null);
-    const sqliteSource =
-      snapshot && sqliteIdentity
-        ? {
-            ...sqliteSessionFileState(absPath, sqliteIdentity, snapshot.stats, opts.updatedAtMs),
-            records: snapshot.events,
-            resetRecallCutoff: resolveSessionResetRecallCutoff(snapshot.events),
-            sessionKey: snapshot.sessionKey,
-          }
-        : null;
-    if (sqliteIdentity && !sqliteSource) {
+    const regularFile = await statRegularFile(absPath);
+    if (regularFile.missing) {
       return null;
     }
-    let raw = "";
-    let mtimeMs: number;
-    let size: number;
-    let memoryPath: string;
-    if (sqliteSource) {
-      mtimeMs = sqliteSource.mtimeMs;
-      size = sqliteSource.size;
-      memoryPath = sqliteSource.path;
-    } else {
-      const regularFile = await statRegularFile(absPath);
-      if (regularFile.missing) {
-        if (opts.readPolicy === "no-restore") {
-          throw new SessionEntryNoRestoreError("missing");
-        }
-        return null;
-      }
-      const stat = regularFile.stat;
-      if (shouldSkipTranscriptFileForDreaming(absPath)) {
-        return {
-          path: sessionPathForFile(absPath),
-          absPath,
-          mtimeMs: stat.mtimeMs,
-          size: stat.size,
-          hash: hashText("\n\n"),
-          content: "",
-          lineMap: [],
-          messageTimestampsMs: [],
-          lineProvenance: [],
-          sessionKind: opts.sessionKind ?? "unknown",
-        };
-      }
-      raw = (
-        await retryTransientMemoryRead(
-          () =>
-            readRegularFile({
-              filePath: isUsageCountedSessionArchiveTranscriptPath(absPath)
-                ? materializeSessionArchiveForRead(absPath)
-                : absPath,
-            }),
-          `read session transcript ${absPath}`,
-        )
-      ).buffer.toString("utf-8");
-      mtimeMs = stat.mtimeMs;
-      size = stat.size;
-      memoryPath = sessionPathForFile(absPath);
-    }
-    const collected: string[] = [];
-    const lineMap: number[] = [];
-    const messageTimestampsMs: number[] = [];
-    const lineProvenance: MemoryEntryProvenance[] = [];
-    const parseYieldEveryLines = resolveSessionEntryParseYieldLines(opts);
-    const sqliteSessionKey = !opts.sessionKey ? sqliteSource?.sessionKey : undefined;
-    const sessionStoreClassification =
-      !sqliteIdentity &&
-      (opts.generatedByDreamingNarrative === undefined || opts.generatedByCronRun === undefined)
-        ? classifySessionTranscriptFromSessionStore(absPath, opts.readPolicy === "no-restore")
-        : null;
-    let generatedByDreamingNarrative =
-      opts.generatedByDreamingNarrative ??
-      (sqliteSessionKey ? isDreamingNarrativeSessionStoreKey(sqliteSessionKey) : undefined) ??
-      sessionStoreClassification?.generatedByDreamingNarrative ??
-      false;
-    let generatedByCronRun =
-      opts.generatedByCronRun ??
-      (sqliteSessionKey ? isCronRunSessionKey(sqliteSessionKey) : undefined) ??
-      sessionStoreClassification?.generatedByCronRun ??
-      false;
-    const sessionKind = opts.sessionKind ?? "unknown";
-    const allowArchiveRecordCronClassification =
-      isUsageCountedSessionArchiveTranscriptPath(absPath);
-    // A heartbeat owns every generated response until the next user turn. The
-    // persisted runtime provenance makes this coupling safe from text spoofing.
-    let insideHeartbeatTurn = false;
-    let insideRecalledMemoryTurn = false;
-    let turnOrigin: MemoryOriginClass = "untrusted";
-    // SQLite is fully snapshotted before yielding or invoking observers. Archives
-    // retain raw line ordinals, including blank and malformed JSONL entries.
-    for (
-      let jsonlIdx = 0, lineStart = 0;
-      sqliteSource ? jsonlIdx < sqliteSource.records.length : lineStart <= raw.length;
-      jsonlIdx++
-    ) {
-      await yieldSessionEntryParseIfNeeded(jsonlIdx, parseYieldEveryLines);
-      let record: unknown;
-      if (sqliteSource) {
-        record = sqliteSource.records[jsonlIdx];
-      } else {
-        const newlineIndex = raw.indexOf("\n", lineStart);
-        const lineEnd = newlineIndex === -1 ? raw.length : newlineIndex;
-        const line = raw.slice(lineStart, lineEnd);
-        lineStart = newlineIndex === -1 ? raw.length + 1 : newlineIndex + 1;
-        if (!line.trim()) {
-          continue;
-        }
-        try {
-          record = JSON.parse(line);
-        } catch {
-          if (opts.readPolicy === "no-restore") {
-            throw new SessionEntryNoRestoreError("unprojectable");
-          }
-          continue;
-        }
-      }
-      if (
-        opts.readPolicy === "no-restore" &&
-        (!record || typeof record !== "object" || Array.isArray(record))
-      ) {
-        throw new SessionEntryNoRestoreError("unprojectable");
-      }
-      const identifiesDreamingNarrative =
-        !generatedByDreamingNarrative && isDreamingNarrativeGeneratedRecord(record);
-      const identifiesCronRun =
-        !generatedByCronRun &&
-        allowArchiveRecordCronClassification &&
-        isCronRunGeneratedRecord(record);
-      if (identifiesDreamingNarrative || identifiesCronRun) {
-        generatedByDreamingNarrative ||= identifiesDreamingNarrative;
-        generatedByCronRun ||= identifiesCronRun;
-        collected.length = 0;
-        lineMap.length = 0;
-        messageTimestampsMs.length = 0;
-        lineProvenance.length = 0;
-      }
-      if (
-        !record ||
-        typeof record !== "object" ||
-        (record as { type?: unknown }).type !== "message"
-      ) {
-        continue;
-      }
-      const message = (record as { message?: unknown }).message as
-        | { role?: unknown; content?: unknown; provenance?: unknown }
-        | undefined;
-      if (!message || typeof message.role !== "string") {
-        if (opts.readPolicy === "no-restore") {
-          throw new SessionEntryNoRestoreError("unprojectable");
-        }
-        continue;
-      }
-      if (message.role !== "user" && message.role !== "assistant") {
-        continue;
-      }
-      const timestampMs = parseSessionTimestampMs(
-        record as { timestamp?: unknown },
-        message as { timestamp?: unknown },
-      );
-      opts.onTranscriptMessage?.(message, Math.max(0, Math.floor(timestampMs || mtimeMs)));
-      const inputProvenance = message.provenance as
-        | { kind?: unknown; sourceTool?: unknown }
-        | undefined;
-      const isHeartbeatUser =
-        message.role === "user" &&
-        inputProvenance?.kind === "internal_system" &&
-        inputProvenance.sourceTool === "heartbeat";
-      if (message.role === "user") {
-        insideHeartbeatTurn = isHeartbeatUser;
-        insideRecalledMemoryTurn = isRecalledMemoryMessage(message);
-        turnOrigin = classifySessionMessageOrigin(message, turnOrigin);
-      }
-      if (message.role === "user" && hasInterSessionUserProvenance(message)) {
-        continue;
-      }
-      // Observers and turn provenance still see excluded messages; text export does not.
-      if (
-        insideHeartbeatTurn ||
-        insideRecalledMemoryTurn ||
-        generatedByDreamingNarrative ||
-        generatedByCronRun
-      ) {
-        continue;
-      }
-      const rawText = collectRawSessionText(message.content);
-      if (rawText === null) {
-        if (opts.readPolicy === "no-restore") {
-          throw new SessionEntryNoRestoreError("unprojectable");
-        }
-        continue;
-      }
-
-      // User text is not trusted archive-wide provenance. Per-message sanitization
-      // drops cron prompts without clearing unrelated content from the archive.
-      const text = sanitizeSessionText(rawText, message.role);
-      if (!text) {
-        continue;
-      }
-      const safe = redactText(text);
-      const label = message.role === "user" ? "User" : "Assistant";
-      const renderedLines = renderSessionExportLines(label, safe);
-      const memoryProvenance: MemoryEntryProvenance = {
-        originClass: classifySessionMessageOrigin(message, turnOrigin),
-        sessionKind,
-        observedAt: Math.max(0, Math.floor(timestampMs || mtimeMs)),
+    const stat = regularFile.stat;
+    if (shouldSkipTranscriptFileForDreaming(absPath)) {
+      return {
+        path: sessionPathForFile(absPath),
+        absPath,
+        mtimeMs: stat.mtimeMs,
+        size: stat.size,
+        hash: sha256Hex("\n\n"),
+        lineCount: 0,
+        lineOriginClasses: [],
+        sessionKind: opts.sessionKind ?? "unknown",
       };
-      collected.push(...renderedLines);
-      lineMap.push(...renderedLines.map(() => jsonlIdx + 1));
-      messageTimestampsMs.push(...renderedLines.map(() => timestampMs));
-      lineProvenance.push(...renderedLines.map(() => memoryProvenance));
     }
-    const content = collected.join("\n");
-    const entry: SessionFileEntry = {
-      path: memoryPath,
-      absPath,
-      mtimeMs,
-      ...(sqliteSource ? { revisionMs: sqliteSource.revisionMs } : {}),
-      size,
-      hash: hashSessionEntrySnapshot({
-        content,
-        lineMap,
-        messageTimestampsMs,
-        lineProvenance,
-        resetRecallCutoff: sqliteSource?.resetRecallCutoff ?? { state: "absent" },
-      }),
-      content,
-      lineMap,
-      messageTimestampsMs,
-      lineProvenance,
-      sessionKind,
-      ...(generatedByDreamingNarrative ? { generatedByDreamingNarrative: true } : {}),
-      ...(generatedByCronRun ? { generatedByCronRun: true } : {}),
-    };
-    return attachSessionEntryResetRecallCutoff(
-      entry,
-      sqliteSource?.resetRecallCutoff ?? { state: "absent" },
+    const raw = await retryTransientMemoryRead(
+      async () =>
+        isUsageCountedSessionArchiveTranscriptPath(absPath) && absPath.endsWith(".zst")
+          ? readSessionArchiveText(absPath)
+          : (await readRegularFile({ filePath: absPath })).buffer.toString("utf-8"),
+      `read session transcript ${absPath}`,
     );
+    const classification =
+      opts.generatedByDreamingNarrative === undefined || opts.generatedByCronRun === undefined
+        ? await classifySessionTranscriptFromSessionStore(absPath)
+        : null;
+    source = {
+      kind: "file",
+      raw,
+      classification,
+      absPath,
+      path: sessionPathForFile(absPath),
+      mtimeMs: stat.mtimeMs,
+      size: stat.size,
+    };
   } catch (err) {
-    if (opts.readPolicy === "no-restore") {
-      if (err instanceof SessionEntryNoRestoreError) {
-        throw err;
-      }
-      throw new SessionEntryNoRestoreError("native-read");
-    }
-    if (sqliteIdentity) {
-      throw err;
-    }
     createSubsystemLogger("memory").debug(`Failed reading session file ${absPath}: ${String(err)}`);
     return null;
   }
+  // Consumer page failures belong to the caller; only unreadable files collapse to null.
+  return await renderSessionEntry(absPath, opts, source, sink);
 }

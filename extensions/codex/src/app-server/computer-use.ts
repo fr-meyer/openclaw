@@ -1,20 +1,12 @@
 import fs from "node:fs/promises";
 import path from "node:path";
 import { sleepWithAbort } from "openclaw/plugin-sdk/runtime-env";
-import { reconcileCodexComputerUseStartArtifacts } from "./auth-bridge.js";
 import { resolveCodexAppServerHomeDir } from "./auth-start-options.js";
 import { describeControlFailure } from "./capabilities.js";
-import {
-  isCodexAppServerConnectionClosedError,
-  isCodexAppServerIndeterminateRequestCancellationError,
-  isCodexAppServerIndeterminateTransportError,
-  type CodexAppServerClient,
-} from "./client.js";
+import type { CodexAppServerClient } from "./client.js";
+import { reconcileCodexComputerUseStartArtifacts } from "./computer-use-artifacts.js";
 import { ensureCodexComputerUseSharedPluginCache } from "./computer-use-cache.js";
-import {
-  resolveBundledComputerUseMarketplacePath,
-  resolveClientManagedBundledMarketplacePath,
-} from "./computer-use-marketplace.js";
+import { resolveClientManagedBundledMarketplacePath } from "./computer-use-marketplace.js";
 import {
   createComputerUseRequest,
   runCodexComputerUseLiveTest,
@@ -31,37 +23,39 @@ import {
   hasLegacyCodexComputerUseMcpPolicy,
   isLegacyCodexComputerUsePluginDisabled,
   resolveManagedCodexComputerUseConfig,
+  UNIFIED_COMPUTER_USE_PLUGIN,
 } from "./computer-use-unified.js";
+import { readCodexEffectiveConfig, type CodexConfigReadClient } from "./config-layer-policy.js";
+import { DEFAULT_CODEX_COMPUTER_USE_PLUGIN_NAME } from "./config-parsing.js";
 import {
   resolveCodexAppServerRuntimeOptions,
   resolveCodexComputerUseConfig,
   type CodexComputerUseConfig,
+  type CodexPluginConfig,
   type ResolvedCodexComputerUseConfig,
 } from "./config.js";
 import { resolveMacOSDesktopCodexBundledMarketplaceCandidates } from "./desktop-app-paths.js";
 import { isManagedCodexDesktopCommand } from "./managed-binary.js";
-import { acquireCodexNativeConfigFence } from "./native-config-fence.js";
-import type {
-  CodexAppServerRequestResult,
-  CodexConfigReadResponse,
-  CodexListMcpServerStatusResponse,
-  CodexMcpServerStatus,
-  CodexPluginDetail,
-  CodexPluginListResponse,
-  CodexPluginReadResponse,
-  CodexRequestObject,
-  JsonValue,
+import { findCodexMcpServerStatus } from "./mcp-server-status.js";
+import {
+  isJsonObject,
+  type CodexAppServerRequestResult,
+  type CodexConfigReadResponse,
+  type CodexListMcpServerStatusResponse,
+  type CodexPluginDetail,
+  type CodexPluginListResponse,
+  type CodexPluginReadResponse,
+  type CodexRequestObject,
+  type JsonObject,
+  type JsonValue,
 } from "./protocol.js";
 import { requestCodexAppServerClientJson } from "./request.js";
 import {
-  assertCodexAppServerClientStartSelectionCurrent,
   getLeasedSharedCodexAppServerClient,
   readCodexAppServerClientDesktopGeneration,
   readCodexAppServerClientProcessIdentity,
   releaseLeasedSharedCodexAppServerClient,
-  resolveCodexNativeConfigFenceKey,
-  waitForCodexAppServerClientDesktopGenerationDrain,
-  withLeasedCodexAppServerClientStartSelectionRetry,
+  withCodexAppServerClientRequestScope,
   type CodexAppServerClientLease,
 } from "./shared-client.js";
 
@@ -78,7 +72,7 @@ class CodexComputerUseSetupError extends Error {
 }
 
 export type CodexComputerUseSetupParams = {
-  pluginConfig?: unknown;
+  pluginConfig?: CodexPluginConfig;
   config?: Parameters<typeof requestCodexAppServerClientJson>[0]["config"];
   agentDir?: string;
   overrides?: Partial<CodexComputerUseConfig>;
@@ -89,9 +83,6 @@ export type CodexComputerUseSetupParams = {
   signal?: AbortSignal;
   assertCurrent?: () => void;
   forceEnable?: boolean;
-  defaultBundledMarketplacePath?: string;
-  defaultBundledMarketplacePathCandidates?: readonly string[];
-  releaseNativeConfigFence?: () => void;
 };
 
 type CodexComputerUseInspectionParams = Omit<
@@ -106,7 +97,6 @@ type CodexComputerUseInspectionParams = Omit<
 };
 
 type ExplicitManagedComputerUseInstallContext = {
-  client: CodexAppServerClient;
   agentDir: string;
   codexHome: string;
   command: string;
@@ -140,6 +130,16 @@ const COMPUTER_USE_MARKETPLACE_NAME_PRIORITY = [
   "openai-api-curated",
   "openai-curated-remote",
   "local",
+];
+// Remote installs never appear in config/read; Codex's remote marketplace names
+// (codex-rs/core-plugins/src/remote.rs:100-107 at rust-v0.174.0).
+const REMOTE_MARKETPLACE_NAMES = [
+  "openai-curated-remote",
+  "created-by-me-remote",
+  "workspace-directory",
+  "workspace-shared-with-me",
+  "workspace-shared-with-me-private",
+  "workspace-shared-with-me-unlisted",
 ];
 /** Reads Computer Use readiness without installing or mutating app-server state. */
 export async function readCodexComputerUseStatus(
@@ -200,6 +200,51 @@ export async function ensureCodexComputerUse(
   return status;
 }
 
+/**
+ * Thread config for a run whose tool policy denies `computer`: every installed
+ * Computer Use plugin (configured, legacy and unified, from any marketplace) is
+ * disabled. Sibling plugins that share an MCP server name, such as chrome-internal's
+ * node_repl, stay active because Codex registers servers only for active plugins.
+ * Codex applies `plugins.<id>.enabled` to remote installs too, but those come from
+ * its remote snapshot rather than config, so known marketplaces are always listed.
+ */
+export async function buildCodexComputerUseDeniedThreadConfig(
+  params: Pick<CodexComputerUseSetupParams, "pluginConfig" | "timeoutMs" | "signal"> & {
+    client: CodexConfigReadClient;
+    /** The thread's execution cwd, so project config layers are included. */
+    cwd: string;
+  },
+): Promise<JsonObject> {
+  const config = resolveComputerUseConfig(params);
+  const names = new Set([
+    config.pluginName,
+    DEFAULT_CODEX_COMPUTER_USE_PLUGIN_NAME,
+    UNIFIED_COMPUTER_USE_PLUGIN,
+  ]);
+  const marketplaces = new Set([
+    ...COMPUTER_USE_MARKETPLACE_NAME_PRIORITY,
+    ...REMOTE_MARKETPLACE_NAMES,
+    ...(config.marketplaceName ? [config.marketplaceName] : []),
+  ]);
+  // config/read at the thread cwd adds installs from custom marketplaces, including
+  // plugins a project `.codex/config.toml` enables, that no fixed name covers.
+  const read = await readCodexEffectiveConfig(params.client, params.cwd, {
+    timeoutMs: params.timeoutMs,
+    signal: params.signal,
+  });
+  const installed = isJsonObject(read.config.plugins) ? Object.keys(read.config.plugins) : [];
+  const pluginIds = new Set([
+    // Known marketplaces also cover an install that lands after this read.
+    ...[...names].flatMap((name) =>
+      [...marketplaces].map((marketplace) => `${name}@${marketplace}`),
+    ),
+    ...installed.filter((id) => names.has(id.slice(0, id.lastIndexOf("@")))),
+  ]);
+  return {
+    plugins: Object.fromEntries([...pluginIds].toSorted().map((id) => [id, { enabled: false }])),
+  };
+}
+
 export async function installCodexComputerUse(
   params: CodexComputerUseSetupParams = {},
 ): Promise<CodexComputerUseStatus> {
@@ -254,12 +299,11 @@ async function inspectCodexComputerUse(
       if (!lease.client) {
         return await inspectCodexComputerUseWithoutFence(params);
       }
-      return await withLeasedCodexAppServerClientStartSelectionRetry({
+      return await withCodexAppServerClientRequestScope({
         lease,
         options: { ...clientOptions, timeoutMs: remainingTimeoutMs() },
         signal: params.signal,
         run: async (readClient, requestOptions) => {
-          const { assertCurrent } = requestOptions();
           return await inspectCodexComputerUseWithoutFence({
             ...params,
             client: readClient,
@@ -274,7 +318,7 @@ async function inspectCodexComputerUse(
                   ? {
                       timeoutMs: options?.timeoutMs ?? operationTimeoutMs,
                       signal: options?.signal,
-                      assertCurrent,
+                      assertCurrent: undefined,
                     }
                   : requestOptions();
               return await requestCodexAppServerClientJson<T>({
@@ -298,59 +342,13 @@ async function inspectCodexComputerUse(
       client && !resolveCodexComputerUseConfig({ pluginConfig: params.pluginConfig }).autoInstall
         ? await resolveExplicitManagedComputerUseInstallContext({ ...params, client })
         : undefined;
-    if (explicitManagedInstall) {
-      await waitForCodexAppServerClientDesktopGenerationDrain({
-        client: explicitManagedInstall.client,
-        timeoutMs: remainingTimeoutMs(),
-        ...(params.signal ? { signal: params.signal } : {}),
-      });
-      assertCodexAppServerClientStartSelectionCurrent({ client: explicitManagedInstall.client });
-    }
     const inspectionParams: CodexComputerUseInspectionParams = {
       ...params,
       ...(client ? { client } : {}),
       timeoutMs: remainingTimeoutMs(),
       ...(explicitManagedInstall ? { explicitManagedInstall } : {}),
     };
-    const fenceKey = resolveCodexNativeConfigFenceKey({
-      client,
-      startOptions: resolvedRuntime.start,
-      agentDir: params.agentDir,
-      config: params.config,
-    });
-    if (!fenceKey) {
-      return await inspectCodexComputerUseWithoutFence(inspectionParams);
-    }
-    const release = await acquireCodexNativeConfigFence(fenceKey, {
-      signal: params.signal,
-      timeoutMs: remainingTimeoutMs(),
-      timeoutMessage: "Codex Computer Use install timed out waiting for native config",
-      abortMessage: "Codex Computer Use install aborted waiting for native config",
-    });
-    let releaseFenceOnReturn = true;
-    try {
-      return await inspectCodexComputerUseWithoutFence({
-        ...inspectionParams,
-        releaseNativeConfigFence: release,
-      });
-    } catch (error) {
-      if (
-        client &&
-        (isCodexAppServerIndeterminateRequestCancellationError(error) ||
-          isCodexAppServerIndeterminateTransportError(error) ||
-          isCodexAppServerConnectionClosedError(error))
-      ) {
-        // Codex may still commit a config mutation after local cancellation.
-        // Transfer fence ownership to physical process exit before surfacing it.
-        releaseFenceOnReturn = false;
-        await client.closeAndRunAfterExit(release, "Computer Use config mutation");
-      }
-      throw error;
-    } finally {
-      if (releaseFenceOnReturn) {
-        release();
-      }
-    }
+    return await inspectCodexComputerUseWithoutFence(inspectionParams);
   } finally {
     if (lease.client) {
       releaseLeasedSharedCodexAppServerClient(lease.client);
@@ -412,8 +410,7 @@ async function inspectCodexComputerUseWithoutFence(
     config: computerUseConfig,
     allowAdd: params.installMode !== "none",
     signal: params.signal,
-    defaultBundledMarketplacePath: params.defaultBundledMarketplacePath ?? managedMarketplacePath,
-    defaultBundledMarketplacePathCandidates: params.defaultBundledMarketplacePathCandidates,
+    managedMarketplacePath,
     managedCodexHome,
   });
   if (!marketplace.marketplace) {
@@ -441,16 +438,12 @@ async function inspectCodexComputerUseWithoutFence(
     params.agentDir &&
     params.client
   ) {
-    const client = params.client;
     await ensureCodexComputerUseSharedPluginCache({
       codexHome: managedCodexHome,
       ownershipRoot: params.agentDir,
       bundledMarketplacePath: managedMarketplacePath,
       config: computerUseConfig,
-      assertCurrent: () => {
-        params.assertCurrent?.();
-        assertCodexAppServerClientStartSelectionCurrent({ client });
-      },
+      assertCurrent: params.assertCurrent,
     });
   }
 
@@ -498,12 +491,26 @@ async function inspectCodexComputerUseWithoutFence(
     plugin: CodexPluginDetail,
     installPlugin: boolean,
   ): Promise<CodexComputerUseStatus> {
-    const { client, signal, runLiveTest, releaseNativeConfigFence } = params;
-    let server = await readMcpServerStatus(request, computerUseConfig.mcpServerName);
+    const { client, signal, runLiveTest } = params;
+    const readServer = () =>
+      findCodexMcpServerStatus(
+        (cursor) =>
+          request<CodexListMcpServerStatusResponse>("mcpServerStatus/list", {
+            cursor,
+            limit: 100,
+            detail: "toolsAndAuthOnly",
+          } satisfies CodexRequestObject),
+        computerUseConfig.mcpServerName,
+        {
+          repeatedCursor: "Codex Computer Use MCP server status repeated a cursor",
+          pageLimit: "Codex Computer Use MCP server status exceeded the page limit",
+        },
+      );
+    let server = await readServer();
     let tools = Object.keys(server?.tools ?? {}).toSorted();
     if ((!server || tools.length === 0) && installPlugin) {
       await request("config/mcpServer/reload", undefined);
-      server = await readMcpServerStatus(request, computerUseConfig.mcpServerName);
+      server = await readServer();
       tools = Object.keys(server?.tools ?? {}).toSorted();
     }
     if (!server || tools.length === 0) {
@@ -531,7 +538,6 @@ async function inspectCodexComputerUseWithoutFence(
       return status;
     }
     // The readiness thread reacquires this fence before loading native config.
-    releaseNativeConfigFence?.();
     const { liveTest, repair } = await runCodexComputerUseLiveTest({
       request,
       client,
@@ -545,13 +551,12 @@ async function inspectCodexComputerUseWithoutFence(
       ready: liveTest.ok,
       reason: liveTest.ok ? "ready" : "live_test_failed",
       liveTest,
-      ...(repair ? { repair } : {}),
       warnings: [
         ...status.warnings,
         ...(repair?.warnings ?? []),
         ...(compatibilityStartupAllowed
           ? [
-              "Computer Use live test failed, but compatibility startup remains enabled; set computerUse.strictReadiness to true to fail closed.",
+              "Computer Use live test failed, but compatibility startup remains enabled; set computerUse.strictReadiness to true to block startup after a failed live test.",
             ]
           : []),
       ],
@@ -585,10 +590,7 @@ async function prepareExplicitManagedComputerUseInstall(
     ownsIsolatedCodexHome: true,
     desktopGeneration: context.desktopGeneration,
     forceCacheRefresh: true,
-    assertCurrent: () => {
-      params.assertCurrent?.();
-      assertCodexAppServerClientStartSelectionCurrent({ client: context.client });
-    },
+    assertCurrent: params.assertCurrent,
   });
 }
 
@@ -623,7 +625,6 @@ async function resolveExplicitManagedComputerUseInstallContext(
     return undefined;
   }
   return {
-    client: params.client,
     agentDir: params.agentDir,
     codexHome,
     command,
@@ -636,8 +637,7 @@ async function resolveMarketplaceRef(params: {
   config: ResolvedCodexComputerUseConfig;
   allowAdd: boolean;
   signal?: AbortSignal;
-  defaultBundledMarketplacePath?: string;
-  defaultBundledMarketplacePathCandidates?: readonly string[];
+  managedMarketplacePath?: string;
   managedCodexHome?: string;
 }): Promise<MarketplaceResolution> {
   let preferredMarketplaceName = params.config.marketplaceName;
@@ -656,7 +656,7 @@ async function resolveMarketplaceRef(params: {
   }
 
   let candidates = await listComputerUseMarketplaceCandidates(params.request, params.config);
-  const bundledMarketplacePath = resolveBundledComputerUseMarketplacePath(params);
+  const bundledMarketplacePath = params.managedMarketplacePath;
   const discoverDefaultMarketplace =
     params.allowAdd &&
     !params.config.marketplaceSource &&
@@ -667,7 +667,6 @@ async function resolveMarketplaceRef(params: {
       await migrateLegacyBundledMarketplaceSource({
         request: params.request,
         bundledMarketplacePath,
-        legacySources: params.defaultBundledMarketplacePathCandidates,
         userConfigPath: path.join(params.managedCodexHome, "config.toml"),
       });
     }
@@ -679,11 +678,11 @@ async function resolveMarketplaceRef(params: {
   }
 
   const waitUntil = discoverDefaultMarketplace
-    ? Date.now() + params.config.marketplaceDiscoveryTimeoutMs
+    ? performance.now() + params.config.marketplaceDiscoveryTimeoutMs
     : 0;
   if (
     candidates.length === 0 &&
-    waitUntil > Date.now() &&
+    waitUntil > performance.now() &&
     (await codexNativePluginsDisabled(params.request))
   ) {
     return {
@@ -692,11 +691,11 @@ async function resolveMarketplaceRef(params: {
     };
   }
   while (candidates.length === 0) {
-    if (Date.now() >= waitUntil) {
+    if (performance.now() >= waitUntil) {
       break;
     }
     await delay(
-      Math.min(CURATED_MARKETPLACE_POLL_INTERVAL_MS, waitUntil - Date.now()),
+      Math.min(CURATED_MARKETPLACE_POLL_INTERVAL_MS, waitUntil - performance.now()),
       params.signal,
     );
     candidates = await listComputerUseMarketplaceCandidates(params.request, params.config);
@@ -733,7 +732,6 @@ async function resolveMarketplaceRef(params: {
 async function migrateLegacyBundledMarketplaceSource(params: {
   request: CodexComputerUseRequest;
   bundledMarketplacePath: string;
-  legacySources?: readonly string[];
   userConfigPath: string;
 }): Promise<void> {
   const response = await params.request<
@@ -759,8 +757,7 @@ async function migrateLegacyBundledMarketplaceSource(params: {
   if (configuredSource === path.resolve(params.bundledMarketplacePath)) {
     return;
   }
-  const legacySources =
-    params.legacySources ?? resolveMacOSDesktopCodexBundledMarketplaceCandidates();
+  const legacySources = resolveMacOSDesktopCodexBundledMarketplaceCandidates();
   if (!legacySources.some((source) => path.resolve(source) === configuredSource)) {
     return;
   }
@@ -849,26 +846,6 @@ async function readComputerUsePlugin(
   return response.plugin;
 }
 
-async function readMcpServerStatus(
-  request: CodexComputerUseRequest,
-  serverName: string,
-): Promise<CodexMcpServerStatus | undefined> {
-  let cursor: string | null | undefined;
-  do {
-    const response = await request<CodexListMcpServerStatusResponse>("mcpServerStatus/list", {
-      cursor,
-      limit: 100,
-      detail: "toolsAndAuthOnly",
-    } satisfies CodexRequestObject);
-    const found = response.data.find((server) => server.name === serverName);
-    if (found) {
-      return found;
-    }
-    cursor = response.nextCursor;
-  } while (cursor);
-  return undefined;
-}
-
 function pluginRequestParams(marketplace: MarketplaceRef, pluginName: string) {
   return marketplace.kind === "local"
     ? { marketplacePath: marketplace.path, pluginName }
@@ -898,24 +875,13 @@ function statusFromPlugin(params: {
     pluginName: config.pluginName,
     mcpServerName: config.mcpServerName,
     marketplaceName: plugin.marketplaceName,
-    ...(plugin.marketplacePath ? { marketplacePath: plugin.marketplacePath } : {}),
     tools,
-    installation: {
-      status: !plugin.summary.installed
-        ? "not_installed"
-        : installed
-          ? "installed"
-          : "installed_disabled",
-      ok: installed,
-      message: installed ? "Computer Use plugin is installed and enabled." : message,
-    },
-    exposure: {
-      status: available ? "available" : "missing",
-      ok: available,
-      message: available
-        ? `Computer Use MCP server ${config.mcpServerName} exposes ${tools.length} tools.`
-        : `Computer Use MCP server ${config.mcpServerName} is not exposed.`,
-    },
+    installation: !plugin.summary.installed
+      ? "not_installed"
+      : installed
+        ? "installed"
+        : "installed_disabled",
+    exposure: available ? "available" : "missing",
     liveTest: skippedLiveTestStatus(config, "Computer Use live test was not run."),
     warnings:
       plugin.summary.source?.type === "remote"
@@ -936,4 +902,3 @@ function resolveComputerUseConfig(
     overrides,
   });
 }
-/* oxlint-disable max-lines -- TODO: split this grandfathered oversized file. */

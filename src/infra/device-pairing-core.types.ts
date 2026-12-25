@@ -5,6 +5,9 @@ import type {
   PairedDeviceApprovalKind,
 } from "./device-pairing.types.js";
 
+export type PairedDeviceTokenIdentity = { deviceId: string; key: string };
+export type RetiredPairedDeviceToken = { role: string; identity: PairedDeviceTokenIdentity };
+
 export type NodePairingGeneration = {
   nodeId: string;
   key: string;
@@ -89,11 +92,18 @@ export type ApproveDevicePairingResult =
   | null;
 
 export type DevicePairingApprovalOptions = {
+  onTokensRetired?: (tokens: RetiredPairedDeviceToken[]) => void;
   callerScopes?: readonly string[];
   accessMetadata?: DevicePairingAccessMetadata;
   approvedVia?: Extract<
     PairedDeviceApprovalKind,
-    "owner" | "silent" | "trusted-cidr" | "trusted-proxy" | "ssh-verified"
+    | "owner"
+    | "silent"
+    | "trusted-cidr"
+    | "trusted-proxy"
+    | "remote-ingress"
+    | "ssh-verified"
+    | "openclaw-id-node"
   >;
   /** Revalidate automatic approval against current policy after all pairing-lock awaits. */
   isApprovalCurrent?: (state: {
@@ -101,7 +111,7 @@ export type DevicePairingApprovalOptions = {
     existing: Readonly<PairedDevice> | undefined;
   }) => boolean;
   /**
-   * Replace pending scopes for a new operator device, or a trusted-proxy
+   * Replace pending scopes for a new operator device, or a trusted ingress
    * same-key upgrade. The live role set is rechecked under the pairing lock.
    */
   autoApproveNewDeviceScopes?: readonly string[];

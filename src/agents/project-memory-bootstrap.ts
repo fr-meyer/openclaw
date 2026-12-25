@@ -1,3 +1,4 @@
+import { raceWithTimeout } from "@openclaw/retry";
 import {
   extractProjectKeysFromCuratedEntry,
   normalizeProjectAnnotationKey,
@@ -5,20 +6,44 @@ import {
   stripMemoryAnnotationCarriers,
 } from "../../packages/memory-host-sdk/src/engine-storage.js";
 import type { OpenClawConfig } from "../config/types.openclaw.js";
+import { emitTrustedDiagnosticEvent } from "../infra/diagnostic-events.js";
+import { observeDiagnosticsTimelinePhases } from "../infra/diagnostics-timeline.js";
 import { createSubsystemLogger } from "../logging/subsystem.js";
 import {
   isAutomaticMemoryEntryEligible,
   type MemorySearchResult,
 } from "../memory-host-sdk/host/types.js";
+import { resolveCanonicalRootMemoryPath } from "../memory/root-memory-files.js";
 import { normalizePluginsConfig } from "../plugins/config-state.js";
 import type {
-  MemoryCallerContext,
   MemorySearchHit,
   MemoryProviderHandle,
-} from "../plugins/memory-provider-types.js";
+} from "../plugins/memory-provider-runtime-types.js";
+import type { MemoryCallerContext } from "../plugins/memory-provider-types.js";
 import { getMemoryRuntime, resolveLoadedMemoryProviderKind } from "../plugins/memory-state.js";
+import { PROJECT_MEMORY_BUDGET_MS, ProjectMemoryBudget } from "../plugins/project-memory-budget.js";
 import type { MemoryPluginRuntime } from "../plugins/registry-contribution-types.js";
 import type { EmbeddedContextFile } from "./embedded-agent-helpers/context-file.js";
+import type { WorkspaceBootstrapFile } from "./workspace-bootstrap-policy.js";
+
+/** Select the source note from the admitted bootstrap layer, before prompt paths are remapped. */
+export function admittedWorkspaceMemoryPath(
+  bootstrapWorkspaceDir: string,
+  files: readonly WorkspaceBootstrapFile[],
+  injected: readonly EmbeddedContextFile[],
+  activeProjectKeys?: readonly string[],
+): string | undefined {
+  const path = resolveCanonicalRootMemoryPath(bootstrapWorkspaceDir);
+  const note = files.find((file) => file.path === path && !file.missing);
+  if (!note?.content || !injected.some((file) => file.path === path && file.content.trim())) {
+    return undefined;
+  }
+  const [scoped] = filterProjectScopedCuratedContextFiles({
+    contextFiles: [{ path, content: note.content }],
+    activeProjectKeys,
+  });
+  return scoped?.content === note.content ? path : undefined;
+}
 
 const PROJECT_MEMORY_BOOTSTRAP_MAX_CHARS = 2_000;
 const PROJECT_MEMORY_ENTRY_MAX_CHARS = 600;
@@ -33,7 +58,7 @@ function isCuratedProjectContextPath(value: unknown): boolean {
 }
 
 export function filterProjectScopedCuratedContextFiles(params: {
-  contextFiles?: EmbeddedContextFile[];
+  contextFiles?: readonly EmbeddedContextFile[];
   activeProjectKeys?: readonly string[];
 }): EmbeddedContextFile[] {
   const active = new Set(
@@ -74,6 +99,7 @@ function truncateEntry(value: string, maxChars: number): string {
 function buildProjectMemoryBootstrap(params: {
   entries: MemorySearchHit[];
   activeProjectKeys: readonly string[];
+  contextFiles?: readonly EmbeddedContextFile[];
   maxChars?: number;
 }): string[] {
   if (params.activeProjectKeys.length === 0) {
@@ -100,7 +126,20 @@ function buildProjectMemoryBootstrap(params: {
           numeric: true,
         }),
     );
-  if (candidates.length === 0 || maxChars === 0) {
+  // An entry the prompt already carries through its injected source file (root MEMORY.md
+  // in private sessions) is not repeated; sessions without that file keep the recall.
+  // Compare with the project-filtered text the prompt renders, not foreign-project entries.
+  // Both sides must normalize alike: annotations are stripped from recalled excerpts.
+  const flatten = (text: string) =>
+    stripMemoryAnnotationCarriers(text).replace(/\s+/gu, " ").trim();
+  const injectedText = filterProjectScopedCuratedContextFiles({
+    contextFiles: params.contextFiles,
+    activeProjectKeys: params.activeProjectKeys,
+  }).map((file) => flatten(file.content));
+  const recalled = candidates.filter(
+    (entry) => !injectedText.some((text) => text.includes(flatten(entry.excerpt))),
+  );
+  if (recalled.length === 0 || maxChars === 0) {
     return [];
   }
   const lines = [
@@ -112,7 +151,7 @@ function buildProjectMemoryBootstrap(params: {
   if (renderedChars > maxChars) {
     return [];
   }
-  for (const entry of candidates) {
+  for (const entry of recalled) {
     const snippet = truncateEntry(
       entry.excerpt.replace(/\s+/gu, " ").trim(),
       PROJECT_MEMORY_ENTRY_MAX_CHARS,
@@ -156,29 +195,37 @@ function toLegacyProjectMemoryHit(entry: MemorySearchResult, providerId: string)
 async function prepareLegacyProjectMemoryBootstrap(
   params: ProjectMemoryBootstrapParams,
   runtime: MemoryPluginRuntime,
-  budget: ProjectMemoryBudget,
+  isCurrent: () => boolean,
 ): Promise<string[]> {
+  using phases = observeDiagnosticsTimelinePhases("project-memory.legacy.manager");
   try {
-    budget.assertCurrent();
+    if (!isCurrent()) {
+      return [];
+    }
     const lookup = await runtime.getMemorySearchManager({
       cfg: params.cfg,
       agentId: params.agentId,
       purpose: "default",
-      admission: { signal: params.context?.signal, deadlineMs: budget.deadlineMs },
     });
-    budget.assertCurrent();
-    if (!lookup.manager?.listCuratedProjectCandidates) {
+    const manager = lookup.manager;
+    if (!manager?.listCuratedProjectCandidates) {
       return [];
     }
-    const results = await lookup.manager.listCuratedProjectCandidates({
-      activeProjectKeys: [...params.activeProjectKeys],
-      limit: 48,
-    });
-    budget.assertCurrent();
+    phases.mark("project-memory.legacy.candidates");
+    const request = { activeProjectKeys: [...params.activeProjectKeys], limit: 48 };
+    if (!isCurrent()) {
+      return [];
+    }
+    const results = await manager.listCuratedProjectCandidates(request);
+    if (!isCurrent()) {
+      return [];
+    }
+    phases.mark("project-memory.legacy.render");
     const providerId = normalizePluginsConfig(params.cfg.plugins).slots.memory ?? "memory";
     return buildProjectMemoryBootstrap({
       entries: results.map((entry) => toLegacyProjectMemoryHit(entry, providerId)),
       activeProjectKeys: params.activeProjectKeys,
+      contextFiles: params.contextFiles,
     });
   } catch {
     return [];
@@ -189,101 +236,129 @@ type ProjectMemoryBootstrapParams = {
   cfg: OpenClawConfig;
   agentId: string;
   activeProjectKeys: readonly string[];
+  /** Context files of the same prompt; entries they already carry are not repeated. */
+  contextFiles?: readonly EmbeddedContextFile[];
   context?: MemoryCallerContext;
-};
-
-type ProjectMemoryBudget = {
-  deadlineMs: number;
-  assertCurrent(): void;
-  remainingMs(): number;
+  budget?: ProjectMemoryBudget;
 };
 
 export async function prepareProjectMemoryBootstrap(
   params: ProjectMemoryBootstrapParams,
 ): Promise<string[]> {
-  const signal = params.context?.signal;
-  signal?.throwIfAborted();
   if (params.activeProjectKeys.length === 0) {
     return [];
   }
-  const deadline = Date.now() + 1_000;
-  let active = true;
-  const budget: ProjectMemoryBudget = {
-    deadlineMs: deadline,
-    remainingMs: () => Math.max(0, deadline - Date.now()),
-    assertCurrent() {
-      signal?.throwIfAborted();
-      if (!active || Date.now() >= deadline) {
-        throw new Error("optional project recall budget expired");
-      }
-      params.context?.assertCurrent();
-    },
-  };
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  let onAbort: (() => void) | undefined;
-  try {
-    const outcome = await new Promise<
-      { kind: "lines"; lines: string[] } | { kind: "aborted"; reason: unknown }
-    >((resolve, reject) => {
-      onAbort = () => {
-        active = false;
-        resolve({ kind: "aborted", reason: signal?.reason });
-      };
-      signal?.addEventListener("abort", onAbort, { once: true });
-      if (signal?.aborted) {
-        onAbort();
+  const startedAt = Date.now();
+  return await (params.budget ?? new ProjectMemoryBudget()).run((remainingMs) => {
+    const deadlineAt = performance.now() + remainingMs;
+    const deadline = new AbortController();
+    const signal = params.context?.signal
+      ? AbortSignal.any([params.context.signal, deadline.signal])
+      : deadline.signal;
+    let reportedTimeout = false;
+    const reportTimeout = () => {
+      if (reportedTimeout) {
         return;
       }
-      timer = setTimeout(() => {
-        active = false;
-        if (signal?.aborted) {
-          resolve({ kind: "aborted", reason: signal.reason });
-        } else {
-          log.debug("optional project recall exceeded 1000ms; continuing without recall");
-          resolve({ kind: "lines", lines: [] });
-        }
-      }, budget.remainingMs());
-      // Both handlers remain attached after the caller leaves. The loader owns late
-      // provider release; timeout never aborts storage or closes a borrowed manager.
-      loadProjectMemoryBootstrap(params, budget).then(
-        (lines) => resolve({ kind: "lines", lines }),
-        reject,
+      reportedTimeout = true;
+      const endedAt = Date.now();
+      emitTrustedDiagnosticEvent({
+        type: "diagnostic.phase.completed",
+        name: "project-memory.recall",
+        startedAt,
+        endedAt,
+        durationMs: endedAt - startedAt,
+        details: {
+          outcome: "skipped",
+          reason: "budget_exceeded",
+          budgetMs: PROJECT_MEMORY_BUDGET_MS,
+        },
+      });
+      log.warn(
+        "project memory recall skipped: 1000ms budget exceeded; continuing without project candidates",
       );
-    });
-    if (outcome.kind === "aborted") {
-      // Keep native AbortSignal authoritative for defined caller-owned reasons.
-      if (outcome.reason !== undefined) {
-        signal?.throwIfAborted();
-      }
-      throw new Error("Project memory recall aborted", { cause: outcome.reason });
-    }
-    signal?.throwIfAborted();
-    try {
-      budget.assertCurrent();
-      return outcome.lines;
-    } catch {
-      signal?.throwIfAborted();
+    };
+    const skip = () => {
+      deadline.abort();
+      reportTimeout();
       return [];
-    }
-  } finally {
-    active = false;
-    clearTimeout(timer);
-    if (onAbort) {
-      signal?.removeEventListener("abort", onAbort);
-    }
-  }
+    };
+    const isWithinRecallBudget = () => {
+      if (signal.aborted) {
+        return false;
+      }
+      // The clock can pass the cutoff before the timer runs. Fence new work and
+      // results without aborting a native read that the owner already admitted.
+      if (performance.now() >= deadlineAt) {
+        reportTimeout();
+        return false;
+      }
+      return true;
+    };
+    const isLegacyRecallCurrent = () => {
+      if (signal.aborted) {
+        return false;
+      }
+      params.context?.assertCurrent();
+      return isWithinRecallBudget();
+    };
+    return remainingMs
+      ? raceWithTimeout(
+          () =>
+            loadProjectMemoryBootstrap(params, signal, isWithinRecallBudget, isLegacyRecallCurrent),
+          remainingMs,
+          skip,
+          { signal: params.context?.signal, onAbort: () => [] },
+        )
+      : Promise.resolve(skip());
+  });
 }
 
 async function loadProjectMemoryBootstrap(
   params: ProjectMemoryBootstrapParams,
-  budget: ProjectMemoryBudget,
+  signal: AbortSignal,
+  isWithinRecallBudget: () => boolean,
+  isLegacyRecallCurrent: () => boolean,
 ): Promise<string[]> {
-  // Only a native slot owner serves recall under caller authority. Classification reads
-  // owners this process already loaded; legacy owners keep the loaded-runtime path.
-  if (resolveLoadedMemoryProviderKind(params.cfg) !== "native") {
-    const runtime = getMemoryRuntime();
-    return runtime ? await prepareLegacyProjectMemoryBootstrap(params, runtime, budget) : [];
+  let releaseRecall: () => string[];
+  {
+    using phases = observeDiagnosticsTimelinePhases("project-memory.select");
+    // Only a native slot owner serves recall under caller authority. Classification reads
+    // owners this process already loaded; legacy owners keep the loaded-runtime path.
+    if (resolveLoadedMemoryProviderKind(params.cfg) === "native") {
+      releaseRecall = await prepareNativeProjectMemoryBootstrap(
+        params,
+        signal,
+        phases,
+        isWithinRecallBudget,
+      );
+    } else {
+      phases.mark("project-memory.legacy");
+      const runtime = getMemoryRuntime();
+      const lines = runtime
+        ? await prepareLegacyProjectMemoryBootstrap(params, runtime, isLegacyRecallCurrent)
+        : [];
+      releaseRecall = () => {
+        try {
+          return lines.length === 0 || isLegacyRecallCurrent() ? lines : [];
+        } catch {
+          return [];
+        }
+      };
+    }
   }
+  // Provider cleanup and both legacy diagnostic scopes have settled before release.
+  return releaseRecall();
+}
+
+class ProjectMemoryBudgetExpiredError extends Error {}
+
+async function prepareNativeProjectMemoryBootstrap(
+  params: ProjectMemoryBootstrapParams,
+  signal: AbortSignal,
+  phases: ReturnType<typeof observeDiagnosticsTimelinePhases>,
+  isWithinRecallBudget: () => boolean,
+): Promise<() => string[]> {
   let active = true;
   const caller: MemoryCallerContext = params.context ?? {
     authority: { kind: "host", operation: "project-memory-bootstrap" },
@@ -295,32 +370,44 @@ async function loadProjectMemoryBootstrap(
   };
   const context: MemoryCallerContext = {
     authority: caller.authority,
-    signal: caller.signal,
+    signal,
     assertCurrent() {
       if (!active) {
         throw new Error("project memory request has ended");
       }
-      budget.assertCurrent();
+      signal.throwIfAborted();
       assertCallerCurrent();
     },
+  };
+  const assertNativeRecallCurrent = () => {
+    context.assertCurrent();
+    if (!isWithinRecallBudget()) {
+      throw new ProjectMemoryBudgetExpiredError("optional project recall budget expired");
+    }
   };
   let provider: MemoryProviderHandle | null = null;
   let lines: string[] = [];
   const selectedPluginId = normalizePluginsConfig(params.cfg.plugins).slots.memory;
   try {
-    const [{ getActiveMemoryProviderCore }, { assertMemoryCallerCurrent }] = await Promise.all([
+    phases.mark("project-memory.imports");
+    const [
+      { getActiveMemoryProviderCore },
+      { assertMemoryCallerCurrent },
+      { withMemoryCandidateAdmission },
+    ] = await Promise.all([
       import("../plugins/memory-runtime.js"),
       import("../plugins/memory-audience.js"),
+      import("../plugins/memory-provider-adapter.js"),
     ]);
     assertCallerCurrent = () => assertMemoryCallerCurrent(caller);
-    budget.assertCurrent();
+    phases.mark("project-memory.provider");
+    assertNativeRecallCurrent();
     const lookup = await getActiveMemoryProviderCore({
       cfg: params.cfg,
       agentId: params.agentId,
       context,
     });
     provider = lookup.provider;
-    budget.assertCurrent();
     if (!lookup.provider) {
       log.debug(
         `project memory recall denied by ${lookup.providerId ?? selectedPluginId ?? "selected memory plugin"}: ${lookup.error ?? "provider unavailable"}`,
@@ -329,18 +416,26 @@ async function loadProjectMemoryBootstrap(
       lookup.provider.candidates &&
       lookup.provider.capabilities.candidates.includes("project")
     ) {
-      const results = await lookup.provider.candidates({
-        kind: "project",
+      phases.mark("project-memory.candidates");
+      const { provider: openedProvider } = lookup;
+      const request = {
+        kind: "project" as const,
         // buildProjectMemoryBootstrap applies the all-of key check when the provider cannot filter.
-        ...(lookup.provider.capabilities.projectFilter
+        ...(openedProvider.capabilities.projectFilter
           ? { activeProjectKeys: [...params.activeProjectKeys] }
           : {}),
         limit: 48,
-      });
-      context.assertCurrent();
+      };
+      const results = await withMemoryCandidateAdmission(request, assertNativeRecallCurrent, () =>
+        openedProvider.candidates!(request),
+      );
+      phases.mark("project-memory.authority");
+      assertNativeRecallCurrent();
+      phases.mark("project-memory.render");
       lines = buildProjectMemoryBootstrap({
         entries: results.hits,
         activeProjectKeys: params.activeProjectKeys,
+        contextFiles: params.contextFiles,
       });
     } else {
       log.debug(
@@ -348,11 +443,14 @@ async function loadProjectMemoryBootstrap(
       );
     }
   } catch (error) {
-    log.debug(
-      `project memory recall failed for ${selectedPluginId ?? "selected memory plugin"}: ${String(error)}`,
-    );
+    if (!(error instanceof ProjectMemoryBudgetExpiredError)) {
+      log.debug(
+        `project memory recall failed for ${selectedPluginId ?? "selected memory plugin"}: ${String(error)}`,
+      );
+    }
     lines = [];
   } finally {
+    phases.mark("project-memory.close");
     active = false;
     try {
       await provider?.close();
@@ -364,21 +462,17 @@ async function loadProjectMemoryBootstrap(
       lines = [];
     }
   }
-  try {
-    // Cleanup may yield after selection; the owning run and its audience still control release.
-    budget.assertCurrent();
-    assertCallerCurrent();
-    return lines;
-  } catch (error) {
-    log.debug(
-      `project memory recall denied after provider close for ${selectedPluginId ?? "selected memory plugin"}: ${String(error)}`,
-    );
-    return [];
-  }
-}
-
-export function buildProjectMemoryWriteInstruction(projectKey: string | null | undefined): string {
-  return projectKey && !/[\r\n<>]/u.test(projectKey)
-    ? `For every repository-specific memory entry you write, add <!-- project: ${projectKey} --> on the same line. Do not project-scope user-level preferences, standing intents, or facts that are not specific to this repository.`
-    : "";
+  phases.mark("project-memory.publish");
+  return () => {
+    try {
+      // Cleanup and diagnostics may yield; the caller and audience still control release.
+      assertCallerCurrent();
+      return isWithinRecallBudget() ? lines : [];
+    } catch (error) {
+      log.debug(
+        `project memory recall denied after provider close for ${selectedPluginId ?? "selected memory plugin"}: ${String(error)}`,
+      );
+      return [];
+    }
+  };
 }

@@ -6,7 +6,7 @@ import {
   trackSqliteStatementExecutions,
 } from "../../test/helpers/sqlite-statement-execution-counter.js";
 import { useAutoCleanupTempDirTracker } from "../../test/helpers/temp-dir.js";
-import { assertSqliteSchemaContains } from "../infra/sqlite-schema-contract.js";
+import { assertSqliteSchemaContains } from "../infra/sqlite-schema-contract.test-support.js";
 import * as operationAdmission from "../infra/sqlite-worker-operation-admission.js";
 import {
   closeOpenClawStateDatabaseAsync,
@@ -15,6 +15,7 @@ import {
 } from "../state/openclaw-state-db.js";
 import { OPENCLAW_STATE_MAINTENANCE_SCHEMA_COMPATIBILITY } from "../state/openclaw-state-schema-compatibility.js";
 import { OPENCLAW_STATE_SCHEMA_SQL } from "../state/openclaw-state-schema.js";
+import { requireNativeSqliteDatabase } from "../test-utils/native-sqlite.js";
 import { NodeWorkerJournalWorker } from "./node-worker-journal-worker.js";
 import {
   NodeWorkerLaunchStore,
@@ -30,10 +31,7 @@ import {
 import * as processIdentity from "./node-worker-process-identity.js";
 import { createNodeWorkerSupervisor } from "./node-worker-supervisor.js";
 import { NodeWorkerTurnStore } from "./node-worker-turn-store.js";
-import {
-  readNodeWorkerTurnJournalSnapshotInDatabase,
-  NodeWorkerTurnKernel,
-} from "./node-worker-turn-store.kernel.js";
+import { NodeWorkerTurnKernel } from "./node-worker-turn-store.kernel.js";
 
 const DAY_MS = 24 * 60 * 60 * 1_000;
 const NOW_MS = 10 * DAY_MS;
@@ -113,11 +111,14 @@ describe("node worker turn journal", () => {
       const admission = vi
         .spyOn(operationAdmission, "requestSqliteWorkerOperationAdmission")
         .mockImplementation(() => {});
-      const reads = trackSqliteStatementExecutions(database.db, ["receipt"], (sql) =>
-        sql.startsWith("select ") &&
-        (sql.includes('from "node_worker_turns"') || sql.includes('from "node_worker_launches"'))
-          ? "receipt"
-          : null,
+      const reads = trackSqliteStatementExecutions(
+        requireNativeSqliteDatabase(database.db),
+        ["receipt"],
+        (sql) =>
+          sql.startsWith("select ") &&
+          (sql.includes('from "node_worker_turns"') || sql.includes('from "node_worker_launches"'))
+            ? "receipt"
+            : null,
       );
       try {
         const result = operation();
@@ -144,108 +145,66 @@ describe("node worker turn journal", () => {
     expect(finished).toEqual(await f.turns.get(f.next.launchId));
   });
 
-  it("reads a physical owner before any turn table exists", async () => {
-    const f = await fixture({ pid: 17, startTime: 23 });
-    const pathname = openOpenClawStateDatabase({ env: f.env }).path;
-    const reader = new DatabaseSync(pathname, { readOnly: true });
-    const query = { turnId: f.first.launchId, ownerLaunchId: f.first.launchId };
-    try {
-      expect(
-        reader.prepare("SELECT name FROM sqlite_schema WHERE name = 'node_worker_turns'").get(),
-      ).toBeUndefined();
-      const snapshot = readNodeWorkerTurnJournalSnapshotInDatabase(reader, query);
-      expect(snapshot?.turn).toBeUndefined();
-      expect(snapshot?.owner).toMatchObject({ launchId: f.first.launchId, state: "pending" });
-      expect(await f.turns.snapshot(query)).toEqual(snapshot);
-    } finally {
-      reader.close();
-    }
-  });
-
-  it("reads logical turn and physical owner separately from a read-only connection", async () => {
-    const f = await fixture({ pid: 17, startTime: 23 });
-    await f.start();
-    await f.finish();
-    await f.turns.claim({ claim: f.next, ...f.owner, nowMs: NOW_MS + 1 });
-    const pathname = openOpenClawStateDatabase({ env: f.env }).path;
-    const reader = new DatabaseSync(pathname, { readOnly: true });
-    try {
-      const snapshot = readNodeWorkerTurnJournalSnapshotInDatabase(reader, {
-        turnId: f.next.launchId,
-        ownerLaunchId: f.first.launchId,
-      });
-      expect(snapshot?.turn).toMatchObject({
-        turnId: f.next.launchId,
-        ownerLaunchId: f.first.launchId,
-        planHash: f.next.planHash,
-        runId: f.next.runId,
-        state: "running",
-      });
-      expect(snapshot?.owner).toMatchObject({
-        launchId: f.first.launchId,
-        gatewayNamespace: f.first.gatewayNamespace,
-        environmentId: f.first.environmentId,
-        sessionId: f.first.sessionId,
-        ownerEpoch: f.first.ownerEpoch,
-        placementGeneration: f.first.placementGeneration,
-        state: "running",
-        supervisor: f.supervisor,
-        worker: f.supervisor,
-        workerCleanupMode: "process-group",
-        workerLineageSettled: false,
-      });
-      expect(snapshot?.turn).not.toHaveProperty("supervisor");
-      expect(snapshot?.owner).not.toHaveProperty("ownerLaunchId");
-      const mutableQuery = { turnId: f.next.launchId, ownerLaunchId: f.first.launchId };
-      const pendingSnapshot = f.turns.snapshot(mutableQuery);
-      mutableQuery.turnId = "absent-turn";
-      expect(await pendingSnapshot).toEqual(snapshot);
-      expect(
-        readNodeWorkerTurnJournalSnapshotInDatabase(reader, {
-          turnId: "absent-turn",
-          ownerLaunchId: "absent-owner",
-        }),
-      ).toBeUndefined();
-      expect(() =>
-        readNodeWorkerTurnJournalSnapshotInDatabase(reader, {
-          turnId: f.next.launchId,
-          ownerLaunchId: "stale-owner",
-        }),
-      ).toThrow("different physical owner");
-    } finally {
-      reader.close();
-    }
-  });
-
-  it("leaves an unfinished logical turn unchanged when its physical owner is terminal", async () => {
-    const f = await fixture({ pid: 17, startTime: 23 });
-    await f.start();
-    const opened = openOpenClawStateDatabase({ env: f.env });
-    opened.db
-      .prepare(
-        "UPDATE node_worker_launches SET state = 'interrupted', error_text = 'physical owner exited', completed_at_ms = ?, updated_at_ms = ? WHERE launch_id = ?",
-      )
-      .run(NOW_MS + 1, NOW_MS + 1, f.first.launchId);
-    const reader = new DatabaseSync(opened.path, { readOnly: true });
-    try {
-      const snapshot = readNodeWorkerTurnJournalSnapshotInDatabase(reader, {
-        turnId: f.first.launchId,
-        ownerLaunchId: f.first.launchId,
-      });
-      expect(snapshot?.turn?.state).toBe("running");
-      expect(snapshot?.owner.state).toBe("interrupted");
-      expect(
-        await f.turns.snapshot({ turnId: f.first.launchId, ownerLaunchId: f.first.launchId }),
-      ).toEqual(snapshot);
-      expect(
-        reader
-          .prepare("SELECT state FROM node_worker_turns WHERE turn_id = ?")
-          .get(f.first.launchId),
-      ).toEqual({ state: "running" });
-    } finally {
-      reader.close();
-    }
-  });
+  it.each(["completed", "failed", "interrupted", "cancelled"] satisfies NodeWorkerTerminalState[])(
+    "returns the settled postimage without rereading when a predecessor leaves its owner %s",
+    async (state) => {
+      const f = await fixture();
+      await f.start();
+      const completed = await f.finish();
+      await f.turns.claim({ claim: f.next, ...f.owner, nowMs: NOW_MS + 2 });
+      const database = openOpenClawStateDatabase({ env: f.env });
+      const predecessor = new DatabaseSync(database.path);
+      try {
+        predecessor
+          .prepare(
+            "UPDATE node_worker_launches SET state = ?, result_json = ?, error_text = ?, completed_at_ms = ?, updated_at_ms = ? WHERE launch_id = ?",
+          )
+          .run(
+            state,
+            state === "completed" ? "{}" : null,
+            state === "completed" ? null : "predecessor cleanup",
+            NOW_MS + 1,
+            NOW_MS + 1,
+            f.first.launchId,
+          );
+      } finally {
+        predecessor.close();
+      }
+      const kernel = new NodeWorkerTurnKernel({ database, env: f.env });
+      const admission = vi
+        .spyOn(operationAdmission, "requestSqliteWorkerOperationAdmission")
+        .mockImplementation(() => {});
+      const reads = trackSqliteStatementExecutions(
+        requireNativeSqliteDatabase(database.db),
+        ["receipt"],
+        (sql) =>
+          sql.startsWith("select ") &&
+          (sql.includes('from "node_worker_turns"') || sql.includes('from "node_worker_launches"'))
+            ? "receipt"
+            : null,
+      );
+      let settled;
+      try {
+        settled = kernel.get(f.next.launchId);
+        expect(settled).toMatchObject({
+          state: state === "completed" ? "interrupted" : state,
+          resultJson: null,
+          errorText:
+            state === "completed"
+              ? "node worker stopped before its turn completed"
+              : "predecessor cleanup",
+          completedAtMs: NOW_MS + 2,
+          updatedAtMs: NOW_MS + 2,
+        });
+        expect.soft(reads.counts.receipt).toBe(2);
+      } finally {
+        reads.restore();
+        admission.mockRestore();
+      }
+      expect(await f.turns.get(f.next.launchId)).toEqual(settled);
+      expect(await f.turns.get(f.first.launchId)).toEqual(completed);
+    },
+  );
 
   it("reads and replays durable receipts after supervisor shutdown without restarting recovery", async () => {
     const unexpected = () => {
@@ -535,15 +494,6 @@ describe("node worker turn journal", () => {
       { turn_id: f.next.launchId },
     ]);
     expect((await f.launches.get(f.first.launchId))?.state).toBe("running");
-    const prunedSnapshot = await f.turns.snapshot({
-      turnId: f.first.launchId,
-      ownerLaunchId: f.first.launchId,
-    });
-    expect(prunedSnapshot?.turn).toBeUndefined();
-    expect(prunedSnapshot?.owner).toMatchObject({
-      launchId: f.first.launchId,
-      state: "running",
-    });
     expect(await f.launches.nonterminalCount()).toBe(1);
     await f.finish(f.next);
     await expect(

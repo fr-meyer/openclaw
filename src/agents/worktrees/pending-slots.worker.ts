@@ -1,28 +1,34 @@
-import type { DatabaseSync } from "node:sqlite";
 import { safeParseJsonRecord } from "@openclaw/normalization-core/json-coercion";
 import { Value } from "typebox/value";
 import { WorktreeRecordSchema } from "../../../packages/gateway-protocol/src/schema/worktrees.js";
 import { executeSqliteQuerySync, getNodeSqliteKysely } from "../../infra/kysely-sync.js";
+import type { EngineConnection } from "../../infra/sql-connection.js";
 import {
   parseStateLeaseProcessOwner,
   readStateLeaseProcessOwnerStatus,
   type StateLeaseProcessOwner,
 } from "../../infra/state-lease-process-owner.js";
+import { tableExists } from "../../state/openclaw-state-db-schema-helpers.js";
 import type { DB } from "../../state/openclaw-state-db.generated.js";
 import type { OpenClawStateLeaseIdentity } from "../../state/openclaw-state-lease.types.js";
+import type { WorkerOperationHandlers } from "../../state/worker-operation-registry.js";
 import { WORKTREE_CREATE_LEASE_SCOPE, WORKTREE_MUTATION_LEASE_SCOPE } from "./capacity-contract.js";
-import { listRegistryWorktreesInDatabase } from "./registry-read.kernel.js";
+import {
+  getRegistryWorktreeInDatabase,
+  listRegistryWorktreesInDatabase,
+} from "./registry-read.kernel.js";
 import type { ManagedWorktreeRecord } from "./types.js";
 
 const PENDING_SCOPE = "core:managed-worktrees:pending-slots";
-const query = (db: DatabaseSync) => getNodeSqliteKysely<Pick<DB, "state_leases" | "worktrees">>(db);
+const query = (db: EngineConnection) =>
+  getNodeSqliteKysely<Pick<DB, "state_leases" | "worktrees">>(db);
 
 export type PendingWorktreeSlot = {
   record: ManagedWorktreeRecord;
   state: "pending" | "recovering";
 };
 
-function readSlots(db: DatabaseSync) {
+function readSlots(db: EngineConnection) {
   return executeSqliteQuerySync(
     db,
     query(db).selectFrom("state_leases").selectAll().where("scope", "=", PENDING_SCOPE),
@@ -58,7 +64,7 @@ function isPendingRecord(value: unknown): value is ManagedWorktreeRecord {
 }
 
 /** One statement observes publication as either pending or live, never neither or both. */
-export function readWorktreeSlotCountInDatabase(db: DatabaseSync): number {
+function readWorktreeSlotCountInDatabase(db: EngineConnection): number {
   const k = query(db);
   const rows = executeSqliteQuerySync(
     db,
@@ -88,7 +94,11 @@ export function readWorktreeSlotCountInDatabase(db: DatabaseSync): number {
   );
 }
 
-export function readPendingWorktreesInDatabase(db: DatabaseSync): PendingWorktreeSlot[] {
+function readPendingWorktreesInDatabase(db: EngineConnection): PendingWorktreeSlot[] {
+  // Backup discovery precedes schema validation; an absent lease table has no pending paths.
+  if (!tableExists(db, "state_leases")) {
+    return [];
+  }
   return readSlots(db).map(({ record, state }) => ({ record, state }));
 }
 
@@ -102,7 +112,7 @@ function assertPendingWorktreeMutationLease(
 }
 
 export function reservePendingWorktreeInDatabase(
-  db: DatabaseSync,
+  db: EngineConnection,
   value: { record: ManagedWorktreeRecord; owner: StateLeaseProcessOwner },
   leases: readonly OpenClawStateLeaseIdentity[] = [],
 ): void {
@@ -120,13 +130,16 @@ export function reservePendingWorktreeInDatabase(
       state: "pending",
     })),
   ];
+  // Explicit restores may revive older checkouts alongside their owner's current one.
+  const restoring = getRegistryWorktreeInDatabase(db, record.id)?.removedAt !== undefined;
   if (
     slots.some(
       ({ record: current, state }) =>
         current.id === record.id ||
         current.path === record.path ||
         (current.repoFingerprint === record.repoFingerprint && current.name === record.name) ||
-        (state !== "recovering" &&
+        (!restoring &&
+          state !== "recovering" &&
           record.ownerId !== undefined &&
           current.ownerKind === record.ownerKind &&
           current.ownerId === record.ownerId),
@@ -151,8 +164,27 @@ export function reservePendingWorktreeInDatabase(
   );
 }
 
+function retainCheckoutForRecovery(
+  db: EngineConnection,
+  slot: ReturnType<typeof decodeSlot>,
+): void {
+  // Reclaim admission only: native children may still write the retained checkout.
+  executeSqliteQuerySync(
+    db,
+    query(db)
+      .updateTable("state_leases")
+      .set({
+        payload_json: JSON.stringify({ ...slot, state: "recovering" }),
+        updated_at: Date.now(),
+      })
+      .where("scope", "=", PENDING_SCOPE)
+      .where("lease_key", "=", slot.record.id)
+      .where("owner", "=", slot.record.id),
+  );
+}
+
 export function recoverPendingWorktreesInDatabase(
-  db: DatabaseSync,
+  db: EngineConnection,
   _input: undefined,
   leases: readonly OpenClawStateLeaseIdentity[] = [],
 ): void {
@@ -165,28 +197,23 @@ export function recoverPendingWorktreesInDatabase(
     if (slot.state !== "pending" || readStateLeaseProcessOwnerStatus(slot.owner) !== "dead") {
       continue;
     }
-    // Reclaim admission only: native children may still write the retained checkout.
-    executeSqliteQuerySync(
-      db,
-      query(db)
-        .updateTable("state_leases")
-        .set({
-          payload_json: JSON.stringify({ ...slot, state: "recovering" }),
-          updated_at: Date.now(),
-        })
-        .where("scope", "=", PENDING_SCOPE)
-        .where("lease_key", "=", slot.record.id)
-        .where("owner", "=", slot.record.id),
-    );
+    retainCheckoutForRecovery(db, slot);
   }
 }
 
 export function releasePendingWorktreeInDatabase(
-  db: DatabaseSync,
-  { id }: { id: string },
+  db: EngineConnection,
+  { id, retainCheckout }: { id: string; retainCheckout?: boolean },
   leases: readonly OpenClawStateLeaseIdentity[] = [],
 ): void {
   assertPendingWorktreeMutationLease(id, leases);
+  if (retainCheckout) {
+    const slot = readSlots(db).find((candidate) => candidate.record.id === id);
+    if (slot?.state === "pending") {
+      retainCheckoutForRecovery(db, slot);
+    }
+    return;
+  }
   executeSqliteQuerySync(
     db,
     query(db)
@@ -198,7 +225,7 @@ export function releasePendingWorktreeInDatabase(
 }
 
 export function publishPendingWorktreeInDatabase(
-  db: DatabaseSync,
+  db: EngineConnection,
   id: string,
   record: ManagedWorktreeRecord,
   leases: readonly OpenClawStateLeaseIdentity[] = [],
@@ -226,3 +253,14 @@ export function publishPendingWorktreeInDatabase(
   }
   releasePendingWorktreeInDatabase(db, { id }, leases);
 }
+
+export const pendingWorktreeReadOperations = {
+  "worktrees.slotCount": (_input: undefined, db) => ({
+    type: "worktrees.slotCount" as const,
+    count: readWorktreeSlotCountInDatabase(db),
+  }),
+  "worktrees.pendingSlots": (_input: undefined, db) => ({
+    type: "worktrees.pendingSlots" as const,
+    records: readPendingWorktreesInDatabase(db),
+  }),
+} satisfies WorkerOperationHandlers<EngineConnection>;

@@ -1,5 +1,7 @@
 import fs from "node:fs";
 import nodePath from "node:path";
+import { note } from "../../packages/terminal-core/src/note.js";
+import { restoreDoctorConfigReferences } from "../commands/doctor/shared/config-flow-steps.js";
 import { shouldSkipLegacyUpdateDoctorConfigWrite } from "../commands/doctor/shared/update-phase.js";
 import { ConfigWritePostCommitError } from "../config/io.write-errors.js";
 import { resolveIsConfigReadOnly, resolveIsNixMode } from "../config/paths.js";
@@ -12,6 +14,12 @@ import {
   runUpdateDoctorIncludeWrite,
 } from "../infra/update-doctor-result.js";
 import { resolveUpdateRehearsalRoot } from "../infra/update-rehearsal-paths.js";
+import { readPluginDoctorContracts } from "../plugins/doctor-contract-registry.js";
+import {
+  cronModelRefsAfterConfigWriteParams,
+  hasInitialConfigWrite,
+  planConfigWrite,
+} from "./doctor-health-contribution-runners.config-plan.js";
 import type { DoctorHealthFlowContext } from "./doctor-health-contribution-types.js";
 import {
   isUpdateDoctorRun,
@@ -53,6 +61,7 @@ export async function runWriteConfigHealth(
     return false;
   }
   const { applyWizardMetadata } = await import("../commands/onboard-helpers.js");
+  const { copyConfigResolutionFactsThroughRewrite } = await import("../config/resolution-facts.js");
   const { ConfigMutationConflictError, readConfigFileSnapshot, transformConfigFile } =
     await import("../config/config.js");
   const { collectChangedConfigPaths } = await import("../config/include-write-boundary.js");
@@ -65,10 +74,9 @@ export async function runWriteConfigHealth(
   const { recordDoctorHealthWarnings } = await import("./doctor-health-contribution.js");
   const { logConfigUpdated } = await import("../config/logging.js");
   const { shortenHomePath } = await import("../utils.js");
-  const configResultWritePending =
-    ctx.configResult.shouldWriteConfig === true && ctx.configResultWriteCommitted !== true;
-  const shouldWriteConfig =
-    configResultWritePending || JSON.stringify(ctx.cfg) !== JSON.stringify(ctx.cfgForPersistence);
+  const providerRenames = ctx.configResult.providerRenames ?? [];
+  const { providerRenamePending, configResultWritePending, shouldWriteConfig } =
+    planConfigWrite(ctx);
   if (resolveIsConfigReadOnly(ctx.env ?? process.env)) {
     if (shouldWriteConfig) {
       const { reportDoctorExternalConfigRepairs } = await import("./doctor-external-config.js");
@@ -79,19 +87,71 @@ export async function runWriteConfigHealth(
       return false;
     }
   }
+  if (shouldWriteConfig && shouldSkipLegacyUpdateDoctorConfigWrite(ctx.env ?? process.env)) {
+    ctx.runtime.log("Skipping doctor config write during legacy update handoff.");
+    return false;
+  }
+  if (providerRenamePending) {
+    // Static imports initialize session/runtime owners during config-only reads with no rename.
+    const { maybeRepairCodexSessionRoutes } =
+      await import("../commands/doctor/shared/codex-route-session-repair.js");
+    const { maybeRepairProviderRenameCronJobs } =
+      await import("../commands/doctor/shared/provider-rename-state.js");
+    const { applyProviderRenames } = await import("../commands/doctor/shared/provider-rename.js");
+    const renamedCron = await maybeRepairProviderRenameCronJobs({
+      renames: providerRenames,
+      env: ctx.env,
+    });
+    noteDoctorRepairResult(renamedCron);
+    const renamedSessions = await maybeRepairCodexSessionRoutes({
+      cfg: ctx.cfg,
+      providerRenames,
+      providerRenameOnly: true,
+      env: ctx.env,
+      shouldRepair: true,
+    });
+    noteDoctorRepairResult(renamedSessions);
+    if (renamedCron.warnings.length > 0 || renamedSessions.warnings.length > 0) {
+      throw new Error(
+        "Provider references could not be fully repaired. Config was preserved; rerun openclaw doctor --fix.",
+      );
+    }
+    const migration = applyProviderRenames(ctx.cfg, providerRenames);
+    copyConfigResolutionFactsThroughRewrite(ctx.cfg, migration.config);
+    ctx.cfg = migration.config;
+    if (migration.changes.length > 0) {
+      ctx.configResult.pendingChangePanels = [
+        ...(ctx.configResult.pendingChangePanels ?? []),
+        migration.changes.join("\n"),
+      ];
+    }
+  }
   if (shouldWriteConfig) {
     const updateDoctorRun = isUpdateDoctorRun(ctx.env ?? process.env);
-    const { restoreDoctorConfigEnvRefs } =
-      await import("../commands/doctor/shared/config-flow-steps.js");
+    const { readDeferredPluginMigrationsAsync } =
+      await import("../infra/deferred-plugin-migrations.js");
+    const deferredPluginMigrations = await readDeferredPluginMigrationsAsync({
+      env: ctx.env ?? process.env,
+    });
+    let contracts = await readPluginDoctorContracts({
+      config: ctx.cfg,
+      surface: "configRepair",
+      deferredPluginMigrations,
+    });
     const { prepareDoctorConfigWriteStage } =
       await import("../commands/doctor/shared/roster-include-write.js");
     let stageSnapshot = configResultWritePending
-      ? await readConfigFileSnapshot({ observe: false, skipPluginValidation: true })
+      ? await readConfigFileSnapshot({
+          observe: false,
+          skipPluginValidation: true,
+          deferredPluginMigrations,
+        })
       : undefined;
     let stage = stageSnapshot
       ? prepareDoctorConfigWriteStage({
           snapshot: stageSnapshot,
-          nextConfig: restoreDoctorConfigEnvRefs(
+          nextConfig: restoreDoctorConfigReferences(
+            contracts,
             ctx.cfg,
             ctx.configResult.referenceSource,
             ctx.configResult.explicitSetPaths,
@@ -108,14 +168,12 @@ export async function runWriteConfigHealth(
       ctx.configResult.skipWizardMetadataForIncludeWrite !== true &&
       !resolveUpdateRehearsalRoot(ctx.env ?? process.env)
     ) {
-      ctx.cfg = applyWizardMetadata(ctx.cfg, {
+      const config = applyWizardMetadata(ctx.cfg, {
         command: "doctor",
         mode: resolveDoctorMode(ctx.cfg),
       });
-    }
-    if (shouldSkipLegacyUpdateDoctorConfigWrite(ctx.env ?? process.env)) {
-      ctx.runtime.log("Skipping doctor config write during legacy update handoff.");
-      return false;
+      copyConfigResolutionFactsThroughRewrite(ctx.cfg, config);
+      ctx.cfg = config;
     }
     const legacyParentVersionOverride =
       resolveLegacyParentVersionOverride(ctx).lastTouchedVersionOverride;
@@ -124,7 +182,7 @@ export async function runWriteConfigHealth(
     const { assertInstalledPluginIdRecoveryCurrent } =
       await import("../commands/doctor/shared/installed-plugin-id-recovery.js");
     const installedPluginIdRecovery = ctx.configResult.referenceSource?.installedPluginIdRecovery;
-    let committed: Awaited<ReturnType<typeof transformConfigFile>>;
+    let committed: Awaited<ReturnType<typeof transformConfigFile<string | undefined>>>;
     let stagedWriteCommitted = false;
     try {
       while (stage && stageSnapshot) {
@@ -177,6 +235,7 @@ export async function runWriteConfigHealth(
         const savedStage = await readConfigFileSnapshot({
           observe: false,
           skipPluginValidation: true,
+          deferredPluginMigrations,
         });
         if (
           savedStage.path !== ctx.configResult.confirmedConfigSource?.path ||
@@ -214,14 +273,24 @@ export async function runWriteConfigHealth(
         });
       }
       const { path, hash } = confirmedConfigSource;
-      const nextConfig = restoreDoctorConfigEnvRefs(
+      contracts = await readPluginDoctorContracts({
+        config: ctx.cfg,
+        surface: "configRepair",
+        deferredPluginMigrations,
+      });
+      const nextConfig = restoreDoctorConfigReferences(
+        contracts,
         ctx.cfg,
         ctx.configResult.referenceSource,
         ctx.configResult.explicitSetPaths,
       );
       const authority = getUpdateDoctorConfigWriteAuthority(ctx.configPath);
       const includeSnapshot = authority
-        ? await readConfigFileSnapshot({ skipPluginValidation: updateDoctorRun, observe: false })
+        ? await readConfigFileSnapshot({
+            skipPluginValidation: updateDoctorRun,
+            observe: false,
+            deferredPluginMigrations,
+          })
         : undefined;
       const resolveIncludeBoundary = (
         snapshot: Awaited<ReturnType<typeof readConfigFileSnapshot>>,
@@ -260,8 +329,11 @@ export async function runWriteConfigHealth(
               ctx.env ?? process.env,
             );
             assertCurrent();
+            const currentBoundary =
+              includeBoundary || snapshot.includeProvenance?.length
+                ? resolveIncludeBoundary(snapshot)
+                : null;
             if (includeBoundary) {
-              const currentBoundary = resolveIncludeBoundary(snapshot);
               // baseHash fences authored bytes and include targets. Resolved values may
               // legitimately change with the environment while this plan still owns the revision.
               if (!isDeepStrictEqual(currentBoundary, includeBoundary)) {
@@ -282,10 +354,11 @@ export async function runWriteConfigHealth(
             for (const change of cronOwnerChanges) {
               ctx.runtime.log(change);
             }
-            return { nextConfig };
+            return { nextConfig, result: currentBoundary?.includePath };
           },
           afterWrite: { mode: "auto" },
           writeOptions: {
+            deferredPluginMigrations,
             assertCurrent,
             ...(installedPluginIdRecovery?.size
               ? {
@@ -366,7 +439,6 @@ export async function runWriteConfigHealth(
         keys: [],
       });
       if (error instanceof ConfigMutationConflictError) {
-        const { note } = await import("../../packages/terminal-core/src/note.js");
         note(
           [
             "The config changed after Doctor prepared these repairs.",
@@ -393,7 +465,6 @@ export async function runWriteConfigHealth(
         // The candidate mixed an include-owned repair with root-owned changes; the
         // writer keeps every file intact and names the include boundary, plus its
         // file when the root file authors the directive, to repair first.
-        const { note } = await import("../../packages/terminal-core/src/note.js");
         const targets = error.includeTargets ?? [];
         const includedFile =
           targets.length === 0
@@ -410,11 +481,8 @@ export async function runWriteConfigHealth(
         return false;
       }
       if (isConfigValidationFailedError(error)) {
-        const { note } = await import("../../packages/terminal-core/src/note.js");
         const { formatConfigIssueLines } = await import("../config/issue-format.js");
-        const issueLines = Array.isArray(error.issues)
-          ? formatConfigIssueLines(error.issues, "-", { normalizeRoot: true })
-          : [error.message];
+        const issueLines = formatConfigIssueLines(error.issues, "-", { normalizeRoot: true });
         note(
           [
             "Doctor could not apply config fixes: the repaired config still fails validation.",
@@ -430,7 +498,6 @@ export async function runWriteConfigHealth(
       if (!isCronOwnerWriteRefusalError(error)) {
         throw error;
       }
-      const { note } = await import("../../packages/terminal-core/src/note.js");
       note(
         [
           error.message,
@@ -448,11 +515,12 @@ export async function runWriteConfigHealth(
       path: committed.path,
       hash: committed.persistedHash,
     };
+    // A later config commit needs cron repair against that newly durable config.
+    ctx.postConfigWriteRepairsCommitted = false;
     // The atomic write committed: repair panels queued by the config flow are now
     // true statements about disk state, so print them exactly once.
     const pendingChangePanels = ctx.configResult.pendingChangePanels;
     if (pendingChangePanels?.length) {
-      const { note } = await import("../../packages/terminal-core/src/note.js");
       for (const panel of pendingChangePanels) {
         note(panel, "Doctor changes");
         for (const message of panel.split("\n")) {
@@ -470,11 +538,32 @@ export async function runWriteConfigHealth(
         pending: getDeferredPluginMigrationConfigFacts(committed.nextConfig) ?? [],
       }),
     );
-    if (ctx.configResult.shouldWriteConfig === true) {
+    if (ctx.configResult.shouldWriteConfig === true || providerRenamePending) {
       ctx.configResultWriteCommitted = true;
     }
-    // logConfigUpdated already prints the `.bak` backup line when it exists.
-    logConfigUpdated(ctx.runtime);
+    delete ctx.configResult.providerRenames;
+    const includePath = committed.result;
+    const writtenPath = includePath
+      ? nodePath.resolve(nodePath.dirname(committed.path), includePath)
+      : committed.path;
+    let backupPath: string | undefined;
+    if (ctx.originalCapture) {
+      const { readVerifiedOriginalConfigPath } =
+        await import("../infra/update-recovery-backup-reader.js");
+      backupPath = await readVerifiedOriginalConfigPath(ctx.originalCapture, includePath).catch(
+        (error: unknown) => {
+          createSubsystemLogger("doctor").debug(formatErrorMessage(error));
+          return undefined;
+        },
+      );
+    }
+    logConfigUpdated(ctx.runtime, {
+      path: writtenPath,
+      backupPath: backupPath ?? false,
+      suffix: backupPath
+        ? undefined
+        : "(original backup unavailable; check the rolling .bak history)",
+    });
     const preUpdateSnapshotPath = `${ctx.configPath}.pre-update`;
     if (updateDoctorRun && fs.existsSync(preUpdateSnapshotPath)) {
       ctx.runtime.log(
@@ -488,7 +577,6 @@ export async function runWriteConfigHealth(
   }
   const billingWarnings = ctx.configResult.modelBillingRouteWarnings;
   if (billingWarnings?.length) {
-    const { note } = await import("../../packages/terminal-core/src/note.js");
     const log = createSubsystemLogger("doctor");
     note(billingWarnings.join("\n"), "Billing route changes");
     for (const warning of billingWarnings) {
@@ -504,49 +592,29 @@ export async function runWriteConfigHealth(
   if (ctx.configResult.retiredPhoneControlStateCleanupPending === true) {
     const { finalizeRetiredPhoneControlCleanup } =
       await import("../commands/doctor-retired-phone-control.js");
-    const { note } = await import("../../packages/terminal-core/src/note.js");
     const cleanup = await finalizeRetiredPhoneControlCleanup({ env: ctx.env ?? process.env });
-    noteDoctorRepairResult(cleanup, note);
+    noteDoctorRepairResult(cleanup);
   }
-  if (
-    (!ctx.prompter.shouldRepair &&
-      !ctx.configResult.openAICodexAuthProfileIdMap?.size &&
-      ctx.configResult.shouldRepairCronCodexModelRefsAfterConfigWrite !== true) ||
-    ctx.postConfigWriteRepairsCommitted === true
-  ) {
+  const cron = cronModelRefsAfterConfigWriteParams(ctx);
+  if (!cron) {
     return true;
   }
   // The config write above must finish before cron rows are rewritten against
   // the now-durable model policy; otherwise a failed write could corrupt them.
   const { repairCronCodexModelRefsAfterConfigWrite } =
     await import("../commands/doctor/cron/legacy-repair.js");
-  const result = await repairCronCodexModelRefsAfterConfigWrite({
-    cfg: ctx.cfg,
-    migrateCodexModelRefs:
-      ctx.prompter.shouldRepair ||
-      ctx.configResult.shouldRepairCronCodexModelRefsAfterConfigWrite === true,
-    ...(ctx.configResult.retiredModelRefConfig
-      ? { retiredModelRefConfig: ctx.configResult.retiredModelRefConfig }
-      : {}),
-    repairRetiredModelRefs: ctx.prompter.shouldRepair,
-    authProfileIdMap: ctx.configResult.openAICodexAuthProfileIdMap,
-    ...(ctx.configResult.blockedCodexModelIdentities?.length
-      ? { blockedModelIdentities: new Set(ctx.configResult.blockedCodexModelIdentities) }
-      : {}),
-  });
+  const result = await repairCronCodexModelRefsAfterConfigWrite(cron);
   ctx.postConfigWriteRepairsCommitted = true;
-  const { note } = await import("../../packages/terminal-core/src/note.js");
-  noteDoctorRepairResult(result, note);
+  if (result.warnings.length > 0) {
+    ctx.retirementOnly = false;
+  }
+  noteDoctorRepairResult(result);
   return true;
 }
 
 /** Commits the finalized config-flow candidate before fallible health diagnostics start. */
 export async function runInitialConfigWriteHealth(ctx: DoctorHealthFlowContext): Promise<void> {
-  if (
-    ctx.configResult.shouldWriteConfig !== true &&
-    !ctx.configResult.modelBillingRouteWarnings?.length &&
-    ctx.configResult.modelRetirementRepairRan !== true
-  ) {
+  if (!hasInitialConfigWrite(ctx)) {
     return;
   }
   await runWriteConfigHealth(ctx, { runPostWriteRepairs: false });
@@ -640,19 +708,5 @@ function isDirectoryPath(path: string): boolean {
     return fs.statSync(path).isDirectory();
   } catch {
     return false;
-  }
-}
-
-export async function runFinalConfigValidationHealth(ctx: DoctorHealthFlowContext): Promise<void> {
-  const { readConfigFileSnapshot } = await import("../config/config.js");
-  const finalSnapshot = await readConfigFileSnapshot({
-    skipPluginValidation: isUpdateDoctorRun(ctx.env ?? process.env),
-    preservedLegacyRootKeys: ctx.configResult.preservedLegacyRootKeys,
-  });
-  if (finalSnapshot.exists && !finalSnapshot.valid) {
-    ctx.runtime.error("Invalid config:");
-    for (const issue of finalSnapshot.issues) {
-      ctx.runtime.error(`- ${issue.path || "<root>"}: ${issue.message}`);
-    }
   }
 }

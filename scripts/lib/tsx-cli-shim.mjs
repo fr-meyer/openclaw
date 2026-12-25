@@ -1,11 +1,12 @@
 // Bootstraps documented JavaScript entrypoints before the TypeScript loader is active.
-import { spawn } from "node:child_process";
+import childProcess from "node:child_process";
 import { existsSync } from "node:fs";
 import { createRequire } from "node:module";
 import { constants as osConstants } from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { ensureRepoNodeModulesLink } from "./local-check-runtime.mts";
+import { hasManagedCleanupParent } from "./managed-cleanup-handoff.mts";
 
 const FORWARDED_SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP"];
 const DEFAULT_FORCE_KILL_DELAY_MS = 5_000;
@@ -105,7 +106,73 @@ function signalChild(child, signal, detached) {
   }
 }
 
-async function runCliShimInner(moduleUrl, options, nodeArgs) {
+async function runCliShimProcess(moduleUrl, options, nodeArgs, onReady) {
+  // Native entrypoints need the explicit dependency link without loading TSX.
+  if (nodeArgs.length === 0) {
+    const modulesDir = resolveConfiguredModulesDir(SHIM_CHECKOUT_ROOT);
+    if (modulesDir) {
+      ensureRepoNodeModulesLink(modulesDir, { cwd: SHIM_CHECKOUT_ROOT });
+    }
+  }
+  const nodeExecutable = options.executable ?? (process.versions.bun ? "node" : process.execPath);
+  // The inherited-stdio Vitest wrapper alone supplies an artifact owner here.
+  const commandArgs = [
+    ...nodeArgs,
+    ...resolveForwardedNodeCompilerArgs(),
+    ...(options.execArgv ?? []),
+    // This child entry belongs to the worker asset inventory, not this module's import graph.
+    ...(options.workerRun
+      ? [
+          path.join(SHIM_CHECKOUT_ROOT, "scripts/lib/vitest-worker-bootstrap.mts"),
+          options.workerRun.descriptor.directory,
+          ...(options.workerRun.descriptor.preset && options.workerRun.descriptor.preset !== "full"
+            ? [`--worker-preset=${options.workerRun.descriptor.preset}`]
+            : []),
+        ]
+      : []),
+    fileURLToPath(new URL(options.implementation, moduleUrl)),
+    ...process.argv.slice(2),
+  ];
+  if (
+    options.terminationOwner === "implementation" &&
+    options.detached !== false &&
+    hasManagedCleanupParent()
+  ) {
+    // A managed parent hands cleanup to this responsive shim. Synchronous
+    // preparation stays in our child's group until its own owner is ready.
+    const { runManagedCommand } = await import("./managed-child-process.mts");
+    let childSignal;
+    let interrupted = false;
+    const exitCode = await runManagedCommand({
+      bin: nodeExecutable,
+      args: commandArgs,
+      cwd: process.cwd(),
+      env: process.env,
+      stdio: options.workerRun
+        ? ["inherit", "inherit", "inherit", "ipc"]
+        : (options.stdio ?? "inherit"),
+      signalKillGraceMs: options.forceKillDelayMs,
+      requireProcessTreeExit: true,
+      waitForCleanupRelease: true,
+      shell: false,
+      onSignal() {
+        interrupted = true;
+      },
+      onReady(child) {
+        onReady?.(child);
+        child.once("exit", (_code, signal) => {
+          childSignal = signal;
+        });
+      },
+    });
+    writeFailureTrailer(options.failureTool, exitCode);
+    if (childSignal && !interrupted) {
+      process.kill(process.pid, childSignal);
+      return { interrupted };
+    }
+    process.exitCode = exitCode;
+    return { interrupted };
+  }
   const detached = options.detached ?? (process.platform !== "win32" && !process.stdin.isTTY);
   const forceKillDelayMs = options.forceKillDelayMs ?? DEFAULT_FORCE_KILL_DELAY_MS;
   let child = null;
@@ -144,34 +211,15 @@ async function runCliShimInner(moduleUrl, options, nodeArgs) {
   process.on("exit", exitHandler);
 
   try {
-    // Native entrypoints need the explicit dependency link without loading TSX.
-    if (nodeArgs.length === 0) {
-      const modulesDir = resolveConfiguredModulesDir(SHIM_CHECKOUT_ROOT);
-      if (modulesDir) {
-        ensureRepoNodeModulesLink(modulesDir, { cwd: SHIM_CHECKOUT_ROOT });
-      }
-    }
-    const implementationUrl = new URL(options.implementation, moduleUrl);
-    const implementationPath = fileURLToPath(implementationUrl);
-    const nodeExecutable = options.executable ?? (process.versions.bun ? "node" : process.execPath);
-    // Preserve explicit compiler policy without copying parent loaders, evals, or debuggers.
-    const compilerArgs = resolveForwardedNodeCompilerArgs();
-    child = spawn(
-      nodeExecutable,
-      [
-        ...nodeArgs,
-        ...compilerArgs,
-        ...(options.execArgv ?? []),
-        implementationPath,
-        ...process.argv.slice(2),
-      ],
-      {
-        cwd: process.cwd(),
-        detached,
-        env: process.env,
-        stdio: options.stdio ?? "inherit",
-      },
-    );
+    child = childProcess.spawn(nodeExecutable, commandArgs, {
+      cwd: process.cwd(),
+      detached,
+      env: process.env,
+      stdio: options.workerRun
+        ? ["inherit", "inherit", "inherit", "ipc"]
+        : (options.stdio ?? "inherit"),
+    });
+    onReady?.(child);
     const result = await new Promise((resolve, reject) => {
       child.once("error", reject);
       child.once("close", (code, signal) => resolve({ code, signal }));
@@ -183,17 +231,30 @@ async function runCliShimInner(moduleUrl, options, nodeArgs) {
       process.kill(process.pid, result.signal);
       return { interrupted };
     }
-    const exitCode = result.code ?? 1;
+    const exitCode = result.code ?? options.failureExitCode ?? 1;
     writeFailureTrailer(options.failureTool, exitCode);
     process.exitCode = exitCode;
     return { interrupted };
   } catch (error) {
     cleanup();
+    if (options.workerRun) {
+      throw error;
+    }
     console.error(error);
-    writeFailureTrailer(options.failureTool, 1);
-    process.exitCode = 1;
+    const exitCode = options.failureExitCode ?? 1;
+    writeFailureTrailer(options.failureTool, exitCode);
+    process.exitCode = exitCode;
     return { interrupted };
   }
+}
+
+async function runCliShimInner(moduleUrl, options, nodeArgs) {
+  if (!options.workerRun) {
+    return runCliShimProcess(moduleUrl, options, nodeArgs);
+  }
+  return options.workerRun.withBorrower((onReady) =>
+    runCliShimProcess(moduleUrl, options, nodeArgs, onReady),
+  );
 }
 
 async function runCliShim(moduleUrl, options, nodeArgs) {
@@ -201,8 +262,9 @@ async function runCliShim(moduleUrl, options, nodeArgs) {
     return await runCliShimInner(moduleUrl, options, nodeArgs);
   } catch (error) {
     console.error(error);
-    writeFailureTrailer(options.failureTool, 1);
-    process.exitCode = 1;
+    const exitCode = options.failureExitCode ?? 1;
+    writeFailureTrailer(options.failureTool, exitCode);
+    process.exitCode = exitCode;
     return { interrupted: false };
   }
 }

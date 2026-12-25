@@ -1,5 +1,6 @@
 import type { ChatAccountSelection } from "@openclaw/gateway-protocol";
 import type {
+  CyberAccessProgram,
   FastMode,
   GatewayAgentRow,
   ModelCatalogEntry,
@@ -9,6 +10,7 @@ import type {
 import { t } from "../../i18n/index.ts";
 import { registerModelControlsEnglish } from "../../i18n/locales/en-model-controls.ts";
 import { registerNewSessionSetupEnglish } from "../../i18n/locales/en-new-session-setup.ts";
+import { resolveDaybreakModelSwitch } from "../../lib/chat/daybreak-access-program.ts";
 import {
   buildQualifiedChatModelValue,
   normalizeChatModelProviderId,
@@ -25,17 +27,14 @@ import {
   type ChatThinkingTarget,
 } from "../../lib/chat/thinking.ts";
 import type { ChatModelCatalogState } from "../../lib/model-catalog-store.ts";
-import {
-  resolveModelRuntimeEntry,
-  type ModelRuntimeEntry,
-} from "../../lib/model-runtime-choice.ts";
+import { resolveModelRuntimeEntry } from "../../lib/model-runtime-choice.ts";
 import { draftCloudProfileSupportsExecutionMode, type DraftCloudProfile } from "./discovery.ts";
 
 registerNewSessionSetupEnglish();
 registerModelControlsEnglish();
 
 type DraftModelTarget = {
-  entry?: ModelRuntimeEntry;
+  entry?: ModelCatalogEntry;
   model: string;
   provider: string | null;
 };
@@ -57,6 +56,43 @@ type DraftModelControlSelection = {
   fastMode?: FastMode;
 };
 
+export function resolveDraftDefaultModelTarget(params: {
+  agent?: GatewayAgentRow;
+  defaults?: SessionsListResult["defaults"];
+  catalog: ModelCatalogEntry[];
+  modelSelectionPolicy?: ModelCatalogResult["modelSelectionPolicy"];
+}) {
+  const { agent, defaults, catalog, modelSelectionPolicy: policy } = params;
+  const model = policy?.restricted
+    ? policy.defaultModel
+    : (agent?.model?.primary ?? defaults?.model);
+  const provider =
+    policy?.restricted || agent?.model?.primary ? undefined : defaults?.modelProvider;
+  if (provider && model && !model.includes("/")) {
+    return resolveDraftModelTarget(
+      buildQualifiedChatModelValue(model, provider),
+      undefined,
+      catalog,
+    );
+  }
+  return resolveDraftModelTarget(model, provider, catalog);
+}
+
+export function resolveDraftAccessProgram(
+  params: Parameters<typeof resolveDraftDefaultModelTarget>[0] & {
+    model: string;
+    agentRuntime?: string;
+    requested?: CyberAccessProgram;
+  },
+) {
+  const target =
+    resolveDraftModelTarget(params.model, undefined, params.catalog, params.agentRuntime) ??
+    resolveDraftDefaultModelTarget(params);
+  const selected = params.requested ?? target?.entry?.cyberAccessProgramDefault;
+  const programs = target?.entry?.availableAccessPrograms?.cyber;
+  return resolveDaybreakModelSwitch(programs, selected, selected) ?? selected;
+}
+
 export function resolveDraftModelControls(params: {
   model: string;
   selection: DraftModelControlSelection;
@@ -69,11 +105,12 @@ export function resolveDraftModelControls(params: {
   const agentDefaultModel = policy?.restricted
     ? (policy.defaultModel ?? undefined)
     : agent?.model?.primary;
-  const defaultTarget = resolveDraftModelTarget(
-    policy?.restricted ? policy.defaultModel : (agentDefaultModel ?? defaults?.model),
-    policy?.restricted || agentDefaultModel ? undefined : defaults?.modelProvider,
-    metadata.catalog,
-  );
+  const defaultTarget = resolveDraftDefaultModelTarget({
+    agent,
+    defaults,
+    catalog: metadata.catalog,
+    modelSelectionPolicy: policy,
+  });
   const selectedTarget = resolveDraftModelTarget(
     model,
     undefined,
@@ -179,12 +216,9 @@ export function resolveDraftModelTarget(
   };
 }
 
-export function resolveDraftModelUnavailableReason(params: {
-  model: string;
-  agentRuntime?: string;
-  metadata: NewSessionModelMetadata;
-  agent?: GatewayAgentRow;
-}): ModelRuntimeEntry["unavailableReason"] {
+function resolveDraftModelUnavailableReason(
+  params: Parameters<typeof resolveDraftModelSelectionBlockedReason>[0],
+): ModelCatalogEntry["unavailableReason"] {
   const { metadata, agent } = params;
   if (!metadata.hasSnapshot || metadata.status === "offline") {
     return undefined;
@@ -229,11 +263,7 @@ export function resolveDraftModelSelectionBlockedReason(params: {
     params.initialModelPending ||
     (!metadata.hasSnapshot && Boolean(model || agentRuntime))
   ) {
-    return t(
-      metadata.status === "error"
-        ? "chat.modelControls.modelsUnavailable"
-        : "chat.modelControls.loadingModels",
-    );
+    return t("chat.modelControls.modelsUnavailable");
   }
   if (
     metadata.modelSelectionPolicy?.restricted &&
@@ -246,14 +276,23 @@ export function resolveDraftModelSelectionBlockedReason(params: {
         : "chat.modelControls.noPermittedModels",
     );
   }
-  if (
-    agentRuntime &&
-    metadata.hasSnapshot &&
-    !resolveDraftModelTarget(model, undefined, metadata.catalog, agentRuntime)?.entry
-  ) {
+  const entry =
+    model || agentRuntime
+      ? resolveDraftModelTarget(model, undefined, metadata.catalog, agentRuntime)?.entry
+      : undefined;
+  if (agentRuntime && metadata.hasSnapshot && !entry) {
     return t("chat.modelControls.modelsUnavailable");
   }
   // Explicit model/runtime and personal-account choices retain Gateway availability checks.
+  if (model && entry?.manualSelectionAllowed === false) {
+    return t("chat.modelControls.modelsUnavailable");
+  }
+  if (agentRuntime && entry?.available === false) {
+    return (
+      chatModelUnavailableMessage(resolveDraftModelUnavailableReason(params)) ??
+      t("chat.modelControls.modelsUnavailable")
+    );
+  }
   const unavailable = chatModelUnavailableMessage(
     resolveDraftModelUnavailableReason(params),
     !model && !agentRuntime && !params.accountSelected ? params.inference : undefined,
@@ -263,7 +302,7 @@ export function resolveDraftModelSelectionBlockedReason(params: {
       return t("chat.modelControls.modelsUnavailable");
     }
     if (params.metadataPending || !metadata.hasSnapshot) {
-      return t("chat.modelControls.loadingModels");
+      return t("chat.modelControls.modelsUnavailable");
     }
     if (!params.accountReady) {
       return unavailable ?? t("chat.modelControls.modelsUnavailable");
@@ -280,24 +319,19 @@ export function resolveDraftAgentRuntime(params: {
   catalog: ModelCatalogEntry[];
   modelSelectionPolicy?: ModelCatalogResult["modelSelectionPolicy"];
   retired?: boolean;
-}): ModelRuntimeEntry["agentRuntime"] {
+}): ModelCatalogEntry["agentRuntime"] {
   if (params.retired) {
     return undefined;
   }
   const policy = params.modelSelectionPolicy;
   const model = params.model || (policy?.restricted ? (policy.defaultModel ?? "") : "");
-  let runtime: ModelRuntimeEntry["agentRuntime"];
+  let runtime: ModelCatalogEntry["agentRuntime"];
   if (model) {
     // Explicit models without runtime metadata cannot borrow their agent's default runtime.
     runtime = resolveDraftModelTarget(model, undefined, params.catalog, params.agentRuntime)?.entry
       ?.agentRuntime;
   } else if (!policy?.restricted) {
-    const agentDefaultModel = params.agent?.model?.primary;
-    const target = resolveDraftModelTarget(
-      agentDefaultModel ?? params.defaults?.model,
-      agentDefaultModel ? undefined : params.defaults?.modelProvider,
-      params.catalog,
-    );
+    const target = resolveDraftDefaultModelTarget(params);
     runtime =
       target?.entry?.agentRuntime ?? params.agent?.agentRuntime ?? params.defaults?.agentRuntime;
   }
@@ -335,6 +369,17 @@ export function reconcileDraftModelSelection(params: {
       selectedTarget.entry.available === false ||
       selectedTarget.entry.manualSelectionAllowed === false)
   ) {
+    // An explicit runtime is execution intent. A disappearing account/runtime must
+    // block that draft, not silently replace its host with the default model.
+    if (params.agentRuntime && params.agentRuntime !== "openclaw") {
+      return {
+        model: requestedModel,
+        agentRuntime: params.agentRuntime,
+        thinkingLevel: params.thinkingLevel,
+        fastMode: params.fastMode,
+        repaired: false,
+      };
+    }
     return { model: "", thinkingLevel: "", repaired: true };
   }
   const selected = selectedTarget?.entry
@@ -343,14 +388,7 @@ export function reconcileDraftModelSelection(params: {
   const policy = params.modelSelectionPolicy;
   const agent = policy?.restricted ? undefined : params.agent;
   const defaults = policy?.restricted ? undefined : params.defaults;
-  const agentDefaultModel = policy?.restricted ? policy.defaultModel : agent?.model?.primary;
-  const defaultTarget = selected
-    ? null
-    : resolveDraftModelTarget(
-        agentDefaultModel ?? defaults?.model,
-        agentDefaultModel ? undefined : defaults?.modelProvider,
-        params.catalog,
-      );
+  const defaultTarget = selected ? null : resolveDraftDefaultModelTarget(params);
   const provider = (selectedTarget ?? defaultTarget)?.provider;
   const targetEntry = selectedTarget?.entry ?? defaultTarget?.entry;
   const fastMode =

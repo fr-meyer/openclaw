@@ -9,17 +9,77 @@ import type { OpenClawConfig } from "../config/types.openclaw.js";
 import { modelKey } from "../shared/model-key.js";
 import { resolveAgentConfig } from "./agent-scope-config.js";
 import { resolveConfiguredModelEntries } from "./configured-model-entries.js";
-import type { ModelCatalogEntry } from "./model-catalog.types.js";
+import type { ModelCatalogEntry, ModelCatalogSnapshot } from "./model-catalog.types.js";
 import { resolveModelRuntimePolicy } from "./model-runtime-policy.js";
 
 const CLAUDE_CLI_RUNTIME_ID = "claude-cli";
 const ANTHROPIC_WILDCARD_REF = "anthropic/*";
 
+/**
+ * Project the account menu onto canonical identities without admitting hosted-only models.
+ * `loadCatalogRows` supplies the effective catalog (bundled plus hosted): it describes a listed
+ * ID the snapshot holds no Anthropic row for, and never lists one. It runs only for a listing.
+ */
+export function projectClaudeCliNativeCatalog(
+  snapshot: ModelCatalogSnapshot,
+  cliOnly: boolean,
+  loadCatalogRows: () => readonly ModelCatalogEntry[] = () => [],
+): ModelCatalogSnapshot {
+  const listing = snapshot.providerOutcomes?.find(
+    (outcome) => outcome.provider === CLAUDE_CLI_RUNTIME_ID && outcome.listedModelIds !== undefined,
+  );
+  const nativeOnly = cliOnly && listing !== undefined;
+  const listed = new Set(listing?.listedModelIds ?? []);
+  const nativeRows = snapshot.entries.filter(
+    (entry) => entry.provider === CLAUDE_CLI_RUNTIME_ID && listed.has(entry.id),
+  );
+  const metadata = new Map(
+    [
+      ...(nativeRows.length ? loadCatalogRows() : []),
+      ...(snapshot.staticEntries ?? []),
+      ...snapshot.entries,
+    ]
+      .filter((entry) => entry.provider === "anthropic")
+      .map((entry) => [entry.id, entry]),
+  );
+  const enrichedNativeRows: ModelCatalogEntry[] = [];
+  const canonical: ModelCatalogEntry[] = [];
+  for (const entry of nativeRows) {
+    const donor = metadata.get(entry.id);
+    const enriched = {
+      ...entry,
+      ...donor,
+      id: entry.id,
+      provider: CLAUDE_CLI_RUNTIME_ID,
+      name: entry.name,
+      reasoning: entry.reasoning,
+      thinkingLevelMap: entry.thinkingLevelMap,
+      // Hosted rows may declare document input, which registry rows never carry.
+      input: donor?.input?.filter((item) => item !== "document") ?? entry.input,
+    };
+    enrichedNativeRows.push(enriched);
+    if (nativeOnly) {
+      canonical.push({ ...enriched, provider: "anthropic" });
+    }
+  }
+  const keep = (entry: ModelCatalogEntry) =>
+    entry.provider !== CLAUDE_CLI_RUNTIME_ID && !(entry.provider === "anthropic" && nativeOnly);
+  return {
+    ...snapshot,
+    entries: [...snapshot.entries.filter(keep), ...(nativeOnly ? canonical : enrichedNativeRows)],
+    routeVariants: [...snapshot.routeVariants.filter(keep), ...enrichedNativeRows, ...canonical],
+    staticEntries: snapshot.staticEntries?.filter(
+      (entry) =>
+        entry.provider !== CLAUDE_CLI_RUNTIME_ID && !(nativeOnly && entry.provider === "anthropic"),
+    ),
+  };
+}
+
 /** Builds one decisions-scoped check; catalog and configured refs are read once, on first use. */
 export function createUnlistedClaudeCliWildcardCheck(params: {
   cfg: OpenClawConfig;
   agentId: string;
-  entries: () => readonly ModelCatalogEntry[];
+  outcomes: () => ModelCatalogSnapshot["providerOutcomes"];
 }): (provider: string, modelId: string) => boolean {
   const wildcard =
     resolveAgentConfig(params.cfg, params.agentId)?.models?.[ANTHROPIC_WILDCARD_REF] ??
@@ -45,9 +105,12 @@ export function createUnlistedClaudeCliWildcardCheck(params: {
     }
     listed ??= new Set(
       params
-        .entries()
-        .filter((row) => normalizeProviderId(row.provider) === CLAUDE_CLI_RUNTIME_ID)
-        .map((row) => row.id),
+        .outcomes()
+        ?.flatMap((outcome) =>
+          outcome.provider === CLAUDE_CLI_RUNTIME_ID && outcome.listedModelIds !== undefined
+            ? outcome.listedModelIds
+            : [],
+        ),
     );
     configuredRefs ??= resolveConfiguredModelEntries({
       cfg: params.cfg,

@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { serverFS } from "typescript/fs";
 import {
   isTypeScriptPackageEntry,
   listBuiltRuntimeEntryCandidates,
@@ -14,28 +15,9 @@ import {
   LOCAL_SDK_ROOT,
 } from "./extension-boundary-inputs.mts";
 import { createDeclarationInputBoundary } from "./local-check-runtime.mts";
-import { readNativeTypeScriptConfig } from "./native-typescript-config.mts";
-import { createNativeTypeScriptProjectSessionAsync } from "./native-typescript.mts";
+import { createNativeTypeScriptConfigReader } from "./native-typescript-config.mts";
+import { createNativeTypeScriptProjectAsync } from "./native-typescript.mts";
 import { isRecord } from "./record-shared.mjs";
-
-/** Best-effort monotonic spans stay useful when the parent prints buffered output later. */
-function beginDiscoveryObservation(label: string) {
-  let startedAt: bigint | undefined;
-  const write = (state: "start" | "finish" | "error") => {
-    try {
-      const now = process.hrtime.bigint();
-      startedAt ??= now;
-      fs.writeSync(
-        2,
-        `[boundary discovery] ${label} state=${state} at_ms=${now / 1_000_000n} elapsed_ms=${(now - startedAt) / 1_000_000n}\n`,
-      );
-    } catch {
-      // Diagnostics must not replace the command's result or original failure.
-    }
-  };
-  write("start");
-  return (state: "finish" | "error") => write(state);
-}
 
 function exportTargets(value: unknown): string[] {
   if (typeof value === "string") {
@@ -46,6 +28,9 @@ function exportTargets(value: unknown): string[] {
 
 /** Build-only leaf projects retain the shared package config and its SDK aliases. */
 export function prepareExtensionBoundaryProjects(rootDir: string, extensionIds: string[]) {
+  if (extensionIds.length === 0) {
+    return [];
+  }
   const inventory = new Map(
     collectBundledPluginBuildEntries({
       cwd: rootDir,
@@ -53,6 +38,7 @@ export function prepareExtensionBoundaryProjects(rootDir: string, extensionIds: 
       includeExternalSourceEntries: true,
     }).map((entry) => [entry.id, entry]),
   );
+  using configReader = createNativeTypeScriptConfigReader({ cwd: rootDir });
   return extensionIds.map((extensionId) => {
     const entry = inventory.get(extensionId);
     if (!entry) {
@@ -67,10 +53,7 @@ export function prepareExtensionBoundaryProjects(rootDir: string, extensionIds: 
       matches.add(source);
       candidates.set(key, matches);
     };
-    const parsed = readNativeTypeScriptConfig({
-      cwd: rootDir,
-      configFileName: path.join(pluginRoot, "tsconfig.json"),
-    });
+    const parsed = configReader.read(path.join(pluginRoot, "tsconfig.json"));
     const declarations = parsed.fileNames.filter((source) => /\.d\.[cm]?ts$/u.test(source));
     for (const source of sources) {
       const relative = portableRelativePath(pluginRoot, source);
@@ -90,7 +73,7 @@ export function prepareExtensionBoundaryProjects(rootDir: string, extensionIds: 
       ...exportTargets(pkg.main),
     ]);
     // Ambient module declarations need roots even when there is no import edge to them.
-    const roots = new Set(declarations);
+    const roots = new Set<string>(declarations);
     for (const target of targets) {
       if (!/\.[cm]?[jt]sx?$/u.test(target)) {
         continue;
@@ -152,7 +135,9 @@ export async function resolveExtensionBoundaryPreparation(
   const pluginOutput = boundary.assert(LOCAL_PLUGIN_ROOT);
   const producerIds = new Set<string>(BOUNDARY_PLUGIN_UNITS.map(([id]) => id));
   const sdkRoots = new Set<string>();
-  const pluginIds = new Set<string>();
+  // A selected public producer must emit its full config even when no selected
+  // packaged entry consumes its declarations. Discover its inputs in the same queue.
+  const pluginIds = new Set(extensionIds.filter((id) => producerIds.has(id)));
   const dependencies = new Map<string, Set<string>>();
   const within = (root: string, file: string) =>
     file === root || file.startsWith(`${root}${path.sep}`);
@@ -212,130 +197,111 @@ export async function resolveExtensionBoundaryPreparation(
     boundary.root,
     extensionIds,
   ).map(({ config }) => ({ config }));
-  await using nativeSession = await createNativeTypeScriptProjectSessionAsync({
-    cwd: boundary.root,
-    fs: {
-      fileExists(file) {
-        return owned(file) ? currentSdkDeclaration(file) || declaration(file) !== null : undefined;
-      },
-      readFile(file) {
-        // The first pass never consumes cache contents. A later pass follows only
-        // the SDK tree just validated by its owner, discovering further producers.
-        return owned(file) && !currentSdkDeclaration(file)
-          ? declaration(file)
-            ? ""
-            : null
-          : undefined;
-      },
-      directoryExists(directory) {
-        if (!owned(directory)) {
-          return undefined;
-        }
-        if (boundary.resolve(directory) === pluginOutput) {
-          return true;
-        }
-        const location = sourceLocation(directory);
-        return Boolean(
-          location && fs.statSync(location.source, { throwIfNoEntry: false })?.isDirectory(),
-        );
-      },
-      getAccessibleEntries(directory) {
-        if (!owned(directory)) {
-          return undefined;
-        }
-        if (boundary.resolve(directory) === pluginOutput) {
-          return { files: [], directories: [...producerIds] };
-        }
-        const location = sourceLocation(directory);
-        if (!location || !fs.statSync(location.source, { throwIfNoEntry: false })?.isDirectory()) {
-          return { files: [], directories: [] };
-        }
-        const entries = fs.readdirSync(location.source, { withFileTypes: true });
-        return {
-          files: [
-            ...new Set(
-              entries
-                .filter((entry) => entry.isFile() && !/\.d\.[cm]?ts$/u.test(entry.name))
-                .flatMap((entry) =>
-                  /\.tsx?$/u.test(entry.name)
-                    ? [entry.name.replace(/\.tsx?$/u, ".d.ts")]
-                    : /\.[cm]ts$/u.test(entry.name)
-                      ? [entry.name.replace(/\.([cm]ts)$/u, ".d.$1")]
-                      : [],
-                ),
-            ),
-          ],
-          directories: entries.filter((entry) => entry.isDirectory()).map((entry) => entry.name),
-        };
-      },
-      realpath(file) {
-        return owned(file) ? boundary.assert(file) : undefined;
-      },
-    },
-  });
+  for (const producerId of pluginIds) {
+    queue.push({ config: `extensions/${producerId}/tsconfig.json`, producerId });
+  }
   const visited = new Set<string>();
-  let projectIndex = 0;
   for (const { config: candidate, producerId } of queue) {
     const config = boundary.assert(candidate);
     if (visited.has(config)) {
       continue;
     }
     visited.add(config);
-    const observation = `phase=${preparedSdk ? "post-emit" : "initial"} project=${++projectIndex} role=${producerId ? "producer" : "selected"} producer=${producerId ?? "none"}`;
-    const finishAcquire = beginDiscoveryObservation(`${observation} stage=acquire`);
-    await using project = await nativeSession.openProject(config).then(
-      (resource) => {
-        finishAcquire("finish");
-        return {
-          ...resource,
-          async [Symbol.asyncDispose]() {
-            const finishDispose = beginDiscoveryObservation(`${observation} stage=dispose`);
-            try {
-              await resource[Symbol.asyncDispose]();
-              finishDispose("finish");
-            } catch (error) {
-              finishDispose("error");
-              throw error;
-            }
-          },
-        };
-      },
-      (error: unknown) => {
-        finishAcquire("error");
-        throw error;
-      },
-    );
-    const finishSources = beginDiscoveryObservation(`${observation} stage=sources`);
-    try {
-      for (const file of await project.project.program.getSourceFileNames()) {
-        if (!owned(file) || currentSdkDeclaration(file)) {
-          continue;
-        }
-        const input = declaration(file);
-        if (!input) {
-          throw new Error(`Unmapped generated extension boundary input: ${file}`);
-        }
-        if (input.pluginId) {
-          if (producerId) {
-            const inputs = dependencies.get(producerId) ?? new Set<string>();
-            inputs.add(input.pluginId);
-            dependencies.set(producerId, inputs);
+    await using project = await createNativeTypeScriptProjectAsync({
+      cwd: boundary.root,
+      configFileName: config,
+      fs: {
+        stat: serverFS.fakeStat,
+        writeFile: serverFS.useOS,
+        removeFile: serverFS.useOS,
+        fileExists(file) {
+          return owned(file)
+            ? currentSdkDeclaration(file) || declaration(file) !== null
+            : serverFS.useOS;
+        },
+        readFile(file) {
+          // The first pass never consumes cache contents. A later pass follows only
+          // the SDK tree just validated by its owner, discovering further producers.
+          return owned(file) && !currentSdkDeclaration(file)
+            ? declaration(file)
+              ? ""
+              : undefined
+            : serverFS.useOS;
+        },
+        directoryExists(directory) {
+          if (!owned(directory)) {
+            return serverFS.useOS;
           }
-          if (!pluginIds.has(input.pluginId)) {
-            pluginIds.add(input.pluginId);
-            queue.push({
-              config: `extensions/${input.pluginId}/tsconfig.json`,
-              producerId: input.pluginId,
-            });
+          if (boundary.resolve(directory) === pluginOutput) {
+            return true;
           }
-        } else {
-          sdkRoots.add(portableRelativePath(boundary.root, input.source));
-        }
+          const location = sourceLocation(directory);
+          return Boolean(
+            location && fs.statSync(location.source, { throwIfNoEntry: false })?.isDirectory(),
+          );
+        },
+        getAccessibleEntries(directory) {
+          if (!owned(directory)) {
+            return serverFS.useOS;
+          }
+          if (boundary.resolve(directory) === pluginOutput) {
+            return { files: [], directories: [...producerIds], symlinks: undefined };
+          }
+          const location = sourceLocation(directory);
+          if (
+            !location ||
+            !fs.statSync(location.source, { throwIfNoEntry: false })?.isDirectory()
+          ) {
+            return { files: [], directories: [], symlinks: undefined };
+          }
+          const entries = fs.readdirSync(location.source, { withFileTypes: true });
+          return {
+            files: [
+              ...new Set(
+                entries
+                  .filter((entry) => entry.isFile() && !/\.d\.[cm]?ts$/u.test(entry.name))
+                  .flatMap((entry) =>
+                    /\.tsx?$/u.test(entry.name)
+                      ? [entry.name.replace(/\.tsx?$/u, ".d.ts")]
+                      : /\.[cm]ts$/u.test(entry.name)
+                        ? [entry.name.replace(/\.([cm]ts)$/u, ".d.$1")]
+                        : [],
+                  ),
+              ),
+            ],
+            symlinks: undefined,
+            directories: entries.filter((entry) => entry.isDirectory()).map((entry) => entry.name),
+          };
+        },
+        realpath(file) {
+          return owned(file) ? boundary.assert(file) : serverFS.useOS;
+        },
+      },
+    });
+    for (const file of await project.project.program.getSourceFileNames()) {
+      if (!owned(file) || currentSdkDeclaration(file)) {
+        continue;
       }
-      finishSources("finish");
-    } catch (error) {
-      finishSources("error");
-      throw error;
+      const input = declaration(file);
+      if (!input) {
+        throw new Error(`Unmapped generated extension boundary input: ${file}`);
+      }
+      if (input.pluginId) {
+        if (producerId) {
+          const inputs = dependencies.get(producerId) ?? new Set<string>();
+          inputs.add(input.pluginId);
+          dependencies.set(producerId, inputs);
+        }
+        if (!pluginIds.has(input.pluginId)) {
+          pluginIds.add(input.pluginId);
+          queue.push({
+            config: `extensions/${input.pluginId}/tsconfig.json`,
+            producerId: input.pluginId,
+          });
+        }
+      } else {
+        sdkRoots.add(portableRelativePath(boundary.root, input.source));
+      }
     }
   }
   const ordered: string[] = [];

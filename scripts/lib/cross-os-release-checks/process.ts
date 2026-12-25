@@ -1,6 +1,5 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import {
-  appendFileSync,
   createReadStream,
   createWriteStream,
   mkdirSync,
@@ -17,7 +16,8 @@ import { dirname } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { buildCmdExeCommandLine, resolveWindowsCmdExePath } from "../../windows-cmd-helpers.mjs";
 import { toStringifiedError } from "../error-format.mts";
-import { terminateManagedChild } from "../managed-child-process.mts";
+import { hasManagedChildExited, terminateManagedChild } from "../managed-child-process.mts";
+import { outputTail } from "../output-tail.mts";
 import { resolveWindowsTaskkillPath } from "../windows-taskkill.mjs";
 import type {
   Cleanup,
@@ -30,11 +30,9 @@ import type {
 import {
   CROSS_OS_COMMAND_CAPTURE_TAIL_BYTES,
   CROSS_OS_COMMAND_HEARTBEAT_SECONDS,
-  CROSS_OS_GATEWAY_STATUS_COMMAND_TIMEOUT_MS,
   CROSS_OS_PROCESS_TREE_KILL_AFTER_MS,
 } from "./config.ts";
-import { readLogTextSince } from "./logs.ts";
-import { formatError, sleep, trimForSummary } from "./shared.ts";
+import { formatError, sleep } from "./shared.ts";
 
 const CROSS_OS_SIGNAL_EXIT_CODES: Partial<Record<NodeJS.Signals, number>> = {
   SIGHUP: 129,
@@ -42,8 +40,6 @@ const CROSS_OS_SIGNAL_EXIT_CODES: Partial<Record<NodeJS.Signals, number>> = {
   SIGTERM: 143,
 };
 const CROSS_OS_ACTIVE_CHILD_TREE_KILLERS = new Set<(signal: NodeJS.Signals) => void>();
-const STARTUP_MIGRATION_RESTART_PREFIX =
-  "OpenClaw plugin migration inputs changed during startup convergence;";
 let forwardedSignalExitCode: number | undefined;
 let forwardedSignalForceKillTimer: NodeJS.Timeout | undefined;
 
@@ -159,75 +155,6 @@ export function captureGatewayProcess(
   child.once("close", close);
   child.once("error", close);
   return { child, closeLog, ...log, waitForClose: () => childClosePromise };
-}
-
-export async function waitForGatewayWithStartupRecovery(params: {
-  gatewayPort: number;
-  gatewayHolder: { current: GatewayHandle | null };
-  restartGateway: (reason: "migration" | "port-busy") => Promise<GatewayHandle>;
-  waitUntilReady: (gateway: GatewayHandle) => Promise<void>;
-}) {
-  let gateway = params.gatewayHolder.current;
-  if (!gateway) {
-    throw new Error("Gateway restart coordination requires an active gateway handle.");
-  }
-
-  for (let attempt = 0; attempt < 2; attempt += 1) {
-    try {
-      await params.waitUntilReady(gateway);
-      return;
-    } catch (error) {
-      if (!hasChildExited(gateway.child)) {
-        throw error;
-      }
-      await gateway.waitForClose();
-      await gateway.closeLog();
-      const startupLog = readLogTextSince(gateway.logPath, gateway.launchLogOffset);
-      const reason = startupLog.includes(STARTUP_MIGRATION_RESTART_PREFIX)
-        ? "migration"
-        : startupLog.includes(
-              `Port ${params.gatewayPort} is busy but no listener PID could be determined.`,
-            ) ||
-            startupLog.includes(
-              `port ${params.gatewayPort} is still busy after --force, but no listener PID could be determined`,
-            )
-          ? "port-busy"
-          : undefined;
-      if (attempt > 0 || !reason) {
-        throw error;
-      }
-      gateway = await params.restartGateway(reason);
-      params.gatewayHolder.current = gateway;
-    }
-  }
-}
-
-// Persist a fresh lane port before relaunching so status, dashboard, and agent
-// checks that read the lane configuration target the same Gateway.
-export async function configureReplacementGatewayPort(params: {
-  lane: LaneState;
-  logPath: string;
-  run: (args: string[], timeoutMs: number) => Promise<CommandResult>;
-}) {
-  const previousPort = params.lane.gatewayPort;
-  const reservation = await reserveGatewayPortForLane(params.lane);
-  try {
-    const configured = await params.run(
-      ["config", "set", "gateway.port", String(reservation.port), "--strict-json"],
-      CROSS_OS_GATEWAY_STATUS_COMMAND_TIMEOUT_MS,
-    );
-    if (configured.exitCode !== 0) {
-      throw new Error(
-        `Failed to configure replacement Gateway port ${reservation.port} (${configured.exitCode}).`,
-      );
-    }
-    appendFileSync(
-      params.logPath,
-      `[release-checks] Gateway refused port ${previousPort}; retrying once on port ${reservation.port}.\n`,
-    );
-  } finally {
-    await reservation.release();
-  }
 }
 
 export async function stopGateway(gateway: GatewayHandle | null) {
@@ -399,7 +326,8 @@ export async function runCommandInvocation(
     const stderrDecoder = new StringDecoder("utf8");
     let stdout = "";
     let stderr = "";
-    let timedOut = false;
+    let watchdogAt: string | undefined;
+    let exitObservedAt: string | undefined;
     let terminationError: Error | undefined;
     let settled = false;
     const startedAt = Date.now();
@@ -407,6 +335,25 @@ export async function runCommandInvocation(
     let timer: NodeJS.Timeout | null = null;
     let heartbeatTimer: NodeJS.Timeout | null = null;
     const maxCapturedOutputBytes = resolveCommandCaptureLimit(options);
+    const commandError = (message: string, cause?: unknown) => {
+      const details = [message];
+      if (watchdogAt !== undefined) {
+        details.push(
+          `watchdog fired: ${watchdogAt}; child exit observed: ${exitObservedAt ?? "not observed"}`,
+        );
+      }
+      // Keep both streams visible; a noisy stdout must not crowd out the failure on stderr.
+      for (const [label, output] of [
+        ["stderr", stderr],
+        ["stdout", stdout],
+      ]) {
+        const tail = outputTail(output, 300);
+        if (tail) {
+          details.push(`${label} tail:\n${tail}`);
+        }
+      }
+      return new Error(details.join("\n"), { cause });
+    };
 
     const clearTimers = () => {
       if (timer) {
@@ -477,16 +424,28 @@ export async function runCommandInvocation(
     timer =
       options.timeoutMs && Number.isFinite(options.timeoutMs)
         ? setTimeout(() => {
-            timedOut = true;
-            logStream.write(`${new Date().toISOString()} timeout command=${commandLabel}\n`);
-            requestKill();
+            // A stalled Windows worker can receive this timer before the queued child exit.
+            // A missing leader is not proof of tree cleanup: still require close and bounded drain.
+            const exited = process.platform === "win32" && hasManagedChildExited(child);
+            if (!exited) {
+              watchdogAt = new Date().toISOString();
+              logStream.write(`${watchdogAt} timeout command=${commandLabel}\n`);
+              requestKill();
+            }
             killWaitTimer = setTimeout(() => {
+              if (exited) {
+                child.stdout?.destroy();
+                child.stderr?.destroy();
+              }
               finalize(() => {
                 rejectPromise(
-                  terminationError ??
-                    new Error(
-                      `Command timed out and could not be terminated cleanly: ${commandLabel}`,
-                    ),
+                  commandError(
+                    terminationError?.message ??
+                      (exited
+                        ? `Command exited but output did not close: ${commandLabel}`
+                        : `Command timed out and could not be terminated cleanly: ${commandLabel}`),
+                    terminationError?.cause,
+                  ),
                 );
               });
             }, 15_000);
@@ -530,6 +489,12 @@ export async function runCommandInvocation(
       finalize(() => rejectPromise(error));
     });
 
+    child.once("exit", () => {
+      exitObservedAt = new Date().toISOString();
+      if (watchdogAt !== undefined && !settled) {
+        logStream.write(`${exitObservedAt} child exit observed pid=${child.pid}\n`);
+      }
+    });
     child.on("close", (exitCode) => {
       if (forwardedSignalExitCode !== undefined) {
         // The leader can exit on SIGTERM while descendants remain in its group.
@@ -551,18 +516,17 @@ export async function runCommandInvocation(
           stdout,
           stderr,
         };
-        if (timedOut) {
-          rejectPromise(terminationError ?? new Error(`Command timed out: ${commandLabel}`));
+        if (watchdogAt !== undefined) {
+          rejectPromise(
+            commandError(
+              terminationError?.message ?? `Command timed out: ${commandLabel}`,
+              terminationError?.cause,
+            ),
+          );
           return;
         }
         if ((options.check ?? true) && result.exitCode !== 0) {
-          rejectPromise(
-            new Error(
-              `Command failed (${result.exitCode}): ${commandLabel}\n${trimForSummary(
-                `${stdout}\n${stderr}`,
-              )}`,
-            ),
-          );
+          rejectPromise(commandError(`Command failed (${result.exitCode}): ${commandLabel}`));
           return;
         }
         resolvePromise(result);

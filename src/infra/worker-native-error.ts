@@ -1,4 +1,8 @@
-type NativeErrorValue = NativeWorkerError | { kind: "value"; value: unknown };
+import { stringifyNonErrorCause } from "@openclaw/normalization-core/error-coercion";
+
+type NativeErrorValue =
+  | NativeWorkerError
+  | { kind: "value"; value: string | number | boolean | bigint | null | undefined };
 
 type NativeWorkerError = {
   kind: "error";
@@ -28,7 +32,19 @@ export function encodeNativeWorkerFailure(value: unknown): NativeWorkerFailure {
   const seen = new Map<Error, NativeWorkerError>();
   const encode = (current: unknown): NativeErrorValue => {
     if (!(current instanceof Error)) {
-      return { kind: "value", value: current };
+      // Native host objects need not be cloneable; only their diagnostic text crosses the port.
+      return {
+        kind: "value",
+        value:
+          current === null ||
+          current === undefined ||
+          typeof current === "string" ||
+          typeof current === "number" ||
+          typeof current === "boolean" ||
+          typeof current === "bigint"
+            ? current
+            : stringifyNonErrorCause(current),
+      };
     }
     const prior = seen.get(current);
     if (prior) {
@@ -49,9 +65,16 @@ export function encodeNativeWorkerFailure(value: unknown): NativeWorkerFailure {
       stack: current.stack,
     };
     seen.set(current, node);
-    const code: unknown = Object.getOwnPropertyDescriptor(current, "code")?.value;
-    if (typeof code === "string" || typeof code === "number") {
-      node.code = code;
+    // Bun's native worker errors inherit their code; never invoke user accessors.
+    for (let owner: object | null = current; owner; owner = Object.getPrototypeOf(owner)) {
+      const descriptor = Object.getOwnPropertyDescriptor(owner, "code");
+      if (descriptor) {
+        const code: unknown = descriptor.value;
+        if (typeof code === "string" || typeof code === "number") {
+          node.code = code;
+        }
+        break;
+      }
     }
     for (const key of ["errcode", "errno"] as const) {
       const field: unknown = Object.getOwnPropertyDescriptor(current, key)?.value;
@@ -102,15 +125,12 @@ export function decodeNativeWorkerFailure(value: NativeWorkerFailure): unknown {
     error.name = current.name;
     error.stack = current.stack;
     const defineField = (key: string, fieldValue: unknown, enumerable = false) => {
-      const descriptor: PropertyDescriptor = {
+      Object.defineProperty(error, key, {
         value: fieldValue,
         writable: true,
         configurable: true,
-      };
-      if (enumerable) {
-        descriptor.enumerable = true;
-      }
-      Object.defineProperty(error, key, descriptor);
+        enumerable,
+      });
     };
     for (const key of ["code", "errcode", "errno"] as const) {
       if (current[key] !== undefined) {

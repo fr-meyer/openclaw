@@ -11,6 +11,7 @@ import {
   AcpxRuntime as BaseAcpxRuntime,
   decodeAcpxRuntimeHandleState,
   type AcpAgentRegistry,
+  type AcpPermissionHandler,
   type AcpRuntimeDoctorReport,
   type AcpRuntimeEvent,
   type AcpRuntimeOptions,
@@ -19,6 +20,7 @@ import {
   type AcpRuntimeStatus,
   type AcpRuntimeTurnResult,
 } from "acpx/runtime";
+import { logError } from "openclaw/plugin-sdk/logging-core";
 import { redactSensitiveText } from "openclaw/plugin-sdk/security-runtime";
 import { normalizeOptionalLowercaseString as normalizeAgentName } from "openclaw/plugin-sdk/string-coerce-runtime";
 import { sliceUtf16Safe } from "openclaw/plugin-sdk/text-utility-runtime";
@@ -43,6 +45,11 @@ import {
   withOpenClawModelRef,
 } from "./model-ref.js";
 import {
+  hasAgentWarning,
+  resolveAcpPermissionRequest,
+  type AcpTurnApprovals,
+} from "./permission-approval.js";
+import {
   ACPX_PROBE_LEASE_SESSION_KEY,
   hashAcpxProcessCommand,
   readAcpxProcessLeaseIdentity,
@@ -51,7 +58,9 @@ import {
 } from "./process-lease.js";
 import {
   cleanupOpenClawOwnedAcpxPendingLease,
+  forceStopAcpxWorker,
   isOpenClawLeaseAwareAcpxProcessCommand,
+  terminateChildAcpxProcessTree,
 } from "./process-reaper.js";
 import { AcpxGenerationRegistry } from "./runtime-generations.js";
 import { AcpxRuntimeProbe } from "./runtime-probe.js";
@@ -67,10 +76,6 @@ import {
   type GenerationHandle,
   acpxOperationScope,
   readRecordAgentCommand,
-  readRecordCwd,
-  readRecordResetOnNextEnsure,
-  readSessionRecordName,
-  readOpenClawLeaseIdFromRecord,
   extractGeneratedWrapperPath,
   createResetAwareSessionStore,
 } from "./runtime-session-store.js";
@@ -106,6 +111,9 @@ type AcpxMcpServer = AcpxMcpServers[number];
 const ACPX_PLUGIN_TOOLS_MCP_SERVER_NAME = "openclaw-plugin-tools";
 const ACPX_OPENCLAW_TOOLS_MCP_SERVER_NAME = "openclaw-tools";
 const OPENCLAW_TOOLS_MCP_AGENT_SESSION_KEY_ENV = "OPENCLAW_TOOLS_MCP_AGENT_SESSION_KEY";
+const ACPX_IDLE_WORKER_TIMEOUT_MS = 15 * 60_000;
+const ACPX_MAX_IDLE_WORKERS = 4;
+const ACPX_NATIVE_CANCEL_GRACE_MS = 10_000;
 type AcpxHandleOperationSnapshot = Readonly<{
   generation: AcpxGeneration;
   record: AcpLoadedSessionRecord;
@@ -330,54 +338,12 @@ function appendCodexAcpConfigOverrides(
   return [...splitCommandParts(command), OPENCLAW_CODEX_CONFIG_ARG, JSON.stringify(config)];
 }
 
-function withManagedToolsMcpSessionEnv(params: {
-  pluginToolsEnabled: boolean;
-  openclawToolsEnabled: boolean;
-  mcpServers: AcpxMcpServers;
-  sessionKey: string;
-  agentId?: string;
-}): AcpxMcpServers {
-  const sessionKey = params.sessionKey.trim();
-  if (
-    (!params.pluginToolsEnabled && !params.openclawToolsEnabled) ||
-    !sessionKey ||
-    !params.mcpServers?.length
-  ) {
-    return params.mcpServers;
-  }
-  let changed = false;
-  const nextServers = params.mcpServers.map((server): AcpxMcpServer => {
-    const isManagedPluginTools =
-      params.pluginToolsEnabled && server.name === ACPX_PLUGIN_TOOLS_MCP_SERVER_NAME;
-    const isManagedOpenClawTools =
-      params.openclawToolsEnabled && server.name === ACPX_OPENCLAW_TOOLS_MCP_SERVER_NAME;
-    if ((!isManagedPluginTools && !isManagedOpenClawTools) || !("command" in server)) {
-      return server;
-    }
-    changed = true;
-    const env = [
-      ...server.env.filter((entry) => entry.name !== OPENCLAW_TOOLS_MCP_AGENT_SESSION_KEY_ENV),
-      {
-        name: OPENCLAW_TOOLS_MCP_AGENT_SESSION_KEY_ENV,
-        value: sessionKey,
-      },
-    ];
-    return {
-      ...server,
-      env,
-      args: params.agentId ? [...server.args, "--openclaw-agent-id", params.agentId] : server.args,
-    };
-  });
-  return changed ? nextServers : params.mcpServers;
-}
-
 function resolveBridgeSession(
   handle: BridgeSession & { bridgeSession?: BridgeSession | null },
 ): BridgeSession | null {
   return handle.bridgeSession === undefined ? handle : handle.bridgeSession;
 }
 
-/** OpenClaw-managed ACP runtime implementation backed by the upstream acpx runtime. */
 export class AcpxRuntime implements CompleteAcpRuntime {
   readonly ownerAwareSessions = 1 as const;
   private readonly legacyBareSessionKeys: Set<string>;
@@ -400,6 +366,13 @@ export class AcpxRuntime implements CompleteAcpRuntime {
   private readonly processLeaseStore: AcpxProcessLeaseStore | undefined;
   private readonly launchLeaseScope = new AsyncLocalStorage<AcpxLaunchLeaseContext | undefined>();
   private readonly cwd: string;
+  private readonly permissionMode: AcpRuntimeOptions["permissionMode"];
+  private readonly idleWorkers = new Map<
+    string,
+    { handle: OpenClawRuntimeHandle; generation: AcpxGeneration; timer: NodeJS.Timeout }
+  >();
+  private readonly liveWorkers = new Map<number, AcpProcessStarted>();
+  private readonly reapingWorkers = new Map<string, Promise<void>>();
 
   constructor(options: OpenClawAcpxRuntimeOptions, testOptions?: Record<string, unknown>) {
     this.legacyBareSessionKeys = new Set(options.openclawLegacyBareSessionKeys);
@@ -411,6 +384,7 @@ export class AcpxRuntime implements CompleteAcpRuntime {
     this.managedToolsMcpBridgeEnabled =
       this.pluginToolsMcpBridgeEnabled || this.openclawToolsMcpBridgeEnabled;
     this.cwd = options.cwd;
+    this.permissionMode = options.permissionMode;
     this.sessionStore = createResetAwareSessionStore(options.sessionStore, {
       gatewayInstanceId: this.gatewayInstanceId,
       leaseStore: this.processLeaseStore,
@@ -468,12 +442,44 @@ export class AcpxRuntime implements CompleteAcpRuntime {
                 "ACP tool bridge has no session owner",
               );
             }
-            return withManagedToolsMcpSessionEnv({
-              pluginToolsEnabled: this.pluginToolsMcpBridgeEnabled,
-              openclawToolsEnabled: this.openclawToolsMcpBridgeEnabled,
-              mcpServers: servers,
-              ...target,
+            const sessionKey = target.sessionKey.trim();
+            if (
+              (!this.pluginToolsMcpBridgeEnabled && !this.openclawToolsMcpBridgeEnabled) ||
+              !sessionKey ||
+              !servers?.length
+            ) {
+              return servers;
+            }
+            let changed = false;
+            const nextServers = servers.map((server): AcpxMcpServer => {
+              const isManagedPluginTools =
+                this.pluginToolsMcpBridgeEnabled &&
+                server.name === ACPX_PLUGIN_TOOLS_MCP_SERVER_NAME;
+              const isManagedOpenClawTools =
+                this.openclawToolsMcpBridgeEnabled &&
+                server.name === ACPX_OPENCLAW_TOOLS_MCP_SERVER_NAME;
+              if ((!isManagedPluginTools && !isManagedOpenClawTools) || !("command" in server)) {
+                return server;
+              }
+              changed = true;
+              const env = [
+                ...server.env.filter(
+                  (entry) => entry.name !== OPENCLAW_TOOLS_MCP_AGENT_SESSION_KEY_ENV,
+                ),
+                {
+                  name: OPENCLAW_TOOLS_MCP_AGENT_SESSION_KEY_ENV,
+                  value: sessionKey,
+                },
+              ];
+              return {
+                ...server,
+                env,
+                args: target.agentId
+                  ? [...server.args, "--openclaw-agent-id", target.agentId]
+                  : server.args,
+              };
             });
+            return changed ? nextServers : servers;
           },
           processLifecycle: {
             onBeforeSpawn: async (launch) => {
@@ -481,11 +487,20 @@ export class AcpxRuntime implements CompleteAcpRuntime {
               await this.recordProcessLaunch(launch);
             },
             onSpawned: async (process) => {
-              await this.recordProcessLaunch(process);
-              await options.processLifecycle?.onSpawned?.(process);
+              this.liveWorkers.set(process.pid, process);
+              try {
+                await this.recordProcessLaunch(process);
+                await options.processLifecycle?.onSpawned?.(process);
+              } catch (error) {
+                this.forgetWorker(process);
+                throw error;
+              }
             },
             onSpawnFailed: options.processLifecycle?.onSpawnFailed,
-            onExit: options.processLifecycle?.onExit,
+            onExit: (process) => {
+              this.forgetWorker(process);
+              return options.processLifecycle?.onExit?.(process);
+            },
           },
         },
         testOptions as BaseAcpxRuntimeTestOptions,
@@ -515,20 +530,88 @@ export class AcpxRuntime implements CompleteAcpRuntime {
 
   private async runInGeneration<T>(
     target: BridgeSession & { acpxRecordId?: string; bridgeSession?: BridgeSession | null },
-    scope: { generation: AcpxGeneration; closeRecord?: AcpLoadedSessionRecord; recordId?: string },
+    scope: { generation: AcpxGeneration; closeRecord?: AcpLoadedSessionRecord },
     run: () => Promise<T>,
   ): Promise<T> {
-    const release = this.generationRegistry.retainGenerationOperation(
-      scope.generation,
-      scope.recordId ?? target.acpxRecordId ?? scope.generation.resource,
-    );
+    const recordId = target.acpxRecordId ?? scope.generation.resource;
+    const release = this.generationRegistry.retainGenerationOperation(scope.generation, recordId);
+    const idle = this.idleWorkers.get(recordId);
+    this.cancelIdleReap(recordId);
+    const reaping = this.reapingWorkers.get(recordId);
     try {
+      if (reaping) {
+        await reaping;
+      }
       return await this.sessionScope.run(resolveBridgeSession(target), () =>
         acpxOperationScope.run(scope, run),
       );
     } finally {
       release();
+      if (idle) {
+        this.scheduleIdleReap(idle.handle, idle.generation);
+      }
     }
+  }
+
+  private scheduleIdleReap(handle: OpenClawRuntimeHandle, generation: AcpxGeneration): void {
+    const recordId = handle.acpxRecordId ?? generation.resource;
+    if (
+      this.generationRegistry.isStopping ||
+      generation.retired ||
+      generation.activeRecordOperations.has(recordId) ||
+      decodeAcpxRuntimeHandleState(handle.runtimeSessionName)?.mode !== "persistent"
+    ) {
+      return;
+    }
+    this.cancelIdleReap(recordId);
+    const timer = setTimeout(() => this.reapIdleWorker(recordId), ACPX_IDLE_WORKER_TIMEOUT_MS);
+    timer.unref();
+    this.idleWorkers.set(recordId, { handle, generation, timer });
+    const oldest = this.idleWorkers.keys().next().value;
+    if (this.idleWorkers.size > ACPX_MAX_IDLE_WORKERS && oldest) {
+      this.reapIdleWorker(oldest);
+    }
+  }
+
+  private cancelIdleReap(recordId: string): void {
+    const idle = this.idleWorkers.get(recordId);
+    if (idle) {
+      clearTimeout(idle.timer);
+      this.idleWorkers.delete(recordId);
+    }
+  }
+
+  private reapIdleWorker(recordId: string): void {
+    const idle = this.idleWorkers.get(recordId);
+    this.cancelIdleReap(recordId);
+    if (
+      !idle ||
+      this.generationRegistry.isStopping ||
+      idle.generation.retired ||
+      idle.generation.activeRecordOperations.has(recordId)
+    ) {
+      return;
+    }
+    const reap = this.stopIdleWorker(idle.handle, idle.generation)
+      .catch(() => {})
+      .finally(() => this.reapingWorkers.delete(recordId));
+    this.reapingWorkers.set(recordId, reap);
+  }
+
+  private async stopIdleWorker(
+    handle: OpenClawRuntimeHandle,
+    generation: AcpxGeneration,
+  ): Promise<void> {
+    const { record } = await this.loadOperationSnapshotForHandle(handle, generation);
+    const capabilities = record?.agentCapabilities;
+    if (
+      !record?.pid ||
+      record.closed ||
+      (!capabilities?.loadSession && !capabilities?.sessionCapabilities?.resume)
+    ) {
+      return;
+    }
+    await terminateChildAcpxProcessTree(record.pid);
   }
 
   private generationForHandle(handle: OpenClawRuntimeHandle): AcpxGeneration {
@@ -546,39 +629,16 @@ export class AcpxRuntime implements CompleteAcpRuntime {
     allowRetired = false,
   ): Promise<AcpxHandleOperationSnapshot> {
     const resource = generation.resource;
-    if (!allowRetired) {
-      this.generationRegistry.assertCurrentGeneration(generation);
-    }
     const ownedRecord = generation.records.get(handle.acpxRecordId ?? resource);
-    if (
-      ownedRecord &&
-      ((handle.acpxRecordId && ownedRecord.acpxRecordId !== handle.acpxRecordId) ||
-        (handle.backendSessionId &&
-          ownedRecord.acpSessionId &&
-          ownedRecord.acpSessionId !== handle.backendSessionId))
-    ) {
-      throw new AcpRuntimeError(
-        "ACP_TURN_FAILED",
-        "ACP handle no longer owns this runtime generation.",
-      );
-    }
-    let record = allowRetired
+    const record = allowRetired
       ? generation.retired
         ? ownedRecord
         : await this.sessionStore.loadForClose(handle.acpxRecordId ?? resource)
       : await acpxOperationScope.run({ generation }, () =>
           this.sessionStore.load(handle.acpxRecordId ?? resource),
         );
-    // A reset can retire this generation while the snapshot read is pending.
-    // Prefer its captured record over any replacement now visible in storage.
-    if (allowRetired && generation.retired && ownedRecord) {
-      record = ownedRecord;
-    }
     if (allowRetired && record) {
       captureGenerationRecord(generation, record);
-    }
-    if (!allowRetired) {
-      this.generationRegistry.assertCurrentGeneration(generation);
     }
     if (
       record &&
@@ -619,9 +679,6 @@ export class AcpxRuntime implements CompleteAcpRuntime {
         );
       }
     }
-    if (!allowRetired) {
-      this.generationRegistry.assertCurrentGeneration(generation);
-    }
     return { record, command, generation };
   }
 
@@ -630,16 +687,11 @@ export class AcpxRuntime implements CompleteAcpRuntime {
     run: (snapshot: AcpxHandleOperationSnapshot) => Promise<T>,
   ): Promise<T> {
     const generation = this.generationForHandle(handle);
-    // Hold the owner before lookup can yield; the verified record gets its own
-    // reservation without leaving a gap between snapshot and operation custody.
+    // Keep the runtime alive through lookup and execution, then check once at the effect.
     return await this.runInGeneration(handle, { generation }, async () => {
       const snapshot = await this.loadOperationSnapshotForHandle(handle, generation);
       this.generationRegistry.assertCurrentGeneration(generation);
-      return await this.runInGeneration(
-        handle,
-        { generation, recordId: snapshot.record?.acpxRecordId },
-        () => run(snapshot),
-      );
+      return await run(snapshot);
     });
   }
 
@@ -679,22 +731,20 @@ export class AcpxRuntime implements CompleteAcpRuntime {
       return undefined;
     }
     const record = await this.sessionStore.load(recordId);
-    if (!record || readRecordResetOnNextEnsure(record)) {
+    if (!record || record.acpx?.reset_on_next_ensure === true) {
       return undefined;
     }
     if (
       oneShot &&
       (record.acpxRecordId !== recordId ||
-        readSessionRecordName(record) !== sessionKey ||
+        record.name !== sessionKey ||
         record.acpSessionId !== (persistedHandle?.backendSessionId ?? decoded?.backendSessionId) ||
         (!record.agentCapabilities?.loadSession &&
-          !record.agentCapabilities?.sessionCapabilities?.resume) ||
-        record.lastPromptAt !== undefined ||
-        record.messages.some((message) => typeof message !== "string" && "User" in message))
+          !record.agentCapabilities?.sessionCapabilities?.resume))
     ) {
       return undefined;
     }
-    const recordCwd = readRecordCwd(record);
+    const recordCwd = record.cwd?.trim();
     const recordCommand = readRecordAgentCommand(record);
     if (
       !recordCwd ||
@@ -796,6 +846,12 @@ export class AcpxRuntime implements CompleteAcpRuntime {
     return result;
   }
 
+  private forgetWorker(process: AcpProcessStarted): void {
+    if (this.liveWorkers.get(process.pid)?.launchId === process.launchId) {
+      this.liveWorkers.delete(process.pid);
+    }
+  }
+
   private async recordProcessLaunch(process: AcpProcessLaunch | AcpProcessStarted): Promise<void> {
     const command = [process.command, ...process.args];
     const identity = readAcpxProcessLeaseIdentity(command);
@@ -872,7 +928,7 @@ export class AcpxRuntime implements CompleteAcpRuntime {
     );
     return readCodexWrapperStderrTail({
       wrapperRoot: this.wrapperRoot,
-      leaseId: readOpenClawLeaseIdFromRecord(record),
+      leaseId: record?.openclawLeaseId,
     });
   }
 
@@ -886,7 +942,6 @@ export class AcpxRuntime implements CompleteAcpRuntime {
         sessionKey: resource,
         agent: input.agent,
       });
-      this.generationRegistry.assertCurrentGeneration(generation);
       // Returned handles keep their reset fence, including closed persisted history.
       generation.admitted ||= Boolean(handle);
       return handle
@@ -920,7 +975,7 @@ export class AcpxRuntime implements CompleteAcpRuntime {
 
   async ensureSession(input: OpenClawRuntimeEnsureInput): Promise<OpenClawRuntimeHandle> {
     const resource = assertAcpxSessionOwnerLocator(input, this.legacyBareSessionKeys);
-    return await this.generationRegistry.runAdmission(resource, (generation) =>
+    const ensured = await this.generationRegistry.runAdmission(resource, (generation) =>
       this.runInGeneration(input, { generation }, async () => {
         this.generationRegistry.assertCurrentGeneration(generation);
         const handle = {
@@ -940,6 +995,8 @@ export class AcpxRuntime implements CompleteAcpRuntime {
         return handle;
       }),
     );
+    this.scheduleIdleReap(ensured, ensured[acpxGenerationKey]);
+    return ensured;
   }
 
   private async ensureSessionUnlocked(
@@ -1060,6 +1117,30 @@ export class AcpxRuntime implements CompleteAcpRuntime {
     }
   }
 
+  private createApprovalPermissionHandler(
+    approvals: AcpTurnApprovals,
+    input: OpenClawRuntimeTurnInput,
+  ): AcpPermissionHandler | undefined {
+    if (this.permissionMode === "approve-all" || this.permissionMode === "deny-all") {
+      return undefined;
+    }
+    return async (request, context) => {
+      if (
+        (request.inferredKind === "read" || request.inferredKind === "search") &&
+        !hasAgentWarning(request)
+      ) {
+        return undefined;
+      }
+      return await resolveAcpPermissionRequest({
+        approvals,
+        label: "ACP agent",
+        request,
+        signal: input.signal ? AbortSignal.any([input.signal, context.signal]) : context.signal,
+        onUnresolved: "fallback",
+      });
+    };
+  }
+
   startTurn(input: OpenClawRuntimeTurnInput): CompleteAcpRuntimeTurn {
     const withTurnDiagnostics = <T>(command: AcpxAgentCommand | undefined, run: () => Promise<T>) =>
       this.withCodexWrapperDiagnostics({
@@ -1070,27 +1151,70 @@ export class AcpxRuntime implements CompleteAcpRuntime {
       });
     const turnPromise = this.runWithOperationSnapshot(input.handle, (snapshot) => {
       const { command, generation } = snapshot;
-      this.generationRegistry.assertCurrentGeneration(generation);
       const delegate = this.resolveDelegateForOperationSnapshot(input.handle, snapshot);
       return this.sessionScope.run(resolveBridgeSession(input.handle), () =>
         acpxOperationScope.run({ generation }, () =>
           withTurnDiagnostics(command, async () => {
-            const release = this.generationRegistry.retainGenerationOperation(
-              generation,
-              snapshot.record?.acpxRecordId ?? input.handle.acpxRecordId ?? generation.resource,
-            );
+            const recordId =
+              snapshot.record?.acpxRecordId ?? input.handle.acpxRecordId ?? generation.resource;
+            const { host, ...turnInput } = input;
+            const request = toAcpxResourceInput(turnInput);
+            const release = this.generationRegistry.retainGenerationOperation(generation, recordId);
+            let turn: ReturnType<typeof delegate.startTurn>;
             try {
-              const turn = delegate.startTurn({
-                ...toAcpxResourceInput(input),
-                // OpenClaw owns deadlines; ACPX must not complete partial output.
+              const onPermissionRequest =
+                input.onPermissionRequest ??
+                (host?.approvals && this.createApprovalPermissionHandler(host.approvals, input));
+              turn = delegate.startTurn({
+                ...request,
+                ...(onPermissionRequest ? { onPermissionRequest } : {}),
                 timeoutMs: 0,
               });
-              void turn.result.then(release, release);
-              return { command, turn };
             } catch (error) {
               release();
               throw error;
             }
+            const signal = resolveBridgeSession(input.handle)?.native ? input.signal : undefined;
+            let deadline: NodeJS.Timeout | undefined;
+            const cancelPrompt = () => {
+              deadline = setTimeout(() => {
+                const record = generation.records.get(recordId);
+                const worker = record?.pid ? this.liveWorkers.get(record.pid) : undefined;
+                if (
+                  worker?.scope.kind === "runtime-session" &&
+                  worker.scope.sessionKey === request.handle.sessionKey &&
+                  record?.lastRequestId === input.requestId &&
+                  worker.startedAt === record.agentStartedAt
+                ) {
+                  void forceStopAcpxWorker(
+                    worker.pid,
+                    () => deadline !== undefined && this.liveWorkers.get(worker.pid) === worker,
+                  ).catch((error: unknown) =>
+                    logError(`acpx: worker ${worker.pid} teardown failed: ${String(error)}`),
+                  );
+                }
+              }, ACPX_NATIVE_CANCEL_GRACE_MS).unref();
+              const reason = "native-turn-aborted";
+              const cancelled =
+                generation.records.get(recordId)?.lastRequestId === input.requestId
+                  ? delegate.cancel({ handle: request.handle, reason })
+                  : turn.cancel({ reason });
+              void cancelled.catch(() => {});
+            };
+            if (signal?.aborted) {
+              cancelPrompt();
+            } else {
+              signal?.addEventListener("abort", cancelPrompt, { once: true });
+            }
+            const settle = () => {
+              clearTimeout(deadline);
+              deadline = undefined;
+              signal?.removeEventListener("abort", cancelPrompt);
+              release();
+              this.scheduleIdleReap(input.handle, generation);
+            };
+            void turn.result.then(settle, settle);
+            return { command, turn };
           }),
         ),
       );
@@ -1189,7 +1313,7 @@ export class AcpxRuntime implements CompleteAcpRuntime {
   }
 
   async setConfigOption(
-    input: Parameters<NonNullable<AcpRuntime["setConfigOption"]>>[0],
+    input: Parameters<CompleteAcpRuntime["setConfigOption"]>[0],
   ): ReturnType<NonNullable<AcpRuntime["setConfigOption"]>> {
     return await this.runWithOperationSnapshot(input.handle, (snapshot) =>
       this.setConfigOptionUnlocked(input, snapshot),
@@ -1197,7 +1321,7 @@ export class AcpxRuntime implements CompleteAcpRuntime {
   }
 
   private async setConfigOptionUnlocked(
-    logicalInput: Parameters<NonNullable<AcpRuntime["setConfigOption"]>>[0],
+    logicalInput: Parameters<CompleteAcpRuntime["setConfigOption"]>[0],
     snapshot: AcpxHandleOperationSnapshot,
   ): ReturnType<NonNullable<AcpRuntime["setConfigOption"]>> {
     const { command } = snapshot;
@@ -1350,5 +1474,3 @@ export class AcpxRuntime implements CompleteAcpRuntime {
     });
   }
 }
-
-/* oxlint-disable max-lines -- TODO: split this grandfathered oversized file. */

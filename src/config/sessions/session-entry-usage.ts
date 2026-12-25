@@ -1,10 +1,16 @@
-import { deriveSessionTotalTokens, type NormalizedUsage } from "../../agents/usage.js";
+import {
+  deriveSessionTotalTokens,
+  hasBillableUsage,
+  hasNonzeroUsage,
+  type NormalizedUsage,
+} from "../../agents/usage.js";
 import { accountSessionGoalUsage } from "./goals-transitions.js";
 import { SESSION_TOTAL_TOKENS_VERSION, type SessionEntry } from "./types.js";
 
 export type SessionEntryUsageUpdate = {
   usage?: NormalizedUsage;
   lastCallUsage?: NormalizedUsage;
+  promptCacheExpiresAt?: number;
   modelSelection: { provider?: string; model?: string };
   agentHarnessId?: string;
   contextTokensUsed?: number;
@@ -14,8 +20,6 @@ export type SessionEntryUsageUpdate = {
   promptTokens?: number;
   estimatedCostUsd?: number;
   currentContextTokens?: number;
-  hasUsage: boolean;
-  hasBilling: boolean;
   hasContextUpdate: boolean;
   hasFreshContextSnapshot: boolean;
   hasCurrentContextSnapshot: boolean;
@@ -23,6 +27,41 @@ export type SessionEntryUsageUpdate = {
   preserveUserFacingRunState: boolean;
   preserveFreshTotalTokensOnStaleUsage?: boolean;
 };
+
+/** Both CLI and reply finalizers publish the same latest-run billing snapshot. */
+export function projectSessionUsageSnapshot(
+  usage: NormalizedUsage | undefined,
+  estimatedCostUsd: number | undefined,
+): Partial<SessionEntry> {
+  if (usage?.usageReport?.state === "unavailable") {
+    return {
+      usageReport: usage.usageReport,
+      inputTokens: undefined,
+      outputTokens: undefined,
+      cacheRead: undefined,
+      cacheWrite: undefined,
+      estimatedCostUsd: undefined,
+      totalTokens: undefined,
+      totalTokensFresh: false,
+      totalTokensVersion: undefined,
+    };
+  }
+  if (!hasBillableUsage(usage)) {
+    return {};
+  }
+  return {
+    usageReport: usage.usageReport,
+    ...(usage.usageReport?.state === "available" || hasNonzeroUsage(usage)
+      ? {
+          inputTokens: usage.input ?? 0,
+          outputTokens: usage.output ?? 0,
+          cacheRead: usage.cacheRead ?? 0,
+          cacheWrite: usage.cacheWrite ?? 0,
+        }
+      : {}),
+    estimatedCostUsd,
+  };
+}
 
 /** Apply prepared billing facts to the transaction's current context and Goal state. */
 export function projectSessionEntryUsageUpdate(
@@ -61,29 +100,25 @@ export function projectSessionEntryUsageUpdate(
     systemPromptReport: update.preserveUserFacingRunState
       ? entry.systemPromptReport
       : (update.systemPromptReport ?? entry.systemPromptReport),
+    promptCacheExpiresAt: update.promptCacheExpiresAt,
     updatedAt,
   };
-  if (update.hasUsage && !update.preserveUserFacingRunState) {
-    patch.inputTokens = update.usage?.input ?? 0;
-    patch.outputTokens = update.usage?.output ?? 0;
-    const cacheUsage = update.lastCallUsage ?? update.usage;
-    patch.cacheRead = cacheUsage?.cacheRead ?? 0;
-    patch.cacheWrite = cacheUsage?.cacheWrite ?? 0;
+  if (!update.preserveUserFacingRunState) {
+    Object.assign(patch, projectSessionUsageSnapshot(update.usage, update.estimatedCostUsd));
   }
-  if (update.hasBilling && !update.preserveUserFacingRunState) {
-    // Unknown current cost clears the prior run's amount instead of attaching it to new tokens.
-    patch.estimatedCostUsd = update.estimatedCostUsd;
-  }
-  if (totalTokens !== undefined && !update.preserveUserFacingRunState) {
+  const updatesContext = !update.preserveUserFacingRunState || update.hasCurrentContextSnapshot;
+  if (totalTokens !== undefined && updatesContext) {
     patch.totalTokens = totalTokens;
     patch.totalTokensFresh = true;
     patch.totalTokensVersion = SESSION_TOTAL_TOKENS_VERSION;
-    const accountedGoal = accountSessionGoalUsage({ ...entry, ...patch }, updatedAt);
-    if (accountedGoal) {
-      patch.goal = accountedGoal;
+    if (!update.preserveUserFacingRunState) {
+      const accountedGoal = accountSessionGoalUsage({ ...entry, ...patch }, updatedAt);
+      if (accountedGoal) {
+        patch.goal = accountedGoal;
+      }
     }
   } else if (
-    !update.preserveUserFacingRunState &&
+    updatesContext &&
     update.hasContextUpdate &&
     (update.hasCurrentContextSnapshot ||
       update.preserveFreshTotalTokensOnStaleUsage !== true ||

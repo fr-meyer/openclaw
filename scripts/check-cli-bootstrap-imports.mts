@@ -8,7 +8,9 @@ import type { Node as AcornNode } from "acorn";
 import {
   WORKER_BUNDLE_ARTIFACT_PATHS,
   WORKER_BUNDLE_CHUNK_PATH_PATTERN,
+  WORKER_BUNDLE_ENTRY_PATH,
 } from "../src/shared/worker-bundle-hash.js";
+import { checkWorkerModuleBudget } from "./check-worker-module-budget.mjs";
 import { reportLimitViolations, type LimitViolation } from "./lib/check-limits.mts";
 import { isDirectRunUrl } from "./lib/direct-run.mjs";
 import { readGatewayRunChunks } from "./lib/gateway-run-chunk-metadata.mts";
@@ -26,6 +28,11 @@ const NATIVE_HOOK_RELAY_FORBIDDEN_STATIC_MARKERS = [
 ];
 // fs-safe must retain its package scope for optional native-platform loading.
 const NATIVE_HOOK_RELAY_ALLOWED_EXTERNAL_IMPORTS = ["kysely", "@openclaw/fs-safe"];
+// These import-safe subpaths retain proc-safe's package-scoped, lazy native loader.
+const NATIVE_HOOK_RELAY_ALLOWED_EXTERNAL_SUBPATHS = new Set([
+  "@openclaw/proc-safe/errors",
+  "@openclaw/proc-safe/identity",
+]);
 const WORKER_DEPLOY_ENTRYPOINTS = WORKER_BUNDLE_ARTIFACT_PATHS.map(
   (entry) => `dist/worker/${entry}`,
 );
@@ -47,22 +54,6 @@ const GATEWAY_RUN_FORBIDDEN_STATIC_IMPORTS = [
 const STATIC_IMPORT_RE =
   /\b(?:import|export)\s+(?:(?:[^'"()]*?\s+from\s+)|)["'](?<specifier>[^"']+)["']/gu;
 
-type CliBootstrapProgressPhase =
-  | "entry"
-  | "cli-static"
-  | "gateway-run"
-  | "native-hook-relay"
-  | "worker-deploy"
-  | "worker-artifact-read"
-  | "worker-runtime-imports"
-  | "worker-first-statements";
-type CliBootstrapProgressState = "start" | "done" | "observed" | "failed";
-type CliBootstrapProgress = (
-  phase: CliBootstrapProgressPhase,
-  state: CliBootstrapProgressState,
-  artifactIndex?: number,
-) => void;
-
 type CliBootstrapCheckParams = {
   rootDir?: string;
   entrypoints?: string[];
@@ -75,8 +66,6 @@ type CliBootstrapCheckParams = {
   nativeHookRelayStaticMaxBytes?: number;
   fs?: typeof fs;
   logger?: { error(message: string): void };
-  // Opt-in source-known phase labels only: no source, paths, arguments or environment values.
-  progress?: CliBootstrapProgress;
 };
 
 function isBuiltinSpecifier(specifier: string) {
@@ -112,7 +101,7 @@ function resolveRelativeImport(importer: string, specifier: string, fsImpl: type
 /**
  * Lists static import/export specifiers from a JavaScript source string.
  */
-export function listStaticImportSpecifiers(source: string) {
+function listStaticImportSpecifiers(source: string) {
   return [...source.matchAll(STATIC_IMPORT_RE)].map((match) => match.groups?.specifier ?? "");
 }
 
@@ -158,14 +147,9 @@ function isRequireLikeCallee(value: unknown): boolean {
   );
 }
 
-function listRuntimeImportSpecifiers(source: string, onFirstStatements?: () => void): string[] {
+function listRuntimeImportSpecifiers(source: string): string[] {
   const specifiers: string[] = [];
-  let reportedFirstStatements = false;
   visitJavaScriptStatements(source, { sourceType: "module", allowHashBang: true }, (statements) => {
-    if (!reportedFirstStatements) {
-      reportedFirstStatements = true;
-      onFirstStatements?.();
-    }
     const stack: unknown[] = statements;
     while (stack.length > 0) {
       const value = stack.pop();
@@ -177,6 +161,14 @@ function listRuntimeImportSpecifiers(source: string, onFirstStatements?: () => v
         continue;
       }
       const node = value as AcornNode & Record<string, unknown>;
+      // These leaves cannot contain imports; avoid allocating property lists for them.
+      if (
+        node.type === "Identifier" ||
+        node.type === "Literal" ||
+        node.type === "TemplateElement"
+      ) {
+        continue;
+      }
       if (
         node.type === "ImportDeclaration" ||
         node.type === "ExportNamedDeclaration" ||
@@ -300,7 +292,7 @@ export function collectNativeHookRelayBundleErrors(params: CliBootstrapCheckPara
     (filePath, specifier) =>
       NATIVE_HOOK_RELAY_ALLOWED_EXTERNAL_IMPORTS.some(
         (dependency) => specifier === dependency || specifier.startsWith(`${dependency}/`),
-      )
+      ) || NATIVE_HOOK_RELAY_ALLOWED_EXTERNAL_SUBPATHS.has(specifier)
         ? ""
         : `Native hook relay static graph imports unexpected package "${specifier}" from ${
             path.relative(rootDir, filePath) || filePath
@@ -522,29 +514,26 @@ export function collectWorkerDeployArtifactErrors(params: CliBootstrapCheckParam
       `Worker deploy artifact directory ${path.relative(rootDir, artifactDir)} is unreadable.`,
     );
   }
-  for (const [entryIndex, entrypoint] of entrypoints.entries()) {
+  for (const entrypoint of entrypoints) {
     const relativeEntrypoint = path.relative(rootDir, entrypoint) || entrypoint;
-    params.progress?.("worker-artifact-read", "start", entryIndex + 1);
     try {
       const stats = fsImpl.lstatSync(entrypoint);
       if (stats.isSymbolicLink() || !stats.isFile()) {
         return [`Worker deploy artifact ${relativeEntrypoint} must be a regular file.`];
       }
-      sources.push({
-        relativeEntrypoint,
-        source: fsImpl.readFileSync(entrypoint, "utf8"),
-      });
-      params.progress?.("worker-artifact-read", "done", entryIndex + 1);
+      if (entrypoint.endsWith(".mjs")) {
+        sources.push({
+          relativeEntrypoint,
+          source: fsImpl.readFileSync(entrypoint, "utf8"),
+        });
+      }
     } catch {
       return [`Worker deploy artifact ${relativeEntrypoint} is missing. Run pnpm build first.`];
     }
   }
-  for (const [sourceIndex, { relativeEntrypoint, source }] of sources.entries()) {
-    params.progress?.("worker-runtime-imports", "start", sourceIndex + 1);
+  for (const { relativeEntrypoint, source } of sources) {
     try {
-      for (const specifier of listRuntimeImportSpecifiers(source, () =>
-        params.progress?.("worker-first-statements", "observed", sourceIndex + 1),
-      )) {
+      for (const specifier of listRuntimeImportSpecifiers(source)) {
         if (
           isBuiltinSpecifier(specifier) ||
           specifier === "bun:ffi" ||
@@ -558,7 +547,6 @@ export function collectWorkerDeployArtifactErrors(params: CliBootstrapCheckParam
           `Worker deploy artifact ${relativeEntrypoint} retains runtime import "${specifier}" instead of bundling it.`,
         );
       }
-      params.progress?.("worker-runtime-imports", "done", sourceIndex + 1);
     } catch (error) {
       errors.push(
         `Worker deploy artifact ${relativeEntrypoint} is not parseable JavaScript: ${
@@ -574,20 +562,17 @@ export function collectWorkerDeployArtifactErrors(params: CliBootstrapCheckParam
  * Runs the CLI bootstrap import, chunk-budget, and worker deploy checks.
  */
 export function checkCliBootstrapExternalImports(params: CliBootstrapCheckParams = {}) {
-  const runPhase = (
-    phase: CliBootstrapProgressPhase,
-    collect: () => Array<string | LimitViolation>,
-  ) => {
-    params.progress?.(phase, "start");
-    const findings = collect();
-    params.progress?.(phase, "done");
-    return findings;
-  };
   const findings = [
-    ...runPhase("cli-static", () => collectCliBootstrapExternalImportErrors(params)),
-    ...runPhase("gateway-run", () => collectGatewayRunChunkBudgetErrors(params)),
-    ...runPhase("native-hook-relay", () => collectNativeHookRelayBundleErrors(params)),
-    ...runPhase("worker-deploy", () => collectWorkerDeployArtifactErrors(params)),
+    ...collectCliBootstrapExternalImportErrors(params),
+    ...collectGatewayRunChunkBudgetErrors(params),
+    ...collectNativeHookRelayBundleErrors(params),
+    // A runtime-only build may skip the sealed bundle; an emitted one is always checked.
+    ...(process.env.OPENCLAW_BUILD_WORKER_DEPLOY_BUNDLE === "0" &&
+    !fs.existsSync(
+      path.resolve(params.rootDir ?? process.cwd(), "dist/worker", WORKER_BUNDLE_ENTRY_PATH),
+    )
+      ? []
+      : collectWorkerDeployArtifactErrors(params)),
   ];
   const errors = findings.filter((finding) => typeof finding === "string");
   const limitsFailed = reportLimitViolations(
@@ -605,35 +590,12 @@ export function checkCliBootstrapExternalImports(params: CliBootstrapCheckParams
 }
 
 if (isDirectRunUrl(process.argv[1], import.meta.url)) {
-  let progressLines = 0;
-  let progressLimitReported = false;
-  const progress: CliBootstrapProgress = (phase, state, artifactIndex) => {
-    // Bound interior detail, but never hide the fixed entry completion/failure markers.
-    if (phase !== "entry") {
-      if (progressLines >= 128) {
-        if (!progressLimitReported) {
-          progressLimitReported = true;
-          console.error("[cli-bootstrap] progress:limit");
-        }
-        return;
-      }
-      progressLines += 1;
-    }
-    console.error(
-      "[cli-bootstrap] " +
-        phase +
-        ":" +
-        state +
-        (artifactIndex === undefined ? "" : " artifact=" + artifactIndex),
-    );
-  };
   try {
-    progress("entry", "start");
-    checkCliBootstrapExternalImports({ requireNativeHookRelay: true, progress });
-    progress("entry", "done");
+    checkCliBootstrapExternalImports({ requireNativeHookRelay: true });
+    await checkWorkerModuleBudget(process.cwd());
     console.log("CLI bootstrap import guard passed.");
-  } catch {
-    progress("entry", "failed");
+  } catch (error) {
+    console.error(error);
     process.exit(1);
   }
 }

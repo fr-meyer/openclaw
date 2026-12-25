@@ -52,6 +52,8 @@ export type GatewayServiceRuntime = {
   };
   cachedLabel?: boolean;
   missingUnit?: boolean;
+  /** Windows runs the Gateway from its Startup-folder login item; no Scheduled Task exists. */
+  windowsStartupEntry?: boolean;
   missingGuiSession?: boolean;
   /** Same-label system-domain owner or an ownership probe that failed closed. */
   systemLaunchDaemon?: {
@@ -126,9 +128,9 @@ export function isGatewayServiceStateLive(state: {
 
 const SERVICE_RUNTIME_INSPECTION_FAILED_DETAIL = "service runtime inspection failed";
 
-export function formatServiceInspectionDetail(error: unknown): string {
+export function formatServiceInspectionDetail(error: unknown, maxLength = 500): string {
   const rawDetail = error instanceof Error ? error.message : String(error);
-  return truncateUtf16Safe(sanitizeForLog(rawDetail), 500);
+  return truncateUtf16Safe(sanitizeForLog(rawDetail), maxLength);
 }
 
 /** Keeps native probe failures bounded and diagnostic-only for status presentation owners. */

@@ -3,6 +3,7 @@ import {
   normalizeAgentCommandModelRef,
   parseAgentCommandModelRef,
 } from "../agents/command/model-ref.js";
+import { modelDefinition } from "../agents/model-auth.fixtures.test-support.js";
 import { resetConfigRuntimeState, setRuntimeConfigSnapshot } from "../config/config.js";
 import type { OpenClawConfig } from "../config/types.openclaw.js";
 import { withPluginRuntimePluginScope } from "../plugins/runtime/gateway-request-scope.js";
@@ -49,16 +50,7 @@ beforeEach(() => {
       providers: {
         fixture: {
           baseUrl: "https://fixture.invalid/v1",
-          models: [
-            {
-              id: "literal",
-              name: "Literal",
-              reasoning: false,
-              input: ["text"],
-              cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-              maxTokens: 8192,
-            },
-          ],
+          models: [modelDefinition("literal", { name: "Literal", reasoning: false })],
         },
       },
     },
@@ -77,7 +69,7 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-function run(override: { provider?: string; model?: string; runTimeoutSeconds?: number }) {
+function run(override: { provider?: string; model?: string }) {
   setRuntimeConfigSnapshot(config);
   const context = { getRuntimeConfig: () => config } as GatewayRequestContext;
   const runtime = createGatewaySubagentRuntime(
@@ -94,22 +86,6 @@ function run(override: { provider?: string; model?: string; runTimeoutSeconds?: 
 }
 
 describe("plugin subagent initial override policy", () => {
-  it("forwards a bounded run deadline to the Gateway agent command", async () => {
-    config.models!.providers!.fixture!.models = [];
-    await expect(run({ model: "fixture/literal", runTimeoutSeconds: 180 })).resolves.toMatchObject({
-      runId: "override-run",
-    });
-    expect(dispatch.mock.calls[0]?.[1]).toMatchObject({ timeout: 180 });
-  });
-
-  it.each([-1, 1.5, Number.MAX_SAFE_INTEGER + 1])(
-    "rejects invalid plugin run deadline %s before dispatch",
-    async (runTimeoutSeconds) => {
-      await expect(run({ runTimeoutSeconds })).rejects.toThrow(/nonnegative safe integer/u);
-      expect(dispatch).not.toHaveBeenCalled();
-    },
-  );
-
   it("checks the exact configured execution target", async () => {
     await expect(run({ provider: "fixture", model: "literal" })).rejects.toThrow(
       /not allowlisted/u,

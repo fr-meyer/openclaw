@@ -32,6 +32,12 @@ const OPENAI_DATED_MODEL_SUFFIX = /-(?:\d{8}|\d{4}-\d{2}-\d{2})$/;
 
 export const GEMINI_THOUGHT_SIGNATURE_VALIDATOR_SKIP = "skip_thought_signature_validator";
 export const log = {
+  isEnabled(level: "debug" | "info" | "warn") {
+    return getAiTransportHost().isLogEnabled?.("openai-transport", level) !== false;
+  },
+  debugLazy(build: () => string) {
+    getAiTransportHost().logDebug("openai-transport", () => ({ message: build() }));
+  },
   debug(message: string, data?: Record<string, unknown>) {
     getAiTransportHost().logDebug("openai-transport", () => ({ message, data }));
   },
@@ -237,15 +243,16 @@ export function readOpenAICompletionsReasoningBatch(
       if (!isRecord(detail)) {
         continue;
       }
-      if (typeof detail.text !== "string" || !detail.text) {
+      const detailText = detail.type === "reasoning.summary" ? detail.summary : detail.text;
+      if (typeof detailText !== "string" || !detailText) {
         continue;
       }
-      if (detail.type === "reasoning.text") {
+      if (detail.type === "reasoning.text" || detail.type === "reasoning.summary") {
         deltas ??= [];
         appendOpenAICompletionsReasoningDelta(deltas, mirroredThinking, {
           kind: "thinking",
           signature: "reasoning_details",
-          text: detail.text,
+          text: detailText,
         });
         continue;
       }
@@ -255,7 +262,7 @@ export function readOpenAICompletionsReasoningBatch(
         deltas ??= [];
         appendOpenAICompletionsReasoningDelta(deltas, mirroredThinking, {
           kind: "text",
-          text: detail.text,
+          text: detailText,
           source: "reasoning_detail",
         });
       }
@@ -299,10 +306,8 @@ export type OpenAIModeModel = Omit<Model, "compat"> & {
   compat?: OpenAIModeCompatInput | null;
 };
 
-type MutableToolCall = ToolCall & { partialArgs?: string };
-
 export type MutableAssistantOutput = Omit<AssistantMessage, "content" | "usage"> & {
-  content: Array<TextContent | ThinkingContent | MutableToolCall>;
+  content: Array<TextContent | ThinkingContent | ToolCall>;
   usage: Usage & {
     reasoningTokens?: number;
   };
@@ -334,9 +339,9 @@ export function detachPartialSnapshot<TEvent>(event: TEvent): TEvent {
       // its own partial and is replaced wholesale). The other block kinds are
       // identity-owned by their consumers and must stay referenced:
       // thinking blocks record append facts in a WeakMap keyed by the
-      // original object (#123120 — copying would force quadratic prefix
+      // original object (copying would force quadratic prefix
       // rescans), and tool blocks are normalized in place by consumers
-      // against the transport-owned output (#170751).
+      // against the transport-owned output.
       content: partial.content.map((block) =>
         block.type === "text" ? Object.assign({}, block) : block,
       ),
@@ -347,20 +352,26 @@ export function detachPartialSnapshot<TEvent>(event: TEvent): TEvent {
 export function parseOpenAICompletionsUsage(
   rawUsage: NonNullable<ChatCompletionChunk["usage"]> & {
     cost?: unknown;
+    is_byok?: unknown;
+    cost_details?: { upstream_inference_cost?: unknown } | null;
     cache_creation_input_tokens?: number;
+    cached_tokens?: number;
     prompt_cache_hit_tokens?: number;
     prompt_tokens_details?: { cache_creation_input_tokens?: number };
   },
   model: Model,
   options?: { includeReasoningTokens?: boolean },
 ): MutableAssistantOutput["usage"] {
-  const cacheRead =
-    rawUsage.prompt_tokens_details?.cached_tokens ?? rawUsage.prompt_cache_hit_tokens ?? 0;
-  const cacheWrite =
+  const reportedCacheRead =
+    rawUsage.prompt_tokens_details?.cached_tokens ??
+    rawUsage.prompt_cache_hit_tokens ??
+    rawUsage.cached_tokens;
+  const reportedCacheWrite =
     rawUsage.prompt_tokens_details?.cache_write_tokens ??
     rawUsage.prompt_tokens_details?.cache_creation_input_tokens ??
-    rawUsage.cache_creation_input_tokens ??
-    0;
+    rawUsage.cache_creation_input_tokens;
+  const cacheRead = reportedCacheRead ?? 0;
+  const cacheWrite = reportedCacheWrite ?? 0;
   const input = Math.max(0, (rawUsage.prompt_tokens || 0) - cacheRead - cacheWrite);
   const output = rawUsage.completion_tokens || 0;
   const reasoningTokens = asFiniteNumber(rawUsage.completion_tokens_details?.reasoning_tokens);
@@ -379,6 +390,12 @@ export function parseOpenAICompletionsUsage(
     output,
     cacheRead,
     cacheWrite,
+    cacheTelemetry: {
+      state:
+        reportedCacheRead !== undefined || reportedCacheWrite !== undefined
+          ? "available"
+          : "unavailable",
+    },
     // Managed transport exposes reasoning telemetry; the shipped package Usage shape does not.
     ...(options?.includeReasoningTokens !== false && reasoningTokens !== undefined
       ? { reasoningTokens }
@@ -394,8 +411,19 @@ export function parseOpenAICompletionsUsage(
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
   };
   calculateCost(model, usage);
-  applyProviderReportedUsageCost(usage, rawUsage.cost);
+  applyProviderReportedUsageCost(usage, resolveBilledUsageCost(rawUsage));
   return usage;
+}
+
+// OpenRouter BYOK `cost` is only its fee; the upstream provider bills inference to the user's key.
+// Without the upstream amount the fee would understate spend, so keep the catalog estimate.
+function resolveBilledUsageCost(rawUsage: Parameters<typeof parseOpenAICompletionsUsage>[0]) {
+  if (rawUsage.is_byok !== true) {
+    return rawUsage.cost;
+  }
+  const fee = asFiniteNumber(rawUsage.cost);
+  const upstream = asFiniteNumber(rawUsage.cost_details?.upstream_inference_cost);
+  return fee !== undefined && upstream !== undefined && upstream >= 0 ? fee + upstream : undefined;
 }
 
 export function createOpenAIResponseHook(
@@ -415,6 +443,26 @@ export function createOpenAIProviderAcceptanceHook(
   model: Model,
 ): () => Promise<void> {
   return () => notifyProviderHttpResponse({ options, response, model });
+}
+
+export function withOpenAIErrorResponseHook(
+  fetch: typeof globalThis.fetch,
+  onResponse: BaseOpenAIStreamOptions["onResponse"],
+  model: Model,
+): typeof globalThis.fetch {
+  return async (input, init) => {
+    const response = await fetch(input, init);
+    // The SDK consumes rejected bodies before exposing its response promise.
+    if (!response.ok) {
+      await notifyProviderHttpResponse({
+        options: { onResponse },
+        response,
+        model,
+        signal: init?.signal ?? (input instanceof Request ? input.signal : undefined),
+      });
+    }
+    return response;
+  };
 }
 
 /** Measure one UTF-8 append without double-counting a surrogate pair split across chunks. */

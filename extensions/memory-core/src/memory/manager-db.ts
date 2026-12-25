@@ -1,4 +1,3 @@
-import { statSync } from "node:fs";
 import type { Dirent, Stats } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
@@ -6,24 +5,26 @@ import type { DatabaseSync } from "node:sqlite";
 import {
   closeMemorySqliteWalMaintenance,
   configureMemorySqliteWalMaintenance,
+  isPostgresSqlConnection,
   loadSqliteVecExtension,
   MEMORY_INDEX_DERIVED_TABLES,
   MEMORY_INDEX_STATE_TABLE,
   MEMORY_INDEX_VECTOR_TABLE,
   openOpenClawAgentDatabaseReadOnly,
 } from "openclaw/plugin-sdk/memory-core-host-engine-storage";
+import { resolveRuntimeWorkerUrl } from "openclaw/plugin-sdk/process-runtime";
 import {
+  openOpenClawAgentSqliteWorkerStoreV2,
   openNodeSqliteDatabase,
-  readOpenClawAgentDatabaseIdentity,
+  retireSqliteDatabaseAdmissionForPath,
   runSqliteImmediateTransactionSync,
+  tableExists as admittedTableExists,
 } from "openclaw/plugin-sdk/sqlite-runtime";
 import { withMemoryWorkspaceLock } from "../memory-workspace-lock.js";
-import {
-  MEMORY_INDEX_STATE_ID,
-  memoryDatabaseTableExists as tableExists,
-  readMemoryDatabaseRevision,
-} from "./manager-db-kernel.js";
+import { memoryCpuProcessEntrypoints } from "./manager-cpu-entrypoints.js";
+import { MEMORY_INDEX_STATE_ID, readMemoryDatabaseRevision } from "./manager-db-kernel.js";
 import { withMemoryIndexGeneration } from "./manager-index-generation-lease.js";
+import type { MemoryPublicationOperations } from "./manager-publication-task.js";
 import { waitForMemoryReindexLock } from "./manager-reindex-lock.js";
 
 const MEMORY_DATABASE_FILE_SUFFIXES = ["", "-wal", "-shm", "-journal"] as const;
@@ -64,6 +65,50 @@ function hasSqliteVecExtension(db: DatabaseSync): boolean {
   }
 }
 
+/** PostgreSQL reset borrows the existing agent owner without creating a missing index. */
+export async function resetPostgresMemoryDatabase(params: {
+  agentId: string;
+  dbPath: string;
+  workspaceDir: string;
+}): Promise<boolean> {
+  const lock = await waitForMemoryReindexLock(params.dbPath);
+  try {
+    return await withMemoryWorkspaceLock(params.workspaceDir, () =>
+      withMemoryIndexGeneration(params.dbPath, "write", async () => {
+        const worker = await openOpenClawAgentSqliteWorkerStoreV2<MemoryPublicationOperations>(
+          { agentId: params.agentId, path: params.dbPath },
+          { version: 2, assertCurrent() {} },
+          {
+            moduleUrl: resolveRuntimeWorkerUrl(memoryCpuProcessEntrypoints.publication),
+            input: { kind: "agent" },
+          },
+        );
+        try {
+          const receipt = await worker.executeExisting(
+            { type: "database.reset", input: undefined },
+            () => {},
+          );
+          if (!receipt) {
+            return false;
+          }
+          const result = receipt.value;
+          if (!result.ok) {
+            throw Object.assign(new Error(result.error.message), result.error, {
+              entered: result.entered,
+              committed: result.committed,
+            });
+          }
+          return result.value;
+        } finally {
+          await worker.close();
+        }
+      }),
+    );
+  } finally {
+    await lock.release();
+  }
+}
+
 /** Reset derived content without replacing the shared agent database or its schema. */
 export async function resetMemoryDatabase(params: {
   targetDb: DatabaseSync;
@@ -76,7 +121,7 @@ export async function resetMemoryDatabase(params: {
   try {
     return await withMemoryWorkspaceLock(params.workspaceDir, async () =>
       withMemoryIndexGeneration(params.dbPath, "write", async () => {
-        if (tableExists(db, "main", MEMORY_INDEX_VECTOR_TABLE) && !hasSqliteVecExtension(db)) {
+        if (admittedTableExists(db, MEMORY_INDEX_VECTOR_TABLE) && !hasSqliteVecExtension(db)) {
           const loaded = await loadSqliteVecExtension({
             db,
             extensionPath: params.vectorExtensionPath,
@@ -89,7 +134,7 @@ export async function resetMemoryDatabase(params: {
         }
         return runSqliteImmediateTransactionSync(db, () => {
           const tables = MEMORY_INDEX_DERIVED_TABLES.filter((table) =>
-            tableExists(db, "main", table),
+            admittedTableExists(db, table),
           );
           if (
             !tables.some(
@@ -139,6 +184,8 @@ export async function resetMemoryDatabase(params: {
 
 /** Remove one closed shadow memory database and its journal-mode sidecars. */
 export async function removeMemoryDatabaseFiles(dbPath: string): Promise<void> {
+  // Its consumers have closed; the retained identity descriptor would keep the unlinked file allocated.
+  retireSqliteDatabaseAdmissionForPath(dbPath);
   for (const suffix of MEMORY_DATABASE_FILE_SUFFIXES) {
     await fs.rm(`${dbPath}${suffix}`, { force: true });
   }
@@ -221,19 +268,9 @@ export function openMemoryDatabaseAtPath(
   }
 }
 
-function openUninitializedMemoryDatabase(
-  allowExtension: boolean,
-  beforeSchema: (db: DatabaseSync) => void = () => undefined,
-) {
-  const database = openNodeSqliteDatabase(":memory:", { allowExtension });
-  try {
-    database.exec("PRAGMA query_only = ON");
-    beforeSchema(database);
-    return { db: database, release: () => database.close(), hasIndex: false };
-  } catch (error) {
-    database.close();
-    throw error;
-  }
+function openUninitializedMemoryDatabase(allowExtension: boolean) {
+  const database = openNodeSqliteDatabase(":memory:", { readOnly: true, allowExtension });
+  return { db: database, release: () => database.close(), hasIndex: false };
 }
 
 /** Open an existing memory index through the agent database query-only owner. */
@@ -241,36 +278,28 @@ export function openMemoryDatabaseReadOnlyAtPath(
   dbPath: string,
   allowExtension: boolean,
   agentId: string,
-  beforeSchema: (db: DatabaseSync) => void = () => undefined,
-  env?: NodeJS.ProcessEnv,
 ) {
   const opened = openOpenClawAgentDatabaseReadOnly(
-    { agentId, path: dbPath, env },
-    { allowExtension },
+    { agentId, path: dbPath },
+    { allowExtension, lifecycle: "agent" },
   );
   if (!opened.found) {
     if (opened.reason === "database-missing") {
-      return openUninitializedMemoryDatabase(allowExtension, beforeSchema);
+      return openUninitializedMemoryDatabase(allowExtension);
     }
     throw new Error(`Memory index database schema is missing: ${dbPath}`);
   }
   const { database } = opened;
-  try {
-    const identity = readOpenClawAgentDatabaseIdentity(database);
-    const current = statSync(dbPath, { bigint: true });
-    if (identity.identity !== `${current.dev}:${current.ino}`) {
-      throw new Error("Memory status database identity changed before read admission");
-    }
-    beforeSchema(database.db);
-  } catch (error) {
-    database.close();
-    throw error;
-  }
-  if (!tableExists(database.db, "main", MEMORY_INDEX_STATE_TABLE)) {
+  const db = database.db;
+  if (!admittedTableExists(db, MEMORY_INDEX_STATE_TABLE)) {
     database.close();
     return openUninitializedMemoryDatabase(allowExtension);
   }
-  return { db: database.db, release: database.close, hasIndex: true };
+  if (isPostgresSqlConnection(db)) {
+    database.close();
+    throw new Error("PostgreSQL memory reads require the asynchronous worker API.");
+  }
+  return { db, release: database.close, hasIndex: true };
 }
 
 export function closeMemoryDatabase(db: DatabaseSync): void {

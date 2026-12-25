@@ -1,4 +1,7 @@
-import type { SessionsGoalMutationResult } from "../../../packages/gateway-protocol/src/schema/sessions-goal.js";
+import type {
+  SessionGoal,
+  SessionsGoalMutationResult,
+} from "../../../packages/gateway-protocol/src/schema/sessions-goal.js";
 import type { OpenClawConfig } from "../types.openclaw.js";
 import type { SessionEntry } from "./types.js";
 
@@ -11,9 +14,16 @@ type SessionGoalOperationIdentity = {
 
 export type SessionGoalOperation = SessionGoalOperationIdentity &
   (
-    | { action: "start"; objective: string; tokenBudget?: number }
+    | {
+        action: "start";
+        objective: string;
+        tokenBudget?: number;
+        expectedCompletedGoal?: Pick<SessionGoal, "id" | "updatedAt">;
+      }
     | { action: "edit"; goalId: string; objective: string }
-    | { action: "resume" | "pause" | "block" | "complete"; goalId: string; note?: string }
+    | { action: "replace"; goalId: string; objective: string; expectedGoalUpdatedAt: number }
+    | { action: "resume"; goalId: string; note?: string }
+    | { action: "pause" | "block" | "complete"; goalId: string; note?: string }
     | { action: "clear"; goalId: string }
   );
 
@@ -76,7 +86,7 @@ export type SessionGoalManagementInput = {
   sessionKey: string;
   expectedSessionId: string;
   operation: Exclude<SessionGoalOperation, { action: "start" }> & {
-    action: "edit" | "pause" | "block" | "complete" | "clear";
+    action: "edit" | "replace" | "pause" | "block" | "complete" | "clear";
   };
 };
 

@@ -3,11 +3,6 @@ import type {
   SessionTreeEntry,
 } from "../../../packages/agent-core/src/harness/types.js";
 import type { OpenClawConfig } from "../../config/types.openclaw.js";
-import type { Message } from "../../llm/types.js";
-import type { BashExecutionMessage, CustomMessage } from "./messages.js";
-
-/** Canonical append payload, shared without depending on the stateful SessionManager. */
-export type SessionManagerAppendMessage = Message | CustomMessage | BashExecutionMessage;
 
 export interface SessionHeader {
   type: "session";
@@ -16,6 +11,8 @@ export interface SessionHeader {
   timestamp: string;
   cwd: string;
   parentSession?: string;
+  /** Copied events whose paths are already counted by the source transcript or its sources. */
+  inheritedThrough?: string[];
 }
 
 export interface NewSessionOptions {
@@ -37,7 +34,10 @@ type CoreSessionEntry<Type extends SessionTreeEntry["type"]> = Extract<
   { type: Type }
 >;
 
-export interface SessionMessageEntry extends CoreSessionEntry<"message"> {}
+export interface SessionMessageEntry extends CoreSessionEntry<"message"> {
+  /** Entry id this copy replaced when a branch rewrite re-appended it. */
+  supersedesEntryId?: string;
+}
 
 export interface ThinkingLevelChangeEntry extends CoreSessionEntry<"thinking_level_change"> {}
 

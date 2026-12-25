@@ -228,11 +228,17 @@ export function resolveManagedHandoffTestTempRoot(
   witness: { id: string; phase: string; consumer: string },
 ) {
   // Explicit application caches keep their selected path. Rebind both the shared
-  // scratch default and the private per-user lease default to this fixture.
+  // scratch default and the private per-user lease default, including the macOS
+  // lease root under the service TMPDIR, to this fixture.
+  const perUserLeaseRoot = path.join(
+    (options.tmpdir ?? tmpdir)(),
+    process.getuid ? `openclaw-${process.getuid()}` : "openclaw",
+  );
   if (
     options.preferredDir === undefined
       ? options.fallbackPrefix !== "openclaw"
-      : !forbiddenBindingRoots.has(comparisonPath(options.preferredDir))
+      : !forbiddenBindingRoots.has(comparisonPath(options.preferredDir)) &&
+        comparisonPath(options.preferredDir) !== comparisonPath(perUserLeaseRoot)
   ) {
     return original(options);
   }
@@ -263,11 +269,14 @@ export function resolveManagedHandoffTestTempRoot(
 export function assertManagedHandoffTestConsumer(
   binding: Binding,
   pid: number | undefined,
-  consumerRoot: string,
+  consumer: string | URL,
 ) {
   assertManagedHandoffTestPath(binding);
   assert(pid !== undefined, "Handoff consumer has no process identity");
-  const prefix = pathToFileURL(path.resolve(consumerRoot) + path.sep).href;
+  const matchesConsumer =
+    typeof consumer === "string"
+      ? (url: string) => url.startsWith(pathToFileURL(path.resolve(consumer) + path.sep).href)
+      : (url: string) => url === consumer.href;
   const witnesses = fs
     .readdirSync(binding.directory)
     .filter((name) => name.startsWith(`preflight-${pid}-0-`))
@@ -279,7 +288,7 @@ export function assertManagedHandoffTestConsumer(
         entry.threadId === 0 &&
         entry.phase === "consumer" &&
         typeof entry.consumer === "string" &&
-        entry.consumer.startsWith(prefix) &&
+        matchesConsumer(entry.consumer) &&
         entry.databasePath === binding.databasePath &&
         entry.realParent === binding.directory,
     ),

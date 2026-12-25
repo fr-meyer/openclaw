@@ -7,7 +7,10 @@ import crypto from "node:crypto";
 import { normalizeProviderId } from "@openclaw/model-catalog-core/provider-id";
 import { normalizeOptionalString } from "@openclaw/normalization-core/string-coerce";
 import type { CliSessionBinding, SessionEntry } from "../config/sessions.js";
-import { normalizeCliSessionReseedReceipt } from "../config/sessions/cli-session-binding.js";
+import {
+  normalizeCliSessionReseedReceipt,
+  normalizeCliTranscriptCursor,
+} from "../config/sessions/cli-session-binding.js";
 import { readErrorName } from "../infra/errors.js";
 import { isFailoverError } from "./failover-error.js";
 import type { FailoverReason } from "./failover/signal.js";
@@ -32,20 +35,6 @@ export function hashCliSessionText(value: string | undefined): string | undefine
     return undefined;
   }
   return crypto.createHash("sha256").update(trimmed).digest("hex");
-}
-
-const CALLER_SURFACE_TOOL_NAMES = new Set([
-  "screen",
-  "show_widget",
-  "suggest_task",
-  "dismiss_task",
-]);
-
-export function hashCliToolNames(toolNames: readonly string[]): string | undefined {
-  // Caller-surface tools may change between ordinary, channel, and completion turns. The
-  // system prompt still restarts a warm process, while native session identity excludes them.
-  const stableNames = toolNames.filter((name) => !CALLER_SURFACE_TOOL_NAMES.has(name)).toSorted();
-  return hashCliSessionText(JSON.stringify(stableNames));
 }
 
 /** Projects explicit native continuity; diagnostic sessionId can name the local session. */
@@ -104,6 +93,9 @@ export function setCliSessionBinding(
   const nextBinding: CliSessionBinding = {
     sessionId: trimmed,
     ...(resumeCheckpointId ? { resumeCheckpointId } : {}),
+    ...(binding.compactionAnchor && binding.compactionAnchor.checkpointId === resumeCheckpointId
+      ? { compactionAnchor: binding.compactionAnchor }
+      : {}),
     ...(binding.forceReuse === true ? { forceReuse: true } : {}),
     ...(binding.forkNextResume === true ? { forkNextResume: true } : {}),
     ...(authProfileId ? { authProfileId } : {}),
@@ -112,6 +104,13 @@ export function setCliSessionBinding(
       ? { authEpochVersion: binding.authEpochVersion }
       : {}),
   };
+  const transcriptCursor = normalizeCliTranscriptCursor(
+    binding.transcriptCursor ??
+      (previousBinding?.sessionId === trimmed ? previousBinding.transcriptCursor : undefined),
+  );
+  if (transcriptCursor) {
+    nextBinding.transcriptCursor = transcriptCursor;
+  }
   for (const field of [
     "extraSystemPromptHash",
     "messageToolPolicyHash",
@@ -186,50 +185,6 @@ export function resolveCliSessionClearReason(error: unknown): string {
   return isFailoverError(error) ? error.reason : (readErrorName(error) ?? "error");
 }
 
-type CliSessionInvalidatedReason =
-  | "auth-profile"
-  | "auth-epoch"
-  | "message-policy"
-  | "cwd"
-  | "mcp"
-  | "prompt-tools";
-
-type CliSessionContentDriftReason = "system-prompt" | "prompt-tools";
-
-export type CliSessionReuseResult =
-  | { mode: "none" }
-  | { mode: "reuse"; sessionId: string }
-  | {
-      mode: "reuse-with-drift";
-      sessionId: string;
-      drift: { reasons: "system-prompt"[] };
-    }
-  | { mode: "invalidate"; invalidatedReason: CliSessionInvalidatedReason };
-
-const CLI_SESSION_DRIFT_NOTE_PREFIX =
-  "OpenClaw resumed this CLI session after prompt content changed.";
-
-export function buildCliSessionDriftNote(reasons: readonly CliSessionContentDriftReason[]): string {
-  return `${CLI_SESSION_DRIFT_NOTE_PREFIX} Follow the current turn's instructions; changed=${reasons.join(",")}.`;
-}
-
-const CLI_SESSION_DRIFT_NOTE_PREFIXES = [
-  buildCliSessionDriftNote(["system-prompt"]),
-  // Older native transcripts still contain tool-drift notes; strip them on display.
-  buildCliSessionDriftNote(["prompt-tools"]),
-  buildCliSessionDriftNote(["system-prompt", "prompt-tools"]),
-].map((note) => `${note}\n\n`);
-
-// Match only complete notes the producer emits; similar native user text is not context.
-export function stripCliSessionDriftNote(text: string): string {
-  for (const prefix of CLI_SESSION_DRIFT_NOTE_PREFIXES) {
-    if (text.startsWith(prefix)) {
-      return text.slice(prefix.length);
-    }
-  }
-  return text;
-}
-
 const DEFAULT_MESSAGE_TOOL_POLICY_HASH = hashCliSessionText(
   JSON.stringify({ sourceReplyDeliveryMode: "automatic", requireExplicitMessageTarget: false }),
 );
@@ -246,6 +201,34 @@ function normalizeCliMessageToolPolicyHash(value: string | undefined): string | 
     : hash;
 }
 
+export function resolveCliSessionAuthMismatch(params: {
+  binding?: CliSessionBinding;
+  authProfileId?: string;
+  authEpoch?: string;
+  authEpochVersion: number;
+}): "auth-profile" | "auth-epoch" | undefined {
+  const { binding } = params;
+  const currentAuthProfileId = normalizeOptionalString(params.authProfileId);
+  const currentAuthEpoch = normalizeOptionalString(params.authEpoch);
+  const storedAuthProfileId = normalizeOptionalString(binding?.authProfileId);
+  const storedAuthEpoch = normalizeOptionalString(binding?.authEpoch);
+  const hasMatchingVersionedAuthEpoch =
+    binding?.authEpochVersion === params.authEpochVersion &&
+    storedAuthEpoch !== undefined &&
+    currentAuthEpoch !== undefined &&
+    storedAuthEpoch === currentAuthEpoch;
+  if (storedAuthProfileId !== currentAuthProfileId && !hasMatchingVersionedAuthEpoch) {
+    return "auth-profile";
+  }
+  if (
+    binding?.authEpochVersion === params.authEpochVersion &&
+    storedAuthEpoch !== currentAuthEpoch
+  ) {
+    return "auth-epoch";
+  }
+  return undefined;
+}
+
 export function resolveCliSessionReuse(params: {
   binding?: CliSessionBinding;
   authProfileId?: string;
@@ -257,17 +240,19 @@ export function resolveCliSessionReuse(params: {
   cwdHash?: string;
   mcpConfigHash?: string;
   mcpResumeHash?: string;
-}): CliSessionReuseResult {
+}) {
   const binding = params.binding;
   const sessionId = normalizeOptionalString(binding?.sessionId);
   if (!sessionId) {
-    return { mode: "none" };
+    return { mode: "none" as const };
   }
   if (binding?.forceReuse === true) {
-    return { mode: "reuse", sessionId };
+    return { mode: "reuse" as const, sessionId };
   }
-  const currentAuthProfileId = normalizeOptionalString(params.authProfileId);
-  const currentAuthEpoch = normalizeOptionalString(params.authEpoch);
+  const authMismatch = resolveCliSessionAuthMismatch(params);
+  if (authMismatch) {
+    return { mode: "invalidate" as const, invalidatedReason: authMismatch };
+  }
   const currentExtraSystemPromptHash = normalizeOptionalString(params.extraSystemPromptHash);
   const currentMessageToolPolicyHash = normalizeCliMessageToolPolicyHash(
     params.messageToolPolicyHash,
@@ -276,54 +261,42 @@ export function resolveCliSessionReuse(params: {
   const currentCwdHash = normalizeOptionalString(params.cwdHash);
   const currentMcpConfigHash = normalizeOptionalString(params.mcpConfigHash);
   const currentMcpResumeHash = normalizeOptionalString(params.mcpResumeHash);
-  const storedAuthProfileId = normalizeOptionalString(binding?.authProfileId);
-  const storedAuthEpoch = normalizeOptionalString(binding?.authEpoch);
-  const hasMatchingVersionedAuthEpoch =
-    binding?.authEpochVersion === params.authEpochVersion &&
-    storedAuthEpoch !== undefined &&
-    currentAuthEpoch !== undefined &&
-    storedAuthEpoch === currentAuthEpoch;
-  if (storedAuthProfileId !== currentAuthProfileId && !hasMatchingVersionedAuthEpoch) {
-    return { mode: "invalidate", invalidatedReason: "auth-profile" };
-  }
-  if (
-    binding?.authEpochVersion === params.authEpochVersion &&
-    storedAuthEpoch !== currentAuthEpoch
-  ) {
-    return { mode: "invalidate", invalidatedReason: "auth-epoch" };
-  }
   const storedMessageToolPolicyHash = normalizeCliMessageToolPolicyHash(
     binding?.messageToolPolicyHash,
   );
   if (storedMessageToolPolicyHash !== currentMessageToolPolicyHash) {
-    return { mode: "invalidate", invalidatedReason: "message-policy" };
+    return { mode: "invalidate" as const, invalidatedReason: "message-policy" as const };
   }
   const storedCwdHash = normalizeOptionalString(binding?.cwdHash);
   if (storedCwdHash !== undefined && storedCwdHash !== currentCwdHash) {
-    return { mode: "invalidate", invalidatedReason: "cwd" };
+    return { mode: "invalidate" as const, invalidatedReason: "cwd" as const };
   }
   const storedMcpResumeHash = normalizeOptionalString(binding?.mcpResumeHash);
   if (storedMcpResumeHash && currentMcpResumeHash) {
     // Resume hashes are stricter than raw MCP config hashes: a match proves the
     // exact resumed CLI tool topology still belongs to this session.
     if (storedMcpResumeHash !== currentMcpResumeHash) {
-      return { mode: "invalidate", invalidatedReason: "mcp" };
+      return { mode: "invalidate" as const, invalidatedReason: "mcp" as const };
     }
   } else {
     const storedMcpConfigHash = normalizeOptionalString(binding?.mcpConfigHash);
     if (storedMcpConfigHash !== currentMcpConfigHash) {
-      return { mode: "invalidate", invalidatedReason: "mcp" };
+      return { mode: "invalidate" as const, invalidatedReason: "mcp" as const };
     }
   }
 
   const storedPromptToolNamesHash = normalizeOptionalString(binding?.promptToolNamesHash);
   if (storedPromptToolNamesHash !== currentPromptToolNamesHash) {
     // The loopback bridge cannot notify a resumed CLI to refresh its cached tool catalog.
-    return { mode: "invalidate", invalidatedReason: "prompt-tools" };
+    return { mode: "invalidate" as const, invalidatedReason: "prompt-tools" as const };
   }
   const storedExtraSystemPromptHash = normalizeOptionalString(binding?.extraSystemPromptHash);
   if (storedExtraSystemPromptHash !== currentExtraSystemPromptHash) {
-    return { mode: "reuse-with-drift", sessionId, drift: { reasons: ["system-prompt"] } };
+    return {
+      mode: "reuse-with-drift" as const,
+      sessionId,
+      drift: { reasons: ["system-prompt" as const] },
+    };
   }
-  return { mode: "reuse", sessionId };
+  return { mode: "reuse" as const, sessionId };
 }

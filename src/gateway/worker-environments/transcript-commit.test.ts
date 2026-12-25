@@ -12,7 +12,10 @@ import {
 } from "../../../packages/gateway-protocol/src/schema/worker-admission.js";
 import { createNoisyPngBuffer } from "../../../test/helpers/image-fixtures.js";
 import { createDeferred } from "../../../test/helpers/promise.js";
-import { buildRuntimeContextCustomMessage } from "../../agents/embedded-agent-runner/run/runtime-context-prompt.js";
+import {
+  buildRuntimeContextCustomMessage,
+  buildSystemUpdateMessage,
+} from "../../agents/embedded-agent-runner/run/runtime-context-prompt.js";
 import { SessionManager } from "../../agents/sessions/session-manager.js";
 import { clearRuntimeConfigSnapshot, setRuntimeConfigSnapshot } from "../../config/io.js";
 import {
@@ -20,14 +23,15 @@ import {
   resolveSessionTranscriptRuntimeTarget,
   updateSessionEntry,
   upsertSessionEntryCore,
-  withTranscriptWriteTransaction,
 } from "../../config/sessions/session-accessor.js";
+import { retainPreparedSessionEntryPredicate } from "../../config/sessions/session-accessor.sqlite-entry-cache-publication-state.js";
 import {
   resolveSqliteTranscriptScope,
   toDatabaseOptions,
 } from "../../config/sessions/session-accessor.sqlite-scope.js";
 import { waitForSessionTranscriptIndexReconcilesInStateDir } from "../../config/sessions/session-transcript-reconcile.js";
 import type { OpenClawConfig } from "../../config/types.openclaw.js";
+import { readDatabasePathIdentitySync } from "../../infra/sqlite-worker-identity.js";
 import * as workerAdmission from "../../infra/sqlite-worker-operation-admission.js";
 import { sqliteWorkerOwnerProbe as probe } from "../../infra/sqlite-worker-owner-probe.test-support.js";
 import {
@@ -35,7 +39,10 @@ import {
   onSessionTranscriptUpdate,
   type InternalSessionTranscriptUpdate,
 } from "../../sessions/transcript-events.js";
-import { closeOpenClawAgentDatabasesAsync } from "../../state/openclaw-agent-db.js";
+import {
+  closeOpenClawAgentDatabasesAsync,
+  runOpenClawAgentWriteTransaction,
+} from "../../state/openclaw-agent-db.js";
 import { resolveOpenClawAgentSqlitePath } from "../../state/openclaw-agent-db.paths.js";
 import { closeOpenClawStateDatabaseByPathAsync } from "../../state/openclaw-state-db-cache.js";
 import { openOpenClawStateDatabase } from "../../state/openclaw-state-db.js";
@@ -50,7 +57,6 @@ import { createWorkerTranscriptCommitter } from "./transcript-commit.js";
 import {
   applyPreparedTranscriptCommit,
   prepareTranscriptCommit,
-  type TranscriptCommitInput,
 } from "./transcript-commit.kernel.js";
 import {
   createInterruptedCommitter,
@@ -58,11 +64,11 @@ import {
   createTranscriptCommitIdentity,
   createTurnMessages,
   messageIdempotencyKey,
-  PROVIDER_REPLAY,
   RUN_EPOCH,
   SESSION_ID,
   ZERO_USAGE,
 } from "./transcript-commit.test-support.js";
+import type { TranscriptCommitInput } from "./transcript-commit.types.js";
 
 type WorkerTranscriptCommitter = ReturnType<typeof createWorkerTranscriptCommitter>;
 
@@ -129,10 +135,7 @@ describe("worker transcript commit application", () => {
     const database = openOpenClawStateDatabase();
     stateDatabasePath = database.path;
     ledgerStore = createWorkerTranscriptCommitStore({ database });
-    committer = createWorkerTranscriptCommitter({
-      getConfig: () => cfg,
-      store: ledgerStore,
-    });
+    committer = createWorkerTranscriptCommitter({ store: ledgerStore });
   });
 
   afterEach(async () => {
@@ -148,7 +151,20 @@ describe("worker transcript commit application", () => {
     }
   });
 
-  it("commits through an alias of the admitted transcript database", async () => {
+  it("commits through an admitted database alias without invalidating retained tool policy", async () => {
+    const entry = loadSessionEntry(sessionTarget);
+    const databasePath = resolveOpenClawAgentSqlitePath(
+      toDatabaseOptions(resolveSqliteTranscriptScope(sessionTarget)),
+    );
+    const retained = retainPreparedSessionEntryPredicate({
+      databaseIdentity: readDatabasePathIdentitySync(databasePath).key,
+      sessionKey: SESSION_KEY,
+      entry,
+      matches: (before, after) =>
+        before?.sessionId === after?.sessionId &&
+        before?.lifecycleRevision === after?.lifecycleRevision &&
+        before?.sandboxMode === after?.sandboxMode,
+    });
     const aliasRoot = `${root}-alias`;
     await fs.symlink(root, aliasRoot, process.platform === "win32" ? "junction" : "dir");
     try {
@@ -182,6 +198,7 @@ describe("worker transcript commit application", () => {
       if (!outcome.ok) {
         throw new Error(`expected aliased transcript commit, received ${outcome.reason}`);
       }
+      expect(retained.isCurrent()).toBe(true);
       expect((await SessionManager.openAsync(sessionTarget)).getEntries()).toEqual([
         expect.objectContaining({
           id: outcome.result.newLeafId,
@@ -192,6 +209,7 @@ describe("worker transcript commit application", () => {
         }),
       ]);
     } finally {
+      retained.release();
       await fs.rm(aliasRoot, { force: true });
     }
   });
@@ -200,16 +218,6 @@ describe("worker transcript commit application", () => {
     const updates: Parameters<Parameters<typeof onSessionTranscriptUpdate>[0]>[0][] = [];
     unsubscribe = onSessionTranscriptUpdate((update) => updates.push(update));
     const workStorePath = path.join(root, "agents", "work", "sessions", "sessions.json");
-    cfg = {
-      agents: {
-        ownership: "explicit",
-        entries: { main: {}, work: {} },
-      },
-      session: {
-        scope: "global",
-        store: path.join(root, "agents", "{agentId}", "sessions", "sessions.json"),
-      },
-    };
     await upsertSessionEntryCore(
       { agentId: "work", sessionKey: "global", storePath: workStorePath },
       { sessionId: SESSION_ID, updatedAt: 20 },
@@ -258,7 +266,7 @@ describe("worker transcript commit application", () => {
     ]);
   });
 
-  it("rejects a role-redacted suffix after an already persisted prefix", async () => {
+  it("preserves a tool-result suffix after an already persisted prefix", async () => {
     const prefixMessage = {
       role: "user" as const,
       content: [{ type: "text" as const, text: "Already persisted worker input" }],
@@ -276,32 +284,29 @@ describe("worker transcript commit application", () => {
     };
     await manager.appendMessageAsync(persistedMessage);
     const entriesBefore = structuredClone(manager.getEntries());
-    const leafBefore = manager.getLeafId();
-    const entryBefore = structuredClone(
-      loadSessionEntry({ agentId: "main", sessionKey: SESSION_KEY, storePath }),
-    );
     const updates: Parameters<Parameters<typeof onSessionTranscriptUpdate>[0]>[0][] = [];
     unsubscribe = onSessionTranscriptUpdate((update) => updates.push(update));
-    cfg = { ...cfg, logging: { redactPatterns: ["^toolResult$"] } };
 
-    // Check durable state for both thrown errors and returned refusals.
-    const [settled] = await Promise.allSettled([committer.commit({ ...ADMITTED_OWNER, request })]);
+    const outcome = await committer.commit({ ...ADMITTED_OWNER, request });
+    expect(outcome.ok).toBe(true);
+    if (!outcome.ok) {
+      throw new Error(`expected tool-result suffix commit, received ${outcome.reason}`);
+    }
 
     const reopened = await SessionManager.openAsync(sessionTarget);
-    expect(reopened.getEntries()).toEqual(entriesBefore);
-    expect(reopened.getLeafId()).toBe(leafBefore);
-    expect(loadSessionEntry({ agentId: "main", sessionKey: SESSION_KEY, storePath })).toEqual(
-      entryBefore,
-    );
-    expect(updates).toEqual([]);
-    expect(settled).toEqual({
-      status: "fulfilled",
-      value: { ok: false, reason: "invalid-batch" },
+    const entries = reopened.getEntries();
+    expect(entries.slice(0, entriesBefore.length)).toEqual(entriesBefore);
+    expect(entries).toHaveLength(request.messages.length);
+    expect(reopened.getLeafId()).toBe(outcome.result.newLeafId);
+    expect(reopened.getLeafEntry()).toMatchObject({
+      message: { role: "toolResult", content: [{ type: "text", text: "Workspace ready." }] },
     });
+    expect(updates).toHaveLength(request.messages.length - entriesBefore.length);
   });
 
   it("admits an overlapping agent input without invalidating the active worker transcript", async () => {
     setRuntimeConfigSnapshot(cfg);
+    const onUserTurnMediaPersisted = vi.fn();
     const admit = (runId: string, text: string) =>
       prepareAgentRunUserTurn({
         assertCurrent: () => {},
@@ -317,12 +322,15 @@ describe("worker transcript commit application", () => {
         effectiveTranscriptInputText: text,
         images: [],
         offloadedRefs: [],
+        onUserTurnMediaPersisted,
         runId,
         client: null,
+        senderIsOwner: false,
         context: { logGateway: { warn: vi.fn() } } as unknown as AgentTurnContext,
       });
 
     const first = await admit(IDENTITY.runId!, "First input");
+    expect(onUserTurnMediaPersisted).not.toHaveBeenCalled();
     const firstUser = await (first.recorder?.withPendingInput
       ? first.recorder.withPendingInput(() => first.recorder!.persistApproved())
       : first.recorder?.persistApproved());
@@ -333,6 +341,7 @@ describe("worker transcript commit application", () => {
     // Admission happens before the next turn can take the session lane. It must
     // not move the active worker's base while that worker is still producing output.
     const second = await admit("next-worker-run", "Second input");
+    expect(onUserTurnMediaPersisted).not.toHaveBeenCalled();
     const completed = await committer.commit({
       ...ADMITTED_OWNER,
       request: createRequest({
@@ -360,8 +369,8 @@ describe("worker transcript commit application", () => {
         entry.type === "message" && entry.message.role === "user" ? [entry.message.content] : [],
       ),
     ).toEqual(["First input", "Second input"]);
-    first.recorder?.finishPendingInput?.("interrupted");
-    second.recorder?.finishPendingInput?.("interrupted");
+    first.recorder?.finishPendingInput?.("interrupted", "failed");
+    second.recorder?.finishPendingInput?.("interrupted", "failed");
   });
 
   it("rejects a commit when lifecycle ownership changes in the writer queue", async () => {
@@ -423,7 +432,6 @@ describe("worker transcript commit application", () => {
     const updates: InternalSessionTranscriptUpdate[] = [];
     unsubscribe = onInternalSessionTranscriptUpdate((update) => updates.push(update));
     const interruptedCommitter = createInterruptedCommitter(
-      () => cfg,
       ledgerStore,
       "simulated commit-result interruption",
     );
@@ -471,7 +479,6 @@ describe("worker transcript commit application", () => {
   });
 
   it("replays an interrupted terminal write after its branch is abandoned", async () => {
-    cfg = { ...cfg };
     const initialManager = await SessionManager.openAsync(sessionTarget);
     const baseLeafId = expectDefined(
       await initialManager.appendMessageAsync({
@@ -482,7 +489,6 @@ describe("worker transcript commit application", () => {
       "Expected the fixture's persisted base message",
     );
     const interruptedCommitter = createInterruptedCommitter(
-      () => cfg,
       ledgerStore,
       "simulated off-branch terminal interruption",
     );
@@ -504,7 +510,9 @@ describe("worker transcript commit application", () => {
       .filter((entry) => entry.id !== baseLeafId);
     const committedEntryIds = committedEntries.map((entry) => entry.id);
     expect(committedEntryIds).toHaveLength(request.messages.length);
-    expect(JSON.stringify(committedEntries)).not.toContain("sk-abcdef1234567890xyz");
+    expect(committedEntries[0]).toMatchObject({
+      message: { content: request.messages[0]?.content },
+    });
 
     const firstCommitted = committedEntries[0];
     if (firstCommitted?.type !== "message") {
@@ -538,10 +546,6 @@ describe("worker transcript commit application", () => {
     const sessionEntryBeforeReplay = structuredClone(
       loadSessionEntry({ agentId: "main", sessionKey: SESSION_KEY, storePath }),
     );
-    cfg = {
-      ...cfg,
-      logging: { redactPatterns: ["^user$", "^assistant$", "^toolResult$"] },
-    };
 
     let recovered = false;
     const begin = ledgerStore.begin.bind(ledgerStore);
@@ -798,11 +802,7 @@ describe("worker transcript commit application", () => {
     expect(reopened.getEntries()).toMatchObject([
       { message: { role: "user", content: [{ type: "text", text: literalUserText }] } },
       {
-        message: {
-          role: "assistant",
-          __openclaw: { runId: IDENTITY.runId },
-          providerReplay: PROVIDER_REPLAY,
-        },
+        message: { role: "assistant", __openclaw: { runId: IDENTITY.runId } },
       },
       {
         message: {
@@ -826,7 +826,6 @@ describe("worker transcript commit application", () => {
       runId: IDENTITY.runId,
     });
     expect(updates[0]?.message).not.toHaveProperty("openclawDelivery");
-    expect(updates[1]?.message).not.toHaveProperty("providerReplay");
     expect(updates[1]?.message).not.toHaveProperty("itemId");
     expect(updates[1]).not.toHaveProperty("assistantItemIds");
     expect(reopened.getEntries()[1]).not.toHaveProperty("message.itemId");
@@ -851,15 +850,24 @@ describe("worker transcript commit application", () => {
     const updates: InternalSessionTranscriptUpdate[] = [];
     unsubscribe = onInternalSessionTranscriptUpdate((update) => updates.push(update));
     const text = "Sender: <operator>\nActive exec sessions: none";
-    const carrier = buildRuntimeContextCustomMessage(
-      text,
-      [{ kind: "conversation-data", text }],
-      true,
-    );
+    const fragments = [{ kind: "conversation-data" as const, text }];
+    const carrier = buildRuntimeContextCustomMessage(text, fragments);
     if (!Value.Check(WorkerTranscriptMessageSchema, carrier)) {
       throw new Error("Worker schema rejected the runtime-owned context message");
     }
-    const request = { runEpoch: 7, seq: 1, baseLeafId: null, messages: [message, carrier] };
+    expect(carrier.content).toBe(text);
+    expect(carrier.details).toMatchObject({ fragments, runtimeContextCarrier: true });
+    // A fallback written before quote labels had the append marker but no ranges.
+    const legacy = buildSystemUpdateMessage(
+      "Earlier runtime update",
+      "runtime-context",
+      true,
+      "append",
+    );
+    if (!Value.Check(WorkerTranscriptMessageSchema, legacy)) {
+      throw new Error("Worker schema rejected the older fallback update");
+    }
+    const request = { runEpoch: 7, seq: 1, baseLeafId: null, messages: [message, legacy, carrier] };
     expect(Value.Check(WorkerTranscriptCommitParamsSchema, request)).toBe(true);
     expect(
       Value.Check(WorkerTranscriptCommitParamsSchema, {
@@ -877,19 +885,22 @@ describe("worker transcript commit application", () => {
       },
     });
     runtime.onMessagePersisted(message);
+    runtime.onMessagePersisted(legacy);
     runtime.onMessagePersisted(carrier);
     await runtime.withSessionWriteSettlement(() => undefined);
     await expect(committer.commit(input)).resolves.toMatchObject({ ok: true });
 
     const reopened = await SessionManager.openAsync(sessionTarget);
-    expect(reopened.getEntries()).toHaveLength(2);
+    expect(reopened.getEntries()).toHaveLength(3);
     expect(reopened.buildSessionContext().messages[0]).toMatchObject(message);
-    expect(reopened.buildSessionContext().messages[1]).toEqual({
+    expect(reopened.buildSessionContext().messages[1]).toMatchObject(legacy);
+    expect(reopened.buildSessionContext().messages[2]).toEqual({
       ...carrier,
       display: false,
       idempotencyKey: expect.any(String),
     });
     expect(updates.map((update) => update.lifecycleRevision)).toEqual([
+      "worker-original-revision",
       "worker-original-revision",
       "worker-original-revision",
     ]);
@@ -910,8 +921,10 @@ describe("worker transcript commit application", () => {
         messages: [{ ...message, idempotencyKey: "worker-unbound-lifecycle" }],
         cwd: root,
       };
-      const prepared = await withTranscriptWriteTransaction(sessionTarget, () =>
-        prepareTranscriptCommit(input),
+      const databaseOptions = toDatabaseOptions(resolveSqliteTranscriptScope(sessionTarget));
+      const prepared = runOpenClawAgentWriteTransaction(
+        () => prepareTranscriptCommit(input),
+        databaseOptions,
       );
       expect(prepared.result).toMatchObject({
         ok: true,
@@ -920,8 +933,9 @@ describe("worker transcript commit application", () => {
       if (replaceLifecycle) {
         await updateSessionEntry(sessionTarget, () => ({ lifecycleRevision: "replacement" }));
       }
-      const outcome = await withTranscriptWriteTransaction(sessionTarget, () =>
-        applyPreparedTranscriptCommit(input, prepared, input.messages, () => undefined),
+      const outcome = runOpenClawAgentWriteTransaction(
+        () => applyPreparedTranscriptCommit(input, prepared, input.messages, () => undefined),
+        databaseOptions,
       );
       expect(outcome).toMatchObject(
         replaceLifecycle

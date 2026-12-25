@@ -1,13 +1,10 @@
-import { once } from "node:events";
-import { createServer, type Server } from "node:http";
+import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as gatewayService from "../../daemon/service.js";
 import { gatewayHealthResponse } from "../../gateway/health-response.test-support.js";
+import { settleGitReleaseTrial } from "../../infra/git-release.js";
+import { readPackageReleaseSlotSync } from "../../infra/package-release-slot-path.js";
 import { recordUpdateRunStep, recordUpdateRunVerification } from "../../infra/update-run-ledger.js";
-import {
-  renderUpdateRunReport,
-  updateRunReportInputFromResult,
-} from "../../infra/update-run-report.js";
 import { isUpdateRunVerificationConfirmed } from "../../infra/update-run-verification.js";
 import type { UpdateRunResult } from "../../infra/update-runner-types.js";
 import { mockProcessPlatform } from "../../test-utils/vitest-spies.js";
@@ -15,12 +12,21 @@ import {
   callGateway,
   inspectPortUsage,
   makeGatewayService,
+  requestReadinessProbe,
   resetRestartHealthMocks,
   restoreRestartHealthMocks,
 } from "../daemon-cli/restart-health.test-helpers.js";
 import { runUpdatedInstallGatewayCommand } from "./update-command-service-command.js";
 import { maybeRestartService } from "./update-command-service.js";
 
+vi.mock("../../infra/git-release.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../infra/git-release.js")>()),
+  settleGitReleaseTrial: vi.fn(async () => undefined),
+}));
+vi.mock("../../infra/package-release-slot-path.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../infra/package-release-slot-path.js")>()),
+  readPackageReleaseSlotSync: vi.fn(() => null),
+}));
 vi.mock("../../infra/update-run-ledger.js", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../../infra/update-run-ledger.js")>()),
   recordUpdateRunStep: vi.fn(),
@@ -47,34 +53,23 @@ vi.mock("./update-command-service-command.js", async (importOriginal) => ({
   runUpdatedInstallGatewayCommand: vi.fn(async () => "accepted"),
 }));
 
-// Split from update-command-verification.test.ts on the release line, which
-// carries more retained cases than main and would exceed the max-lines budget.
-let server: Server | undefined;
-async function listen() {
-  server = createServer((_req, res) => res.writeHead(200).end());
-  server.listen(0, "127.0.0.1");
-  await once(server, "listening");
-  const address = server.address();
-  if (!address || typeof address === "string") {
-    throw new Error("missing loopback listener");
-  }
-  return address.port;
-}
+const gatewayPort = 19123;
+const fixtureRoot =
+  process.platform === "win32" ? "C:\\openclaw-update-fixture" : "/openclaw-update-fixture";
+const serviceEnv = { OPENCLAW_STATE_DIR: path.join(fixtureRoot, "state") };
 
 beforeEach(() => {
   vi.clearAllMocks();
   vi.mocked(recordUpdateRunVerification).mockReset();
   vi.mocked(recordUpdateRunStep).mockReset();
   resetRestartHealthMocks();
+  requestReadinessProbe.mockResolvedValue({ statusCode: 200, body: "" });
+  vi.stubEnv("OPENCLAW_CONTAINER_HINT", undefined);
+  vi.stubEnv("OPENCLAW_PROFILE", undefined);
 });
-afterEach(async () => {
+afterEach(() => {
   restoreRestartHealthMocks();
-  server?.closeAllConnections();
-  if (server?.listening) {
-    const closed = once(server, "close");
-    server.close();
-    await closed;
-  }
+  vi.unstubAllEnvs();
 });
 
 describe("package replacement observation with --no-restart", () => {
@@ -131,13 +126,14 @@ describe("package replacement observation with --no-restart", () => {
       const result: UpdateRunResult = {
         status: "ok",
         mode,
+        root: fixtureRoot,
         after: { version: "2026.9.8", buildId: "candidate" },
         steps: [],
         durationMs: 0,
       };
       const outcome = await maybeRestartService({
         result,
-        opts: { json: true, restart: false, run: { runId: "watcher-restart", env: {} } },
+        opts: { json: true, restart: false, run: { runId: "watcher-restart", env: serviceEnv } },
         shouldRestart: false,
         observePackageReplacement: true,
         expectedGatewayIdentity:
@@ -145,12 +141,21 @@ describe("package replacement observation with --no-restart", () => {
             ? { version: "2026.9.7", buildId: "retained-build" }
             : undefined,
         refreshServiceEnv: false,
-        serviceEnv: { HOME: "/synthetic-home" },
-        gatewayPort: await listen(),
+        serviceEnv,
+        gatewayPort,
         timeoutMs: 1000,
       });
       expect(outcome).toBe("ok");
       expect(runUpdatedInstallGatewayCommand).not.toHaveBeenCalled();
+      expect(readPackageReleaseSlotSync).not.toHaveBeenCalled();
+      if (verified) {
+        expect(requestReadinessProbe).toHaveBeenCalledWith(
+          expect.objectContaining({ pathname: "/readyz", port: gatewayPort }),
+        );
+        expect(settleGitReleaseTrial).toHaveBeenCalledExactlyOnceWith(fixtureRoot);
+      } else {
+        expect(settleGitReleaseTrial).not.toHaveBeenCalled();
+      }
       expect(result.status).toBe("ok");
       expect(result.steps).toHaveLength(1);
       expect(result.steps[0]?.failureFacts).toBeUndefined();
@@ -171,12 +176,9 @@ describe("package replacement observation with --no-restart", () => {
         expect(facts?.runningBuildId).toBe("previous-build");
         expect(result.steps[0]?.advisory?.message).toContain("candidate");
         expect(result.steps[0]?.advisory?.message).toContain("previous-build");
-        expect(
-          renderUpdateRunReport({
-            ...updateRunReportInputFromResult(result),
-            verification: facts ?? {},
-          }).markdown,
-        ).toContain("build mismatch");
+        expect(result.steps[0]?.advisory?.message).toContain("Gateway build mismatch");
+        expect(facts?.versionMatch).toBe(false);
+        expect(facts?.settled).toBe(false);
       }
     },
   );

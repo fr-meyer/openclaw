@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import type { JSONRPCMessage } from "@modelcontextprotocol/sdk/types.js";
+import type { JSONRPCMessage } from "@modelcontextprotocol/client";
 import { isRecord } from "@openclaw/normalization-core/record-coerce";
 
 const NOWISTAY_MCP_ENDPOINT = "https://api.nowistay.com/mcp";
@@ -80,36 +80,52 @@ function compatibleNowistayTool(tool: unknown): unknown {
 /** Repairs one known remote metadata defect before SDK output validators cache it. */
 export class McpHttpToolSchemaCompatibility {
   private readonly enabled: boolean;
-  private readonly pendingToolLists = new Set<string | number>();
+  private readonly pendingToolLists = new Map<string | number, (() => void) | undefined>();
 
   constructor(url: URL) {
     this.enabled = url.href === NOWISTAY_MCP_ENDPOINT;
   }
 
-  recordRequest(message: JSONRPCMessage): void {
+  recordRequest(message: JSONRPCMessage, requestSignal?: AbortSignal): void {
     if (!this.enabled || !("method" in message)) {
       return;
     }
     if (message.method === "notifications/cancelled" && isRecord(message.params)) {
       const requestId = message.params.requestId;
       if (typeof requestId === "string" || typeof requestId === "number") {
-        this.pendingToolLists.delete(requestId);
+        this.forgetRequestId(requestId);
       }
       return;
     }
     if (
       message.method === "tools/list" &&
       "id" in message &&
-      (typeof message.id === "string" || typeof message.id === "number")
+      (typeof message.id === "string" || typeof message.id === "number") &&
+      !requestSignal?.aborted
     ) {
-      this.pendingToolLists.add(message.id);
+      const id = message.id;
+      this.forgetRequestId(id);
+      // Modern Streamable HTTP can cancel by aborting its per-request stream.
+      const abort = () => this.forgetRequestId(id);
+      requestSignal?.addEventListener("abort", abort, { once: true });
+      this.pendingToolLists.set(
+        id,
+        requestSignal ? () => requestSignal.removeEventListener("abort", abort) : undefined,
+      );
     }
   }
 
   forgetRequest(message: JSONRPCMessage): void {
     if ("id" in message && (typeof message.id === "string" || typeof message.id === "number")) {
-      this.pendingToolLists.delete(message.id);
+      this.forgetRequestId(message.id);
     }
+  }
+
+  private forgetRequestId(id: string | number): boolean {
+    const dispose = this.pendingToolLists.get(id);
+    const deleted = this.pendingToolLists.delete(id);
+    dispose?.();
+    return deleted;
   }
 
   normalizeResponse(message: JSONRPCMessage): JSONRPCMessage {
@@ -118,8 +134,9 @@ export class McpHttpToolSchemaCompatibility {
       "method" in message ||
       !("id" in message) ||
       (typeof message.id !== "string" && typeof message.id !== "number") ||
-      !this.pendingToolLists.delete(message.id) ||
+      !this.forgetRequestId(message.id) ||
       !("result" in message) ||
+      !isRecord(message.result) ||
       !Array.isArray(message.result.tools)
     ) {
       return message;
@@ -134,6 +151,9 @@ export class McpHttpToolSchemaCompatibility {
   }
 
   clear(): void {
+    for (const dispose of this.pendingToolLists.values()) {
+      dispose?.();
+    }
     this.pendingToolLists.clear();
   }
 }

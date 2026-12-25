@@ -1,3 +1,6 @@
+import type { Static } from "typebox";
+import type { SchemaContract } from "./schema-contract.js";
+import type { ThemeDefinitionSchema } from "./schema/themes.js";
 import type { ThemeId } from "./theme-ids.ts";
 export {
   BUILTIN_THEME_IDS,
@@ -62,25 +65,13 @@ export const THEME_TOKEN_MAX_LENGTH = 120;
 
 export type ThemePalette = Record<(typeof THEME_COLOR_KEYS)[number], string> &
   Partial<Record<(typeof THEME_FONT_KEYS)[number], string>>;
-export type ThemeDefinition = {
-  name: string;
-  description: string;
-  mascot?: ThemeMascot;
-  brandName?: string;
-  brandIcon?: string;
-  workingIndicator?: ThemeWorkingIndicator;
-  lobsterdex?: boolean;
-  communityLinks?: boolean;
-  workingPhrases?: string[];
-  critters?: string[];
-  avatarHat?: string;
-  light?: ThemePalette;
-  dark?: ThemePalette;
-};
+export type ThemeDefinition = SchemaContract<Static<typeof ThemeDefinitionSchema>>;
 export type ThemeArtwork = {
   icons?: Record<string, { url: string }>;
   hats?: Record<string, { url: string }>;
   critters?: Record<string, { url: string; title?: string; crossMs?: number }>;
+  /** Plugin-only canvas artwork per color mode; a missing mode keeps neutral artwork. */
+  backgrounds?: Partial<Record<ThemeColorMode, { url: string }>>;
 };
 export type ThemeDescriptor = {
   id: ThemeId;
@@ -114,123 +105,8 @@ export type ThemeBranding = {
   artwork?: ThemeArtwork;
 };
 
-const DEFAULT_THEME_CRITTERS: readonly ThemeCritterId[] = [];
-
-export function resolveThemeBranding(
-  source:
-    | Pick<
-        ThemeDescriptor,
-        | "mascot"
-        | "brandName"
-        | "brandIcon"
-        | "workingIndicator"
-        | "lobsterdex"
-        | "communityLinks"
-        | "workingPhrases"
-        | "critters"
-        | "avatarHat"
-        | "artwork"
-      >
-    | undefined,
-): ThemeBranding {
-  const mascot = source?.mascot ?? "claw";
-  return {
-    mascot,
-    brandName: source?.brandName ?? "OpenClaw",
-    brandIcon: source?.brandIcon ?? (mascot === "claw" ? "claw" : "mark"),
-    workingIndicator: source?.workingIndicator ?? (mascot === "claw" ? "claw" : "dots"),
-    lobsterdex: source?.lobsterdex ?? true,
-    communityLinks: source?.communityLinks ?? true,
-    workingPhrases: source?.workingPhrases,
-    critters: source?.critters ?? DEFAULT_THEME_CRITTERS,
-    avatarHat: source?.avatarHat,
-    ...(source?.artwork ? { artwork: source.artwork } : {}),
-  };
-}
-
-export const BUILTIN_THEMES: readonly ThemeDescriptor[] = (
-  [
-    {
-      id: "claw",
-      name: "Claw",
-      description:
-        "Signature coral red and teal on charcoal or pale surfaces, with Instrument Sans throughout. A balanced everyday workspace.",
-    },
-    {
-      id: "knot",
-      name: "Knot",
-      description:
-        "Crimson accents on true black or clean white, with Geist typography. Sharp, minimal, and high contrast.",
-    },
-    {
-      id: "dash",
-      name: "Dash",
-      description:
-        "Toasted caramel on deep cocoa or warm cream, with DM Sans controls and Fraunces serif chat. Warm and bookish.",
-    },
-    {
-      id: "absolutely",
-      name: "Absolutely",
-      description:
-        "Terracotta clay on warm graphite or soft cream, with Space Grotesk controls and Lora serif chat. Quiet editorial character.",
-    },
-    {
-      id: "tide",
-      name: "Tide",
-      description:
-        "Steel cyan on cool slate or pale blue-gray, with IBM Plex Sans throughout. Calm, technical, and understated.",
-    },
-    {
-      id: "beacon",
-      name: "Beacon",
-      description:
-        "High-visibility amber on black or white, bold focus rings, and Atkinson Hyperlegible typography. Designed for maximum readability.",
-    },
-    {
-      id: "phosphor",
-      name: "Phosphor",
-      mascot: "none",
-      brandIcon: "mark",
-      workingIndicator: "dots",
-      lobsterdex: false,
-      description:
-        "Luminous green on green-tinted black or pale green, with JetBrains Mono throughout. A classic green terminal atmosphere.",
-    },
-    {
-      id: "crt",
-      name: "CRT",
-      mascot: "none",
-      brandIcon: "mark",
-      workingIndicator: "dots",
-      lobsterdex: false,
-      description:
-        "White phosphor and amber on tube black, with a light counterpart, JetBrains Mono, and nearly square corners. A retro computer console.",
-    },
-    {
-      id: "manuscript",
-      name: "Manuscript",
-      description:
-        "Lapis blue and gold on aged paper, with a dark reading-room variant and Lora serif throughout. A quiet illuminated manuscript.",
-    },
-    {
-      id: "rose",
-      name: "Rosé",
-      description:
-        "Dried rose and gold on deep plum-gray or soft rose-tinted cream, with DM Sans. Gentle, muted, and warm.",
-    },
-    {
-      id: "miami",
-      name: "Miami",
-      description:
-        "Hot magenta and cyan on violet-black or pale lavender, with Space Grotesk. Bright neon energy and a synthwave character.",
-    },
-  ] satisfies Array<Omit<ThemeDescriptor, "source" | "modes">>
-).map<ThemeDescriptor>((theme) =>
-  Object.assign(theme, {
-    source: "builtin",
-    modes: ["light", "dark"],
-  } satisfies Pick<ThemeDescriptor, "source" | "modes">),
-);
+export { resolveThemeBranding } from "./theme-builtin-branding.js";
+export { BUILTIN_THEMES } from "./theme-builtins.js";
 
 function requireRecord(value: unknown, label: string): Record<string, unknown> {
   if (!value || typeof value !== "object" || Array.isArray(value)) {
@@ -259,24 +135,35 @@ function requireText(value: unknown, label: string, maxLength: number): string {
   return value.trim();
 }
 
+function requireChoice<T extends string>(value: unknown, allowed: readonly T[], label: string): T {
+  const choice = allowed.find((candidate) => candidate === value);
+  if (!choice) {
+    throw new Error(`${label} must be one of ${allowed.join(", ")}`);
+  }
+  return choice;
+}
+
 const NUMBER = "[+-]?(?:\\d+(?:\\.\\d+)?|\\.\\d+)(?:e[+-]?\\d+)?";
 const COMPONENT = `${NUMBER}%?`;
 const HUE = `${NUMBER}(?:deg|grad|rad|turn)?`;
-const LEGACY_COLOR_FUNCTION = new RegExp(
+const LEGACY_COLOR_FUNCTION = /* @__PURE__ */ new RegExp(
   `^(?:(?:rgb|rgba)\\( *(?:${NUMBER} *, *${NUMBER} *, *${NUMBER}|${NUMBER}% *, *${NUMBER}% *, *${NUMBER}%)|(?:hsl|hsla)\\( *${HUE} *, *${NUMBER}% *, *${NUMBER}%)(?: *, *${COMPONENT})? *\\)$`,
   "i",
 );
-const COLOR_FUNCTION = new RegExp(
+const COLOR_FUNCTION = /* @__PURE__ */ new RegExp(
   `^(?:(?:rgb|rgba|oklab|lab)\\( *${COMPONENT} +${COMPONENT} +${COMPONENT}|(?:hsl|hsla)\\( *${HUE} +${COMPONENT} +${COMPONENT}|(?:oklch|lch)\\( *${COMPONENT} +${COMPONENT} +${HUE})(?: */ *${COMPONENT})? *\\)$`,
   "i",
 );
-const COLOR_SPACE_FUNCTION = new RegExp(
+const COLOR_SPACE_FUNCTION = /* @__PURE__ */ new RegExp(
   `^color\\( *(?:srgb|srgb-linear|display-p3|a98-rgb|prophoto-rgb|rec2020|xyz|xyz-d50|xyz-d65) +${COMPONENT} +${COMPONENT} +${COMPONENT}(?: */ *${COMPONENT})? *\\)$`,
   "i",
 );
 const FONT_IDENTIFIER = "(?:--[a-z0-9_-]*|-?[a-z_][a-z0-9_-]*)";
 const FONT_FAMILY = `(?:"[a-z0-9 ,'._-]*"|'[a-z0-9 ,"._-]*'|${FONT_IDENTIFIER}(?: +${FONT_IDENTIFIER})*)`;
-const FONT_FAMILY_LIST = new RegExp(`^${FONT_FAMILY}(?: *, *${FONT_FAMILY})*$`, "i");
+const FONT_FAMILY_LIST = /* @__PURE__ */ new RegExp(
+  `^${FONT_FAMILY}(?: *, *${FONT_FAMILY})*$`,
+  "i",
+);
 const CSS_WIDE_KEYWORDS = new Set(["inherit", "initial", "unset", "revert", "revert-layer"]);
 const GENERIC_FONT_FAMILIES = new Set([
   "serif",
@@ -337,8 +224,7 @@ function normalizePalette(value: unknown, mode: ThemeColorMode): ThemePalette {
     requireColor(palette[key], `theme.${mode}.${key}`),
   ]);
   // SAFETY: every required color key is emitted exactly once, after validating its value.
-  const colors = Object.fromEntries(entries) as Record<(typeof THEME_COLOR_KEYS)[number], string>;
-  const result: ThemePalette = { ...colors };
+  const result = Object.fromEntries(entries) as ThemePalette;
   for (const key of THEME_FONT_KEYS) {
     if (palette[key] === undefined) {
       continue;
@@ -388,11 +274,7 @@ export function normalizeThemeDefinition(
     ...(record.dark !== undefined ? { dark: normalizePalette(record.dark, "dark") } : {}),
   };
   if (record.mascot !== undefined) {
-    const mascot = THEME_MASCOT_VALUES.find((candidate) => candidate === record.mascot);
-    if (!mascot) {
-      throw new Error(`theme.mascot must be one of ${THEME_MASCOT_VALUES.join(", ")}`);
-    }
-    definition.mascot = mascot;
+    definition.mascot = requireChoice(record.mascot, THEME_MASCOT_VALUES, "theme.mascot");
   }
   if (record.brandName !== undefined) {
     const brandName = requireText(record.brandName, "theme.brandName", THEME_BRAND_NAME_MAX_LENGTH);
@@ -402,23 +284,18 @@ export function normalizeThemeDefinition(
     definition.brandName = brandName;
   }
   if (record.brandIcon !== undefined) {
-    const allowedIds = [...THEME_BRAND_ICON_IDS, ...(options?.iconIds ?? [])];
-    const brandIcon = allowedIds.find((id) => id === record.brandIcon);
-    if (!brandIcon) {
-      throw new Error(`theme.brandIcon must be one of ${allowedIds.join(", ")}`);
-    }
-    definition.brandIcon = brandIcon;
+    definition.brandIcon = requireChoice(
+      record.brandIcon,
+      [...THEME_BRAND_ICON_IDS, ...(options?.iconIds ?? [])],
+      "theme.brandIcon",
+    );
   }
   if (record.workingIndicator !== undefined) {
-    const workingIndicator = THEME_WORKING_INDICATOR_VALUES.find(
-      (value) => value === record.workingIndicator,
+    definition.workingIndicator = requireChoice(
+      record.workingIndicator,
+      THEME_WORKING_INDICATOR_VALUES,
+      "theme.workingIndicator",
     );
-    if (!workingIndicator) {
-      throw new Error(
-        `theme.workingIndicator must be one of ${THEME_WORKING_INDICATOR_VALUES.join(", ")}`,
-      );
-    }
-    definition.workingIndicator = workingIndicator;
   }
   for (const key of ["lobsterdex", "communityLinks"] as const) {
     if (record[key] !== undefined) {
@@ -450,25 +327,20 @@ export function normalizeThemeDefinition(
       throw new Error("theme.critters must be an array of at most 8 entries");
     }
     const allowedIds = [...THEME_CRITTER_IDS, ...(options?.critterIds ?? [])];
-    const critters = Array.from(record.critters, (entry, index) => {
-      const critter = allowedIds.find((id) => id === entry);
-      if (!critter) {
-        throw new Error(`theme.critters[${index}] must be one of ${allowedIds.join(", ")}`);
-      }
-      return critter;
-    });
+    const critters = Array.from(record.critters, (entry, index) =>
+      requireChoice(entry, allowedIds, `theme.critters[${index}]`),
+    );
     if (new Set(critters).size !== critters.length) {
       throw new Error("theme.critters must not contain duplicate entries");
     }
     definition.critters = critters;
   }
   if (record.avatarHat !== undefined) {
-    const allowedIds = [...THEME_AVATAR_HAT_IDS, ...(options?.hatIds ?? [])];
-    const avatarHat = allowedIds.find((id) => id === record.avatarHat);
-    if (!avatarHat) {
-      throw new Error(`theme.avatarHat must be one of ${allowedIds.join(", ")}`);
-    }
-    definition.avatarHat = avatarHat;
+    definition.avatarHat = requireChoice(
+      record.avatarHat,
+      [...THEME_AVATAR_HAT_IDS, ...(options?.hatIds ?? [])],
+      "theme.avatarHat",
+    );
   }
   if (!definition.light && !definition.dark) {
     throw new Error("theme must provide at least one light or dark palette");

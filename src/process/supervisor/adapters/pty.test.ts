@@ -1,12 +1,9 @@
 // PTY adapter tests cover PTY lifecycle and termination behavior.
+import fs, { type Stats } from "node:fs";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { createDeferredCore } from "../../../shared/deferred.js";
 import type { ProcessExtinctionResult } from "../types.js";
-import {
-  expectRealExitWinsOverSigkillFallback,
-  expectWaitStaysPendingUntilSigkillFallback,
-  mockLinuxOomWrapperShell,
-} from "./test-support.js";
+import { expectWaitStaysPendingUntilSigkillFallback } from "./test-support.js";
 
 const { spawnMock, ptyKillMock, signalProcessTreeMock, signalPtySessionTreeMock } = vi.hoisted(
   () => ({
@@ -22,7 +19,9 @@ vi.mock("../../terminal-pty.js", async (importOriginal) => ({
   spawnTerminalPty: (...args: unknown[]) => spawnMock(...args),
 }));
 
-vi.mock("../../kill-tree.js", () => ({
+vi.mock("../../kill-tree.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../kill-tree.js")>()),
+
   signalProcessTree: (...args: unknown[]) => signalProcessTreeMock(...args),
   signalPtySessionTree: (...args: unknown[]) => signalPtySessionTreeMock(...args),
 }));
@@ -102,9 +101,13 @@ describe("createPtyAdapter", () => {
     vi.clearAllMocks();
   });
 
-  it("does not spawn when construction aborts during the module import", async () => {
+  it("forwards an abort during module import to terminal admission", async () => {
     const abort = new AbortController();
-    spawnMock.mockReturnValue(createStubPty());
+    spawnMock.mockImplementationOnce((_params, lifecycle) => {
+      expect(lifecycle?.abortSignal).toBe(abort.signal);
+      expect(lifecycle?.abortSignal?.aborted).toBe(true);
+      throw new Error("PTY construction aborted");
+    });
 
     const starting = createPtyAdapter({
       shell: "bash",
@@ -114,7 +117,8 @@ describe("createPtyAdapter", () => {
     abort.abort();
 
     await expect(starting).rejects.toThrow("PTY construction aborted");
-    expect(spawnMock).not.toHaveBeenCalled();
+    expect(spawnMock).toHaveBeenCalledOnce();
+    expect(ptyKillMock).not.toHaveBeenCalled();
   });
 
   it("kills a PTY created after construction is aborted", async () => {
@@ -281,16 +285,13 @@ describe("createPtyAdapter", () => {
       args: ["-lc", "sleep 10"],
     });
 
-    await expectRealExitWinsOverSigkillFallback({
-      waitPromise: adapter.wait(),
-      triggerKill: () => {
-        adapter.kill();
-      },
-      emitExit: () => {
-        stub.emitExit({ exitCode: 0, signal: 9 });
-      },
-      expected: { code: 0, signal: 9 },
-    });
+    const wait = adapter.wait();
+    adapter.kill();
+    stub.emitExit({ exitCode: 0, signal: 9 });
+    await expect(wait).resolves.toEqual({ code: 0, signal: 9 });
+
+    await vi.advanceTimersByTimeAsync(4_001);
+    await expect(wait).resolves.toEqual({ code: 0, signal: 9 });
   });
 
   it.each([true, false])(
@@ -402,7 +403,14 @@ describe("createPtyAdapter", () => {
   it("wraps Linux PTY spawns so shell children inherit higher OOM score", async () => {
     const originalPlatform = Object.getOwnPropertyDescriptor(process, "platform");
     Object.defineProperty(process, "platform", { value: "linux", configurable: true });
-    const restoreLinuxShell = mockLinuxOomWrapperShell();
+    const statSync = fs.statSync.bind(fs);
+    const shell = vi
+      .spyOn(fs, "statSync")
+      .mockImplementation((target, options) =>
+        String(target) === "/bin/sh"
+          ? ({ isFile: () => true } as Stats)
+          : statSync(target, options as never),
+      );
     vi.resetModules();
     try {
       const { createPtyAdapter: createLinuxPtyAdapter } = await import("./pty.js");
@@ -416,7 +424,8 @@ describe("createPtyAdapter", () => {
       });
       expect(adapter.oomScoreWrapperSelected).toBe(true);
     } finally {
-      restoreLinuxShell();
+      shell.mockRestore();
+      vi.resetModules();
       if (originalPlatform) {
         Object.defineProperty(process, "platform", originalPlatform);
       }

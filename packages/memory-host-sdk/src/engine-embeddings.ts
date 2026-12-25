@@ -1,22 +1,6 @@
 // Real workspace contract for memory embedding providers and batch helpers.
 
 export {
-  getMemoryEmbeddingProvider,
-  listMemoryEmbeddingProviders,
-  listRegisteredMemoryEmbeddingProviderAdapters,
-} from "./host/openclaw-runtime-memory.js";
-export type {
-  MemoryEmbeddingBatchChunk,
-  MemoryEmbeddingBatchOptions,
-  MemoryEmbeddingBatchSubmissionLifecycle,
-  MemoryEmbeddingProvider,
-  MemoryEmbeddingProviderAdapter,
-  MemoryEmbeddingProviderCallOptions,
-  MemoryEmbeddingProviderCreateOptions,
-  MemoryEmbeddingProviderCreateResult,
-  MemoryEmbeddingProviderRuntime,
-} from "./host/openclaw-runtime-memory.js";
-export {
   EmbeddingBatchUnavailableError,
   extractBatchErrorMessage,
   formatBatchErrorDetail,
@@ -48,12 +32,14 @@ export {
   mapBatchEmbeddingsByIndex,
   sanitizeEmbeddingCacheHeaders,
 } from "./host/embedding-provider-adapter-utils.js";
-export { readEmbeddingVectors, sanitizeAndNormalizeEmbedding } from "./host/embedding-vectors.js";
+export { sanitizeAndNormalizeEmbedding } from "./host/embedding-vectors.js";
 export { debugEmbeddingsLog } from "./host/embeddings-debug.js";
+export { extractEmbeddingUsage } from "../../llm-core/src/usage-cost.js";
 export { normalizeEmbeddingModelWithPrefixes } from "./host/embeddings-model-normalize.js";
 export {
   embeddingProviderOwnsDestination,
   resolveEmbeddingEndpointUrl,
+  resolveEmbeddingProviderSsrFPolicy,
   resolveRemoteEmbeddingBearerClient,
 } from "./host/embeddings-remote-client.js";
 export {
@@ -72,5 +58,9 @@ export {
   resolveEmbeddingInputFormatVersion,
   type EmbeddingInput,
 } from "./host/embedding-inputs.js";
-export { buildRemoteBaseUrlPolicy, withRemoteHttpResponse } from "./host/remote-http.js";
+export {
+  buildRemoteBaseUrlPolicy,
+  withRemoteHttpResponse,
+  type RemoteEmbeddingRequestAuth,
+} from "./host/remote-http.js";
 export { classifyMemoryMultimodalPath } from "./host/multimodal.js";

@@ -1,5 +1,12 @@
 {
   "id": "workboard",
+  "backupResources": [
+    {
+      "disposition": "include",
+      "scope": "state",
+      "relativePath": "plugins/workboard/workboard.sqlite"
+    }
+  ],
   "uiCapabilities": [
     "page",
     "navigation",
@@ -20,6 +27,10 @@
     "stateMigrations": [
       {
         "id": "workboard-28-kv-to-sqlite"
+      },
+      {
+        "id": "workboard-card-orphans",
+        "doctorOnly": true
       }
     ]
   },
@@ -51,8 +62,8 @@
     "actionVerbs": [
       {
         "id": "dispatch",
-        "method": "workboard.cards.dispatchWithOptions",
-        "description": "Dispatch ready Workboard cards, optionally targeting one exact card.",
+        "method": "workboard.cards.dispatch",
+        "description": "Dispatch ready Workboard cards.",
         "paramShape": {
           "type": "object",
           "additionalProperties": false,
@@ -60,14 +71,6 @@
             "boardId": {
               "type": "string",
               "minLength": 1
-            },
-            "cardId": {
-              "type": "string",
-              "minLength": 1
-            },
-            "maxStarts": {
-              "type": "integer",
-              "minimum": 1
             }
           }
         }
@@ -78,7 +81,8 @@
   "description": "Dashboard workboard for agent-owned issues and sessions.",
   "catalog": {
     "featured": true,
-    "order": 10
+    "order": 10,
+    "sidebar": true
   },
   "contracts": {
     "tools": [
@@ -116,6 +120,7 @@
       "workboard_release",
       "workboard_comment",
       "workboard_proof",
+      "workboard_verify",
       "workboard_worker_log",
       "workboard_protocol_violation",
       "workboard_unblock",
@@ -221,6 +226,9 @@
     "workboard_proof": {
       "optional": true
     },
+    "workboard_verify": {
+      "optional": true
+    },
     "workboard_worker_log": {
       "optional": true
     },
@@ -240,9 +248,14 @@
     "properties": {}
   },
   "controlUi": {
-    "entry": "dist/control-ui/47e6494a3aa566bf98b7264ef75d8069f03b3f902fa61670140c5d0d4407d7c3/index.js",
+    "entry": "dist/control-ui/2efb22eddf2e20b1dc8056aa181f78460ecbac562653cf1d15c4387ac6626388/index.js",
     "styles": [
-      "dist/control-ui/47e6494a3aa566bf98b7264ef75d8069f03b3f902fa61670140c5d0d4407d7c3/index.css"
+      "dist/control-ui/2efb22eddf2e20b1dc8056aa181f78460ecbac562653cf1d15c4387ac6626388/index.css"
     ]
-  }
+  },
+  "recommendedPrompts": [
+    "Help me get started with Workboard and choose between Cards and Sessions boards.",
+    "Propose prioritized Workboard cards for my project without creating or assigning them.",
+    "Summarize a Workboard board’s progress, blockers, and evidence without changing it."
+  ]
 }

@@ -1,25 +1,19 @@
-import path from "node:path";
-
-function memoryWorkerEntrypoint(sourceWorkerName: string, distWorkerName: string) {
-  return {
-    currentModuleUrl: import.meta.url,
-    sourceWorkerName,
-    distWorkerPath: `extensions/memory-core/${distWorkerName}.js`,
-    package: {
-      name: "@openclaw/memory-core",
-      distWorkerPath: path.posix.join("src/memory", `${sourceWorkerName}.js`),
-    },
-  } as const;
-}
+import { createPluginRuntimeProcessEntrypoint } from "openclaw/plugin-sdk/process-runtime";
 
 export const memoryCpuProcessEntrypoints = {
-  search: memoryWorkerEntrypoint("manager-search.worker", "memory-search.worker"),
-  index: memoryWorkerEntrypoint("manager-index.worker", "memory-index.worker"),
-  publication: memoryWorkerEntrypoint("manager-publication.worker", "memory-publication.worker"),
-  boundedAdmission: memoryWorkerEntrypoint("bounded-admission.worker", "bounded-admission.worker"),
-  standingIntents: memoryWorkerEntrypoint("../standing-intents.worker", "standing-intents.worker"),
-  entryOrigins: memoryWorkerEntrypoint(
-    "../memory-entry-origins.worker",
-    "memory-entry-origins.worker",
-  ),
+  search: createPluginRuntimeProcessEntrypoint("memorySearch", import.meta.url),
+  index: createPluginRuntimeProcessEntrypoint("memoryIndex", import.meta.url),
+  publication: createPluginRuntimeProcessEntrypoint("memoryPublication", import.meta.url),
+  // Existing internal descriptor for the legacy owner. Worker builds use package metadata.
+  boundedAdmission: {
+    currentModuleUrl: import.meta.url,
+    sourceWorkerName: "bounded-admission.worker",
+    distWorkerPath: "extensions/memory-core/bounded-admission.worker.js",
+    package: {
+      name: "@openclaw/memory-core",
+      distWorkerPath: "src/memory/bounded-admission.worker.js",
+    },
+  },
+  standingIntents: createPluginRuntimeProcessEntrypoint("memoryStandingIntents", import.meta.url),
+  entryOrigins: createPluginRuntimeProcessEntrypoint("memoryEntryOrigins", import.meta.url),
 } as const;

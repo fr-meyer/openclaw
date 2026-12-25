@@ -1,7 +1,7 @@
 // One owner normalizes release intent, frozen lane inputs, and the dispatch envelope.
 import { canonicalizeJsonValue, compareAscii } from "./canonical-json.mjs";
 import { validateQualificationBaselines } from "./release-upgrade-baseline.mjs";
-const purposes = ["publish", "diagnostic", "main-qualification", "postpublish-confidence"];
+const purposes = ["publish", "main-qualification", "postpublish-confidence"];
 const maximumBytes = 128 * 1024;
 const sha = /^[a-f0-9]{40}$/u;
 const packageName = /^@openclaw\/[a-z0-9][a-z0-9._-]*$/u;
@@ -39,8 +39,8 @@ export function publicationSourceJson(value) {
   return json;
 }
 
-export function normalizePublicationIntent(purpose, selectionJson = "") {
-  if (!purposes.includes(purpose)) {
+export function normalizePublicationIntent(purpose, selectionJson = "", { retained = false } = {}) {
+  if (!purposes.includes(purpose) && !(retained && purpose === "diagnostic")) {
     throw new Error(`validation_purpose must be explicit: ${purposes.join(", ")}`);
   }
   if (purpose !== "publish") {
@@ -156,6 +156,7 @@ export function publicationIntentInputs(intent) {
   const normalized = normalizePublicationIntent(
     intent.validationPurpose,
     intent.publicationSelection === null ? "" : publicationSourceJson(intent.publicationSelection),
+    { retained: true },
   );
   return {
     validationPurpose: normalized.validationPurpose,
@@ -166,10 +167,28 @@ export function publicationIntentInputs(intent) {
   };
 }
 
+export function validatePublicationArtifactSelection(value) {
+  object(value, ["runId", "runAttempt"], "publication artifact source");
+  if (
+    !/^[1-9][0-9]*$/u.test(value.runId ?? "") ||
+    typeof value.runId !== "string" ||
+    !Number.isSafeInteger(value.runAttempt) ||
+    value.runAttempt < 1
+  ) {
+    throw new Error("Publication artifact source requires an exact parent run and attempt");
+  }
+  return { runId: value.runId, runAttempt: value.runAttempt };
+}
+
 export function normalizePublicationLaneInputs(value) {
   object(
     value,
-    ["extension_test_exclude_patterns_json", "qualification_baselines_json"],
+    [
+      "extension_test_exclude_patterns_json",
+      "qualification_baselines_json",
+      "publication_artifact_source_json",
+      "preflight_first",
+    ],
     "source-admission lane inputs",
   );
   return Object.fromEntries(
@@ -177,7 +196,16 @@ export function normalizePublicationLaneInputs(value) {
       if (typeof raw !== "string" || raw.length > 4096) {
         throw new Error(`invalid ${key}`);
       }
+      if (key === "preflight_first") {
+        if (raw !== "true") {
+          throw new Error("preflight_first must be true when present");
+        }
+        return [key, raw];
+      }
       const entries = JSON.parse(raw);
+      if (key === "publication_artifact_source_json") {
+        return [key, JSON.stringify(validatePublicationArtifactSelection(entries))];
+      }
       if (key === "qualification_baselines_json") {
         return [key, JSON.stringify(validateQualificationBaselines(entries))];
       }
@@ -189,7 +217,7 @@ export function normalizePublicationLaneInputs(value) {
   );
 }
 
-export function decodePublicationDispatchEnvelope(raw) {
+export function decodePublicationDispatchEnvelope(raw, { retained = true } = {}) {
   if (typeof raw !== "string" || !raw || Buffer.byteLength(raw) > maximumBytes) {
     throw new Error("trusted_workflow_json requires a bounded source-admission envelope");
   }
@@ -246,6 +274,7 @@ export function decodePublicationDispatchEnvelope(raw) {
     ...normalizePublicationIntent(
       value.validationPurpose,
       value.publicationSelection === null ? "" : publicationSourceJson(value.publicationSelection),
+      { retained },
     ),
   };
 }
@@ -264,8 +293,20 @@ export function publicationDispatchEnvelope(
         ...(laneInputs ? { laneInputs } : {}),
         ...(qualificationAdmission === undefined ? {} : { qualificationAdmission }),
       }),
+      { retained: false },
     ),
   );
+}
+
+export const INITIAL_NPM_PREPARATION_JOB = "Prepare initial release npm artifacts";
+
+export function npmPreparationJobName(inputs) {
+  // Historical plans can predate the envelope. Their single npm producer keeps
+  // its original name; only a recorded scheduling opt-in selects the other slot.
+  const envelope = inputs?.trusted_workflow_json && JSON.parse(inputs.trusted_workflow_json);
+  return envelope?.laneInputs?.preflight_first === "true"
+    ? INITIAL_NPM_PREPARATION_JOB
+    : "Prepare release npm artifacts";
 }
 
 export function dispatchEnvelopeFromInputs(inputs) {
@@ -273,11 +314,22 @@ export function dispatchEnvelopeFromInputs(inputs) {
     Object.hasOwn(inputs, "validation_purpose") ||
     Object.hasOwn(inputs, "publication_selection_json") ||
     Object.hasOwn(inputs, "extension_test_exclude_patterns_json") ||
-    Object.hasOwn(inputs, "qualification_baselines_json")
+    Object.hasOwn(inputs, "qualification_baselines_json") ||
+    Object.hasOwn(inputs, "publication_artifact_source_json") ||
+    Object.hasOwn(inputs, "preflight_first")
   ) {
     throw new Error("source intent must use only the trusted_workflow_json envelope");
   }
-  return decodePublicationDispatchEnvelope(inputs.trusted_workflow_json);
+  const envelope = decodePublicationDispatchEnvelope(inputs.trusted_workflow_json, {
+    retained: false,
+  });
+  if (
+    envelope.laneInputs?.preflight_first === "true" &&
+    (envelope.validationPurpose !== "publish" || inputs.rerun_group !== "all")
+  ) {
+    throw new Error("preflight_first requires validation_purpose=publish and rerun_group=all");
+  }
+  return envelope;
 }
 
 export {

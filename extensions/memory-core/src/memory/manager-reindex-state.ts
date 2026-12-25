@@ -1,4 +1,4 @@
-import { resolveEmbeddingInputFormatVersion } from "openclaw/plugin-sdk/memory-core-host-engine-embeddings";
+import { resolveEmbeddingInputFormatVersion } from "openclaw/plugin-sdk/memory-core-host-engine-indexing";
 import {
   hashText,
   MEMORY_CHUNKING_VERSION,
@@ -7,14 +7,27 @@ import {
   type MemoryIndexIdentityState as HostMemoryIndexIdentityState,
   type MemorySource,
 } from "openclaw/plugin-sdk/memory-core-host-engine-storage";
-import type { MemoryIndexMeta } from "./manager-index-meta.js";
-export type { MemoryIndexMeta } from "./manager-index-meta.js";
 
 export type MemoryIndexIdentityState =
   | Exclude<HostMemoryIndexIdentityState, { status: "mismatched"; owner: "openclaw" }>
   | (Extract<HostMemoryIndexIdentityState, { status: "mismatched"; owner: "openclaw" }> & {
       versionOrder: "older" | "newer";
     });
+
+export type MemoryIndexMeta = {
+  model: string;
+  provider: string;
+  providerKey?: string;
+  sources?: MemorySource[];
+  scopeHash?: string;
+  chunkTokens: number;
+  chunkOverlap: number;
+  chunkingVersion?: number;
+  embeddingInputFormatVersion?: number;
+  vectorDims?: number;
+  ftsTokenizer?: string;
+  provenanceVersion?: number;
+};
 
 export const MEMORY_INDEX_PROVENANCE_VERSION = 1;
 
@@ -24,10 +37,48 @@ export type MemoryIndexProviderIdentity = {
   providerKey: string;
 };
 
+export function canUpgradeMemoryIndexProviderKey(
+  state: MemoryIndexIdentityState,
+  meta: MemoryIndexMeta,
+  identities: MemoryIndexProviderIdentity[],
+): boolean {
+  const [canonical, ...aliases] = identities;
+  if (
+    !canonical ||
+    meta.provider !== canonical.provider ||
+    meta.model !== canonical.model ||
+    !meta.providerKey ||
+    meta.providerKey === canonical.providerKey ||
+    !aliases.some(
+      (alias) =>
+        alias.provider === meta.provider &&
+        alias.model === meta.model &&
+        alias.providerKey === meta.providerKey,
+    )
+  ) {
+    return false;
+  }
+  return (
+    state.status === "valid" ||
+    (state.status === "mismatched" &&
+      state.owner === "openclaw" &&
+      state.code === "chunking_version" &&
+      state.versionOrder === "older" &&
+      state.chunkingVersionOnly === true &&
+      (meta.embeddingInputFormatVersion ?? 0) ===
+        resolveEmbeddingInputFormatVersion(canonical.model))
+  );
+}
+
+export function matchesPublishedSettings(key: string, published?: string): boolean {
+  return published === key || published?.startsWith(`${key}:`) === true;
+}
+
 export function resolveMemoryIndexProviderIdentities(params: {
-  provider: { id: string; model: string } | null;
+  provider: { id: string; model: string; weightsSha256?: string } | null;
   cacheKeyData?: Record<string, unknown>;
   aliases?: Array<{ model: string; cacheKeyData: Record<string, unknown> }>;
+  documentPrefix?: string;
 }): MemoryIndexProviderIdentity[] {
   const provider = params.provider ?? { id: "none", model: "fts-only" };
   const candidates = [
@@ -38,13 +89,23 @@ export function resolveMemoryIndexProviderIdentities(params: {
     ...(params.provider ? (params.aliases ?? []) : []),
   ];
   const embeddingInputFormatVersion = resolveEmbeddingInputFormatVersion(provider.model);
+  // Explicit formatting also disables provider-owned templates, including an empty prefix.
+  const documentPrefix = params.provider ? params.documentPrefix : undefined;
   const seen = new Set<string>();
   const identities: MemoryIndexProviderIdentity[] = [];
   for (const [index, candidate] of candidates.entries()) {
-    const cacheKeyData = embeddingInputFormatVersion
-      ? { provider: candidate.cacheKeyData, embeddingInputFormatVersion }
-      : candidate.cacheKeyData;
-    const providerKey = hashText(JSON.stringify(cacheKeyData));
+    const cacheKeyData =
+      embeddingInputFormatVersion || documentPrefix !== undefined
+        ? {
+            provider: candidate.cacheKeyData,
+            embeddingInputFormatVersion,
+            ...(documentPrefix !== undefined ? { documentPrefix } : {}),
+          }
+        : candidate.cacheKeyData;
+    const settingsKey = hashText(JSON.stringify(cacheKeyData));
+    const providerKey = params.provider?.weightsSha256
+      ? `${settingsKey}:${params.provider.weightsSha256}`
+      : settingsKey;
     const key = `${candidate.model}\u0000${providerKey}`;
     if ((index > 0 && !candidate.model) || seen.has(key)) {
       continue;
@@ -83,10 +144,10 @@ function configuredMetaSourcesDiffer(params: {
 }
 
 function openClawIndexMismatch(
-  code: "provenance_version" | "chunking_version" | "embedding_input_format",
+  code: Extract<MemoryIndexIdentityState, { owner: "openclaw"; status: "mismatched" }>["code"],
   reason: string,
   versionOrder: "older" | "newer",
-): MemoryIndexIdentityState {
+): Extract<MemoryIndexIdentityState, { owner: "openclaw"; status: "mismatched" }> {
   return { status: "mismatched", reason, code, owner: "openclaw", versionOrder };
 }
 
@@ -108,6 +169,7 @@ function configuredIndexMismatch(
 export function resolveConfiguredScopeHash(params: {
   workspaceDir: string;
   extraPaths?: MemoryExtraPath[];
+  excludePaths?: readonly string[];
   multimodal: {
     enabled: boolean;
     modalities: string[];
@@ -119,10 +181,18 @@ export function resolveConfiguredScopeHash(params: {
       const path = entry.path.replaceAll("\\", "/");
       return entry.pattern ? { path, pattern: entry.pattern } : path;
     })
-    .toSorted((left, right) => JSON.stringify(left).localeCompare(JSON.stringify(right)));
+    // Scope hashes persist across runtimes; locale collation can equate distinct paths.
+    .toSorted((left, right) => {
+      const leftKey = JSON.stringify(left);
+      const rightKey = JSON.stringify(right);
+      return leftKey < rightKey ? -1 : leftKey > rightKey ? 1 : 0;
+    });
   return hashText(
     JSON.stringify({
       extraPaths,
+      ...(params.excludePaths?.length
+        ? { excludePaths: [...new Set(params.excludePaths)].toSorted() }
+        : {}),
       multimodal: {
         enabled: params.multimodal.enabled,
         modalities: [...params.multimodal.modalities].toSorted(),
@@ -177,6 +247,17 @@ function resolveConfigurationIndexIdentityState(
     params.providerKeyKnown !== false &&
     !matchingModelIdentities.some((identity) => identity.providerKey === meta.providerKey)
   ) {
+    const [settingsKey, weights] = params.providerKey?.split(":") ?? [];
+    if (
+      settingsKey &&
+      matchesPublishedSettings(settingsKey, meta.providerKey) &&
+      (weights || /^[0-9a-f]{64}:[0-9a-f]{64}$/u.test(meta.providerKey ?? ""))
+    ) {
+      return {
+        ...openClawIndexMismatch("embedding_weights", "embedding model weights changed", "older"),
+        lexicalCompatible: resolveContentScopeIdentityState(params, meta).status === "valid",
+      };
+    }
     return configuredIndexMismatch("provider_settings", "index provider settings changed");
   }
   const contentIdentity = resolveContentScopeIdentityState(params, meta);

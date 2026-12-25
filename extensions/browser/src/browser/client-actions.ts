@@ -56,7 +56,7 @@ type BrowserActionOptions = {
 
 type BrowserTimedActionOptions = BrowserActionOptions & { timeoutMs?: number };
 
-function resolveBrowserOperationRequestTimeoutMs(timeoutMs: unknown): number {
+export function resolveBrowserOperationRequestTimeoutMs(timeoutMs: unknown): number {
   const operationTimeoutMs =
     clampPositiveTimerTimeoutMs(timeoutMs) ?? DEFAULT_BROWSER_DOWNLOAD_TIMEOUT_MS;
   // Let the browser operation report its own timeout/error before the client watchdog fires.
@@ -118,7 +118,7 @@ export const browserArmFileChooser = createBrowserOperation<
     element?: string;
   },
   BrowserActionOk
->("/hooks/file-chooser", ["paths", "ref", "inputRef", "element", "targetId", "timeoutMs"], "local");
+>("/hooks/file-chooser", ["paths", "ref", "inputRef", "element", "targetId", "timeoutMs"], "all");
 
 export const browserWaitForDownload = createBrowserOperation<
   BrowserTimedActionOptions & { path?: string },

@@ -1,24 +1,27 @@
-import { AsyncLocalStorage } from "node:async_hooks";
-import { setMaxListeners } from "node:events";
-import type { GatewaySuspension } from "../../packages/gateway-protocol/src/schema/gateway-suspend.js";
 import { racePromiseWithAbortSignal } from "../infra/abort-signal.js";
 import { createSubsystemLogger } from "../logging/subsystem.js";
+import { runWithAsyncStore } from "../shared/async-store.js";
 import { AsyncWorkScope, getAsyncWorkSignal } from "../shared/async-work-scope.js";
 import { createDeferredCore } from "../shared/deferred.js";
-import { resolveGlobalSingleton } from "../shared/global-singleton.js";
 import { notifyListeners, registerListener } from "../shared/listeners.js";
+import {
+  createShutdownCleanupController,
+  currentRootWork,
+  GATEWAY_WORK_ADMISSION_STATE,
+  getActiveGatewayRootWorkCount,
+  reloadWaitingRoots,
+  subscriptionRootWork,
+  type GatewayDrainReason,
+  type GatewayRootWorkAdmission,
+  type GatewaySuspendAdmissionPhase,
+} from "./gateway-work-admission-state.js";
 
-type GatewaySuspendAdmissionPhase = GatewaySuspension["phase"];
-
-export type GatewayShutdownTrigger =
-  | "SIGTERM"
-  | "SIGINT"
-  | "SIGUSR2"
-  | "hosted Gateway stop"
-  | "host lifeline closed";
-export type GatewayDrainReason =
-  | "restart"
-  | `${"stop" | "restart"} (${GatewayShutdownTrigger}${"" | `: ${string}`})`;
+export {
+  getActiveGatewayRootWorkCount,
+  getActiveGatewayRootWorkHolders,
+  type GatewayDrainReason,
+  type GatewayShutdownTrigger,
+} from "./gateway-work-admission-state.js";
 
 export class GatewayDrainingError extends Error {
   constructor(message = gatewayWorkAdmissionMessage()) {
@@ -27,53 +30,19 @@ export class GatewayDrainingError extends Error {
   }
 }
 
-type GatewayRootWorkAdmission = {
-  origin: string;
-  references: number;
-  released: boolean;
-  retiredByReset?: true;
-  releaseObservers?: Set<(reason: "settled" | "reset") => void>;
-};
-
-type GatewayWorkAdmissionState = {
-  restartDrainReason: GatewayDrainReason | undefined;
-  restartDrainController: AbortController;
-  shutdownCleanupController: AbortController;
-  restartSignalPending: boolean;
-  restartSignalGeneration: number;
-  suspendPhase: GatewaySuspendAdmissionPhase;
-  suspendGeneration: number;
-  suspendInvalidated?: () => void;
-  activeRootWork: Set<GatewayRootWorkAdmission>;
-  currentRootWork: AsyncLocalStorage<GatewayRootWorkAdmission>;
-  suspendOpenWaiters: Set<() => void>;
-  suspendListeners: Set<(phase: GatewaySuspendAdmissionPhase) => void>;
-};
-
 const admissionLog = createSubsystemLogger("gateway/admission");
 
-function createShutdownCleanupController(): AbortController {
-  const controller = new AbortController();
-  setMaxListeners(0, controller.signal);
-  return controller;
+/** This root awaits the same reload transaction; retain admission while excluding its wait. */
+export function runWithGatewayReloadWaitingRoot<T>(run: () => T): T {
+  const current = currentRootWork.getStore();
+  return current
+    ? runWithAsyncStore(
+        reloadWaitingRoots,
+        new Set([...(reloadWaitingRoots.getStore() ?? []), current]),
+        run,
+      )
+    : run();
 }
-
-const GATEWAY_WORK_ADMISSION_STATE = resolveGlobalSingleton(
-  Symbol.for("openclaw.gatewayWorkAdmissionState"),
-  (): GatewayWorkAdmissionState => ({
-    restartDrainReason: undefined,
-    restartDrainController: new AbortController(),
-    shutdownCleanupController: createShutdownCleanupController(),
-    restartSignalPending: false,
-    restartSignalGeneration: 0,
-    suspendPhase: "accepting",
-    suspendGeneration: 0,
-    activeRootWork: new Set(),
-    currentRootWork: new AsyncLocalStorage(),
-    suspendOpenWaiters: new Set(),
-    suspendListeners: new Set(),
-  }),
-);
 
 function gatewayWorkAdmissionMessage(): string {
   if (GATEWAY_WORK_ADMISSION_STATE.restartDrainReason?.startsWith("stop (")) {
@@ -101,18 +70,12 @@ export type GatewayRootWorkAdmissionContinuationScope = {
   runSync: <T>(run: () => T) => T;
 };
 
-type GatewaySuspendAdmissionLease = {
-  drain: () => boolean;
-  commit: () => boolean;
-  rollback: () => boolean;
-  release: () => boolean;
-};
-
 export type GatewayRestartSignalAdmissionLease = {
   rollback: () => boolean;
 };
 
 const GATEWAY_ROOT_WORK_ORIGIN_MAX_CHARS = 80;
+const GATEWAY_SHUTDOWN_CLEANUP_ORIGIN = "shutdown-cleanup";
 
 function createGatewayRootWorkAdmission(
   origin: string,
@@ -126,6 +89,7 @@ function createGatewayRootWorkAdmission(
     origin: normalizedOrigin || "gateway",
     references: 1,
     released: false,
+    ...(subscriptionRootWork.getStore() ? { subscription: true as const } : {}),
   };
   GATEWAY_WORK_ADMISSION_STATE.activeRootWork.add(admission);
   const release = createGatewayRootWorkRelease(admission);
@@ -133,7 +97,7 @@ function createGatewayRootWorkAdmission(
     ownsRoot: true,
     release,
     run: async <T>(run: () => Promise<T>) =>
-      await GATEWAY_WORK_ADMISSION_STATE.currentRootWork.run(admission, () =>
+      await runWithAsyncStore(currentRootWork, admission, () =>
         detachedWork ? runWithDetachedAsyncWork(admission, run) : run(),
       ),
   };
@@ -167,13 +131,49 @@ function notifyGatewayRootWorkRelease(
       admissionLog.warn(`root work release observer failed: ${String(error)}`);
     });
   }
+  notifyListeners(
+    [...GATEWAY_WORK_ADMISSION_STATE.rootWorkReleaseListeners],
+    undefined,
+    (error) => {
+      admissionLog.warn(`root work release listener failed: ${String(error)}`);
+    },
+  );
+}
+
+/**
+ * Resolves when no root work outside the caller remains active. Subscriptions never count
+ * (`isActiveRootWork`), so a process that hosts no Gateway cannot wait on listeners or loops.
+ * `onWaiting` reports the count before the first wait; an aborted signal stops waiting.
+ */
+export async function waitForGatewayRootWorkIdle(params: {
+  signal?: AbortSignal;
+  onWaiting?: (count: number) => void;
+}): Promise<void> {
+  let count = getActiveGatewayRootWorkCount({ excludeCurrent: true });
+  if (count === 0 || params.signal?.aborted) {
+    return;
+  }
+  params.onWaiting?.(count);
+  while (count > 0 && !params.signal?.aborted) {
+    const released = createDeferredCore();
+    const unregister = registerListener(
+      GATEWAY_WORK_ADMISSION_STATE.rootWorkReleaseListeners,
+      released.resolve,
+    );
+    try {
+      await racePromiseWithAbortSignal(released.promise, params.signal).catch(() => undefined);
+    } finally {
+      unregister();
+    }
+    count = getActiveGatewayRootWorkCount({ excludeCurrent: true });
+  }
 }
 
 /** Observes the exact root's final release without extending its lifetime. */
 export function captureGatewayRootWorkReleaseObserver():
   | ((listener: (reason: "settled" | "reset") => void) => () => void)
   | null {
-  const current = GATEWAY_WORK_ADMISSION_STATE.currentRootWork.getStore();
+  const current = currentRootWork.getStore();
   if (!current || current.released || !GATEWAY_WORK_ADMISSION_STATE.activeRootWork.has(current)) {
     return null;
   }
@@ -225,8 +225,15 @@ function invalidateSuspendAdmission(): void {
   resolveSuspendOpenWaiters();
   // Restart drain supersedes suspension without reopening process admission.
   if (GATEWAY_WORK_ADMISSION_STATE.restartDrainReason === undefined) {
-    admissionLog.info("admission reopened: suspend phase");
+    admissionLog.info(
+      `admission reopened: suspend phase ${GATEWAY_WORK_ADMISSION_STATE.suspendAttribution} exit=invalidated`,
+    );
+  } else {
+    admissionLog.info(
+      `suspension superseded: ${GATEWAY_WORK_ADMISSION_STATE.suspendAttribution} exit=restart`,
+    );
   }
+  GATEWAY_WORK_ADMISSION_STATE.suspendAttribution = undefined;
   callback?.();
   notifyGatewaySuspendAdmission();
 }
@@ -269,7 +276,7 @@ export function isGatewaySubordinateWorkAdmissionClosed(): boolean {
   if (isGatewayRestartDraining()) {
     return true;
   }
-  const current = GATEWAY_WORK_ADMISSION_STATE.currentRootWork.getStore();
+  const current = currentRootWork.getStore();
   if (current) {
     // Reset/release retires inherited ALS descendants. They must explicitly
     // re-enter admission instead of spawning untracked subordinate work.
@@ -332,7 +339,14 @@ export function beginGatewayShutdownCleanup(): void {
 }
 
 export function isGatewayRestartDrainError(error: unknown): error is GatewayDrainingError {
-  return error instanceof GatewayDrainingError && isGatewayRestartDraining();
+  if (!isGatewayRestartDraining()) {
+    return false;
+  }
+  try {
+    return error instanceof GatewayDrainingError;
+  } catch {
+    return false;
+  }
 }
 
 /** Restart drain is one-way until the in-process restart resets runtime state. */
@@ -390,7 +404,7 @@ export function beginGatewayRestartSignalAdmission(): GatewayRestartSignalAdmiss
 export function tryBeginGatewayRootWorkAdmission(
   origin = "gateway",
 ): GatewayRootWorkAdmissionLease | null {
-  const current = GATEWAY_WORK_ADMISSION_STATE.currentRootWork.getStore();
+  const current = currentRootWork.getStore();
   if (current && !current.released) {
     return {
       ownsRoot: false,
@@ -422,7 +436,7 @@ export function tryBeginGatewayPreparedRestartRootWorkAdmission(): GatewayRootWo
   if (
     isGatewayRestartDraining() ||
     GATEWAY_WORK_ADMISSION_STATE.suspendPhase !== "prepared" ||
-    GATEWAY_WORK_ADMISSION_STATE.activeRootWork.size > 0
+    getActiveGatewayRootWorkCount() > 0
   ) {
     return null;
   }
@@ -514,9 +528,24 @@ async function runWithGatewayNewRootWorkAdmission<T>(
 
 /** Re-admits preserved work whose inherited root was retired before it could run. */
 export const runWithGatewayRootWorkReadmission = <T>(run: () => Promise<T>): Promise<T> =>
-  GATEWAY_WORK_ADMISSION_STATE.currentRootWork.getStore()?.retiredByReset
+  currentRootWork.getStore()?.retiredByReset
     ? runWithGatewayIndependentRootWorkAdmission(run, "runtime:readmission")
     : run();
+
+export function runWithGatewayShutdownCleanupAdmission<T>(
+  run: () => Promise<T>,
+  origin = GATEWAY_SHUTDOWN_CLEANUP_ORIGIN,
+): Promise<T> {
+  const admission = createGatewayRootWorkAdmission(origin);
+  return admission.run(run).finally(admission.release);
+}
+
+export function isInsideGatewayShutdownCleanupChain(): boolean {
+  const current = currentRootWork.getStore();
+  return (
+    current !== undefined && !current.released && current.origin === GATEWAY_SHUTDOWN_CLEANUP_ORIGIN
+  );
+}
 
 /**
  * Detaches required follow-up from the current admitted transaction.
@@ -541,19 +570,21 @@ export function runWithGatewayIndependentRootWorkContinuation<T>(
 export function runWithGatewayDetachedWorkContinuation<T>(
   run: () => Promise<T>,
   origin = "independent",
+  signal?: AbortSignal,
 ): Promise<T> {
-  return runWithGatewayRootWorkContinuation(run, origin, true);
+  return runWithGatewayRootWorkContinuation(run, origin, true, signal);
 }
 
 function runWithGatewayRootWorkContinuation<T>(
   run: () => Promise<T>,
   origin: string,
   detachedWork: boolean,
+  signal?: AbortSignal,
 ): Promise<T> {
-  const parent = GATEWAY_WORK_ADMISSION_STATE.currentRootWork.getStore();
+  const parent = currentRootWork.getStore();
   if (!parent || parent.released) {
     return detachedWork
-      ? runWithGatewayDetachedWorkAdmission(run, origin)
+      ? runWithGatewayDetachedWorkAdmission(run, origin, signal)
       : runWithGatewayIndependentRootWorkAdmission(run, origin, getAsyncWorkSignal());
   }
   const admission = createGatewayRootWorkAdmission(origin, detachedWork);
@@ -563,7 +594,7 @@ function runWithGatewayRootWorkContinuation<T>(
 function createGatewayRootWorkAdmissionContinuationScope(
   retainRoot: boolean,
 ): GatewayRootWorkAdmissionContinuationScope | null {
-  const current = GATEWAY_WORK_ADMISSION_STATE.currentRootWork.getStore();
+  const current = currentRootWork.getStore();
   if (!current || current.released || !GATEWAY_WORK_ADMISSION_STATE.activeRootWork.has(current)) {
     return null;
   }
@@ -581,9 +612,6 @@ function createGatewayRootWorkAdmissionContinuationScope(
   };
   return {
     release: () => {
-      if (released) {
-        return;
-      }
       released = true;
       releaseAdmission?.();
     },
@@ -592,7 +620,7 @@ function createGatewayRootWorkAdmissionContinuationScope(
       // this callback; keep the root live until that entire callback finishes.
       const releaseRun = enter();
       try {
-        return await GATEWAY_WORK_ADMISSION_STATE.currentRootWork.run(current, run);
+        return await runWithAsyncStore(currentRootWork, current, run);
       } finally {
         releaseRun();
       }
@@ -600,7 +628,7 @@ function createGatewayRootWorkAdmissionContinuationScope(
     runSync: <T>(run: () => T) => {
       const releaseRun = enter();
       try {
-        return GATEWAY_WORK_ADMISSION_STATE.currentRootWork.run(current, run);
+        return runWithAsyncStore(currentRootWork, current, run);
       } finally {
         releaseRun();
       }
@@ -633,57 +661,51 @@ export async function runWithRetainedGatewayRootWork<T>(run: () => T | Promise<T
   }
 }
 
+/**
+ * Opens a long-lived subscription whose roots do not defer restart or suspension.
+ * The caller must retire it on the restart drain signal; drain then waits for its close.
+ */
+export function runAsGatewaySubscription<T>(run: () => T): T {
+  return subscriptionRootWork.run(true, run);
+}
+
 /** Starts process-lifetime work without inheriting the request root that created it. */
 export function runOutsideGatewayRootWorkAdmission<T>(run: () => T): T {
-  return GATEWAY_WORK_ADMISSION_STATE.currentRootWork.exit(run);
-}
-
-/** Active root requests/ticks, optionally excluding the caller running prepare. */
-export function getActiveGatewayRootWorkCount(opts?: { excludeCurrent?: boolean }): number {
-  let count = GATEWAY_WORK_ADMISSION_STATE.activeRootWork.size;
-  const current = GATEWAY_WORK_ADMISSION_STATE.currentRootWork.getStore();
-  if (
-    opts?.excludeCurrent === true &&
-    current &&
-    !current.released &&
-    GATEWAY_WORK_ADMISSION_STATE.activeRootWork.has(current)
-  ) {
-    count -= 1;
-  }
-  return Math.max(0, count);
-}
-
-/** Bounded, deterministic root-owner inventory for shutdown diagnostics. */
-export function getActiveGatewayRootWorkHolders(opts?: { excludeCurrent?: boolean }): string[] {
-  const current = GATEWAY_WORK_ADMISSION_STATE.currentRootWork.getStore();
-  const counts = new Map<string, number>();
-  for (const admission of GATEWAY_WORK_ADMISSION_STATE.activeRootWork) {
-    if (opts?.excludeCurrent === true && admission === current) {
-      continue;
-    }
-    counts.set(admission.origin, (counts.get(admission.origin) ?? 0) + 1);
-  }
-  return [...counts]
-    .toSorted(([left], [right]) => left.localeCompare(right))
-    .map(([origin, count]) => (count > 1 ? `${origin} (${count})` : origin));
+  return currentRootWork.getStore() === undefined ? run() : currentRootWork.exit(run);
 }
 
 /** Atomically closes new suspension admission before synchronous inspection. */
 export function tryBeginGatewaySuspendAdmission(
   onInvalidated: () => void,
-): GatewaySuspendAdmissionLease | null {
+  attribution?: { owner: string; leaseId: string; caller: string; reason: string },
+): {
+  drain: () => boolean;
+  commit: () => boolean;
+  rollback: (reason?: string) => boolean;
+  release: (reason?: string) => boolean;
+} | null {
   if (isGatewayWorkAdmissionClosed()) {
     return null;
   }
   GATEWAY_WORK_ADMISSION_STATE.suspendPhase = "preparing";
   const generation = ++GATEWAY_WORK_ADMISSION_STATE.suspendGeneration;
   GATEWAY_WORK_ADMISSION_STATE.suspendInvalidated = onInvalidated;
-  admissionLog.info("admission closed: suspend phase");
+  const description = JSON.stringify(
+    attribution ?? {
+      owner: "internal",
+      leaseId: String(generation),
+      caller: "in-process",
+      reason: "suspend",
+    },
+  );
+  GATEWAY_WORK_ADMISSION_STATE.suspendAttribution = description;
+  admissionLog.info(`admission closed: suspend phase ${description}`);
   notifyGatewaySuspendAdmission();
 
   const transition = (
     expected: GatewaySuspendAdmissionPhase,
     next: GatewaySuspendAdmissionPhase,
+    reason?: string,
   ): boolean => {
     if (
       GATEWAY_WORK_ADMISSION_STATE.suspendGeneration !== generation ||
@@ -695,7 +717,8 @@ export function tryBeginGatewaySuspendAdmission(
     if (next === "accepting") {
       GATEWAY_WORK_ADMISSION_STATE.suspendInvalidated = undefined;
       resolveSuspendOpenWaiters();
-      admissionLog.info("admission reopened: suspend phase");
+      GATEWAY_WORK_ADMISSION_STATE.suspendAttribution = undefined;
+      admissionLog.info(`admission reopened: suspend phase ${description} exit=${reason}`);
     }
     notifyGatewaySuspendAdmission();
     return true;
@@ -704,8 +727,9 @@ export function tryBeginGatewaySuspendAdmission(
   return {
     drain: () => transition("preparing", "draining"),
     commit: () => transition("preparing", "prepared") || transition("draining", "prepared"),
-    rollback: () => transition("preparing", "accepting"),
-    release: () => transition("draining", "accepting") || transition("prepared", "accepting"),
+    rollback: (reason = "rollback") => transition("preparing", "accepting", reason),
+    release: (reason = "released") =>
+      transition("draining", "accepting", reason) || transition("prepared", "accepting", reason),
   };
 }
 

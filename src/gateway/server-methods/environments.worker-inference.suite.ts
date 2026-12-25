@@ -27,6 +27,7 @@ export function registerWorkerInferenceEnvironmentTests(
     };
     const respond = vi.fn();
     await environmentsHandlers["environments.list"]?.({
+      req: { type: "req", id: "test", method: "environments.list" },
       params: { projection: "profiles" },
       respond,
       context: {
@@ -38,6 +39,7 @@ export function registerWorkerInferenceEnvironmentTests(
     expect(respond.mock.calls[0]?.[0]).toBe(true);
     expect(respond.mock.calls[0]?.[1]).toEqual({
       environments: [],
+      dispatchableProfileIds: [],
       profiles: [
         { id: "canonical", providerId: "device", inference: "worker" },
         { id: "default", providerId: "device" },
@@ -75,12 +77,12 @@ export function registerWorkerInferenceEnvironmentTests(
       resolveProvider: (id) => (id === "device" ? runtime.provider : undefined),
       prepareInstallation,
       bootstrapWorker,
-      executeInference: vi.fn(),
     });
     try {
       const context = { ...mockContext(service), getRuntimeConfig: () => config };
       const respond = vi.fn();
       await environmentsHandlers["environments.list"]?.({
+        req: { type: "req", id: "test", method: "environments.list" },
         params: { projection: "profiles" },
         respond,
         context,
@@ -90,6 +92,7 @@ export function registerWorkerInferenceEnvironmentTests(
         true,
         {
           environments: [],
+          dispatchableProfileIds: [],
           profiles: [
             {
               id: "dedicated-native",

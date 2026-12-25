@@ -11,13 +11,17 @@ read_when:
 
 - **Dedicated user data dir**: never touches your personal browser profile.
 - **Dedicated ports**: avoids `9222` to prevent collisions with dev workflows.
-- **Deterministic tab control**: `tabs` returns `suggestedTargetId` first, then
+- **Stable tab handles**: `tabs` returns `suggestedTargetId` first, then
   stable `tabId` handles such as `t1`, optional labels, and the raw `targetId`.
   Agents should reuse `suggestedTargetId`; raw ids remain available for
   debugging and compatibility. Profiles configured with `driver: "extension"`
   can also return a runtime-scoped numeric `webExtensionTabId` for Chrome
   WebExtensions API calls. It is omitted for other drivers and must not replace
   `suggestedTargetId` or `tabId` in OpenClaw browser actions.
+
+Managed launches prepare profile files and hold lifecycle filesystem locks in workers,
+so filesystem writes do not block the Gateway event loop. The network-prediction
+guard is written before cosmetic profile state and before the managed launch.
 
 ## Browser selection
 

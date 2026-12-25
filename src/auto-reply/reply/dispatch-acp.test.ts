@@ -3,7 +3,7 @@ import { setImmediate as nextEventLoopTurn } from "node:timers/promises";
 import type { AcpElicitationHandler } from "@openclaw/acp-core/runtime/types";
 import { detectMime } from "@openclaw/media-core/mime";
 import { createRequireRecord } from "openclaw/plugin-sdk/test-fixtures";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import type { DecisionReceiptV1 } from "../../../packages/gateway-protocol/src/index.js";
 import type { MediaUnderstandingSkipError } from "../../../packages/media-understanding-common/src/errors.js";
 import { createTestChannelIngressOwner } from "../../../test/helpers/channel-admission-evidence.js";
@@ -19,6 +19,10 @@ import { createHostChannelInboundEventContextBuilder } from "../../channels/inbo
 import { createChannelAdmissionAudit } from "../../channels/message-access/admission-evidence.js";
 import { createHostChannelIngressRuntime } from "../../channels/message-access/runtime.js";
 import type { OpenClawConfig } from "../../config/config.js";
+import {
+  clearRuntimeConfigSnapshot,
+  setRuntimeConfigSnapshot,
+} from "../../config/runtime-snapshot.js";
 import {
   loadTranscriptEvents,
   upsertSessionEntryCore,
@@ -59,6 +63,7 @@ const managerMocks = vi.hoisted(() => ({
 }));
 
 const auditMocks = vi.hoisted(() => ({
+  emitAcpAssistantDelta: vi.fn(),
   emitAcpLifecycleStart: vi.fn(),
   emitAcpRuntimeEvent: vi.fn(),
   emitAcpLifecycleEnd: vi.fn(),
@@ -158,12 +163,12 @@ vi.mock("./dispatch-acp-manager.runtime.js", async (importOriginal) => ({
 vi.mock("../../agents/command/acp-lifecycle.js", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../../agents/command/acp-lifecycle.js")>();
   return {
-    createAcpToolLifecycleTracker: actual.createAcpToolLifecycleTracker,
+    ...actual,
+    emitAcpAssistantDelta: auditMocks.emitAcpAssistantDelta,
     emitAcpLifecycleStart: auditMocks.emitAcpLifecycleStart,
     emitAcpRuntimeEvent: auditMocks.emitAcpRuntimeEvent,
     emitAcpLifecycleEnd: auditMocks.emitAcpLifecycleEnd,
     emitAcpLifecycleError: auditMocks.emitAcpLifecycleError,
-    resolveAcpLifecycleEndFields: actual.resolveAcpLifecycleEndFields,
   };
 });
 
@@ -193,9 +198,9 @@ vi.mock("../../tts/tts.runtime.js", () => ({
   maybeApplyTtsToPayload: (params: unknown) => ttsMocks.maybeApplyTtsToPayload(params),
 }));
 
-vi.mock("../../tts/captioned-final.js", async () => {
-  const actual = await vi.importActual<typeof import("../../tts/captioned-final.js")>(
-    "../../tts/captioned-final.js",
+vi.mock("../../tts/captioned-final-eligibility.js", async () => {
+  const actual = await vi.importActual<typeof import("../../tts/captioned-final-eligibility.js")>(
+    "../../tts/captioned-final-eligibility.js",
   );
   return {
     ...actual,
@@ -203,12 +208,10 @@ vi.mock("../../tts/captioned-final.js", async () => {
   };
 });
 
-vi.mock("../../tts/status-config.js", () => ({
-  resolveStatusTtsSnapshot: () => ({
+vi.mock("../../tts/tts-settings.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../tts/tts-settings.js")>()),
+  resolveTtsSettingsSnapshot: () => ({
     autoMode: "always",
-    provider: "auto",
-    maxLength: 1500,
-    summarize: true,
   }),
 }));
 
@@ -364,6 +367,19 @@ function mockVisibleTextTurn(text = "visible") {
       await onEvent({ type: "done" });
     },
   );
+}
+
+function mockCaptionedTts(text: string) {
+  const mediaUrl = "/tmp/openclaw-media/acp-tts.ogg";
+  ttsCapabilityMocks.captionedFinalText = true;
+  ttsMocks.maybeApplyTtsToPayload.mockResolvedValueOnce({
+    text,
+    mediaUrl,
+    audioAsVoice: true,
+    spokenText: text,
+    ttsSupplement: { spokenText: text },
+  });
+  return mediaUrl;
 }
 
 describe("tryDispatchAcpReplyCore", () => {
@@ -596,21 +612,26 @@ describe("tryDispatchAcpReplyCore", () => {
     expect(serialized).not.toContain("adapter-private-marker");
   });
 
-  it("does not transfer completion ownership to an asynchronous acknowledgement", async () => {
-    await runDispatch({
-      bodyForAgent: "audit this turn",
-      runId: "caller-run",
-      onAgentRunStart: () => Promise.resolve("reply-dispatch"),
-    });
+  it.each(["legacy", "prepared"] as const)(
+    "does not transfer completion ownership to an asynchronous %s acknowledgement",
+    async (contract) => {
+      await runDispatch({
+        bodyForAgent: "audit this turn",
+        runId: "caller-run",
+        ...(contract === "legacy"
+          ? { onAgentRunStart: () => Promise.resolve("reply-dispatch") }
+          : { onPreparedAgentRunStart: () => Promise.resolve("reply-dispatch") }),
+      });
 
-    const expected = expect.objectContaining({
-      runId: "caller-run",
-      auditOnly: false,
-      completionSource: undefined,
-    });
-    expect(auditMocks.emitAcpLifecycleStart).toHaveBeenCalledWith(expected);
-    expect(auditMocks.emitAcpLifecycleEnd).toHaveBeenCalledWith(expected);
-  });
+      const expected = expect.objectContaining({
+        runId: "caller-run",
+        auditOnly: false,
+        completionSource: undefined,
+      });
+      expect(auditMocks.emitAcpLifecycleStart).toHaveBeenCalledWith(expected);
+      expect(auditMocks.emitAcpLifecycleEnd).toHaveBeenCalledWith(expected);
+    },
+  );
 
   it("reports uncertain question input when ACP notice delivery fails", async () => {
     routeMocks.routeReply.mockRejectedValueOnce(new Error("synthetic notice delivery failure"));
@@ -658,6 +679,8 @@ describe("tryDispatchAcpReplyCore", () => {
 
     const result = await runDispatch({
       bodyForAgent: "reply via message tool if needed",
+      runId: "private-acp-reply",
+      cfg: createAcpTestConfig({ acp: { enabled: true, stream: { deliveryMode: "live" } } }),
       dispatcher,
       onReplyStart,
       suppressUserDelivery: true,
@@ -672,6 +695,7 @@ describe("tryDispatchAcpReplyCore", () => {
     expect(routeMocks.routeReply).not.toHaveBeenCalled();
     expect(dispatcher.sendFinalReply).not.toHaveBeenCalled();
     expect(dispatcher.sendBlockReply).not.toHaveBeenCalled();
+    expect(auditMocks.emitAcpAssistantDelta).not.toHaveBeenCalled();
   });
 
   it.each([false, true])(
@@ -876,10 +900,10 @@ describe("tryDispatchAcpReplyCore", () => {
       await nextEventLoopTurn();
       expect(settled).toBe(false);
       expect(transcriptMocks.persistAcpDispatchTranscript).not.toHaveBeenCalled();
-      expect(delivered).toEqual([{ text: prefix }]);
+      expect(delivered).toEqual([{ text: prefix, textMode: "delta" }]);
       deliveryGate.resolve();
       await dispatch;
-      expect(delivered).toEqual([{ text: prefix }]);
+      expect(delivered).toEqual([{ text: prefix, textMode: "delta" }]);
       expectTranscript({ finalText: prefix });
     } finally {
       finishTurn.resolve();
@@ -898,7 +922,17 @@ describe("tryDispatchAcpReplyCore", () => {
         sessionKey,
         storePath: path.join(state.sessionsDir("codex-acp"), "sessions.json"),
       };
+      const cfg = createAcpTestConfig({ session: { store: target.storePath } });
+      setRuntimeConfigSnapshot(cfg);
+      onTestFinished(() => clearRuntimeConfigSnapshot());
       await upsertSessionEntryCore(target, { sessionId: target.sessionId, updatedAt: 1 });
+      managerMocks.resolveSessionAsync.mockResolvedValueOnce({
+        kind: "ready",
+        sessionKey,
+        agentId: target.agentId,
+        entry: { sessionId: target.sessionId, updatedAt: 1 },
+        meta: createAcpSessionMeta(),
+      });
       const text = "Completed output awaiting transcript persistence.";
       mockVisibleTextTurn(text);
       const controller = new AbortController();
@@ -925,15 +959,16 @@ describe("tryDispatchAcpReplyCore", () => {
       await runDispatch({
         bodyForAgent: "Cancel while saving this turn.",
         runId: "acp-cancel-during-transcript",
-        cfg: createAcpTestConfig({ session: { store: target.storePath } }),
+        cfg,
         abortSignal: controller.signal,
         userTurnTranscriptRecorder: recorder,
         prepareAssistantTranscriptMessage: (message) => {
           preparedMessages.push(structuredClone(message));
           return message;
         },
-        onAgentRunStart: (_runId, _meta, run) => {
-          dispatchedRun = run;
+        onPreparedAgentRunStart: ({ options, transcriptStart }) => {
+          expect(transcriptStart).toMatchObject(target);
+          dispatchedRun = options;
           return "reply-dispatch";
         },
       });
@@ -1065,53 +1100,7 @@ describe("tryDispatchAcpReplyCore", () => {
       { mediaType: "image/jpeg", data: ACP_JPEG_IMAGE_BYTES.toString("base64") },
     ]);
     expect(runTurnCall().text).not.toContain("message earlier-0");
-  });
-
-  it("annotates recent history images with sent time and available history position", async () => {
-    const historyPath = "/tmp/openclaw-history-metadata.png";
-    const historyImage = Buffer.from("history-image");
-    acpAttachmentBuffers.set(historyPath, historyImage);
-
-    await runDispatch({
-      bodyForAgent: "describe current state",
-      ctxOverrides: {
-        Timestamp: 1_700_000_060_000,
-        InboundHistory: [
-          {
-            sender: "@alice",
-            body: "bug report",
-            timestamp: 1_699_999_980_000,
-            messageId: "msg-before",
-          },
-          {
-            sender: "@bob",
-            body: "<media:image>",
-            timestamp: 1_700_000_000_000,
-            messageId: "msg-history",
-            media: [{ path: historyPath, contentType: "image/png", kind: "image" }],
-          },
-          {
-            sender: "@alice",
-            body: "fixed after refresh",
-            timestamp: 1_700_000_060_000,
-            messageId: "msg-after",
-          },
-        ],
-      },
-    });
-
-    const text = String(runTurnCall().text);
-    expect(text).toContain("describe current state");
-    expect(text).toContain("Recent image 1 from @bob, message msg-history");
-    expect(text).toContain("sent at 2023-11-14T22:13:20.000Z");
-    expect(text).toContain("message 2 of 3 in available history");
-    expect(text).not.toContain(historyPath);
-    expect(runTurnCall().attachments).toEqual([
-      {
-        mediaType: "image/png",
-        data: historyImage.toString("base64"),
-      },
-    ]);
+    expect(String(runTurnCall().text)).not.toContain(historyPath);
   });
 
   it("omits described images while retaining first-read undescribed attachment bytes", async () => {
@@ -1156,53 +1145,33 @@ describe("tryDispatchAcpReplyCore", () => {
     ]);
   });
 
-  it.each([true])(
-    "drops history when an unreadable current image is described (preprocessed=%s)",
-    async (preprocessed) => {
-      const currentPath = "/tmp/openclaw-described-history-current.png";
-      const historyPath = "/tmp/openclaw-described-history-previous.jpg";
-      acpAttachmentBuffers.set(historyPath, ACP_JPEG_IMAGE_BYTES);
-      const description = {
-        kind: "image.description" as const,
-        attachmentIndex: 0,
-        text: "The current image was already described.",
-        provider: "imageModel",
-      };
-      mediaUnderstandingMocks.applyMediaUnderstanding.mockImplementationOnce(async (params) => {
-        const ctx = (params as { ctx: { MediaUnderstanding?: unknown[]; agentText: string } }).ctx;
-        ctx.MediaUnderstanding = [description];
-        ctx.agentText = `${ctx.agentText}\n\n[Image 1]\n${description.text}`;
-        return {
-          extractedFileImages: [],
-        };
-      });
+  it("drops history when an unreadable current image was already described", async () => {
+    const currentPath = "/tmp/openclaw-described-history-current.png";
+    const historyPath = "/tmp/openclaw-described-history-previous.jpg";
+    acpAttachmentBuffers.set(historyPath, ACP_JPEG_IMAGE_BYTES);
+    const description = {
+      kind: "image.description" as const,
+      attachmentIndex: 0,
+      text: "The current image was already described.",
+      provider: "imageModel",
+    };
+    await runDispatch({
+      bodyForAgent: "The current image was already described.",
+      ctxOverrides: {
+        Timestamp: 1_700_000_060_000,
+        MediaUnderstanding: [description],
+        media: [{ path: currentPath, contentType: "image/png", kind: "image" }],
+        InboundHistory: [
+          imageHistory([{ path: historyPath, contentType: "image/jpeg", kind: "image" }]),
+        ],
+      },
+    });
 
-      await runDispatch({
-        bodyForAgent: preprocessed
-          ? "The current image was already described."
-          : "describe the current image",
-        ctxOverrides: {
-          Timestamp: 1_700_000_060_000,
-          MediaUnderstanding: preprocessed ? [description] : undefined,
-          media: [{ path: currentPath, contentType: "image/png", kind: "image" }],
-          InboundHistory: [
-            imageHistory([{ path: historyPath, contentType: "image/jpeg", kind: "image" }]),
-          ],
-        },
-      });
-
-      if (preprocessed) {
-        expect(mediaUnderstandingMocks.applyMediaUnderstanding).not.toHaveBeenCalled();
-      } else {
-        expect(mediaUnderstandingMocks.applyMediaUnderstanding).toHaveBeenCalledWith(
-          expect.objectContaining({ deliveredImageIndexes: new Set([1]) }),
-        );
-      }
-      expect(runTurnCall().text).toContain("The current image was already described.");
-      expect(runTurnCall().text).not.toContain("Recent image 1");
-      expect(runTurnCall().attachments).toBeUndefined();
-    },
-  );
+    expect(mediaUnderstandingMocks.applyMediaUnderstanding).not.toHaveBeenCalled();
+    expect(runTurnCall().text).toContain("The current image was already described.");
+    expect(runTurnCall().text).not.toContain("Recent image 1");
+    expect(runTurnCall().attachments).toBeUndefined();
+  });
 
   it("preserves chat.send inline image attachments over recent history images", async () => {
     const image = {
@@ -1284,6 +1253,58 @@ describe("tryDispatchAcpReplyCore", () => {
       expect.objectContaining({ terminalOutcome: "blocked" }),
     );
     expect(auditMocks.emitAcpLifecycleEnd).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["restricted group sender", "3333", true],
+    ["allowed group sender", "4444", false],
+  ] as const)(
+    "applies the bound group's sender policy to a %s",
+    async (_name, senderId, blocked) => {
+      const { dispatcher } = createDispatcher();
+      await runDispatch({
+        bodyForAgent: "read the note",
+        dispatcher,
+        sessionKeyOverride: "agent:codex-acp:acp:binding:telegram:default:abc123",
+        cfg: createAcpTestConfig({
+          channels: {
+            telegram: { groups: { "-100500": { toolsBySender: { "id:3333": { deny: ["*"] } } } } },
+          },
+        }),
+        ctxOverrides: {
+          Provider: "telegram",
+          Surface: "telegram",
+          ChatType: "group",
+          From: "telegram:group:-100500",
+          SenderId: senderId,
+        },
+      });
+      expect(managerMocks.runTurn).toHaveBeenCalledTimes(blocked ? 0 : 1);
+    },
+  );
+
+  it("blocks a bound direct chat whose sender is restricted by global sender policy", async () => {
+    const { dispatcher } = createDispatcher();
+    await runDispatch({
+      bodyForAgent: "read the note",
+      dispatcher,
+      sessionKeyOverride: "agent:codex-acp:acp:binding:telegram:default:dm123",
+      cfg: createAcpTestConfig({
+        tools: { toolsBySender: { "id:3333": { deny: ["exec"] } } },
+      }),
+      ctxOverrides: {
+        Provider: "telegram",
+        Surface: "telegram",
+        ChatType: "direct",
+        From: "telegram:3333",
+        SenderId: "3333",
+      },
+    });
+    expect(managerMocks.runTurn).not.toHaveBeenCalled();
+    expect(dispatcherCall(dispatcher.sendFinalReply)).toMatchObject({
+      isError: true,
+      text: expect.stringContaining("cannot enforce its permission or tool policy"),
+    });
   });
 
   it.each(["resolution", "runtime"] as const)(
@@ -1585,15 +1606,8 @@ describe("tryDispatchAcpReplyCore", () => {
   it.each(["confirmed", "held"] as const)(
     "records only confirmed text when cancellation interrupts a %s caption receipt",
     async (outcome) => {
-      ttsCapabilityMocks.captionedFinalText = true;
       const text = "Caption awaiting delivery.";
-      ttsMocks.maybeApplyTtsToPayload.mockResolvedValueOnce({
-        text,
-        mediaUrl: "/tmp/openclaw-media/acp-tts.ogg",
-        audioAsVoice: true,
-        spokenText: text,
-        ttsSupplement: { spokenText: text },
-      } as MockTtsReply);
+      mockCaptionedTts(text);
       mockVisibleTextTurn(text);
       const controller = new AbortController();
       const started = createDeferred();
@@ -1821,59 +1835,33 @@ describe("tryDispatchAcpReplyCore", () => {
     },
   );
 
-  it.each([{ audio: false, visible: false, expectedText: "Private ACP speech." }])(
-    "delivers tagged ACP text once (audio=$audio, visible=$visible)",
-    async ({ audio, visible, expectedText }) => {
-      const mediaUrl = "/tmp/openclaw-media/acp-tts.ogg";
-      ttsMocks.maybeApplyTtsToPayload.mockResolvedValueOnce({
-        text: visible ? "Visible ACP answer." : "Private ACP speech.",
-        ...(audio ? { mediaUrl, audioAsVoice: true } : {}),
-      });
-      mockVisibleTextTurn(
-        `${visible ? "Visible ACP answer. " : ""}[[tts:text]]Private ACP speech.[[/tts:text]]`,
-      );
-      const { dispatcher } = createDispatcher();
-      await runDispatch({
-        bodyForAgent: "reply",
-        cfg: liveConfig({ auto: "tagged" }),
-        dispatcher,
-        ctxOverrides: { Provider: "telegram", Surface: "telegram" },
-      });
-      const payload = dispatcherCall(
-        visible ? dispatcher.sendBlockReply : dispatcher.sendFinalReply,
-      );
-      expect(payload.text).toBe(expectedText);
-      if (visible) {
-        expect(dispatcher.sendFinalReply).not.toHaveBeenCalled();
-      } else {
-        expect(dispatcher.sendFinalReply).toHaveBeenCalledOnce();
-        if (audio) {
-          expect(payload).toMatchObject({ mediaUrl, audioAsVoice: true });
-        }
-      }
-    },
-  );
+  it("delivers private tagged ACP text once when synthesis returns text only", async () => {
+    ttsMocks.maybeApplyTtsToPayload.mockResolvedValueOnce({
+      text: "Private ACP speech.",
+    });
+    mockVisibleTextTurn("[[tts:text]]Private ACP speech.[[/tts:text]]");
+    const { dispatcher } = createDispatcher();
+    await runDispatch({
+      bodyForAgent: "reply",
+      cfg: liveConfig({ auto: "tagged" }),
+      dispatcher,
+      ctxOverrides: { Provider: "telegram", Surface: "telegram" },
+    });
+    expect(dispatcherCall(dispatcher.sendFinalReply).text).toBe("Private ACP speech.");
+    expect(dispatcher.sendFinalReply).toHaveBeenCalledOnce();
+  });
 
   const notSent = new PlatformMessageNotDispatchedError("offline", { cause: undefined });
   it.each([
     ["sent", { ok: true, delivered: true, messageId: "sent" }, 1],
     ["vetoed", { ok: true, delivered: false, suppressed: true, reason: "channel_transform" }, 1],
     ["not-sent", { ok: false, delivered: false, cause: notSent }, 2],
-    ["partial", { ok: false, delivered: true }, 1],
     ["held", { ok: false, delivered: false, queueCustody: "held" }, 1],
   ] as const)(
     "retries a routed ACP voice caption only after %s permits it",
     async (outcome, result, calls) => {
-      ttsCapabilityMocks.captionedFinalText = true;
       const text = "Visible ACP fallback.";
-      const mediaUrl = "/tmp/openclaw-media/acp-tts.ogg";
-      ttsMocks.maybeApplyTtsToPayload.mockResolvedValueOnce({
-        text,
-        mediaUrl,
-        audioAsVoice: true,
-        spokenText: text,
-        ttsSupplement: { spokenText: text },
-      });
+      const mediaUrl = mockCaptionedTts(text);
       mockVisibleTextTurn(text);
       routeMocks.routeReply.mockResolvedValueOnce(result);
       await runDispatch({
@@ -2005,8 +1993,13 @@ describe("tryDispatchAcpReplyCore", () => {
       },
     });
 
-    expect(dispatcherCall(dispatcher.sendBlockReply, 0).text).toBe("abcde");
-    expect(dispatcherCall(dispatcher.sendBlockReply, 1).text).toBe("f");
+    expect(dispatcherCall(dispatcher.sendBlockReply, 0)).toMatchObject({
+      text: "abcde",
+      textMode: "delta",
+    });
+    expect(dispatcherCall(dispatcher.sendBlockReply, 1)).toMatchObject({
+      text: "f",
+      textMode: "delta",
+    });
   });
 });
-/* oxlint-disable max-lines -- TODO: split this grandfathered oversized file. */

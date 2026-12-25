@@ -1,3 +1,4 @@
+import { createAcpTurnApprovals } from "../../acp/turn-approvals.js";
 import { createLazyAcpElicitationHandler } from "../../auto-reply/reply/acp-elicitation-handler-lazy.js";
 import { resolveInlineAgentImageAttachments } from "../../auto-reply/reply/agent-turn-attachments.js";
 import { recordAgentRunTerminalOutcome } from "../../channels/turn/agent-run-terminal-outcome.js";
@@ -24,6 +25,7 @@ import {
   classifyAgentRunTerminalOutcome,
 } from "../agent-run-terminal-outcome.js";
 import { prepareInternalSessionEffectsSession } from "../internal-session-effects.js";
+import { resolveCommandReplyExpectation, resolveReplyCompletion } from "../reply-completion.js";
 import type { AgentRunSessionTarget } from "../run-session-target.types.js";
 import { isAgentRunRestartAbortReason } from "../run-termination.js";
 import type { PreparedAgentCommandExecution } from "./prepare.js";
@@ -130,7 +132,7 @@ export async function runAcpAgentCommand(params: {
     const acpImageAttachments = resolveInlineAgentImageAttachments(params.opts.images);
     assertAgentRunLifecycleGenerationCurrent(params.lifecycleGeneration);
     const admittedRunContext = await params.preparedRunAdmission.admit("acp");
-    const isElicitationActive = () => {
+    const isTurnActive = () => {
       if (
         params.opts.abortSignal?.aborted === true ||
         getAdmittedRunDelegatedAuthority(admittedRunContext) === undefined
@@ -151,8 +153,8 @@ export async function runAcpAgentCommand(params: {
       agentId: params.sessionAgentId,
       runId: params.runId,
       delivery: {
-        deliver: async (_kind, payload) => {
-          if (!isElicitationActive()) {
+        onBlockReply: async (payload) => {
+          if (!isTurnActive()) {
             throw new Error("ACP input request is no longer active.");
           }
           if (payload.text) {
@@ -161,10 +163,21 @@ export async function runAcpAgentCommand(params: {
               event: { type: "status", text: payload.text, tag: "elicitation" },
             });
           }
-          return true;
         },
       },
-      isActive: isElicitationActive,
+      isActive: isTurnActive,
+    });
+    const approvals = createAcpTurnApprovals({
+      admittedRunContext,
+      agentId: params.sessionAgentId,
+      sessionKey: params.sessionKey,
+      turnSource: {
+        channel: params.opts.runContext?.messageChannel ?? params.opts.messageChannel,
+        to: params.opts.runContext?.currentChannelId ?? params.opts.to,
+        accountId: params.opts.runContext?.accountId ?? params.opts.accountId,
+        threadId: params.opts.runContext?.currentThreadTs ?? params.opts.threadId,
+      },
+      isActive: isTurnActive,
     });
     await params.acpManager.runTurn({
       admittedRunContext,
@@ -178,6 +191,7 @@ export async function runAcpAgentCommand(params: {
       requestId: params.runId,
       signal: params.opts.abortSignal,
       onElicitation,
+      approvals,
       onBeforePrompt: async () => {
         const recorder = params.opts.userTurnTranscriptRecorder;
         if (recorder && !recorder.hasPersisted() && !(await recorder.persistApproved())) {
@@ -187,7 +201,7 @@ export async function runAcpAgentCommand(params: {
         assertAgentRunLifecycleGenerationCurrent(params.lifecycleGeneration);
         params.opts.abortSignal?.throwIfAborted();
         if (!getAdmittedRunDelegatedAuthority(admittedRunContext)) {
-          throw new Error("ACP run authority is no longer active");
+          throw new Error("This agent run is no longer active. Start a new turn to retry.");
         }
       },
       onLifecycle: (event) => {
@@ -241,6 +255,7 @@ export async function runAcpAgentCommand(params: {
     attemptExecutionRuntime.emitAcpLifecycleError({
       ...runtimeEventContext,
       error: acpError,
+      terminalReply: visibleTextAccumulator.finalizeReplySnapshot(),
       ...(terminalOutcome ? { terminalOutcome } : {}),
     });
     throw acpError;
@@ -281,6 +296,7 @@ export async function runAcpAgentCommand(params: {
       body: params.body,
       transcriptBody: params.transcriptBody,
       inputProvenance: params.opts.inputProvenance,
+      privateCompletion: params.opts.privateCompletion,
       userTurnTranscriptRecorder: params.opts.userTurnTranscriptRecorder,
       ...(!params.opts.userTurnTranscriptRecorder &&
       params.opts.suppressPromptPersistence !== true &&
@@ -321,8 +337,41 @@ export async function runAcpAgentCommand(params: {
     attemptExecutionRuntime.emitAcpLifecycleError({
       ...runtimeEventContext,
       error: restartAbortReason,
+      terminalReply,
     });
     throw restartAbortReason;
+  }
+  const expectation =
+    resolveCommandReplyExpectation({
+      cfg: params.cfg,
+      sessionKey: params.sessionKey,
+      sessionEntry: params.sessionEntry,
+      messageChannel:
+        params.opts.runContext?.messageChannel ??
+        params.opts.messageProvider ??
+        params.opts.channel,
+      opts: params.opts,
+    }) ?? "required";
+  if (
+    resultStatus !== "cancelled" &&
+    !params.opts.abortSignal?.aborted &&
+    resolveReplyCompletion(
+      expectation,
+      terminalReply.disposition === "visible" ? "ready" : terminalReply.disposition,
+    ).outcome === "missing"
+  ) {
+    const { toAcpRuntimeError } = await loadAcpRuntimeErrorsRuntime();
+    const error = toAcpRuntimeError({
+      error: new Error("ACP backend returned an empty response."),
+      fallbackCode: "ACP_TURN_FAILED",
+      fallbackMessage: "ACP backend returned an empty response.",
+    });
+    attemptExecutionRuntime.emitAcpLifecycleError({
+      ...runtimeEventContext,
+      error,
+      terminalReply,
+    });
+    throw error;
   }
   attemptExecutionRuntime.emitAcpLifecycleEnd({
     ...lifecycleContext,

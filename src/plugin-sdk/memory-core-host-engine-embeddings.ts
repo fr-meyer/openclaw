@@ -26,6 +26,7 @@ export {
   estimateStructuredEmbeddingInputBytes,
   estimateUtf8Bytes,
   extractBatchErrorMessage,
+  extractEmbeddingUsage,
   formatBatchErrorDetail,
   formatEmbeddingModelInput,
   formatEmbeddingTaskText,
@@ -37,8 +38,8 @@ export {
   normalizeEmbeddingModelWithPrefixes,
   postJsonWithRetry,
   readEmbeddingBatchJsonl,
-  readEmbeddingVectors,
   resolveEmbeddingEndpointUrl,
+  resolveEmbeddingProviderSsrFPolicy,
   resolveEmbeddingInputFormatVersion,
   resolveRemoteEmbeddingBearerClient,
   resolveRemoteEmbeddingClient,
@@ -57,6 +58,7 @@ export type {
   EmbeddingInput,
   ProviderBatchOutputLine,
   RemoteEmbeddingClient,
+  RemoteEmbeddingRequestAuth,
 } from "../../packages/memory-host-sdk/src/engine-embeddings.js";
 export { getMemoryEmbeddingProvider } from "../plugins/memory-embedding-provider-runtime.js";
 /** @deprecated Retained for plugins built against OpenClaw 2026.10.4 and earlier; tracked by `plugin-sdk-private-runtime-shipped-exports`. */
@@ -67,12 +69,13 @@ export { registerRuntimeAuthProfileStoreMutationListener } from "../agents/auth-
 export type {
   MemoryEmbeddingBatchChunk,
   MemoryEmbeddingBatchOptions,
-  MemoryEmbeddingBatchSubmissionLifecycle,
   MemoryEmbeddingProvider,
-  MemoryEmbeddingProviderAdapter,
   MemoryEmbeddingProviderCallOptions,
-  MemoryEmbeddingProviderCreateOptions,
-  MemoryEmbeddingProviderCreateResult,
   MemoryEmbeddingProviderIndexIdentity,
   MemoryEmbeddingProviderRuntime,
 } from "../plugins/memory-embedding-providers.js";
+export type {
+  MemoryEmbeddingProviderAdapter,
+  MemoryEmbeddingProviderCreateOptions,
+  MemoryEmbeddingProviderCreateResult,
+} from "../plugins/registry-contribution-types.js";

@@ -3,24 +3,35 @@ import { createAbortError, racePromiseWithAbortSignal } from "../infra/abort-sig
 import { createDeferredCore } from "../shared/deferred.js";
 import { resolvePublishedModelCatalogOwner } from "./prepared-model-catalog-owner.js";
 import { assertPreparedModelRuntimeAdmissionCanWait } from "./prepared-model-runtime-admission.js";
+import { getPreparedModelRuntimePolicyConfigReader } from "./prepared-model-runtime-auth.js";
 import { readCapturedPreparedModelRuntimeCatalog } from "./prepared-model-runtime.capture.js";
 import { PreparedModelRuntimeOwnerNotPublishedError } from "./prepared-model-runtime.errors.js";
+import { markPreparedPluginGenerationConfigured } from "./prepared-model-runtime.plugin-generation.js";
 import type {
   PreparedModelRuntimeLease,
   PreparedModelRuntimeOwner,
+  PreparedModelRuntimePluginGeneration,
   PreparedModelRuntimeSnapshot,
   PreparedReplyDispatchRuntime,
 } from "./prepared-model-runtime.types.js";
 
 const EMPTY_REPLY_DISPATCH_PUBLICATION: readonly PreparedReplyDispatchRuntime[] = Object.freeze([]);
 
-function createReplyDispatchRuntime(
-  runtimeOwner: PreparedModelRuntimeOwner,
+/**
+ * Projects one prepared generation into the closed facts agent-turn admission consumes.
+ * Configured publications serve channel inbound dispatch, so they require its registry; a run
+ * generation dispatches agent turns only and serves them from its runtime registry.
+ */
+export function projectReplyDispatchRuntime(
+  snapshot: PreparedModelRuntimeSnapshot,
+  pluginGeneration: PreparedModelRuntimePluginGeneration | undefined,
+  provenance: "configured" | "run" = "configured",
 ): PreparedReplyDispatchRuntime {
-  const snapshot = runtimeOwner.snapshot!;
   const owner = resolvePublishedModelCatalogOwner(snapshot);
-  const pluginGeneration = runtimeOwner.pluginGeneration;
-  const inboundPluginRegistry = pluginGeneration?.inboundPluginRegistry;
+  const inboundPluginRegistry =
+    provenance === "run"
+      ? (pluginGeneration?.inboundPluginRegistry ?? pluginGeneration?.pluginRegistry)
+      : pluginGeneration?.inboundPluginRegistry;
   if (!pluginGeneration || !inboundPluginRegistry) {
     throw new PreparedModelRuntimeOwnerNotPublishedError(
       `prepared inbound plugin registry was not published for ${snapshot.agentDir}`,
@@ -31,6 +42,7 @@ function createReplyDispatchRuntime(
     agentDir: owner.agentDir,
     workspaceDir: owner.workspaceDir,
     config: owner.config,
+    readPolicyConfig: getPreparedModelRuntimePolicyConfigReader(snapshot),
     modelCatalog: owner.modelCatalog,
     readFullModelCatalog: snapshot.readFullModelCatalog,
     inboundPluginRegistry,
@@ -43,13 +55,13 @@ function buildReplyDispatchPublication(
 ): readonly PreparedReplyDispatchRuntime[] {
   const runtimes = [...owners]
     .filter((owner) => owner.provenance === "configured")
-    .map((owner) => {
-      if (!owner.snapshot || owner.needsRefresh || owner.pending) {
+    .map((runtimeOwner) => {
+      if (!runtimeOwner.snapshot || runtimeOwner.needsRefresh || runtimeOwner.pending) {
         throw new PreparedModelRuntimeOwnerNotPublishedError(
-          `prepared reply dispatch runtime owner was not published for ${owner.input.agentId ?? owner.input.agentDir}`,
+          `prepared reply dispatch runtime owner was not published for ${runtimeOwner.input.agentId ?? runtimeOwner.input.agentDir}`,
         );
       }
-      return createReplyDispatchRuntime(owner);
+      return projectReplyDispatchRuntime(runtimeOwner.snapshot, runtimeOwner.pluginGeneration);
     })
     .toSorted((left, right) => left.agentId.localeCompare(right.agentId));
   if (new Set(runtimes.map((runtime) => runtime.agentId)).size !== runtimes.length) {
@@ -75,7 +87,7 @@ type PreparedReplyDispatchPublicationHost = Readonly<{
   ) => PreparedModelRuntimeLease;
   isGatewayLifecycleActive: () => boolean;
   getConfiguredOwner: (agentId: string) => PreparedModelRuntimeOwner | undefined;
-  getPendingReplacement: () => Promise<void> | undefined;
+  getPendingReplacement: (agentId: string) => Promise<void> | undefined;
   isStartupPending: () => boolean;
   ensureReady: (params: PreparedReplyDispatchLoadParams) => Promise<void>;
 }>;
@@ -105,11 +117,7 @@ export class PreparedReplyDispatchPublicationOwner {
   }
 
   rebuild(owners: Iterable<PreparedModelRuntimeOwner>): void {
-    this.#publish(
-      this.host.isGatewayLifecycleActive()
-        ? buildReplyDispatchPublication(owners)
-        : EMPTY_REPLY_DISPATCH_PUBLICATION,
-    );
+    this.stage(owners)();
   }
 
   stage(owners: Iterable<PreparedModelRuntimeOwner>): () => void {
@@ -156,7 +164,7 @@ export class PreparedReplyDispatchPublicationOwner {
       if (!this.host.isGatewayLifecycleActive()) {
         return undefined;
       }
-      const replacement = this.host.getPendingReplacement();
+      const replacement = this.host.getPendingReplacement(agentId);
       const pendingOwner = replacement ? undefined : this.host.getConfiguredOwner(agentId);
       if (replacement) {
         assertPreparedModelRuntimeAdmissionCanWait();
@@ -164,17 +172,13 @@ export class PreparedReplyDispatchPublicationOwner {
         assertPreparedModelRuntimeAdmissionCanWait(pendingOwner);
       }
       if (!demandPrepared) {
-        // Demand can join recovery, so preserve admission before that first wait.
         await this.host.ensureReady(params);
         demandPrepared = true;
         continue;
       }
-      if (replacement) {
-        await racePromiseWithAbortSignal(replacement, abortSignal);
-        continue;
-      }
-      if (pendingOwner?.pending) {
-        await racePromiseWithAbortSignal(pendingOwner.pending, abortSignal);
+      const pending = replacement ?? pendingOwner?.pending;
+      if (pending) {
+        await racePromiseWithAbortSignal<void | PreparedModelRuntimeSnapshot>(pending, abortSignal);
         continue;
       }
       const runtime = this.#publication.find((candidate) => candidate.agentId === agentId);
@@ -188,6 +192,7 @@ export class PreparedReplyDispatchPublicationOwner {
           `prepared reply dispatch runtime owner was not published for ${agentId}`,
         );
       }
+      markPreparedPluginGenerationConfigured(runtime.pluginGeneration);
       if (onRuntimeLease) {
         if (
           !pendingOwner?.snapshot ||
@@ -204,7 +209,11 @@ export class PreparedReplyDispatchPublicationOwner {
         try {
           onRuntimeLease(lease);
           const catalog = readCapturedPreparedModelRuntimeCatalog(lease.snapshot);
-          return Object.freeze({ ...runtime, readFullModelCatalog: () => catalog });
+          return Object.freeze({
+            ...runtime,
+            modelCatalog: lease.snapshot.modelCatalog,
+            readFullModelCatalog: () => catalog,
+          });
         } catch (error) {
           await lease[Symbol.asyncDispose]();
           throw error;

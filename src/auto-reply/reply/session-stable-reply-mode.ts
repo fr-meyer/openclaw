@@ -9,12 +9,13 @@ import {
   isSubagentEnvelopeSession,
   resolveSubagentCapabilityStore,
 } from "../../agents/subagents/spawn/subagent-capabilities.js";
+import { withPreparedSessionCapabilityRead } from "../../agents/subagents/spawn/subagent-session-store.js";
 import { isToolAllowedByPolicies } from "../../agents/tool-policy-match.js";
 import { mergeAlsoAllowPolicy, resolveToolProfilePolicy } from "../../agents/tool-policy.js";
 import { normalizeChatType } from "../../channels/chat-type.js";
 import type { SessionEntry } from "../../config/sessions.js";
-import { resolveGroupSessionKey } from "../../config/sessions/group.js";
 import type { OpenClawConfig } from "../../config/types.openclaw.js";
+import type { PluginMetadataSnapshot } from "../../plugins/plugin-metadata-snapshot.types.js";
 import {
   deliveryContextFromSession,
   sessionDeliveryChannel,
@@ -27,8 +28,8 @@ import { resolveVisibleRepliesPolicy } from "./dispatch-from-config.harness-defa
 import { resolveOriginMessageProvider } from "./origin-routing.js";
 import { resolveSourceReplyDeliveryMode } from "./source-reply-delivery-mode.js";
 
-/** Synthetic and chat turns must share messageToolPolicyHash to reuse CLI sessions (#121485). */
-export function resolveSessionStableReplyMode(params: {
+/** Synthetic and chat turns must share messageToolPolicyHash to reuse CLI sessions. */
+export async function resolveSessionStableReplyMode(params: {
   cfg: OpenClawConfig;
   ctx: FinalizedMsgContext;
   sessionEntry?: SessionEntry;
@@ -36,10 +37,10 @@ export function resolveSessionStableReplyMode(params: {
   sessionKey?: string;
   sessionStore?: Record<string, SessionEntry>;
   turnModelOverride?: string;
-}): SourceReplyDeliveryMode {
+  metadataSnapshot?: PluginMetadataSnapshot;
+}): Promise<SourceReplyDeliveryMode> {
   const { cfg, ctx, sessionEntry } = params;
-  const chatType =
-    normalizeChatType(ctx.ChatType) ?? normalizeChatType(sessionEntry?.chatType) ?? undefined;
+  const chatType = normalizeChatType(ctx.ChatType) ?? normalizeChatType(sessionEntry?.chatType);
   // A targetless internal turn uses the session's established reply policy;
   // changing that policy on a wake would invalidate its reusable CLI binding.
   const stableReplyContext = {
@@ -52,7 +53,7 @@ export function resolveSessionStableReplyMode(params: {
     Surface: normalizeOptionalString(ctx.Surface) ?? sessionDeliveryChannel(sessionEntry),
     ExplicitDeliverRoute: ctx.ExplicitDeliverRoute,
   };
-  const { harnessDefaultVisibleReplies } = resolveVisibleRepliesPolicy({
+  const { harnessDefaultVisibleReplies } = await resolveVisibleRepliesPolicy({
     cfg,
     chatType,
     ctx,
@@ -61,6 +62,7 @@ export function resolveSessionStableReplyMode(params: {
     sessionKey: params.sessionKey,
     sessionStore: params.sessionStore,
     turnModelOverride: params.turnModelOverride,
+    metadataSnapshot: params.metadataSnapshot,
   });
   const candidateMode = resolveSourceReplyDeliveryMode({
     cfg,
@@ -72,7 +74,11 @@ export function resolveSessionStableReplyMode(params: {
   }
   // Match dispatch's availability downgrade without letting sender-specific
   // permissions change the policy shared by all turns in this session.
-  return resolveStableMessageToolAvailability(params) ? candidateMode : "automatic";
+  return (await withPreparedSessionCapabilityRead(() =>
+    resolveStableMessageToolAvailability(params),
+  ))
+    ? candidateMode
+    : "automatic";
 }
 
 /** Shared by dispatch and synthetic turns; sender denials apply only to the individual turn. */
@@ -84,7 +90,6 @@ export function resolveStableMessageToolAvailability(params: {
   sessionKey?: string;
 }): boolean {
   const { cfg, ctx, sessionEntry } = params;
-  // Bare command/wake contexts need the same persisted group/account facts as live dispatch.
   const groupPolicy = resolveGroupToolPolicy({
     config: cfg,
     sessionKey: params.sessionKey,
@@ -94,7 +99,6 @@ export function resolveStableMessageToolAvailability(params: {
         normalizeOptionalString(ctx.Provider ?? ctx.Surface) ??
         sessionDeliveryOrigin(sessionEntry)?.provider,
     }),
-    groupId: resolveGroupSessionKey(ctx)?.id ?? sessionEntry?.groupId,
     groupChannel:
       normalizeOptionalString(ctx.GroupChannel) ??
       normalizeOptionalString(ctx.GroupSubject) ??

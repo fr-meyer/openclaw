@@ -8,13 +8,12 @@ import { resolveProviderModelAuthPolicy } from "../model-auth-policy.js";
 import { getApiKeyForModelCore } from "../model-auth.js";
 import { providerModelRouteAcceptsAuthMode } from "../provider-model-route-auth.js";
 import { shouldForceDirectAuthFallbackModelResolve } from "./credential-scoped-model.js";
-import { sameAgentRuntimeAuthModelRoute } from "./model-route.js";
 import {
   canRunPreparedAgentRuntimeAuthAttempt,
+  createAuthProfileCooldownError,
   preparedAgentRuntimeProfileAttemptHasCandidate,
-  type PreparedAgentRuntimeAuthAttempt,
 } from "./prepare-auth.js";
-import type { AgentRuntimeAuthPlan } from "./types.js";
+import type { PreparedAgentRuntimeAuthAttempt, AgentRuntimeAuthPlan } from "./types.js";
 
 type PreparedRuntimeModelAuthResolution = Readonly<{
   auth: Awaited<ReturnType<typeof getApiKeyForModelCore>>;
@@ -26,6 +25,33 @@ type PreparedRuntimeAuthAttemptResolution<Model, Auth> = Readonly<{
   plan: AgentRuntimeAuthPlan;
   auth: Auth;
 }>;
+
+function normalizeRouteBaseUrl(value: string): string {
+  return value.replace(/\/+$/u, "");
+}
+
+function sameCompatibleRuntimeIds(
+  left: readonly string[] | undefined,
+  right: readonly string[] | undefined,
+): boolean {
+  if (left === right) {
+    return true;
+  }
+  if (!left || !right) {
+    return false;
+  }
+  const leftIds = new Set(left);
+  const rightIds = new Set(right);
+  if (leftIds.size !== rightIds.size) {
+    return false;
+  }
+  for (const id of leftIds) {
+    if (!rightIds.has(id)) {
+      return false;
+    }
+  }
+  return true;
+}
 
 function listDistinctPreparedRuntimeAuthAttempts(
   attempts: readonly PreparedAgentRuntimeAuthAttempt[],
@@ -45,7 +71,19 @@ function listDistinctPreparedRuntimeAuthAttempts(
       if (!route || !previousRoute) {
         return !route && !previousRoute;
       }
-      return sameAgentRuntimeAuthModelRoute(route, previousRoute);
+      // Compare the complete secret-free identity of the prepared model routes.
+      return (
+        route.provider.trim().toLowerCase() === previousRoute.provider.trim().toLowerCase() &&
+        route.modelId === previousRoute.modelId &&
+        route.api === previousRoute.api &&
+        route.authRequirement === previousRoute.authRequirement &&
+        route.requestTransportOverrides === previousRoute.requestTransportOverrides &&
+        sameCompatibleRuntimeIds(
+          route.runtimePolicy?.compatibleIds,
+          previousRoute.runtimePolicy?.compatibleIds,
+        ) &&
+        normalizeRouteBaseUrl(route.baseUrl) === normalizeRouteBaseUrl(previousRoute.baseUrl)
+      );
     });
   });
 }
@@ -53,7 +91,7 @@ function listDistinctPreparedRuntimeAuthAttempts(
 /** Resolves one complete prepared route/profile tuple without crossing retries mid-flight. */
 export async function resolvePreparedRuntimeAuthAttempts<Model, Auth>(params: {
   attempts: readonly PreparedAgentRuntimeAuthAttempt[];
-  store: AuthProfileStore;
+  store?: AuthProfileStore;
   modelId: string;
   model: Model;
   materializeModel(input: {
@@ -68,6 +106,25 @@ export async function resolvePreparedRuntimeAuthAttempts<Model, Auth>(params: {
   forceCredentialScopedDirectModelResolve?: boolean;
   errorMessage: string;
 }): Promise<PreparedRuntimeAuthAttemptResolution<Model, Auth>> {
+  const hasAvailableCandidate = (attempt: PreparedAgentRuntimeAuthAttempt) =>
+    attempt.kind !== "profile" ||
+    Boolean(
+      params.store &&
+      preparedAgentRuntimeProfileAttemptHasCandidate({
+        attempt,
+        store: params.store,
+        modelId: params.modelId,
+      }),
+    );
+  const cooldownError = (attempt: PreparedAgentRuntimeAuthAttempt) =>
+    createAuthProfileCooldownError({
+      store: params.store,
+      provider: attempt.plan.providerForAuth,
+      modelId: params.modelId,
+      profileIds: params.attempts.flatMap((candidate) =>
+        candidate.kind === "profile" ? [candidate.profileId] : [],
+      ),
+    });
   let firstError: unknown;
   let priorProfileAttempted = false;
   for (const attempt of listDistinctPreparedRuntimeAuthAttempts(params.attempts)) {
@@ -77,18 +134,11 @@ export async function resolvePreparedRuntimeAuthAttempts<Model, Auth>(params: {
         priorProfileAttempted,
       })
     ) {
-      firstError ??= new Error("Prepared direct auth cannot bypass unavailable profiles.");
+      firstError ??= cooldownError(attempt);
       continue;
     }
-    if (
-      attempt.kind === "profile" &&
-      !preparedAgentRuntimeProfileAttemptHasCandidate({
-        attempt,
-        store: params.store,
-        modelId: params.modelId,
-      })
-    ) {
-      firstError ??= new Error("Prepared runtime auth candidates are temporarily unavailable.");
+    if (!hasAvailableCandidate(attempt)) {
+      firstError ??= cooldownError(attempt);
       continue;
     }
     try {
@@ -104,15 +154,8 @@ export async function resolvePreparedRuntimeAuthAttempts<Model, Auth>(params: {
             priorProfileAttempted,
           }),
       });
-      if (
-        attempt.kind === "profile" &&
-        !preparedAgentRuntimeProfileAttemptHasCandidate({
-          attempt,
-          store: params.store,
-          modelId: params.modelId,
-        })
-      ) {
-        throw new Error("Prepared runtime auth candidates are temporarily unavailable.");
+      if (!hasAvailableCandidate(attempt)) {
+        throw cooldownError(attempt);
       }
       // Direct fallback unlocks only after credential resolution really ran;
       // cooldown skips and route-materialization failures do not count.
@@ -146,6 +189,7 @@ function scopeAuthStoreToPreparedCandidates(
   profileIds: readonly string[],
 ): AuthProfileStore {
   const profileIdSet = new Set(profileIds);
+  const includesProfile = (profileId: string) => profileIdSet.has(profileId);
   const profiles: AuthProfileStore["profiles"] = {};
   for (const profileId of profileIds) {
     const profile = store.profiles[profileId];
@@ -157,7 +201,7 @@ function scopeAuthStoreToPreparedCandidates(
     ? Object.fromEntries(
         Object.entries(store.order).map(([provider, ids]) => [
           provider,
-          ids.filter((profileId) => profileIdSet.has(profileId)),
+          ids.filter(includesProfile),
         ]),
       )
     : undefined;
@@ -171,12 +215,8 @@ function scopeAuthStoreToPreparedCandidates(
         Object.entries(store.usageStats).filter(([profileId]) => profileIdSet.has(profileId)),
       )
     : undefined;
-  const runtimePersistedProfileIds = store.runtimePersistedProfileIds?.filter((profileId) =>
-    profileIdSet.has(profileId),
-  );
-  const runtimeExternalProfileIds = store.runtimeExternalProfileIds?.filter((profileId) =>
-    profileIdSet.has(profileId),
-  );
+  const runtimePersistedProfileIds = store.runtimePersistedProfileIds?.filter(includesProfile);
+  const runtimeExternalProfileIds = store.runtimeExternalProfileIds?.filter(includesProfile);
   return {
     version: store.version,
     profiles,
@@ -305,7 +345,12 @@ export async function resolvePreparedRuntimeModelAuth(
       )
     : candidates;
   if (currentCandidates.length === 0) {
-    throw new Error("Prepared runtime auth candidates are temporarily unavailable.");
+    throw createAuthProfileCooldownError({
+      store,
+      provider: plan.providerForAuth,
+      modelId: params.model.id,
+      profileIds: candidates,
+    });
   }
   const candidateStore = store
     ? scopeAuthStoreToPreparedCandidates(store, currentCandidates)

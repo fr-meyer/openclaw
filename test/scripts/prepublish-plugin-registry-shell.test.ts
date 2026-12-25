@@ -1,5 +1,4 @@
-import { execFileSync, spawn, spawnSync } from "node:child_process";
-import { createHash } from "node:crypto";
+import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
 import {
   copyFileSync,
@@ -15,15 +14,29 @@ import { parse } from "yaml";
 import { awaitGateBeforeSettlement, withinTest } from "../helpers/promise.js";
 import { useAutoCleanupTempDirTracker } from "../helpers/temp-dir.js";
 import { resolveWorkflowBash } from "../helpers/workflow-bash.js";
+import {
+  SOURCE_SHA,
+  VERSION,
+  registryFixture as makeRegistryFixture,
+  sha256,
+  writeTarball,
+} from "./prepublish-plugin-registry.fixture.js";
 
-const SOURCE_SHA = "a".repeat(40);
-const VERSION = "2026.8.1-beta.1";
 const BASELINE_VERSION = "2026.7.1";
 const SCRIPT = "scripts/e2e/lib/prepublish-plugin-registry.sh";
 const tempDirs = useAutoCleanupTempDirTracker(afterEach);
 
-function sha256(path: string): string {
-  return createHash("sha256").update(readFileSync(path)).digest("hex");
+function runShell(
+  script: string,
+  env: NodeJS.ProcessEnv,
+  options: { cwd?: string; timeout?: number; mounted?: boolean } = {},
+) {
+  const { mounted, ...spawnOptions } = options;
+  return spawnSync("bash", [...(mounted ? [resolve(SCRIPT), "bash"] : []), "-c", script], {
+    encoding: "utf8",
+    ...spawnOptions,
+    env: { ...process.env, ...env },
+  });
 }
 
 function createTarball(
@@ -33,52 +46,19 @@ function createTarball(
   filename: string,
   version = VERSION,
   extra: Record<string, unknown> = {},
-): string {
-  const packageRoot = join(root, "staging", filename, "package");
-  mkdirSync(packageRoot, { recursive: true });
-  writeFileSync(
-    join(packageRoot, "package.json"),
-    `${JSON.stringify({ ...extra, name, version })}\n`,
-  );
-  const tarball = join(outputDir, filename);
-  execFileSync("tar", ["-czf", tarball, "-C", join(packageRoot, ".."), "package"]);
-  return tarball;
+) {
+  return writeTarball(root, join(outputDir, filename), name, version, extra);
 }
 
 function registryFixture(root: string, names: string[], version = VERSION) {
-  const artifactDir = join(root, "artifact");
-  mkdirSync(artifactDir);
-  const packages = names
-    .toSorted((a, b) => a.localeCompare(b))
-    .map((name) => {
-      const tarball = `${name.replace(/^@/u, "").replace("/", "-")}.tgz`;
-      const file = createTarball(root, artifactDir, name, tarball, version, {
-        provenance: "candidate",
-        ...(name === "openclaw" ? { dependencies: { "@openclaw/ai": version } } : {}),
-      });
-      return { name, version, tarball, sha256: sha256(file) };
-    });
-  const manifestPath = join(artifactDir, "prepublish-plugin-registry.json");
-  writeFileSync(
-    manifestPath,
-    JSON.stringify({
-      schema: "openclaw.prepublish-plugin-registry/v1",
-      schemaVersion: 1,
-      sourceSha: SOURCE_SHA,
-      candidateVersion: version,
-      packages,
-    }),
-  );
-  return {
-    artifactDir,
-    manifestPath,
-    env: {
-      OPENCLAW_PREPUBLISH_PLUGIN_REGISTRY_DIR: artifactDir,
-      OPENCLAW_DOCKER_E2E_SELECTED_SHA: SOURCE_SHA,
-      OPENCLAW_PREPUBLISH_PLUGIN_REGISTRY_CANDIDATE_VERSION: version,
-      OPENCLAW_PREPUBLISH_PLUGIN_REGISTRY_MANIFEST_SHA256: sha256(manifestPath),
+  return makeRegistryFixture(
+    root,
+    names.toSorted((a, b) => a.localeCompare(b)),
+    version,
+    {
+      candidateMetadata: true,
     },
-  };
+  );
 }
 
 async function withPublishedRegistry(
@@ -148,13 +128,8 @@ describe("prepublish plugin registry shell helper", () => {
       const fixture = registryFixture(root, ["openclaw", "@openclaw/ai"], version);
       const registryUrl = join(root, "registry-url");
       await withPublishedRegistry(root, signal, async (upstream) => {
-        const result = spawnSync(
-          "bash",
-          [
-            resolve(SCRIPT),
-            "bash",
-            "-c",
-            `
+        const result = runShell(
+          `
 set -euo pipefail
 test "$BUN_CONFIG_REGISTRY" = "$NPM_CONFIG_REGISTRY"
 npm install --prefix "$INSTALL_DIR" openclaw@latest --ignore-scripts --no-fund --no-audit --package-lock=false --userconfig=/dev/null --cache "$INSTALL_DIR/cache"
@@ -163,21 +138,15 @@ npm install --prefix "$INSTALL_DIR" "$ROOT_TARBALL" --ignore-scripts --no-fund -
 node -e 'const fs=require("node:fs"); const root=require(process.env.INSTALL_DIR+"/node_modules/openclaw/package.json"); const ai=require(process.env.INSTALL_DIR+"/node_modules/@openclaw/ai/package.json"); if(root.dependencies["@openclaw/ai"] !== ai.version) process.exit(1); fs.writeFileSync(process.env.REGISTRY_URL_FILE, process.env.NPM_CONFIG_REGISTRY);'
 exit 17
 `,
-          ],
           {
-            cwd: root,
-            encoding: "utf8",
-            timeout: 30_000,
-            env: {
-              ...process.env,
-              ...fixture.env,
-              OPENCLAW_NPM_REGISTRY_UPSTREAM: upstream,
-              BASELINE_VERSION,
-              INSTALL_DIR: join(root, "install"),
-              ROOT_TARBALL: join(fixture.artifactDir, "openclaw.tgz"),
-              REGISTRY_URL_FILE: registryUrl,
-            },
+            ...fixture.env,
+            OPENCLAW_NPM_REGISTRY_UPSTREAM: upstream,
+            BASELINE_VERSION,
+            INSTALL_DIR: join(root, "install"),
+            ROOT_TARBALL: join(fixture.artifactDir, "openclaw.tgz"),
+            REGISTRY_URL_FILE: registryUrl,
           },
+          { cwd: root, timeout: 30_000, mounted: true },
         );
 
         expect(result.status, result.stdout + result.stderr).toBe(17);
@@ -247,13 +216,8 @@ fi
         root,
         signal,
         async (upstream) => {
-          const result = spawnSync(
-            "bash",
-            [
-              resolve(SCRIPT),
-              "bash",
-              "-c",
-              `
+          const result = runShell(
+            `
 set -euo pipefail
 source "$HELPER"
 source "$INSTANCE_HELPER"
@@ -269,6 +233,7 @@ check_gateway_probes() { test -n "$gateway_pid"; test -f "$READY"; }
 stop_gateway() { :; }
 phase() { shift; "$@"; }
 registry_before="$NPM_CONFIG_REGISTRY"
+serving_candidate_identity=""
 normalize_baseline
 if [ "$STAGE" = install ]; then
   install_baseline
@@ -296,37 +261,32 @@ test "$BUN_CONFIG_REGISTRY" = "$registry_before"
 npm install --prefix "$CANDIDATE_INSTALL" "$ROOT_TARBALL" --ignore-scripts --no-fund --no-audit --package-lock=false
 node -e 'const assert=require("node:assert/strict"); for(const name of ["openclaw","@openclaw/ai"]) assert.equal(require(process.env.CANDIDATE_INSTALL+"/node_modules/"+name+"/package.json").provenance,"candidate");'
 `,
-            ],
             {
-              encoding: "utf8",
-              timeout: 30_000,
-              env: {
-                ...process.env,
-                ...fixture.env,
-                PATH: `${bin}:${process.env.PATH}`,
-                OPENCLAW_NPM_REGISTRY_UPSTREAM: upstream,
-                HELPER: resolve(SCRIPT),
-                INSTANCE_HELPER: resolve("scripts/lib/openclaw-e2e-instance.sh"),
-                MISSING_LOAD_PATH: resolve("scripts/e2e/lib/upgrade-survivor/missing-load-path.sh"),
-                STAGE: stage,
-                BASELINE_VERSION: baselineVersion,
-                BASELINE_RAW: `openclaw@${baselineVersion}`,
-                SCENARIO: "base",
-                UPDATE_RESTART_MODE: "manual",
-                COMMAND_TIMEOUT: "90s",
-                ARTIFACT_ROOT: root,
-                BASELINE_INSTALL_LOG: join(root, "baseline.log"),
-                npm_config_prefix: join(root, "baseline"),
-                npm_config_cache: join(root, "cache"),
-                NPM_CONFIG_USERCONFIG: "/dev/null",
-                npm_config_userconfig: "/dev/null",
-                PLUGIN_INSTALL: join(root, "plugin"),
-                COMPANION_INSTALLS: join(root, "companion-installs"),
-                READY: join(root, "ready"),
-                CANDIDATE_INSTALL: join(root, "candidate"),
-                ROOT_TARBALL: join(fixture.artifactDir, "openclaw.tgz"),
-              },
+              ...fixture.env,
+              PATH: `${bin}:${process.env.PATH}`,
+              OPENCLAW_NPM_REGISTRY_UPSTREAM: upstream,
+              HELPER: resolve(SCRIPT),
+              INSTANCE_HELPER: resolve("scripts/lib/openclaw-e2e-instance.sh"),
+              MISSING_LOAD_PATH: resolve("scripts/e2e/lib/upgrade-survivor/missing-load-path.sh"),
+              STAGE: stage,
+              BASELINE_VERSION: baselineVersion,
+              BASELINE_RAW: `openclaw@${baselineVersion}`,
+              SCENARIO: "base",
+              UPDATE_RESTART_MODE: "manual",
+              COMMAND_TIMEOUT: "90s",
+              ARTIFACT_ROOT: root,
+              BASELINE_INSTALL_LOG: join(root, "baseline.log"),
+              npm_config_prefix: join(root, "baseline"),
+              npm_config_cache: join(root, "cache"),
+              NPM_CONFIG_USERCONFIG: "/dev/null",
+              npm_config_userconfig: "/dev/null",
+              PLUGIN_INSTALL: join(root, "plugin"),
+              COMPANION_INSTALLS: join(root, "companion-installs"),
+              READY: join(root, "ready"),
+              CANDIDATE_INSTALL: join(root, "candidate"),
+              ROOT_TARBALL: join(fixture.artifactDir, "openclaw.tgz"),
             },
+            { timeout: 30_000, mounted: true },
           );
           const gatewayLog = join(root, "missing-load-path/baseline-gateway.log");
           const diagnostics =
@@ -349,11 +309,107 @@ node -e 'const assert=require("node:assert/strict"); for(const name of ["opencla
     },
   );
 
+  it.for(["run_negative_control", "run_positive_hops"])(
+    "isolates published setup before candidate update through %s",
+    async (caller, { signal }) => {
+      const version = "2026.8.1";
+      const root = tempDirs.make("openclaw-first-hop-same-version-");
+      const fixture = registryFixture(root, ["openclaw", "@openclaw/ai"], version);
+      const published = createTarball(root, root, "openclaw", "published.tgz", version, {
+        dependencies: { "@openclaw/ai": version },
+      });
+      const source = readFileSync(
+        "scripts/e2e/lib/upgrade-survivor/update-first-hop-compat.sh",
+        "utf8",
+      );
+      const functions = ["setup_lane", caller].map((name) => {
+        const start = source.indexOf(`${name}() {`);
+        const end = source.indexOf("\n}\n", start);
+        if (start < 0 || end < start) {
+          throw new Error(`Missing first-hop owner ${name}`);
+        }
+        return source.slice(start, end + 3);
+      });
+      await withPublishedRegistry(
+        root,
+        signal,
+        async (upstream) => {
+          const result = runShell(
+            `
+set -euo pipefail
+source "$HELPER"
+${functions.join("\n")}
+registry_before="$NPM_CONFIG_REGISTRY"
+fixture_cache="$npm_config_cache"
+SOURCE_PACKAGE="$PUBLISHED_TARBALL"
+source_version="${version}"
+ACCOUNT_HOME="$ARTIFACT_DIR"
+BASE_PATH="$PATH"
+baseline_installed=0
+baseline_ready=0
+mkdir() { :; }
+first_hop_timing() { :; }
+docker_e2e_print_log() { cat "$1"; }
+assert_installed_build() { :; }
+openclaw() { :; }
+wait_service_active() { :; }
+record_service_state() { :; }
+install_update_restart_systemctl_shim() {
+  printf '123\\n' >"$OPENCLAW_UPGRADE_SURVIVOR_SYSTEMCTL_SHIM_PID_FILE"
+}
+npm() {
+  test "$1" = install && test "$5" = "$PUBLISHED_TARBALL" || return 1
+  npm_config_cache="$fixture_cache" NPM_CONFIG_CACHE="$fixture_cache" command npm install --prefix "$BASELINE_INSTALL" "$PUBLISHED_TARBALL" --ignore-scripts --no-fund --no-audit --package-lock=false || return 1
+  node -e 'const assert=require("node:assert/strict"); assert.equal(require(process.env.BASELINE_INSTALL+"/node_modules/@openclaw/ai/package.json").provenance,"published");' || return 1
+  baseline_installed=1
+}
+openclaw_e2e_wait_gateway_ready() {
+  test "$baseline_installed" = 1 && test "$1" = 123 && test "$4" = "$EXPECTED_PORT" || exit 1
+  baseline_ready=1
+}
+run_update() {
+  test "$baseline_installed" = 1 && test "$baseline_ready" = 1 || exit 1
+  test "$NPM_CONFIG_REGISTRY" = "$registry_before" || exit 1
+  test "$npm_config_registry" = "$registry_before" || exit 1
+  test "$BUN_CONFIG_REGISTRY" = "$registry_before" || exit 1
+  npm_config_cache="$fixture_cache" NPM_CONFIG_CACHE="$fixture_cache" command npm install --prefix "$CANDIDATE_INSTALL" "$ROOT_TARBALL" --ignore-scripts --no-fund --no-audit --package-lock=false || exit 1
+  node -e 'const assert=require("node:assert/strict"); for(const name of ["openclaw","@openclaw/ai"]) assert.equal(require(process.env.CANDIDATE_INSTALL+"/node_modules/"+name+"/package.json").provenance,"candidate");' || exit 1
+  exit 0
+}
+"$CALLER"
+`,
+            {
+              ...fixture.env,
+              OPENCLAW_NPM_REGISTRY_UPSTREAM: upstream,
+              HELPER: resolve(SCRIPT),
+              CALLER: caller,
+              EXPECTED_PORT: caller === "run_positive_hops" ? "18792" : "18791",
+              ARTIFACT_DIR: root,
+              ADMISSION_PROTOCOL: "0",
+              NEGATIVE_PACKAGE: "unused-before-update-boundary",
+              CANDIDATE_PACKAGE: "unused-before-update-boundary",
+              PUBLISHED_TARBALL: published,
+              BASELINE_INSTALL: join(root, "baseline"),
+              CANDIDATE_INSTALL: join(root, "candidate"),
+              ROOT_TARBALL: join(fixture.artifactDir, "openclaw.tgz"),
+              npm_config_cache: join(root, "cache"),
+              NPM_CONFIG_USERCONFIG: "/dev/null",
+              npm_config_userconfig: "/dev/null",
+            },
+            { timeout: 30_000, mounted: true },
+          );
+          expect(result.status, result.stdout + result.stderr).toBe(0);
+        },
+        version,
+      );
+    },
+  );
+
   it.for([
-    { name: "mismatched registry source", registry: true, fault: "source" },
-    { name: "mismatched registry digest", registry: true, fault: "manifest" },
-    { name: "mismatched root package digest", registry: true, fault: "package" },
-  ])("runs the native npm 12 workflow with $name", async ({ registry, fault }, { signal }) => {
+    { name: "mismatched registry source", fault: "source" },
+    { name: "mismatched registry digest", fault: "manifest" },
+    { name: "mismatched root package digest", fault: "package" },
+  ])("runs the native npm 12 workflow with $name", async ({ fault }, { signal }) => {
     const bash = resolveWorkflowBash();
     const root = tempDirs.make("openclaw-npm12-workflow-registry-");
     const fixture = registryFixture(root, ["@openclaw/ai"]);
@@ -369,6 +425,7 @@ node -e 'const assert=require("node:assert/strict"); for(const name of ["opencla
       "scripts/prepublish-plugin-registry-artifact.mjs",
       "scripts/e2e/lib/plugins/npm-registry-server.mjs",
       "scripts/lib/bounded-response.mjs",
+      "scripts/lib/release-version.mjs",
       "scripts/docker/install-sh-common/version-parse.sh",
     ]) {
       mkdirSync(dirname(join(root, file)), { recursive: true });
@@ -428,34 +485,22 @@ NODE
             NPM_CONFIG_REGISTRY: upstream,
             npm_config_registry: upstream,
             OPENCLAW_NPM_REGISTRY_UPSTREAM: upstream,
-            OPENCLAW_PREPUBLISH_PLUGIN_REGISTRY_DIR: registry ? fixture.artifactDir : "",
             OPENCLAW_DOCKER_E2E_SELECTED_SHA: fault === "source" ? "b".repeat(40) : SOURCE_SHA,
             OPENCLAW_PREPUBLISH_PLUGIN_REGISTRY_MANIFEST_SHA256:
               fault === "manifest" ? "b".repeat(64) : sha256(fixture.manifestPath),
             EXPECTED_PACKAGE_SHA256: fault === "package" ? "b".repeat(64) : sha256(packageTgz),
             EXPECTED_PACKAGE_VERSION: VERSION,
-            EXPECTED_DEPENDENCY_VERSION: registry ? VERSION : BASELINE_VERSION,
+            EXPECTED_DEPENDENCY_VERSION: VERSION,
             INSTALL_MARKER: installed,
           },
         },
       );
-      if (fault) {
-        expect(result.status, result.stdout + result.stderr).not.toBe(0);
-        expect(existsSync(installed)).toBe(false);
-        if (fault !== "package") {
-          expect(result.stderr).toContain(
-            fault === "source" ? "source SHA differs" : "manifest SHA-256 differs",
-          );
-        }
-        return;
-      }
-      expect(result.status, result.stdout + result.stderr).toBe(0);
-      const registryUrl = readFileSync(installed, "utf8");
-      if (registry) {
-        expect(registryUrl).not.toBe(upstream);
-        await expect(fetch(registryUrl, { signal: AbortSignal.timeout(1_000) })).rejects.toThrow();
-      } else {
-        expect(registryUrl).toBe(upstream);
+      expect(result.status, result.stdout + result.stderr).not.toBe(0);
+      expect(existsSync(installed)).toBe(false);
+      if (fault !== "package") {
+        expect(result.stderr).toContain(
+          fault === "source" ? "source SHA differs" : "manifest SHA-256 differs",
+        );
       }
     });
   });
@@ -475,11 +520,8 @@ NODE
         fixtureVersion,
       );
       await withPublishedRegistry(root, signal, (upstream) => {
-        const result = spawnSync(
-          "bash",
-          [
-            "-c",
-            `
+        const result = runShell(
+          `
 set -euo pipefail
 source "$HELPER"
 registry_pid=""
@@ -497,20 +539,15 @@ test "$(npm view @openclaw/discord version)" = "$VERSION"
 test "$(npm view @openclaw/discord@$BASELINE_VERSION version)" = "$BASELINE_VERSION"
 test "$(npm view @openclaw/brave-plugin version)" = "$FIXTURE_VERSION"
 `,
-          ],
           {
-            encoding: "utf8",
-            env: {
-              ...process.env,
-              ...fixture.env,
-              OPENCLAW_NPM_REGISTRY_UPSTREAM: upstream,
-              BASELINE_VERSION,
-              BRAVE_TARBALL: braveTarball,
-              FIXTURE_VERSION: fixtureVersion,
-              HELPER: SCRIPT,
-              REGISTRY_ROOT: registryRoot,
-              VERSION: version,
-            },
+            ...fixture.env,
+            OPENCLAW_NPM_REGISTRY_UPSTREAM: upstream,
+            BASELINE_VERSION,
+            BRAVE_TARBALL: braveTarball,
+            FIXTURE_VERSION: fixtureVersion,
+            HELPER: SCRIPT,
+            REGISTRY_ROOT: registryRoot,
+            VERSION: version,
           },
         );
 

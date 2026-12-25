@@ -4,7 +4,8 @@ import {
   resolveExpiresAtMsFromDurationMs,
   resolveTimerTimeoutMs,
 } from "@openclaw/normalization-core/number-coercion";
-import { truncateUtf16Safe } from "@openclaw/normalization-core/utf16-slice";
+import { omitNullRequestHeaders } from "../../packages/llm-core/src/utils/request-headers.js";
+import { recordObservedProviderAuthResolution } from "../agents/model-auth-failure-provenance.js";
 import type {
   ProviderRequestCapability,
   ProviderRequestTransport,
@@ -17,13 +18,17 @@ import {
 import {
   buildProviderRequestDispatcherPolicy,
   resolveProviderRequestPolicyConfig,
+  sanitizeConfiguredProviderRequest,
 } from "../agents/provider-request-config.js";
 import type { ModelProviderRequestTransportOverrides } from "../agents/provider-request-config.types.js";
+import type { ModelProviderConfig } from "../config/types.models.js";
 import { sleepWithAbort } from "../infra/backoff.js";
 import type { GuardedFetchMode, GuardedFetchResult } from "../infra/net/fetch-guard.js";
 import { fetchWithSsrFGuard, GUARDED_FETCH_MODE } from "../infra/net/fetch-guard.js";
+import { responseWithRelease } from "../infra/net/guarded-body-stream.js";
 import { shouldUseEnvHttpProxyForUrl } from "../infra/net/proxy-env.js";
 import type { LookupFn, PinnedDispatcherPolicy, SsrFPolicy } from "../infra/net/ssrf.js";
+import type { ModelRequestHeaders } from "../llm/types.js";
 import { bufferToBlobPart } from "../plugin-sdk/blob-runtime.js";
 import {
   executeProviderOperationWithRetry,
@@ -31,6 +36,9 @@ import {
   type ProviderOperationRetryStage,
   type TransientProviderRetryConfig,
 } from "../provider-runtime/operation-retry.js";
+import { resolveGlobalSingleton } from "../shared/global-singleton.js";
+import { monotonicDeadlineAfter, remainingMonotonicMs } from "../shared/monotonic-time.js";
+import { truncateOptionalText } from "../shared/text-truncate.js";
 import { fetchWithTimeout } from "../utils/fetch-timeout.js";
 import type { AudioTranscriptionRequest } from "./types.js";
 export {
@@ -93,17 +101,30 @@ export function buildAudioTranscriptionFormData(params: {
   return form;
 }
 
-/** Shared absolute deadline state for long-running provider operations and polling loops. */
+/** Serializable epoch deadline; the owner anchors local enforcement to monotonic time. */
 export type ProviderOperationDeadline = {
   deadlineAtMs?: number;
   label: string;
   timeoutMs?: number;
 };
 
+type ProviderOperationClock = { epochAtMs: number; monotonicAtMs: number };
+const providerOperationClocksKey = Symbol.for("openclaw.providerOperationDeadlineClocks");
+let providerOperationClocks: WeakMap<ProviderOperationDeadline, ProviderOperationClock> | undefined;
+
+function resolveProviderOperationClocks() {
+  return (providerOperationClocks ??= resolveGlobalSingleton(
+    providerOperationClocksKey,
+    () => new WeakMap<ProviderOperationDeadline, ProviderOperationClock>(),
+  ));
+}
+
 /** Static or per-call timeout resolver used by provider HTTP helpers. */
 export type ProviderOperationTimeoutMs = number | (() => number);
 
 type GuardedProviderRequestParams = {
+  resolveProviderHeaderNames?: (headers: Headers) => string[];
+  beforeRequest?: () => void;
   pinDns?: boolean;
   allowPrivateNetwork?: boolean;
   ssrfPolicy?: SsrFPolicy;
@@ -129,11 +150,16 @@ export function createProviderOperationDeadline(params: {
   const resolvedTimeoutMs = resolveTimerTimeoutMs(timeoutMs, 1);
   const deadlineAtMs =
     resolveExpiresAtMsFromDurationMs(resolvedTimeoutMs) ?? resolveDateTimestampMs(Date.now());
-  return {
+  const deadline = {
     deadlineAtMs,
     label: params.label,
     timeoutMs: resolvedTimeoutMs,
   };
+  resolveProviderOperationClocks().set(deadline, {
+    epochAtMs: deadlineAtMs,
+    monotonicAtMs: monotonicDeadlineAfter(resolvedTimeoutMs),
+  });
+  return deadline;
 }
 
 /** Resolves a per-request timeout without exceeding the remaining operation deadline. */
@@ -146,11 +172,19 @@ export function resolveProviderOperationTimeoutMs(params: {
   if (typeof deadlineAtMs !== "number") {
     return defaultTimeoutMs;
   }
-  const remainingMs = deadlineAtMs - Date.now();
+  let clock = resolveProviderOperationClocks().get(params.deadline);
+  if (!clock || clock.epochAtMs !== deadlineAtMs) {
+    clock = {
+      epochAtMs: deadlineAtMs,
+      monotonicAtMs: monotonicDeadlineAfter(deadlineAtMs - Date.now()),
+    };
+    resolveProviderOperationClocks().set(params.deadline, clock);
+  }
+  const remainingMs = remainingMonotonicMs(clock.monotonicAtMs);
   if (remainingMs <= 0) {
     throw createProviderOperationTimeoutError(params.deadline);
   }
-  return Math.max(1, Math.min(defaultTimeoutMs, remainingMs));
+  return resolveTimerTimeoutMs(Math.min(defaultTimeoutMs, remainingMs), 1);
 }
 
 /** Builds the canonical error for an exhausted provider operation deadline. */
@@ -182,14 +216,15 @@ export function createProviderOperationTimeoutResolver(
 export async function waitProviderOperationPollInterval(params: {
   deadline: ProviderOperationDeadline;
   pollIntervalMs: number;
+  signal?: AbortSignal;
 }): Promise<void> {
-  const pollIntervalMs = resolveTimerTimeoutMs(params.pollIntervalMs, 1);
-  const deadlineAtMs = params.deadline.deadlineAtMs;
-  const remainingMs = typeof deadlineAtMs === "number" ? deadlineAtMs - Date.now() : pollIntervalMs;
-  if (remainingMs <= 0) {
-    throw createProviderOperationTimeoutError(params.deadline);
-  }
-  await sleepWithAbort(Math.min(pollIntervalMs, remainingMs));
+  await sleepWithAbort(
+    resolveProviderOperationTimeoutMs({
+      deadline: params.deadline,
+      defaultTimeoutMs: resolveTimerTimeoutMs(params.pollIntervalMs, 1),
+    }),
+    params.signal,
+  );
 }
 
 /** Poll a provider-owned request without changing its transport or response contract. */
@@ -224,6 +259,7 @@ export async function pollProviderOperationJson<TPayload>(
     fetchFn: typeof fetch;
     maxAttempts: number;
     pollIntervalMs: number;
+    signal?: AbortSignal;
     requestFailedMessage: string;
     timeoutMessage: string;
     isComplete: (payload: TPayload) => boolean;
@@ -244,6 +280,7 @@ export async function pollProviderOperationJson<TPayload>(
     read: async () => {
       const init = {
         method: "GET",
+        signal: params.signal,
         headers: typeof params.headers === "function" ? params.headers() : params.headers,
       };
       const timeoutMs = createProviderOperationTimeoutResolver({
@@ -257,14 +294,13 @@ export async function pollProviderOperationJson<TPayload>(
         timeoutMs,
         fetchFn: params.fetchFn,
         requestFailedMessage: params.requestFailedMessage,
-        guardedOptions: resolveGuardedRequestOptions(params),
+        guardedOptions: resolveGuardedRequestOptions(params, init.headers),
       });
       try {
-        return (await readProviderJsonObjectResponse(
-          result.response,
-          params.requestFailedMessage,
-          bodyReadOptions,
-        )) as TPayload;
+        return (await readProviderJsonObjectResponse(result.response, params.requestFailedMessage, {
+          ...bodyReadOptions,
+          requestHeaders: init.headers,
+        })) as TPayload;
       } finally {
         await result.release?.();
       }
@@ -272,10 +308,39 @@ export async function pollProviderOperationJson<TPayload>(
   });
 }
 
+/** Shipped Response-only export: the guarded request is released when its body ends. */
 export async function fetchProviderOperationResponse(
   params: Omit<Parameters<typeof fetchProviderOperation>[0], "guardedOptions">,
 ): Promise<Response> {
-  return (await fetchProviderOperation(params)).response;
+  const { response, release } = await fetchProviderOperation(params);
+  return responseWithRelease(response, release);
+}
+
+/**
+ * Fetches a URL named in a provider response. Target admission is strict and never
+ * inherits provider trust; callers choose only the transport. A provider whose results
+ * live on a private host passes its own guarded `fetchResponse` to the asset reader.
+ */
+export async function fetchProviderDownload(params: {
+  url: string;
+  init?: RequestInit;
+  timeoutMs: ProviderOperationTimeoutMs;
+  fetchFn: typeof fetch;
+  provider?: string;
+  requestFailedMessage: string;
+  retry?: TransientProviderRetryConfig;
+  dispatcherPolicy?: PinnedDispatcherPolicy;
+}): Promise<GuardedFetchResult> {
+  const { dispatcherPolicy, ...request } = params;
+  return await fetchProviderOperation({
+    ...request,
+    stage: "download",
+    init: params.init ?? { method: "GET" },
+    guardedOptions: {
+      mode: GUARDED_FETCH_MODE.STRICT,
+      dispatcherPolicy: dispatcherPolicy ?? { mode: "env-proxy" },
+    },
+  });
 }
 
 /**
@@ -301,8 +366,7 @@ export async function fetchProviderDownloadResponse(
       timeoutMs: params.timeoutMs,
       label: params.requestFailedMessage,
     });
-  return await fetchProviderOperationResponse({
-    stage: "download",
+  const { response, release } = await fetchProviderDownload({
     url: params.url,
     init: params.init,
     timeoutMs: createProviderOperationTimeoutResolver({
@@ -314,6 +378,7 @@ export async function fetchProviderDownloadResponse(
     requestFailedMessage: params.requestFailedMessage,
     retry: params.retry,
   });
+  return responseWithRelease(response, release);
 }
 
 function resolveGuardedHttpTimeoutMs(timeoutMs: number | undefined): number {
@@ -324,17 +389,14 @@ function resolveGuardedHttpTimeoutMs(timeoutMs: number | undefined): number {
 }
 
 function sanitizeAuditContext(auditContext: string | undefined): string | undefined {
-  const cleaned = auditContext
-    ?.replace(/\p{Cc}+/gu, " ")
-    .replace(/\s+/g, " ")
-    .trim();
-  if (!cleaned) {
-    return undefined;
-  }
-  return truncateUtf16Safe(cleaned, MAX_AUDIT_CONTEXT_CHARS);
+  return truncateOptionalText(
+    auditContext?.replace(/\p{Cc}+/gu, " ").replace(/\s+/g, " "),
+    MAX_AUDIT_CONTEXT_CHARS,
+  );
 }
 
 type ResolvedProviderHttpRequestConfig = {
+  resolveProviderHeaderNames?: (headers: Headers) => string[];
   baseUrl: string;
   allowPrivateNetwork: boolean;
   headers: Headers;
@@ -349,36 +411,68 @@ export function resolveProviderHttpRequestConfigWithOriginTrust(params: {
   baseUrl?: string;
   defaultBaseUrl: string;
   allowPrivateNetwork?: boolean;
-  headers?: HeadersInit;
-  defaultHeaders?: Record<string, string>;
+  headers?: HeadersInit | ModelRequestHeaders;
+  defaultHeaders?: ModelRequestHeaders;
+  providerHeaders?: ModelProviderConfig["headers"];
   request?: ModelProviderRequestTransportOverrides;
   provider?: string;
   api?: string;
   capability?: ProviderRequestCapability;
   transport?: ProviderRequestTransport;
 }): ResolvedProviderHttpRequestConfigWithOriginTrust {
+  const callerHeaders: ModelRequestHeaders | undefined = params.headers ? {} : undefined;
+  if (callerHeaders && params.headers) {
+    const entries =
+      params.headers instanceof Headers || Array.isArray(params.headers)
+        ? new Headers(params.headers).entries()
+        : Object.entries(params.headers);
+    for (const [name, value] of entries) {
+      if (value !== undefined) {
+        callerHeaders[name] = value;
+      }
+    }
+  }
+  const providerHeaders = params.providerHeaders
+    ? sanitizeConfiguredProviderRequest({ headers: params.providerHeaders })?.headers
+    : undefined;
   const requestConfig = resolveProviderRequestPolicyConfig({
     provider: params.provider ?? "",
     baseUrl: params.baseUrl,
     defaultBaseUrl: params.defaultBaseUrl,
     capability: params.capability ?? "other",
     transport: params.transport ?? "http",
-    callerHeaders: params.headers
-      ? Object.fromEntries(new Headers(params.headers).entries())
-      : undefined,
-    providerHeaders: params.defaultHeaders,
+    callerHeaders,
+    discoveredHeaders: params.defaultHeaders,
+    providerHeaders,
     precedence: "caller-wins",
     allowPrivateNetwork: params.allowPrivateNetwork,
     api: params.api,
     request: params.request,
   });
-  const headers = new Headers(requestConfig.headers);
+  const headers = new Headers(omitNullRequestHeaders(requestConfig.headers));
   if (!requestConfig.baseUrl) {
     throw new Error("Missing baseUrl: provide baseUrl or defaultBaseUrl");
+  }
+  const transportAuth = params.request?.auth;
+  if (
+    params.provider?.trim() &&
+    transportAuth &&
+    (transportAuth.mode === "authorization-bearer" || transportAuth.mode === "header")
+  ) {
+    recordObservedProviderAuthResolution({
+      provider: params.provider,
+      source: `models.providers.${params.provider.trim()}.request.auth`,
+    });
   }
 
   return {
     baseUrl: requestConfig.baseUrl,
+    ...(providerHeaders
+      ? {
+          resolveProviderHeaderNames: (sent: Headers) =>
+            Object.keys(providerHeaders).filter((name) => sent.get(name) === providerHeaders[name]),
+        }
+      : {}),
     allowPrivateNetwork: requestConfig.allowPrivateNetwork,
     headers,
     dispatcherPolicy: buildProviderRequestDispatcherPolicy(requestConfig),
@@ -389,13 +483,9 @@ export function resolveProviderHttpRequestConfigWithOriginTrust(params: {
 export function resolveProviderHttpRequestConfig(
   params: Parameters<typeof resolveProviderHttpRequestConfigWithOriginTrust>[0],
 ): ResolvedProviderHttpRequestConfig {
-  const resolved = resolveProviderHttpRequestConfigWithOriginTrust(params);
-  return {
-    baseUrl: resolved.baseUrl,
-    allowPrivateNetwork: resolved.allowPrivateNetwork,
-    headers: resolved.headers,
-    dispatcherPolicy: resolved.dispatcherPolicy,
-  };
+  const { trustConfiguredBaseUrlOrigin: _trust, ...resolved } =
+    resolveProviderHttpRequestConfigWithOriginTrust(params);
+  return resolved;
 }
 
 export async function fetchWithTimeoutGuarded(
@@ -404,25 +494,36 @@ export async function fetchWithTimeoutGuarded(
   timeoutMs: number | undefined,
   fetchFn: typeof fetch,
   options?: {
+    providerHeaderNames?: readonly string[];
+    beforeRequest?: () => void;
     ssrfPolicy?: SsrFPolicy;
     lookupFn?: LookupFn;
     pinDns?: boolean;
     dispatcherPolicy?: PinnedDispatcherPolicy;
     auditContext?: string;
+    maxRedirects?: number;
     mode?: GuardedFetchMode;
   },
 ): Promise<GuardedFetchResult> {
   // Proxy-only networks cannot resolve targets locally. Preserve explicit transport
   // policy; the proxy owner excludes ALL_PROXY-only and NO_PROXY direct routes so
-  // those requests retain DNS pinning (#64974).
+  // those requests retain DNS pinning.
   const resolvedMode =
     options?.mode ??
     (!options?.dispatcherPolicy && shouldUseEnvHttpProxyForUrl(url)
       ? GUARDED_FETCH_MODE.TRUSTED_ENV_PROXY
       : undefined);
   return await fetchWithSsrFGuard({
+    outboundHttpFamily: "media",
     url,
+    ...(options?.providerHeaderNames?.length
+      ? {
+          originBoundHeaderNames: options.providerHeaderNames,
+          capture: { sensitiveRequestHeaderNames: options.providerHeaderNames },
+        }
+      : {}),
     fetchImpl: fetchFn,
+    beforeRequest: options?.beforeRequest,
     init,
     timeoutMs: resolveGuardedHttpTimeoutMs(timeoutMs),
     policy: options?.ssrfPolicy,
@@ -430,6 +531,7 @@ export async function fetchWithTimeoutGuarded(
     pinDns: options?.pinDns,
     dispatcherPolicy: options?.dispatcherPolicy,
     auditContext: sanitizeAuditContext(options?.auditContext),
+    maxRedirects: options?.maxRedirects,
     ...(resolvedMode ? { mode: resolvedMode } : {}),
   });
 }
@@ -438,11 +540,15 @@ type GuardedProviderRequestOptions = NonNullable<Parameters<typeof fetchWithTime
 
 function resolveGuardedRequestOptions(
   params: GuardedProviderRequestParams,
+  headers: Headers,
 ): GuardedProviderRequestOptions | undefined {
+  const providerHeaderNames = params.resolveProviderHeaderNames?.(headers);
   const ssrfPolicy = params.allowPrivateNetwork
     ? { ...params.ssrfPolicy, allowPrivateNetwork: true }
     : params.ssrfPolicy;
   const options = {
+    ...(providerHeaderNames?.length ? { providerHeaderNames } : {}),
+    ...(params.beforeRequest ? { beforeRequest: params.beforeRequest } : {}),
     ...(ssrfPolicy ? { ssrfPolicy } : {}),
     ...(params.pinDns !== undefined ? { pinDns: params.pinDns } : {}),
     ...(params.dispatcherPolicy ? { dispatcherPolicy: params.dispatcherPolicy } : {}),
@@ -462,10 +568,11 @@ async function fetchProviderOperation(params: {
   requestFailedMessage?: string;
   retry?: TransientProviderRetryConfig;
   guardedOptions?: GuardedProviderRequestOptions;
-}): Promise<{ response: Response; release?: () => Promise<void> }> {
+}): Promise<GuardedFetchResult> {
   return await executeProviderOperationWithRetry({
     provider: params.provider ?? "provider-http",
     stage: params.stage,
+    signal: params.init?.signal ?? undefined,
     retry: params.retry,
     operation: async () => {
       const timeoutMs = resolveProviderRequestTimeoutMs(params.timeoutMs);
@@ -473,26 +580,17 @@ async function fetchProviderOperation(params: {
         timeoutMs,
         label: params.requestFailedMessage ?? `${params.provider ?? "provider"} ${params.stage}`,
       });
-      const result = params.guardedOptions
-        ? await fetchWithTimeoutGuarded(
-            params.url,
-            params.init ?? {},
-            timeoutMs,
-            params.fetchFn,
-            params.guardedOptions,
-          )
-        : {
-            response: await fetchWithTimeout(
-              params.url,
-              params.init ?? {},
-              timeoutMs,
-              params.fetchFn,
-            ),
-            release: undefined,
-          };
+      const result = await fetchWithTimeoutGuarded(
+        params.url,
+        params.init ?? {},
+        timeoutMs,
+        params.fetchFn,
+        params.guardedOptions,
+      );
       try {
         if (params.requestFailedMessage) {
           await assertOkOrThrowHttpError(result.response, params.requestFailedMessage, {
+            requestHeaders: params.init?.headers,
             bodyTimeoutMs: createProviderOperationTimeoutResolver({
               deadline: requestDeadline,
               defaultTimeoutMs: timeoutMs,
@@ -502,7 +600,7 @@ async function fetchProviderOperation(params: {
         }
         return result;
       } catch (error) {
-        await result.release?.();
+        await result.release();
         throw error;
       }
     },
@@ -535,7 +633,7 @@ async function postGuardedRequest(params: GuardedPostRequestParams<BodyInit | un
     body: params.body,
     ...(params.signal ? { signal: params.signal } : {}),
   };
-  const guardedOptions = resolveGuardedRequestOptions(params);
+  const guardedOptions = resolveGuardedRequestOptions(params, params.headers);
   const operation = async () => {
     params.signal?.throwIfAborted();
     const result = await fetchWithTimeoutGuarded(
@@ -582,13 +680,10 @@ export async function postMultipartRequest(params: GuardedPostRequestParams<Body
 // Keep the shipped transcription name on the canonical multipart transport.
 export { postMultipartRequest as postTranscriptionRequest };
 
-export function requireTranscriptionText(
-  value: string | undefined,
-  missingMessage: string,
-): string {
-  const text = value?.trim();
-  if (!text) {
+/** Empty strings represent silence; missing or non-string transcripts are malformed. */
+export function requireTranscriptionText(value: unknown, missingMessage: string): string {
+  if (typeof value !== "string") {
     throw new Error(missingMessage);
   }
-  return text;
+  return value.trim();
 }

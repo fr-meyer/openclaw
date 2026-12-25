@@ -1,3 +1,4 @@
+import { GrammyError } from "grammy";
 import {
   collectErrorGraphCandidates,
   extractErrorCode,
@@ -35,10 +36,30 @@ export function rethrowTelegramSendError(err: unknown): never {
     throw new PlatformMessageNotDispatchedError("Telegram request not started", { cause: err });
   }
   const migrationRejection = describeTelegramSupergroupMigration(err);
-  if (migrationRejection === undefined) {
-    throw err;
+  if (migrationRejection !== undefined) {
+    throw new PlatformMessageNotDispatchedError(migrationRejection, {
+      cause: err,
+      retryable: false,
+    });
   }
-  throw new PlatformMessageNotDispatchedError(migrationRejection, { cause: err, retryable: false });
+  // These exact Bot API errors reject chat/topic validation before sending, even
+  // for albums. Other 400s can follow partial album acceptance; nested failures
+  // cannot prove that every physical request was rejected.
+  if (
+    isRecord(err) &&
+    err.error_code === 400 &&
+    (err.description === "Bad Request: chat not found" ||
+      err.description === "Bad Request: message thread not found")
+  ) {
+    throw new PlatformMessageNotDispatchedError(formatErrorMessage(err), { cause: err });
+  }
+  // A 429 is a flood-control refusal of this request: Telegram did not deliver it.
+  // The account limiter already spent its wait budget, so hand the delivery back
+  // to the queue as retryable instead of leaving it ambiguous and never resent.
+  if (isRecord(err) && err.error_code === 429) {
+    throw new PlatformMessageNotDispatchedError(formatErrorMessage(err), { cause: err });
+  }
+  throw err;
 }
 
 const TELEGRAM_ADDITIONAL_TRANSIENT_ERROR_CODES = new Set([
@@ -67,8 +88,6 @@ const RECOVERABLE_ERROR_NAMES = new Set([
 ]);
 
 const ALWAYS_RECOVERABLE_MESSAGES = new Set(["fetch failed", "typeerror: fetch failed"]);
-const GRAMMY_NETWORK_REQUEST_FAILED_AFTER_RE =
-  /^network request(?:\s+for\s+["']?[^"']+["']?)?\s+failed\s+after\b.*[!.]?$/i;
 
 const RECOVERABLE_MESSAGE_SNIPPETS = [
   "undici",
@@ -114,6 +133,12 @@ function classifyTelegramTransientNetworkError(err: unknown) {
       : TELEGRAM_ADDITIONAL_TRANSIENT_ERROR_CODES.has(code)
         ? "ambiguous"
         : undefined)
+  );
+}
+
+export function hasTelegramNetworkErrorCode(err: unknown): boolean {
+  return collectTelegramErrorCandidates(err).some(
+    (candidate) => classifyTelegramTransientNetworkError(candidate) !== undefined,
   );
 }
 
@@ -174,15 +199,6 @@ export function isTelegramMisdirectedRequestError(err: unknown): boolean {
   return false;
 }
 
-type TelegramNetworkErrorContext =
-  | "polling"
-  | "send"
-  | "webhook"
-  | "delete"
-  | "react"
-  | "edit"
-  | "action"
-  | "unknown";
 /** True only for channel-owned no-send proof or proven pre-connect failures. */
 export function isSafeToRetrySendError(err: unknown): boolean {
   if (!err) {
@@ -260,6 +276,7 @@ export function isTelegramRateLimitError(err: unknown): boolean {
 
 const MESSAGE_NOT_MODIFIED_RE =
   /400:\s*Bad Request:\s*message is not modified|MESSAGE_NOT_MODIFIED/i;
+const TOPIC_NOT_MODIFIED_RE = /\bTOPIC_NOT_MODIFIED\b/i;
 const MESSAGE_HAS_NO_TEXT_RE = /400:\s*Bad Request:\s*there is no text in the message to edit/i;
 const EDIT_TARGET_MISSING_RE =
   /400:\s*Bad Request:\s*message to edit not found|400:\s*Bad Request:\s*message can't be edited|MESSAGE_ID_INVALID/i;
@@ -267,6 +284,14 @@ const EDIT_TARGET_MISSING_RE =
 /** True when Telegram rejected an edit because the content is unchanged; the message already shows the requested text. */
 export function isTelegramMessageNotModifiedError(err: unknown): boolean {
   return MESSAGE_NOT_MODIFIED_RE.test(formatErrorMessage(err));
+}
+
+export function isTelegramTopicNotModifiedError(err: unknown): boolean {
+  return (
+    err instanceof GrammyError &&
+    err.error_code === 400 &&
+    TOPIC_NOT_MODIFIED_RE.test(err.description)
+  );
 }
 
 /** True when the edit target has no text body (e.g. media message needing a caption edit). */
@@ -288,21 +313,13 @@ export function isTelegramBadRequestError(err: unknown): boolean {
   return hasTelegramErrorCode(err, (code) => code === 400);
 }
 
-export function isRecoverableTelegramNetworkError(
-  err: unknown,
-  options: { context?: TelegramNetworkErrorContext; allowMessageMatch?: boolean } = {},
-): boolean {
+export function isRecoverableTelegramNetworkError(err: unknown): boolean {
   if (!err) {
     return false;
   }
   if (isTelegramRequestNotStartedError(err)) {
     return true;
   }
-  const allowMessageMatch =
-    typeof options.allowMessageMatch === "boolean"
-      ? options.allowMessageMatch
-      : options.context !== "send";
-
   for (const candidate of collectTelegramErrorCandidates(err)) {
     if (classifyTelegramTransientNetworkError(candidate)) {
       return true;
@@ -317,9 +334,7 @@ export function isRecoverableTelegramNetworkError(
     if (
       message &&
       (ALWAYS_RECOVERABLE_MESSAGES.has(message) ||
-        GRAMMY_NETWORK_REQUEST_FAILED_AFTER_RE.test(message) ||
-        (allowMessageMatch &&
-          RECOVERABLE_MESSAGE_SNIPPETS.some((snippet) => message.includes(snippet))))
+        RECOVERABLE_MESSAGE_SNIPPETS.some((snippet) => message.includes(snippet)))
     ) {
       return true;
     }
@@ -328,12 +343,9 @@ export function isRecoverableTelegramNetworkError(
   return false;
 }
 
-export function isRetryableTelegramApiError(
-  err: unknown,
-  options: { context?: TelegramNetworkErrorContext; allowMessageMatch?: boolean } = {},
-): boolean {
+export function isRetryableTelegramApiError(err: unknown): boolean {
   return (
-    isRecoverableTelegramNetworkError(err, options) ||
+    isRecoverableTelegramNetworkError(err) ||
     isTelegramServerError(err) ||
     isTelegramRateLimitError(err)
   );

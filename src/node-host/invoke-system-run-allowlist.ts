@@ -35,9 +35,11 @@ export async function evaluateSystemRunAllowlist(params: {
   argv: string[];
   approvals: ExecApprovalsResolved;
   security: ExecSecurity;
-  safeBins: ReturnType<typeof resolveExecSafeBinRuntimePolicy>["safeBins"];
-  safeBinProfiles: ReturnType<typeof resolveExecSafeBinRuntimePolicy>["safeBinProfiles"];
-  trustedSafeBinDirs: ReturnType<typeof resolveExecSafeBinRuntimePolicy>["trustedSafeBinDirs"];
+  safeBins: Awaited<ReturnType<typeof resolveExecSafeBinRuntimePolicy>>["safeBins"];
+  safeBinProfiles: Awaited<ReturnType<typeof resolveExecSafeBinRuntimePolicy>>["safeBinProfiles"];
+  trustedSafeBinDirs: Awaited<
+    ReturnType<typeof resolveExecSafeBinRuntimePolicy>
+  >["trustedSafeBinDirs"];
   cwd: string | undefined;
   env: Record<string, string> | undefined;
   skillBins: SkillBinTrustEntry[];
@@ -61,9 +63,13 @@ export async function evaluateSystemRunAllowlist(params: {
       platform: process.platform,
     });
   } else {
-    const analysis = analyzeArgvCommand({ argv: params.argv, cwd: params.cwd, env: params.env });
+    const analysis = await analyzeArgvCommand({
+      argv: params.argv,
+      cwd: params.cwd,
+      env: params.env,
+    });
     evaluation = {
-      ...evaluateExecAllowlist({ ...context, analysis }),
+      ...(await evaluateExecAllowlist({ ...context, analysis })),
       analysisOk: analysis.ok,
       segments: analysis.segments,
     };
@@ -128,8 +134,11 @@ export async function resolveSystemRunExecArgv(params: {
   ) {
     return execArgv;
   }
-  const transportKind = resolvePosixShellInlineCommandTransportKind(params.argv);
-  if (transportKind === "opaque") {
+  const transportArgv = resolveShellWrapperTransportArgv(params.argv);
+  const executable = normalizeExecutableToken(transportArgv?.[0] ?? "");
+  const parseableTransport =
+    transportArgv && POSIX_PARSEABLE_SHELL_WRAPPERS.has(executable) ? transportArgv : null;
+  if (POSIX_SHELL_WRAPPERS.has(executable) && !parseableTransport) {
     return null;
   }
   if (params.isWindows) {
@@ -140,7 +149,7 @@ export async function resolveSystemRunExecArgv(params: {
       : execArgv;
   }
   if (
-    transportKind !== "parseable" ||
+    !parseableTransport ||
     !params.segmentSatisfiedBy.some((entry) => entry === "safeBins" || entry === "inlineChain")
   ) {
     return execArgv;
@@ -158,23 +167,10 @@ export async function resolveSystemRunExecArgv(params: {
   }
   return replacePosixShellInlineCommand({
     argv: params.argv,
+    transportArgv: parseableTransport,
     oldCommand: params.shellCommand,
     nextCommand: rebuilt.command,
   });
-}
-
-function resolvePosixShellInlineCommandTransportKind(
-  argv: string[],
-): "none" | "opaque" | "parseable" {
-  const transportArgv = resolveShellWrapperTransportArgv(argv);
-  if (!transportArgv) {
-    return "none";
-  }
-  const executable = normalizeExecutableToken(transportArgv[0] ?? "");
-  if (!POSIX_SHELL_WRAPPERS.has(executable)) {
-    return "none";
-  }
-  return POSIX_PARSEABLE_SHELL_WRAPPERS.has(executable) ? "parseable" : "opaque";
 }
 
 function findSubsequence(haystack: readonly string[], needle: readonly string[]): number {
@@ -182,14 +178,7 @@ function findSubsequence(haystack: readonly string[], needle: readonly string[])
     return -1;
   }
   for (let start = 0; start <= haystack.length - needle.length; start += 1) {
-    let matches = true;
-    for (let offset = 0; offset < needle.length; offset += 1) {
-      if (haystack[start + offset] !== needle[offset]) {
-        matches = false;
-        break;
-      }
-    }
-    if (matches) {
+    if (needle.every((value, offset) => haystack[start + offset] === value)) {
       return start;
     }
   }
@@ -198,16 +187,11 @@ function findSubsequence(haystack: readonly string[], needle: readonly string[])
 
 function replacePosixShellInlineCommand(params: {
   argv: string[];
+  transportArgv: string[];
   oldCommand: string;
   nextCommand: string;
 }): string[] | null {
-  const transportArgv = resolveShellWrapperTransportArgv(params.argv);
-  if (
-    !transportArgv ||
-    !POSIX_PARSEABLE_SHELL_WRAPPERS.has(normalizeExecutableToken(transportArgv[0] ?? ""))
-  ) {
-    return null;
-  }
+  const { transportArgv } = params;
   const transportStart = findSubsequence(params.argv, transportArgv);
   if (transportStart < 0) {
     return null;

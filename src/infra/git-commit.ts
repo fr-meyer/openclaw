@@ -13,11 +13,6 @@ const formatCommit = (value?: string | null) => {
   return match ? normalizeLowercaseStringOrEmpty(match[0].slice(0, 7)) : null;
 };
 
-const formatFullCommit = (value?: string | null): string | null => {
-  const normalized = value?.trim().toLowerCase();
-  return normalized && /^[0-9a-f]{40}$/u.test(normalized) ? normalized : null;
-};
-
 export function gitCommitPrefixesMatch(left: string, right: string): boolean {
   const normalizedLeft = normalizeLowercaseStringOrEmpty(left);
   const normalizedRight = normalizeLowercaseStringOrEmpty(right);
@@ -31,12 +26,6 @@ export function gitCommitPrefixesMatch(left: string, right: string): boolean {
 const GIT_COMMIT_CACHE_LIMIT = 256;
 const cachedGitCommitBySearchDir = new LruCache<string | null>(GIT_COMMIT_CACHE_LIMIT);
 declare const WORKER_DEPLOY_BUILD: boolean;
-
-type CommitMetadataReaders = {
-  readGitCommit?: (searchDir: string, packageRoot: string | null) => string | null | undefined;
-  readBuildInfoCommit?: () => string | null;
-  readPackageJsonCommit?: () => string | null;
-};
 
 const resolveCommitSearchDir = (options: { cwd?: string; moduleUrl?: string }) => {
   if (options.cwd) {
@@ -98,7 +87,6 @@ const readCommitProbe = (
   moduleUrl: string,
   candidates: readonly string[],
   field: "commit" | "head",
-  format: (value: string) => string | null = formatCommit,
 ): string | null | undefined => {
   try {
     for (const candidate of candidates) {
@@ -114,7 +102,7 @@ const readCommitProbe = (
       }
       try {
         const value = asNullableRecord(JSON.parse(raw))?.[field];
-        return typeof value === "string" ? format(value) : null;
+        return typeof value === "string" ? formatCommit(value) : null;
       } catch {
         return null;
       }
@@ -150,12 +138,9 @@ export const resolveCommitHash = (
     cwd?: string;
     env?: NodeJS.ProcessEnv;
     moduleUrl?: string;
-    readers?: CommitMetadataReaders;
   } = {},
 ) => {
   const env = options.env ?? process.env;
-  const readers = options.readers ?? {};
-  const readGitCommit = readers.readGitCommit ?? readCommitFromGit;
   const envCommit = env.GIT_COMMIT?.trim() || env.GIT_SHA?.trim();
   const normalized = formatCommit(envCommit);
   if (normalized) {
@@ -171,26 +156,22 @@ export const resolveCommitHash = (
     moduleUrl: options.moduleUrl,
   });
   try {
-    const gitCommit = readGitCommit(searchDir, packageRoot);
+    const gitCommit = readCommitFromGit(searchDir, packageRoot);
     if (gitCommit !== undefined) {
       return cacheGitCommit(searchDir, gitCommit);
     }
   } catch {
     // Fall through to baked metadata for packaged installs that are not in a live checkout.
   }
-  const buildInfoCommit = readers.readBuildInfoCommit?.() ?? readCommitFromBuildInfo();
+  const buildInfoCommit = readCommitFromBuildInfo();
   if (buildInfoCommit) {
     return cacheGitCommit(searchDir, buildInfoCommit);
   }
-  const pkgCommit = readers.readPackageJsonCommit?.() ?? readCommitFromPackageJson();
+  const pkgCommit = readCommitFromPackageJson();
   if (pkgCommit) {
     return cacheGitCommit(searchDir, pkgCommit);
   }
-  try {
-    return cacheGitCommit(searchDir, readGitCommit(searchDir, packageRoot) ?? null);
-  } catch {
-    return cacheGitCommit(searchDir, null);
-  }
+  return cacheGitCommit(searchDir, null);
 };
 
 /** Resolve the commit that produced the loaded artifact, not the checkout's current revision. */
@@ -202,83 +183,4 @@ export function resolveLoadedCommitHash(
   return loaded === undefined
     ? resolveCommitHash({ moduleUrl, ...(options.env ? { env: options.env } : {}) })
     : loaded;
-}
-
-type FullLoadedStamp = string | null | undefined;
-
-function readFullLoadedStamp(
-  moduleUrl: string,
-  candidates: readonly string[],
-  kind: "build" | "runtime",
-): FullLoadedStamp {
-  try {
-    for (const candidate of candidates) {
-      let raw: string;
-      try {
-        raw = readGitMetadataPrefix(fileURLToPath(new URL(candidate, moduleUrl)), 1024);
-      } catch (error) {
-        if (isMissingPathError(error)) {
-          continue;
-        }
-        return null;
-      }
-      try {
-        const stamp = asNullableRecord(JSON.parse(raw));
-        if (!stamp) {
-          return null;
-        }
-        if (typeof stamp.head === "string") {
-          return formatFullCommit(stamp.head);
-        }
-        const headless =
-          kind === "build"
-            ? stamp.head === null &&
-              typeof stamp.builtAt === "number" &&
-              Number.isSafeInteger(stamp.builtAt) &&
-              (stamp.inputsClean === null || typeof stamp.inputsClean === "boolean")
-            : !Object.hasOwn(stamp, "head") &&
-              typeof stamp.syncedAt === "number" &&
-              Number.isSafeInteger(stamp.syncedAt) &&
-              (stamp.inputsClean === null || typeof stamp.inputsClean === "boolean") &&
-              typeof stamp.staticAssets === "boolean";
-        return headless ? "headless" : null;
-      } catch {
-        return null;
-      }
-    }
-  } catch {
-    return null;
-  }
-  return undefined;
-}
-
-/** Exact producer identity from the loaded artifact; never infer it from cwd or env. */
-export function resolveLoadedFullCommitHash(options: { moduleUrl?: string } = {}): string | null {
-  const moduleUrl = options.moduleUrl ?? import.meta.url;
-  const buildInfo = readCommitProbe(
-    moduleUrl,
-    ["../build-info.json", "./build-info.json"],
-    "commit",
-    formatFullCommit,
-  );
-  if (!buildInfo) {
-    return null;
-  }
-  const buildStamp = readFullLoadedStamp(moduleUrl, ["../.buildstamp", "./.buildstamp"], "build");
-  const runtimeStamp = readFullLoadedStamp(
-    moduleUrl,
-    ["../.runtime-postbuildstamp", "./.runtime-postbuildstamp"],
-    "runtime",
-  );
-  // Source-archive Docker builds have no .git: both well-formed local stamps
-  // are headless while build-info carries the explicit full source commit.
-  // Never accept a malformed, missing partner, mixed, or conflicting stamp.
-  if (
-    (buildStamp === undefined && runtimeStamp === undefined) ||
-    (buildStamp === "headless" && runtimeStamp === "headless") ||
-    (buildStamp === buildInfo && runtimeStamp === buildInfo)
-  ) {
-    return buildInfo;
-  }
-  return null;
 }

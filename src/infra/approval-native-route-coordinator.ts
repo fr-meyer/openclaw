@@ -1,25 +1,27 @@
-// Coordinates native approval delivery routing and notices.
+import { formatErrorMessage } from "@openclaw/normalization-core/error-coercion";
 import {
   normalizeLowercaseStringOrEmpty,
   normalizeOptionalString,
 } from "@openclaw/normalization-core/string-coerce";
-import { filterStringEntries } from "@openclaw/normalization-core/string-normalization";
+import {
+  filterStringEntries,
+  sortUniqueStrings,
+} from "@openclaw/normalization-core/string-normalization";
+import type { ChannelOutboundTargetRef as RouteNoticeTarget } from "../channels/plugins/outbound.types.js";
+import { createSubsystemLogger } from "../logging/subsystem.js";
+import { formatHumanList } from "../shared/human-list.js";
 import type {
   ChannelApprovalNativeDeliveryPlan,
   ChannelApprovalNativePlannedTarget,
 } from "./approval-native-delivery.js";
-import {
-  describeApprovalDeliveryDestination,
-  resolveAmbiguousApprovalRouteNoticeText,
-  resolveApprovalDeliveryFailedNoticeText,
-  resolveApprovalRoutedElsewhereNoticeText,
-} from "./approval-native-route-notice.js";
 import { buildChannelApprovalNativeTargetKey } from "./approval-native-target-key.js";
 import type {
   ApprovalRequestInput as ApprovalRequest,
   ApprovalRequestChannelRouteClass,
   ChannelApprovalKind,
 } from "./approval-types.js";
+
+const log = createSubsystemLogger("gateway/approval-route");
 
 type GatewayRequestFn = <T = unknown>(
   method: string,
@@ -33,8 +35,10 @@ type ApprovalRouteRuntimeRecord = {
   channelLabel?: string;
   accountId?: string | null;
   requestGateway: GatewayRequestFn;
-  shouldHandle: (request: ApprovalRequest) => boolean;
-  classifyRoute: (request: ApprovalRequest) => ApprovalRequestChannelRouteClass;
+  shouldHandle: (request: ApprovalRequest) => boolean | Promise<boolean>;
+  classifyRoute: (
+    request: ApprovalRequest,
+  ) => ApprovalRequestChannelRouteClass | Promise<ApprovalRequestChannelRouteClass>;
 };
 
 type ApprovalRouteSkipReason = "ambiguous-owner" | "ineligible" | "owner-unavailable";
@@ -46,6 +50,7 @@ type ApprovalRouteReport = {
   accountId?: string | null;
   deliveryPlan: ChannelApprovalNativeDeliveryPlan;
   deliveredTargets: readonly ChannelApprovalNativePlannedTarget[];
+  uncertainTargets?: readonly ChannelApprovalNativePlannedTarget[];
   requestGateway: GatewayRequestFn;
   skipReason?: ApprovalRouteSkipReason;
 };
@@ -63,15 +68,9 @@ type ApprovalRouteSelectionVerdict =
   | { kind: "selector-error"; error: unknown };
 
 type ApprovalRouteSelection = {
+  ready: Promise<void>;
   verdicts: Map<string, ApprovalRouteSelectionVerdict>;
   cleanupTimeout: NodeJS.Timeout;
-};
-
-type RouteNoticeTarget = {
-  channel: string;
-  to: string;
-  accountId?: string | null;
-  threadId?: string | number | null;
 };
 
 type ApprovalNativeRouteCoordinatorState = {
@@ -104,67 +103,16 @@ function clearApprovalRouteEntry<T extends { cleanupTimeout: NodeJS.Timeout }>(
   clearTimeout(entry.cleanupTimeout);
 }
 
-function resolveApprovalRouteSelection(
+async function resolveApprovalRouteSelection(
   state: ApprovalNativeRouteCoordinatorState,
   params: { request: ApprovalRequest; approvalKind: ChannelApprovalKind },
-): ApprovalRouteSelection {
+): Promise<ApprovalRouteSelection> {
   const existing = state.selections.get(params.request.id);
   if (existing) {
+    await existing.ready;
     return existing;
   }
-  const runtimes = Array.from(state.activeRuntimes.values()).filter((runtime) =>
-    runtime.handledKinds.has(params.approvalKind),
-  );
   const verdicts = new Map<string, ApprovalRouteSelectionVerdict>();
-  const groups = new Map<string, ApprovalRouteRuntimeRecord[]>();
-  for (const runtime of runtimes) {
-    const key = normalizeLowercaseStringOrEmpty(runtime.channel) || runtime.runtimeId;
-    groups.set(key, [...(groups.get(key) ?? []), runtime]);
-  }
-
-  for (const group of groups.values()) {
-    const candidates: ApprovalRouteRuntimeRecord[] = [];
-    for (const runtime of group) {
-      try {
-        if (runtime.shouldHandle(params.request)) {
-          candidates.push(runtime);
-        }
-      } catch (error) {
-        verdicts.set(runtime.runtimeId, { kind: "selector-error", error });
-      }
-    }
-    let routeClass: ApprovalRequestChannelRouteClass;
-    try {
-      routeClass = group[0]?.classifyRoute(params.request) ?? "unbound";
-    } catch (error) {
-      for (const runtime of group) {
-        verdicts.set(runtime.runtimeId, { kind: "selector-error", error });
-      }
-      continue;
-    }
-    if (routeClass === "bound-or-explicit" && candidates.length === 0) {
-      for (const runtime of group) {
-        if (!verdicts.has(runtime.runtimeId)) {
-          verdicts.set(runtime.runtimeId, { kind: "owner-unavailable" });
-        }
-      }
-    } else if (routeClass === "bound-or-explicit" || routeClass === "unbound") {
-      const kind =
-        routeClass === "bound-or-explicit" || candidates.length === 1
-          ? "selected"
-          : "ambiguous-owner";
-      for (const runtime of candidates) {
-        verdicts.set(runtime.runtimeId, { kind });
-      }
-    }
-  }
-
-  for (const runtime of runtimes) {
-    if (!verdicts.has(runtime.runtimeId)) {
-      verdicts.set(runtime.runtimeId, { kind: "ineligible" });
-    }
-  }
-
   const timeoutMs = Math.min(Math.max(0, params.request.expiresAtMs - Date.now()), 0x7fffffff);
   const cleanupTimeout = setTimeout(() => {
     clearApprovalRouteEntry(state.selections, params.request.id);
@@ -172,9 +120,71 @@ function resolveApprovalRouteSelection(
   cleanupTimeout.unref?.();
   const selection: ApprovalRouteSelection = {
     verdicts,
+    ready: Promise.resolve(),
     cleanupTimeout,
   };
   state.selections.set(params.request.id, selection);
+  selection.ready = (async () => {
+    const runtimes = Array.from(state.activeRuntimes.values()).filter((runtime) =>
+      runtime.handledKinds.has(params.approvalKind),
+    );
+    const groups = new Map<string, ApprovalRouteRuntimeRecord[]>();
+    for (const runtime of runtimes) {
+      const key = normalizeLowercaseStringOrEmpty(runtime.channel) || runtime.runtimeId;
+      groups.set(key, [...(groups.get(key) ?? []), runtime]);
+    }
+
+    for (const group of groups.values()) {
+      const eligible: ApprovalRouteRuntimeRecord[] = [];
+      for (const runtime of group) {
+        try {
+          if (
+            (await runtime.shouldHandle(params.request)) &&
+            !state.closed &&
+            state.activeRuntimes.get(runtime.runtimeId) === runtime
+          ) {
+            eligible.push(runtime);
+          }
+        } catch (error) {
+          verdicts.set(runtime.runtimeId, { kind: "selector-error", error });
+        }
+      }
+      const candidates = eligible.filter(
+        (runtime) => !state.closed && state.activeRuntimes.get(runtime.runtimeId) === runtime,
+      );
+      let routeClass: ApprovalRequestChannelRouteClass;
+      try {
+        routeClass = (await group[0]?.classifyRoute(params.request)) ?? "unbound";
+      } catch (error) {
+        for (const runtime of group) {
+          verdicts.set(runtime.runtimeId, { kind: "selector-error", error });
+        }
+        continue;
+      }
+      if (routeClass === "bound-or-explicit" && candidates.length === 0) {
+        for (const runtime of group) {
+          if (!verdicts.has(runtime.runtimeId)) {
+            verdicts.set(runtime.runtimeId, { kind: "owner-unavailable" });
+          }
+        }
+      } else if (routeClass === "bound-or-explicit" || routeClass === "unbound") {
+        const kind =
+          routeClass === "bound-or-explicit" || candidates.length === 1
+            ? "selected"
+            : "ambiguous-owner";
+        for (const runtime of candidates) {
+          verdicts.set(runtime.runtimeId, { kind });
+        }
+      }
+    }
+
+    for (const runtime of runtimes) {
+      if (!verdicts.has(runtime.runtimeId)) {
+        verdicts.set(runtime.runtimeId, { kind: "ineligible" });
+      }
+    }
+  })();
+  await selection.ready;
   return selection;
 }
 
@@ -239,7 +249,10 @@ function resolveFallbackRouteNoticeTarget(report: ApprovalRouteReport): RouteNot
   };
 }
 
-function didReportDeliverToOrigin(report: ApprovalRouteReport, originAccountId?: string): boolean {
+function didReportPossiblyDeliverToOrigin(
+  report: ApprovalRouteReport,
+  originAccountId?: string,
+): boolean {
   const originTarget = report.deliveryPlan.originTarget;
   if (!originTarget) {
     return false;
@@ -253,7 +266,7 @@ function didReportDeliverToOrigin(report: ApprovalRouteReport, originAccountId?:
     return false;
   }
   const originKey = buildChannelApprovalNativeTargetKey(originTarget);
-  return report.deliveredTargets.some(
+  return [...report.deliveredTargets, ...(report.uncertainTargets ?? [])].some(
     (plannedTarget) => buildChannelApprovalNativeTargetKey(plannedTarget.target) === originKey,
   );
 }
@@ -309,6 +322,11 @@ function resolveApprovalRouteNotice(params: {
   };
   const originAccountId = normalizeOptionalString(target.accountId);
   const deliveredAnyTarget = params.reports.some((report) => report.deliveredTargets.length > 0);
+  // Missing confirmation is not proof of non-delivery. Do not replay the prompt
+  // as a manual fallback, or claim an uncertain origin send went elsewhere.
+  if (!deliveredAnyTarget && params.reports.some((report) => report.uncertainTargets?.length)) {
+    return null;
+  }
   const ambiguousOwner = params.reports.some((report) => report.skipReason === "ambiguous-owner");
   const requiresManualFallback =
     ambiguousOwner || params.reports.some((report) => report.skipReason === "owner-unavailable");
@@ -318,17 +336,27 @@ function resolveApprovalRouteNotice(params: {
       requiresManualFallback ||
       params.missingSelectedRuntime)
   ) {
-    return buildNotice(
-      () =>
-        ambiguousOwner
-          ? resolveAmbiguousApprovalRouteNoticeText(params.approvalKind)
-          : resolveApprovalDeliveryFailedNoticeText({
-              approvalId: params.request.id,
-              approvalKind: params.approvalKind,
-              allowedDecisions: readAllowedDecisionStrings(params.request),
-            }),
-      true,
-    );
+    return buildNotice(() => {
+      if (ambiguousOwner) {
+        const surface =
+          params.approvalKind === "plugin" ? "Control UI or terminal UI" : "Control UI";
+        return `Approval required, but multiple channel accounts can handle this request. Open the ${surface} to approve it.`;
+      }
+      // Only exec ids are long command ids; plugin ids can be short semantic ids.
+      const commandId =
+        params.approvalKind === "exec" && params.request.id.length > 8
+          ? params.request.id.slice(0, 8)
+          : params.request.id;
+      const allowedDecisions = readAllowedDecisionStrings(params.request);
+      const decisions = (
+        allowedDecisions?.length ? allowedDecisions : ["allow-once", "allow-always", "deny"]
+      ).join("|");
+      return [
+        "Approval required. I could not deliver the native approval request.",
+        `Reply with: /approve ${commandId} ${decisions}`,
+        "If the short code is ambiguous, use the full id in /approve.",
+      ].join("\n");
+    }, true);
   }
 
   // If any same-channel runtime already delivered into the origin chat, every
@@ -337,7 +365,7 @@ function resolveApprovalRouteNotice(params: {
     if (originChannel && normalizeLowercaseStringOrEmpty(report.channel) !== originChannel) {
       return false;
     }
-    return didReportDeliverToOrigin(report, originAccountId);
+    return didReportPossiblyDeliverToOrigin(report, originAccountId);
   });
   if (originDelivered) {
     return null;
@@ -365,19 +393,24 @@ function resolveApprovalRouteNotice(params: {
     ) {
       return [];
     }
+    const surfaces = new Set(report.deliveredTargets.map((delivered) => delivered.surface));
     return [
-      describeApprovalDeliveryDestination({
-        channelLabel: report.channelLabel,
-        deliveredTargets: report.deliveredTargets,
-      }),
+      surfaces.size === 1 && surfaces.has("approver-dm")
+        ? `${report.channelLabel} DMs`
+        : report.channelLabel,
     ];
   });
-  const text = resolveApprovalRoutedElsewhereNoticeText(destinations);
-  if (!text) {
+  const uniqueDestinations = sortUniqueStrings(destinations.map((value) => value.trim())).filter(
+    Boolean,
+  );
+  if (uniqueDestinations.length === 0) {
     return null;
   }
 
-  return buildNotice(() => text);
+  return buildNotice(
+    () =>
+      `Approval required. I sent the approval request to ${formatHumanList(uniqueDestinations)}, not this chat.`,
+  );
 }
 
 /** Returns whether a native approval runtime is active for the requested channel/account scope. */
@@ -460,8 +493,12 @@ async function maybeFinalizeApprovalRouteNotice(
       message: notice.text,
       idempotencyKey: `approval-route-notice:${approvalId}`,
     });
-  } catch {
-    // The approval delivery already succeeded; the follow-up notice is best-effort.
+  } catch (error) {
+    // Best effort, but recorded: when native delivery reached no one, this notice
+    // carried the only /approve instructions.
+    log.warn(
+      `Approval route notice not delivered (approval ${approvalId}, channel ${notice.target.channel}): ${formatErrorMessage(error)}`,
+    );
   }
 }
 
@@ -484,13 +521,19 @@ function createApprovalNativeRouteReporterForState(
     request: ApprovalRequest;
     deliveryPlan: ChannelApprovalNativeDeliveryPlan;
     deliveredTargets: readonly ChannelApprovalNativePlannedTarget[];
+    uncertainTargets?: readonly ChannelApprovalNativePlannedTarget[];
     skipReason?: ApprovalRouteSkipReason;
   }): Promise<void> => {
     if (state.closed || !registered || !params.handledKinds.has(payload.approvalKind)) {
       return;
     }
-    const selection = resolveApprovalRouteSelection(state, payload);
-    if (!selection.verdicts.has(runtimeId)) {
+    const selection = await resolveApprovalRouteSelection(state, payload);
+    if (
+      state.closed ||
+      !registered ||
+      state.selections.get(payload.request.id) !== selection ||
+      !selection.verdicts.has(runtimeId)
+    ) {
       return;
     }
     const entry = resolvePendingApprovalRouteNotice(state, payload);
@@ -501,6 +544,7 @@ function createApprovalNativeRouteReporterForState(
       accountId: params.accountId,
       deliveryPlan: payload.deliveryPlan,
       deliveredTargets: payload.deliveredTargets,
+      uncertainTargets: payload.uncertainTargets,
       requestGateway: params.requestGateway,
       skipReason: payload.skipReason,
     });
@@ -508,23 +552,26 @@ function createApprovalNativeRouteReporterForState(
   };
 
   return {
-    selectRequest(payload: {
+    async selectRequest(payload: {
       approvalKind: ChannelApprovalKind;
       request: ApprovalRequest;
-    }): ApprovalRouteSelectionVerdict {
+    }): Promise<ApprovalRouteSelectionVerdict> {
       if (state.closed || !params.handledKinds.has(payload.approvalKind)) {
         return { kind: "ineligible" };
       }
       if (!registered) {
         try {
-          return params.shouldHandle(payload.request)
+          return (await params.shouldHandle(payload.request)) && !state.closed
             ? { kind: "selected" }
             : { kind: "ineligible" };
         } catch (error) {
           return { kind: "selector-error", error };
         }
       }
-      const selection = resolveApprovalRouteSelection(state, payload);
+      const selection = await resolveApprovalRouteSelection(state, payload);
+      if (state.closed || !registered || state.selections.get(payload.request.id) !== selection) {
+        return { kind: "ineligible" };
+      }
       resolvePendingApprovalRouteNotice(state, payload);
       return selection.verdicts.get(runtimeId) ?? { kind: "ineligible" };
     },
@@ -566,6 +613,7 @@ function createApprovalNativeRouteReporterForState(
       request: ApprovalRequest;
       deliveryPlan: ChannelApprovalNativeDeliveryPlan;
       deliveredTargets: readonly ChannelApprovalNativePlannedTarget[];
+      uncertainTargets?: readonly ChannelApprovalNativePlannedTarget[];
     }): Promise<void> {
       await report(paramsLocal);
     },
@@ -577,6 +625,7 @@ function createApprovalNativeRouteReporterForState(
       if (!registered) {
         return;
       }
+      state.activeRuntimes.delete(runtimeId);
       for (const entry of Array.from(state.pendingNotices.values())) {
         const selection = state.selections.get(entry.request.id);
         if (selection?.verdicts.has(runtimeId) && !entry.reports.has(runtimeId)) {

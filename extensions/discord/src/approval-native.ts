@@ -1,8 +1,8 @@
-import { createApproverRestrictedNativeApprovalCapability } from "openclaw/plugin-sdk/approval-delivery-runtime";
-import { createLazyChannelApprovalNativeRuntimeAdapter } from "openclaw/plugin-sdk/approval-handler-adapter-runtime";
+import { createApproverRestrictedNativeApprovalCapabilityAsync } from "openclaw/plugin-sdk/approval-delivery-runtime";
+import { createLazyChannelApprovalNativeRuntimeAdapterAsync } from "openclaw/plugin-sdk/approval-handler-adapter-runtime";
 import {
-  createChannelApproverDmTargetResolver,
-  createChannelNativeOriginTargetResolver,
+  createChannelApproverDmTargetResolverAsync,
+  createChannelNativeOriginTargetResolverAsync,
   resolveApprovalRequestSessionConversation,
   type ExecApprovalSessionTarget,
 } from "openclaw/plugin-sdk/approval-native-runtime";
@@ -18,14 +18,7 @@ import {
   isDiscordExecApprovalApprover,
   isDiscordExecApprovalClientEnabled,
 } from "./exec-approvals.js";
-
-function shouldHandleCapabilityRequest({
-  cfg,
-  accountId,
-  request,
-}: Parameters<typeof shouldHandleDiscordApprovalRequest>[0]) {
-  return shouldHandleDiscordApprovalRequest({ cfg, accountId, request });
-}
+import { resolveDiscordDirectTarget } from "./target-parsing.js";
 
 function extractDiscordSessionKind(sessionKey?: string | null): "channel" | "group" | "dm" | null {
   if (!sessionKey) {
@@ -94,9 +87,9 @@ function createDiscordOriginTargetResolver() {
         }
       : null;
   };
-  return createChannelNativeOriginTargetResolver({
+  return createChannelNativeOriginTargetResolverAsync({
     channel: "discord",
-    shouldHandleRequest: shouldHandleCapabilityRequest,
+    shouldHandleRequest: shouldHandleDiscordApprovalRequest,
     resolveTurnSourceTarget: (request) => {
       const sessionConversation = resolveConversation(request);
       const sessionKind = extractDiscordSessionKind(
@@ -121,8 +114,8 @@ function createDiscordOriginTargetResolver() {
   });
 }
 
-function createDiscordApprovalCapability() {
-  return createApproverRestrictedNativeApprovalCapability({
+export function getDiscordApprovalCapability() {
+  return createApproverRestrictedNativeApprovalCapabilityAsync({
     channel: "discord",
     channelLabel: "Discord",
     describeExecApprovalSetup: ({
@@ -139,31 +132,27 @@ function createDiscordApprovalCapability() {
       getDiscordExecApprovalApprovers({ cfg, accountId }).length > 0,
     isExecAuthorizedSender: ({ cfg, accountId, senderId }) =>
       isDiscordExecApprovalApprover({ cfg, accountId, senderId }),
-    isNativeDeliveryEnabled: ({ cfg, accountId }) =>
+    isNativeDeliveryEnabled: async ({ cfg, accountId }) =>
       isDiscordExecApprovalClientEnabled({ cfg, accountId }),
     resolveNativeDeliveryMode: ({ cfg, accountId }) =>
       resolveDiscordAccount({ cfg, accountId }).config.execApprovals?.target ?? "dm",
     resolveOriginTarget: createDiscordOriginTargetResolver(),
-    resolveApproverDmTargets: createChannelApproverDmTargetResolver({
-      shouldHandleRequest: shouldHandleCapabilityRequest,
+    resolveApproverDmTargets: createChannelApproverDmTargetResolverAsync({
+      shouldHandleRequest: shouldHandleDiscordApprovalRequest,
       resolveApprovers: ({ cfg, accountId }) => getDiscordExecApprovalApprovers({ cfg, accountId }),
-      mapApprover: (approver) => ({ to: approver }),
+      mapApprover: (approver) => {
+        const target = resolveDiscordDirectTarget({ senderId: approver });
+        return target?.kind === "direct" ? { to: target.to } : null;
+      },
     }),
     notifyOriginWhenDmOnly: true,
-    nativeRuntime: createLazyChannelApprovalNativeRuntimeAdapter({
+    nativeRuntimeAsync: createLazyChannelApprovalNativeRuntimeAdapterAsync({
       capabilityBoundary: true,
       eventKinds: ["exec", "plugin", "system-agent"],
       isConfigured: ({ cfg, accountId }) => isDiscordExecApprovalClientEnabled({ cfg, accountId }),
-      shouldHandle: shouldHandleCapabilityRequest,
+      shouldHandle: shouldHandleDiscordApprovalRequest,
       load: async () =>
         (await import("./approval-handler.runtime.js")).discordApprovalNativeRuntime,
     }),
   });
-}
-
-let cachedDiscordApprovalCapability: ReturnType<typeof createDiscordApprovalCapability> | undefined;
-
-export function getDiscordApprovalCapability() {
-  cachedDiscordApprovalCapability ??= createDiscordApprovalCapability();
-  return cachedDiscordApprovalCapability;
 }

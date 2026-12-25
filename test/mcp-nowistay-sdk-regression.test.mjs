@@ -1,57 +1,10 @@
+// Run with node --import ./scripts/tsx.mjs --test test/mcp-nowistay-sdk-regression.test.mjs
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import { stripTypeScriptTypes } from "node:module";
-import path from "node:path";
 import test from "node:test";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
+import { OpenClawStreamableHTTPClientTransport } from "../src/agents/mcp-http-transport.ts";
 
-const sdkClientUrl = process.env.NOWISTAY_COMPAT_SDK_ROOT
-  ? pathToFileURL(path.join(process.env.NOWISTAY_COMPAT_SDK_ROOT, "dist/esm/client/index.js")).href
-  : import.meta.resolve("@modelcontextprotocol/sdk/client/index.js");
-const sdkClientPath = fs.realpathSync(fileURLToPath(sdkClientUrl));
-const sdkPackagePath = path.resolve(path.dirname(sdkClientPath), "../../..", "package.json");
-const sdkPackage = JSON.parse(fs.readFileSync(sdkPackagePath, "utf8"));
-assert.equal(
-  sdkPackage.name,
-  "@modelcontextprotocol/sdk",
-  `Unexpected package at ${sdkPackagePath}`,
-);
-assert.equal(
-  sdkPackage.version,
-  "1.32.0",
-  `Nowistay regression requires MCP SDK 1.32.0; resolved ${sdkPackage.version} at ${sdkClientPath}`,
-);
-console.info(`Nowistay regression uses @modelcontextprotocol/sdk ${sdkPackage.version}`);
-const sdkEsmRoot = new URL("../", sdkClientUrl);
-const { Client } = await import(sdkClientUrl);
-const { StreamableHTTPClientTransport } = await import(
-  new URL("client/streamableHttp.js", sdkEsmRoot)
-);
-const moduleUrl = (source) =>
-  `data:text/javascript;base64,${Buffer.from(source).toString("base64")}`;
-const recordCoerceSource = stripTypeScriptTypes(
-  fs.readFileSync(
-    new URL("../packages/normalization-core/src/record-coerce.ts", import.meta.url),
-    "utf8",
-  ),
-);
-const helperSource = stripTypeScriptTypes(
-  fs.readFileSync(
-    new URL("../src/agents/mcp-http-tool-schema-compatibility.ts", import.meta.url),
-    "utf8",
-  ),
-).replace(
-  '"@openclaw/normalization-core/record-coerce"',
-  JSON.stringify(moduleUrl(recordCoerceSource)),
-);
-const httpSource = stripTypeScriptTypes(
-  fs.readFileSync(new URL("../src/agents/mcp-http-transport.ts", import.meta.url), "utf8"),
-)
-  .replace(/"@modelcontextprotocol\/sdk\/([^"]+)"/g, (_match, suffix) =>
-    JSON.stringify(new URL(suffix, sdkEsmRoot).href),
-  )
-  .replace('"./mcp-http-tool-schema-compatibility.js"', JSON.stringify(moduleUrl(helperSource)));
-const { OpenClawStreamableHTTPClientTransport } = await import(moduleUrl(httpSource));
 const publishedSchema = JSON.parse(
   fs.readFileSync(
     new URL("./fixtures/nowistay-list-properties-output-schema.json", import.meta.url),
@@ -122,9 +75,12 @@ async function callFixture({
   try {
     await client.connect(transport, { timeout: 1_000 });
     await client.listTools({}, { timeout: 1_000 });
-    const result = await client.callTool({ name: toolName, arguments: {} }, undefined, {
-      timeout: 1_000,
-    });
+    const result = await client.callTool(
+      { name: toolName, arguments: {} },
+      {
+        timeout: 1_000,
+      },
+    );
     assert.equal(result.isError, false);
     assert.deepEqual(result.structuredContent, payload, "Returned data must remain intact");
     return result;

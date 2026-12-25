@@ -64,7 +64,7 @@ private struct NotificationPermissionGuidanceCard: View {
 
             VStack(spacing: 10) {
                 approvalDialogButton(Text("Open Notifications Settings"), action: self.onOpenNotifications)
-                    .buttonStyle(.borderedProminent)
+                    .openClawProminentButton()
 
                 approvalDialogButton(Text("Not Now"), role: .cancel, action: self.onDismiss)
                     .buttonStyle(.bordered)
@@ -83,5 +83,18 @@ private struct NotificationPermissionGuidanceCard: View {
 extension View {
     func notificationPermissionGuidanceDialog(openNotifications: @escaping (String) -> Void) -> some View {
         modifier(NotificationPermissionGuidanceDialogModifier(openNotifications: openNotifications))
+    }
+}
+
+@MainActor
+private func approvalDialogButton(
+    _ title: Text,
+    role: ButtonRole? = nil,
+    action: @escaping () -> Void) -> some View
+{
+    Button(role: role, action: action) {
+        title
+            .font(OpenClawType.subheadSemiBold)
+            .frame(maxWidth: .infinity)
     }
 }

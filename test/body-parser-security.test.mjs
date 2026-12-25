@@ -25,9 +25,9 @@ async function withServer(handler, operation) {
     return await operation(server.address().port);
   } finally {
     server.closeAllConnections();
-    await new Promise((resolve, reject) =>
-      server.close((error) => (error ? reject(error) : resolve())),
-    );
+    await new Promise((resolve, reject) => {
+      server.close((error) => (error ? reject(error) : resolve()));
+    });
   }
 }
 
@@ -70,11 +70,11 @@ function appFor(middleware) {
 }
 
 test("exact actual Express/parser/qs dependency identity", () => {
-  assert.equal(projectRequire("express/package.json").version, "5.2.1");
+  assert.equal(projectRequire("express/package.json").version, "5.3.0");
   assert.equal(expressRequire("body-parser/package.json").version, "2.4.0");
   const parserRequire = createRequire(expressRequire.resolve("body-parser/package.json"));
-  assert.equal(parserRequire("qs/package.json").version, "6.16.1");
-  assert.equal(expressRequire("qs/package.json").version, "6.16.0");
+  assert.equal(parserRequire("qs/package.json").version, "6.17.1");
+  assert.equal(expressRequire("qs/package.json").version, "6.17.1");
 });
 
 test("plain and leading-whitespace JSON preserve ordinary data", { timeout: 3000 }, async () => {
@@ -155,7 +155,9 @@ test(
         return originalUnpipe.call(this, destination);
       };
       parser.json()(req, res, (error) => {
-        if (error) return next(error);
+        if (error) {
+          return next(error);
+        }
         observed = {
           destroyed: decoder.destroyed,
           detachedOnlyDecoder: detached.includes(decoder),
@@ -206,7 +208,9 @@ test(
         assert.equal(result.status, 415);
         assert.equal(result.body.type, "charset.unsupported");
         assert.equal(verified, false);
-        await new Promise((resolve) => setTimeout(resolve, 20));
+        await new Promise((resolve) => {
+          setTimeout(resolve, 20);
+        });
       },
     );
   },
@@ -257,15 +261,21 @@ async function trailingDeflate(preserveSecondConsumer) {
   const app = express();
   app.use((req, res, next) => {
     const hash = preserveSecondConsumer ? createHash("sha256") : null;
-    if (hash) req.pipe(hash);
+    if (hash) {
+      req.pipe(hash);
+    }
     parser.json()(req, res, (error) => {
-      if (error) return next(error);
-      if (hash)
+      if (error) {
+        return next(error);
+      }
+      if (hash) {
         hash.once("finish", () => {
           res.setHeader("X-Body-SHA256", hash.digest("hex"));
           next();
         });
-      else req.once("end", next);
+      } else {
+        req.once("end", next);
+      }
       // The trailing bytes are deliberately released only after the parser has
       // finished, matching the vendor's focused lifecycle regression.
       client.end(trailing);
@@ -309,7 +319,9 @@ async function trailingDeflate(preserveSecondConsumer) {
       });
       assert.equal(result.status, 200);
       assert.deepEqual(result.body, { a: 1 });
-      if (preserveSecondConsumer) assert.equal(result.headers["x-body-sha256"], expectedHash);
+      if (preserveSecondConsumer) {
+        assert.equal(result.headers["x-body-sha256"], expectedHash);
+      }
     });
   } finally {
     client?.destroy();

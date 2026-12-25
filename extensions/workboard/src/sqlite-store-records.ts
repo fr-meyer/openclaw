@@ -1,4 +1,3 @@
-import type { DatabaseSync } from "node:sqlite";
 import type {
   WorkboardAttachment,
   WorkboardCard,
@@ -17,6 +16,8 @@ import {
   iterateSqliteQuerySync,
   sqliteStringSet,
 } from "openclaw/plugin-sdk/sqlite-worker-runtime";
+import { definedFields } from "../record-fields.js";
+import type { WorkboardSqlConnection } from "./sqlite-store-schema.js";
 export type Row = Record<string, unknown>;
 
 export function jsonValue(value: unknown): string | null {
@@ -62,17 +63,34 @@ export function requiredNumber(row: Row, key: string): number {
   return value;
 }
 
-function optional<T extends object>(value: T): T | undefined {
-  return Object.keys(value).length > 0 ? value : undefined;
-}
-
-export function definedFields<T extends object>(fields: T): T {
-  for (const key in fields) {
-    if (fields[key] === undefined) {
-      delete fields[key];
+export function findCardIdsByPrefix(db: WorkboardSqlConnection, prefix: string): string[] {
+  if (!prefix || !prefix.isWellFormed() || prefix.includes("\0")) {
+    return [];
+  }
+  // SQLite BINARY and PostgreSQL C collations both order these UTF-8 keys bytewise.
+  const chars = Array.from(prefix);
+  let upper: string | undefined;
+  for (let char = chars.pop(); char !== undefined; char = chars.pop()) {
+    const point = char.codePointAt(0) ?? 0;
+    if (point < 0x10ffff) {
+      upper = chars.join("") + String.fromCodePoint(point === 0xd7ff ? 0xe000 : point + 1);
+      break;
     }
   }
-  return fields;
+  let query = getNodeSqliteKysely<WorkboardCardDatabase>(db)
+    .selectFrom("workboard_cards")
+    .select("id")
+    .where("id", ">=", prefix);
+  if (upper !== undefined) {
+    query = query.where("id", "<", upper);
+  }
+  return Array.from(iterateSqliteQuerySync(db, query.orderBy("id").limit(2)), (row) =>
+    requiredString(row, "id"),
+  );
+}
+
+function optional<T extends object>(value: T): T | undefined {
+  return Object.keys(value).length > 0 ? value : undefined;
 }
 
 export function blobToBase64(value: unknown): string {
@@ -135,7 +153,7 @@ function groupByCardId(rows: Iterable<Row>): Map<string, Row[]> {
   return grouped;
 }
 
-export function loadCardChildRows(db: DatabaseSync, cardIds?: string[]): CardChildRows {
+export function loadCardChildRows(db: WorkboardSqlConnection, cardIds?: string[]): CardChildRows {
   // Group raw rows only: every preload must finish before card decoding can fail.
   const query = getNodeSqliteKysely<WorkboardCardDatabase>(db);
   // Scope to captured IDs so a concurrent board move cannot discard a selected card's children.
@@ -168,7 +186,7 @@ export function loadCardChildRows(db: DatabaseSync, cardIds?: string[]): CardChi
 }
 
 function childRows(
-  db: DatabaseSync,
+  db: WorkboardSqlConnection,
   table: string,
   cardId: string,
   preloaded?: CardChildRows,
@@ -186,7 +204,7 @@ function childRows(
 }
 
 function workerProtocolRow(
-  db: DatabaseSync,
+  db: WorkboardSqlConnection,
   cardId: string,
   preloaded?: CardChildRows,
 ): Row | undefined {
@@ -198,7 +216,11 @@ function workerProtocolRow(
   return db.prepare("SELECT * FROM workboard_worker_protocol WHERE card_id = ?").get(cardId);
 }
 
-function readLabels(db: DatabaseSync, cardId: string, preloaded?: CardChildRows): string[] {
+function readLabels(
+  db: WorkboardSqlConnection,
+  cardId: string,
+  preloaded?: CardChildRows,
+): string[] {
   return childRows(db, "workboard_card_labels", cardId, preloaded).flatMap((row) => {
     const label = stringValue(row, "label");
     return label ? [label] : [];
@@ -206,7 +228,7 @@ function readLabels(db: DatabaseSync, cardId: string, preloaded?: CardChildRows)
 }
 
 function readEvents(
-  db: DatabaseSync,
+  db: WorkboardSqlConnection,
   cardId: string,
   preloaded?: CardChildRows,
 ): WorkboardEvent[] | undefined {
@@ -261,7 +283,7 @@ export function readAttachment(row: Row): WorkboardAttachment {
 }
 
 function readMetadata(
-  db: DatabaseSync,
+  db: WorkboardSqlConnection,
   row: Row,
   preloaded?: CardChildRows,
 ): WorkboardMetadata | undefined {
@@ -397,7 +419,11 @@ function readMetadata(
   );
 }
 
-export function readCard(db: DatabaseSync, row: Row, preloaded?: CardChildRows): WorkboardCard {
+export function readCard(
+  db: WorkboardSqlConnection,
+  row: Row,
+  preloaded?: CardChildRows,
+): WorkboardCard {
   const card: WorkboardCard = {
     id: requiredString(row, "id"),
     title: requiredString(row, "title"),

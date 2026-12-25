@@ -7,6 +7,7 @@ import {
   pollRelease,
   probeCapabilities,
   ReleaseRefusal,
+  requireReleaseValue as requireValue,
   shellCommand,
   type ReleaseContext,
 } from "./release-stable-state.mts";
@@ -25,13 +26,6 @@ export { validate } from "./release-stable-validation.mts";
 
 const DRY_SHA = "a".repeat(40);
 const HOUR = 60 * 60 * 1_000;
-
-function requireValue(value: string | undefined, name: string): string {
-  if (!value) {
-    throw new Error(`Missing ${name}; complete the preceding release phase.`);
-  }
-  return value;
-}
 
 export async function fetchReleaseMain(ctx: ReleaseContext): Promise<void> {
   const result = await ctx.run("git", ["fetch", "origin", "main:refs/remotes/origin/main"], {
@@ -249,6 +243,7 @@ async function ensureFinalTag(ctx: ReleaseContext): Promise<void> {
     }
     return;
   }
+  await ctx.run("node", ["scripts/check-release-notes-range.mts", state.tag, sha, state.repo]);
   const tagged = await ctx.run(
     "git",
     ["tag", "-s", state.tag, sha, "-m", `OpenClaw ${state.release}`],
@@ -297,7 +292,7 @@ async function candidateInputs(ctx: ReleaseContext): Promise<Map<string, string>
     "normal",
     "--release-profile",
     "stable",
-    "--full-release-run",
+    "--full-release-validation-run-id",
     requireValue(state.validate.runId, "Full Release Validation run"),
     "--publish-workflow-ref",
     requireValue(state.validate.toolingTag, "tooling tag"),
@@ -422,7 +417,6 @@ export async function publish(ctx: ReleaseContext): Promise<void> {
         ctx.log("publish", command);
       }
     }
-    inputs.set("wait_for_clawhub", "false");
     // flip-github activates the release itself; keep Docker off the activation gate.
     inputs.delete("finalize_release_before_docker");
     const dispatched = await dispatchReleaseWorkflow(ctx, {

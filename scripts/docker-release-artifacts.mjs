@@ -15,6 +15,7 @@ import { isDeepStrictEqual, parseArgs } from "node:util";
 import { promoteDockerChannel } from "./docker-channel-promote.mjs";
 import { isDirectRunUrl } from "./lib/direct-run.mjs";
 import { resolveDockerReleasePolicy } from "./lib/docker-release-policy.mjs";
+import { releaseEvidenceProducerTuple } from "./lib/release-evidence-identity.mjs";
 import { resolveReleaseTagPackageIdentity } from "./lib/release-version.mjs";
 import {
   collectDockerAttestationErrors,
@@ -37,6 +38,7 @@ const SHA = /^[a-f0-9]{40}$/u;
 const DIGEST = /^sha256:[a-f0-9]{64}$/u;
 const POSITIVE_INTEGER = /^[1-9][0-9]*$/u;
 const INDEX_MEDIA_TYPE = "application/vnd.oci.image.index.v1+json";
+const GITHUB_READ_RETRY_DELAYS_MS = [1_000, 3_000, 6_000];
 
 /**
  * Release commands use explicit argv/options and return UTF-8 stdout.
@@ -74,17 +76,40 @@ function run(command, args, options = {}) {
   });
 }
 
+function sleepSync(ms) {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+export function readDockerGithubJson(
+  endpoint,
+  { runCommand = run, sleep = sleepSync, retryDelaysMs = GITHUB_READ_RETRY_DELAYS_MS } = {},
+) {
+  const args = [
+    "api",
+    endpoint,
+    "--method",
+    "GET",
+    "--jq",
+    endpoint.includes("/compare/") ? "{status}" : ".",
+  ];
+  for (let attempt = 0; ; attempt += 1) {
+    let output;
+    try {
+      output = runCommand("gh", args);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      if (!/HTTP 5\d\d/iu.test(message) || attempt >= retryDelaysMs.length) {
+        throw error;
+      }
+      sleep(retryDelaysMs[attempt]);
+      continue;
+    }
+    return JSON.parse(output);
+  }
+}
+
 function ghJson(endpoint) {
-  return JSON.parse(
-    run("gh", [
-      "api",
-      endpoint,
-      "--method",
-      "GET",
-      "--jq",
-      endpoint.includes("/compare/") ? "{status}" : ".",
-    ]),
-  );
+  return readDockerGithubJson(endpoint);
 }
 
 export function dockerReleaseArtifactName(sourceSha, runAttempt) {
@@ -104,6 +129,7 @@ function isDockerReleaseArtifactName(name, sourceSha) {
 }
 
 export function preparedDockerEvidenceFromFullRelease({ manifest, sourceSha, runId, runAttempt }) {
+  const evidenceProducer = releaseEvidenceProducerTuple(manifest);
   const prepared = manifest.publicationArtifacts?.docker;
   // Historical successful FRV manifests did not prepare publication images.
   // Their recovery route invokes the same preparation owner before publishing.
@@ -112,8 +138,8 @@ export function preparedDockerEvidenceFromFullRelease({ manifest, sourceSha, run
   }
   requireValue(
     manifest.targetSha === sourceSha &&
-      String(manifest.runId) === String(runId) &&
-      String(manifest.runAttempt) === String(runAttempt),
+      String(evidenceProducer.runId) === String(runId) &&
+      String(evidenceProducer.runAttempt) === String(runAttempt),
     "Docker qualification does not match the selected full release run.",
   );
   // FRV authorizes the release; its recorded producer owns the immutable bytes.
@@ -158,21 +184,12 @@ export async function verifyDockerReleaseLayout({
   directory,
   architecture,
   sourceSha,
-  sourceRepository,
   version,
   builtAt,
   expectedDigest,
 }) {
   requireValue(ARCHITECTURES.includes(architecture), "Unsupported Docker release architecture.");
   requireValue(DIGEST.test(expectedDigest), "Missing BuildKit image digest.");
-  if (sourceRepository !== undefined) {
-    requireValue(
-      typeof sourceRepository === "string" &&
-        /^[A-Za-z0-9][A-Za-z0-9_.-]*\/[A-Za-z0-9][A-Za-z0-9_.-]*$/u.test(sourceRepository) &&
-        SHA.test(sourceSha),
-      "Provenance source requires a repository and full lowercase commit SHA.",
-    );
-  }
   requireValue(
     readJson(path.join(directory, "oci-layout")).imageLayoutVersion === "1.0.0",
     "Unsupported OCI layout.",
@@ -236,46 +253,6 @@ export async function verifyDockerReleaseLayout({
     inspectAttestation: (digest) => manifests.get(digest),
   });
   requireValue(errors.length === 0, errors.join("\n"));
-  if (sourceRepository !== undefined) {
-    const sourceUri = `https://github.com/${sourceRepository}.git#${sourceSha}`;
-    const sourceMatches = (source) =>
-      source?.uri === sourceUri && source.digest?.sha1 === sourceSha;
-    let provenanceCount = 0;
-    for (const descriptor of index.manifests) {
-      if (
-        descriptor.annotations?.["vnd.docker.reference.type"] !== "attestation-manifest" ||
-        descriptor.annotations?.["vnd.docker.reference.digest"] !== images[0].digest
-      ) {
-        continue;
-      }
-      for (const layer of manifests.get(descriptor.digest).layers) {
-        if (layer.annotations?.["in-toto.io/predicate-type"] !== "https://slsa.dev/provenance/v1") {
-          continue;
-        }
-        // Descriptor annotations alone do not bind the statement to this image or source.
-        const statement = await blob(layer, true);
-        requireValue(
-          statement?.predicateType === "https://slsa.dev/provenance/v1" &&
-            Array.isArray(statement.subject) &&
-            statement.subject.length === 1 &&
-            statement.subject[0]?.digest?.sha256 === images[0].digest.slice(7),
-          "Docker provenance statement does not identify the selected image manifest.",
-        );
-        const definition = statement.predicate?.buildDefinition;
-        requireValue(
-          sourceMatches(definition?.externalParameters?.configSource) &&
-            Array.isArray(definition?.resolvedDependencies) &&
-            definition.resolvedDependencies.some(sourceMatches),
-          "Docker provenance Git source does not match the pinned repository and commit.",
-        );
-        provenanceCount += 1;
-      }
-    }
-    requireValue(
-      provenanceCount > 0,
-      "Missing Docker provenance statement for the selected image.",
-    );
-  }
   const image = manifests.get(images[0].digest);
   const config = await blob(image.config, true);
   const labels = config.config?.Labels;
@@ -306,154 +283,42 @@ export OPENCLAW_NO_ONBOARD=1 OPENCLAW_SUPPRESS_NOTES=1 OPENCLAW_DISABLE_BUNDLED_
 export OPENCLAW_DISABLE_BUNDLED_ENTRY_SOURCE_FALLBACK=1 AWS_EC2_METADATA_DISABLED=true
 export AWS_CONFIG_FILE="$smoke_home/aws-config" AWS_SHARED_CREDENTIALS_FILE="$smoke_home/aws-credentials"
 cd "$smoke_cwd"
-set +e
-smoke_output="$(node /app/openclaw.mjs agent --message "workspace bootstrap smoke" --session-id workspace-bootstrap-smoke --local --timeout 1 --json 2>&1)"
-smoke_status=$?
-set -e
-printf '%s\\n' "$smoke_output"
-if printf '%s\\n' "$smoke_output" | grep -q "Missing workspace template:"; then exit 1; fi
-if [ "$smoke_status" -ne 0 ]; then echo "Agent exited $smoke_status after workspace bootstrap (provider credentials are intentionally absent)."; fi
+# One-shot agent runs do not seed starter files; persistent agent creation does.
+node /app/openclaw.mjs agents add workspace-bootstrap-smoke --non-interactive --workspace "$smoke_cwd/workspace" --json
+for file in AGENTS.md SOUL.md IDENTITY.md USER.md BOOTSTRAP.md; do
+  if [ ! -f "$smoke_cwd/workspace/$file" ]; then echo "Missing bootstrapped workspace file: $file"; exit 1; fi
+done
 `;
 
-function smokeImage(directory, architecture, variant, configDigest, options = {}) {
-  requireValue(
-    options.beforeNative === undefined || typeof options.beforeNative === "function",
-    "Docker smoke beforeNative must be a function.",
-  );
-  requireValue(
-    options.isolation === undefined || options.isolation === "secretless",
-    "Unsupported Docker smoke isolation.",
-  );
-  requireValue(
-    options.transport === undefined || ["skopeo", "loaded"].includes(options.transport),
-    "Unsupported Docker smoke transport.",
-  );
-  requireValue(DIGEST.test(configDigest), "Missing exact smoke config digest.");
-  requireValue(
-    options.loadedIndexDigest === undefined ||
-      (options.transport === "loaded" &&
-        typeof options.loadedIndexDigest === "string" &&
-        DIGEST.test(options.loadedIndexDigest)),
-    "Loaded smoke index requires loaded transport and an exact digest.",
-  );
-  const imageReference = options.loadedIndexDigest ?? configDigest;
-  const platform =
-    options.loadedIndexDigest === undefined ? [] : ["--platform", `linux/${architecture}`];
-  requireValue(
-    options.loadedIndexDigest === undefined || ARCHITECTURES.includes(architecture),
-    "Unsupported loaded smoke platform.",
-  );
+function smokeImage(directory, architecture, variant, configDigest) {
   const image = `openclaw-release-smoke:${architecture}-${variant}`;
   // Only the smoke copy enters Docker's single-image store. The OCI artifact
   // retains the original index, SBOM, and provenance for digest-preserving promotion.
-  if (options.transport !== "loaded") {
-    run(
-      "skopeo",
-      [
-        "--override-os",
-        "linux",
-        "--override-arch",
-        architecture,
-        "copy",
-        `oci:${directory}`,
-        `docker-daemon:${image}`,
-      ],
-      { timeout: 600_000, stdio: "inherit" },
-    );
-  }
+  run(
+    "skopeo",
+    [
+      "--override-os",
+      "linux",
+      "--override-arch",
+      architecture,
+      "copy",
+      `oci:${directory}`,
+      `docker-daemon:${image}`,
+    ],
+    { timeout: 600_000, stdio: "inherit" },
+  );
   requireValue(
-    run("docker", [
-      "image",
-      "inspect",
-      "--format",
-      "{{.Id}}",
-      // Containerd's unqualified image identity is the loaded OCI index.
-      // Platform-qualified inspect reports the selected manifest instead.
-      options.transport === "loaded" ? imageReference : image,
-    ]).trim() === imageReference,
+    run("docker", ["image", "inspect", "--format", "{{.Id}}", image]).trim() === configDigest,
     "Smoke image does not match the prepared OCI image.",
   );
   const script =
     variant === "browser"
       ? String.raw`set -eu; browser="$(find /home/node/.cache/ms-playwright -maxdepth 5 -type f \( -name chrome -o -name chromium -o -name chrome-headless-shell \) -print | head -1)"; test -n "$browser"; "$browser" --version`
       : WORKSPACE_SMOKE;
-  const isolation =
-    options.isolation === "secretless"
-      ? [
-          "--network",
-          "none",
-          "--read-only",
-          "--cap-drop",
-          "ALL",
-          "--security-opt",
-          "no-new-privileges",
-          "--pids-limit",
-          "128",
-          "--memory",
-          "2g",
-          "--cpus",
-          "1",
-          "--tmpfs",
-          "/tmp:rw,nosuid,nodev,size=536870912",
-        ]
-      : [];
-  // Keep the native workspace/browser smoke contract. Fork preparation on a
-  // shared host opts into isolation without replacing that contract.
-  // The caller owns fresh resource admission. Refusal must escape before either
-  // native launch path acquires a container; preparation/inspection is not launch.
-  options.beforeNative?.();
-  if (options.isolation === "secretless") {
-    const container = run("docker", [
-      "create",
-      ...platform,
-      ...isolation,
-      "--entrypoint",
-      "/bin/sh",
-      imageReference,
-      "-lc",
-      script,
-    ]).trim();
-    requireValue(/^[0-9a-f]{64}$/u.test(container), "Invalid owned smoke container identity.");
-    try {
-      run("docker", ["start", "--attach", container], {
-        timeout: 120_000,
-        stdio: "inherit",
-      });
-      requireValue(
-        run("docker", [
-          "inspect",
-          "--format",
-          "{{.State.Running}} {{.State.ExitCode}}",
-          container,
-        ]).trim() === "false 0",
-        "Native smoke did not complete successfully.",
-      );
-    } finally {
-      // Only this create response grants cleanup authority. A failed native
-      // check or attached-client timeout cannot leave the test writer running.
-      run("docker", ["rm", "--force", container], { timeout: 30_000 });
-    }
-    return { imageReference };
-  }
-  run(
-    "docker",
-    [
-      "run",
-      "--rm",
-      ...platform,
-      ...isolation,
-      "--entrypoint",
-      "/bin/sh",
-      imageReference,
-      "-lc",
-      script,
-    ],
-    {
-      timeout: 120_000,
-      stdio: "inherit",
-    },
-  );
-  return { imageReference };
+  run("docker", ["run", "--rm", "--entrypoint", "/bin/sh", image, "-lc", script], {
+    timeout: 120_000,
+    stdio: "inherit",
+  });
 }
 
 function releaseContext(env) {
@@ -796,8 +661,23 @@ export async function verifyDockerReleaseProducer(
     "Docker producer attempt is not available.",
   );
   const { workflowPath, fullRef } = verifyDockerProducerRun(currentRun, manifest, currentAttempt);
+  let authenticated;
+  if (fullReleaseManifest) {
+    const { authenticateCandidateOwnedArtifact } =
+      await import("./validate-full-release-validation-evidence.mjs");
+    authenticated = await authenticateCandidateOwnedArtifact({
+      manifest: fullReleaseManifest,
+      repository,
+      candidateSha: manifest.sourceSha,
+      qualificationSha: toolingSha,
+      publisherSha,
+      publisherFullRef,
+      client: evidenceClient,
+    });
+  }
   requireValue(
-    (currentRun.status === "completed" && currentRun.conclusion === "success") ||
+    (currentRun.status === "completed" &&
+      (currentRun.conclusion === "success" || authenticated?.fastTrack)) ||
       (currentRun.status === "in_progress" && currentRun.conclusion === null),
     "Docker producer is neither active nor successfully completed.",
   );
@@ -818,7 +698,8 @@ export async function verifyDockerReleaseProducer(
       ["failure", "cancelled", "timed_out"].includes(preparedRun.conclusion);
     requireValue(
       (preparedRun.status === "completed" && preparedRun.conclusion === "success") ||
-        resumingOwnPublication,
+        resumingOwnPublication ||
+        authenticated?.fastTrack,
       "Historical Docker producer did not qualify for this publication.",
     );
   }
@@ -846,31 +727,21 @@ export async function verifyDockerReleaseProducer(
       sealJob.head_sha === toolingSha,
     "Exact Docker preparation job has not completed successfully.",
   );
-  // Historical producers keep their ancestry contract. Candidate publication
+  // Standalone refresh and focused-beta keep their workflow/ancestry contract. Candidate publication
   // must carry the authenticated owner callback, never reconstruct it from JSON.
   /** @type {() => void} */
   let revalidateAuthority;
-  if (fullReleaseManifest?.sourceAdmission?.qualificationAdmission) {
-    const { authenticateCandidateOwnedArtifact } =
-      await import("./validate-full-release-validation-evidence.mjs");
-    const authenticated = await authenticateCandidateOwnedArtifact({
-      manifest: fullReleaseManifest,
-      repository,
-      candidateSha: manifest.sourceSha,
-      qualificationSha: toolingSha,
-      publisherSha,
-      publisherFullRef,
-      client: evidenceClient,
-    });
+  if (fullReleaseManifest) {
     if (!authenticated) {
       throw new Error("Missing authenticated candidate admission.");
     }
     revalidateAuthority = authenticated.revalidateAuthority;
+    const evidenceProducer = releaseEvidenceProducerTuple(fullReleaseManifest);
     const selected = preparedDockerEvidenceFromFullRelease({
       manifest: fullReleaseManifest,
       sourceSha: manifest.sourceSha,
-      runId: fullReleaseManifest.runId,
-      runAttempt: fullReleaseManifest.runAttempt,
+      runId: evidenceProducer.runId,
+      runAttempt: evidenceProducer.runAttempt,
     });
     requireValue(
       selected.preparedRunId === producer.runId &&
@@ -1169,5 +1040,3 @@ if (isDirectRunUrl(process.argv[1], import.meta.url)) {
     process.exitCode = 1;
   });
 }
-
-export { smokeImage as smokeDockerReleaseImage };

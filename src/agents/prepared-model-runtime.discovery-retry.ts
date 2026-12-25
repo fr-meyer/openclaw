@@ -1,3 +1,5 @@
+import { raceWithTimeout } from "@openclaw/retry";
+import type { ModelCatalogSnapshot } from "./model-catalog.types.js";
 import type {
   PreparedModelCatalogInventory,
   PreparedModelCatalogProviderFacts,
@@ -7,6 +9,22 @@ import type {
 // Failed discovery keeps saved rows; its catalog owner retries off the read path with capped backoff.
 const FAILED_DISCOVERY_RETRY_MS = 30_000;
 const FAILED_DISCOVERY_RETRY_MAX_MS = 30 * 60_000;
+const MODEL_CATALOG_FOREGROUND_WAIT_MS = 5_000;
+// A picker read relists a live listing once it is this old and its response cache has expired, so
+// a newly launched provider model appears without a restart. The floor keeps short HTTP cache TTLs
+// from renewing inventory on almost every read; a longer TTL still wins, so the
+// relist never re-stamps a cached response as fresh.
+const LIVE_LISTING_MIN_AGE_MS = 15 * 60_000;
+
+export function waitForDiscovery(
+  discovery: Promise<ModelCatalogSnapshot>,
+  readPublished: () => ModelCatalogSnapshot,
+  wait = false,
+): Promise<ModelCatalogSnapshot> {
+  return wait
+    ? discovery
+    : raceWithTimeout(discovery, MODEL_CATALOG_FOREGROUND_WAIT_MS, readPublished, { ref: false });
+}
 
 function failedDiscoveryFacts(previous: PreparedModelCatalogProviderFacts | undefined) {
   const discoveryFailures = (previous?.discoveryFailures ?? 0) + 1;
@@ -17,7 +35,7 @@ function failedDiscoveryFacts(previous: PreparedModelCatalogProviderFacts | unde
   };
 }
 
-/** A successful discovery keeps its cache deadline; a failed one gets a backed-off retry deadline. */
+/** A successful live listing keeps its cache deadline, but no less than the listing age floor; a failed one gets a backed-off retry deadline. */
 export function discoveryDeadline(
   failed: boolean | undefined,
   expiresAt: number | undefined,
@@ -26,7 +44,9 @@ export function discoveryDeadline(
   if (failed) {
     return failedDiscoveryFacts(previous);
   }
-  return expiresAt === undefined ? {} : { expiresAt };
+  return expiresAt === undefined
+    ? {}
+    : { expiresAt: Math.max(expiresAt, Date.now() + LIVE_LISTING_MIN_AGE_MS) };
 }
 
 /** Failed renewal retains rows, but replaces a successful deadline with its retry deadline. */
@@ -52,10 +72,7 @@ export function recordFailedDiscovery(
 export function createFailedDiscoveryRetry(
   retirementSignal: AbortSignal,
   readIdleInventory: () => PreparedModelCatalogInventory | undefined,
-  acquire: (
-    options: PreparedModelCatalogRefreshOptions,
-    acquireNative: boolean,
-  ) => Promise<unknown>,
+  acquire: (options: PreparedModelCatalogRefreshOptions) => Promise<unknown>,
 ) {
   let timer: NodeJS.Timeout | undefined;
   const failedDeadlines = () =>
@@ -82,7 +99,7 @@ export function createFailedDiscoveryRetry(
           return;
         }
         // The acquisition re-arms when it settles.
-        void acquire({ providerIds, refresh: true }, false).catch(() => undefined);
+        void acquire({ providerIds, refresh: true }).catch(() => undefined);
       },
       Math.max(0, due - Date.now()),
     ).unref();

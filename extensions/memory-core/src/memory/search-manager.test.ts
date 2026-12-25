@@ -1,20 +1,13 @@
 import type { OpenClawConfig } from "openclaw/plugin-sdk/memory-core-host-engine-foundation";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-const builtinManager = vi.hoisted(() => ({
-  search: vi.fn(async () => []),
-  readFile: vi.fn(async () => ({ status: "ok" as const, text: "", path: "MEMORY.md" })),
-  status: vi.fn(() => ({ backend: "builtin" as const, provider: "openai" })),
-  probeEmbeddingAvailability: vi.fn(async () => ({ ok: true })),
-  probeVectorAvailability: vi.fn(async () => true),
-}));
+const builtinManager = vi.hoisted(() => ({}));
 const memoryIndexGet = vi.hoisted(() => vi.fn(async () => builtinManager));
-const closeAllMemoryIndexManagers = vi.hoisted(() => vi.fn(async () => {}));
 const closeMemoryIndexManagersForAgent = vi.hoisted(() => vi.fn(async () => {}));
 
+// mock-isolation: keep index/database workers isolated while testing acquisition errors and cleanup routing.
 vi.mock("../../manager-runtime.js", () => ({
   MemoryIndexManager: { get: memoryIndexGet },
-  closeAllMemoryIndexManagers,
   closeMemoryIndexManagersForAgent,
 }));
 
@@ -24,16 +17,23 @@ describe("builtin memory search manager", () => {
   beforeEach(() => {
     memoryIndexGet.mockClear();
     memoryIndexGet.mockResolvedValue(builtinManager);
-    closeAllMemoryIndexManagers.mockClear();
     closeMemoryIndexManagersForAgent.mockClear();
   });
 
-  it("returns the builtin initialization error", async () => {
-    memoryIndexGet.mockRejectedValueOnce(new Error("index unavailable"));
+  it("preserves the builtin initialization error code", async () => {
+    memoryIndexGet.mockRejectedValueOnce(
+      Object.assign(new Error("index unavailable"), {
+        code: "SQLITE_READONLY_WORKER_SCOPE_CLOSED",
+      }),
+    );
 
     await expect(
       getMemorySearchManager({ cfg: {} as OpenClawConfig, agentId: "main" }),
-    ).resolves.toMatchObject({ manager: null, error: "index unavailable" });
+    ).resolves.toMatchObject({
+      manager: null,
+      error: "index unavailable",
+      code: "SQLITE_READONLY_WORKER_SCOPE_CLOSED",
+    });
   });
 
   it("normalizes the agent id before scoped cleanup", async () => {
@@ -43,21 +43,5 @@ describe("builtin memory search manager", () => {
     await closeMemorySearchManager({ cfg, agentId: " Main " });
 
     expect(closeMemoryIndexManagersForAgent).toHaveBeenCalledWith({ agentId: "main" });
-  });
-
-  it("passes admission to the manager and reports a timed-out lookup as unavailable", async () => {
-    const cfg = {} as OpenClawConfig;
-    const admission = { signal: new AbortController().signal, deadlineMs: Date.now() + 100 };
-    memoryIndexGet.mockRejectedValueOnce(new Error("Memory manager admission timed out"));
-
-    await expect(
-      getMemorySearchManager({ cfg, agentId: "main", admission }),
-    ).resolves.toMatchObject({
-      manager: null,
-      error: "Memory manager admission timed out",
-    });
-    expect(memoryIndexGet).toHaveBeenCalledWith(
-      expect.objectContaining({ cfg, agentId: "main", admission }),
-    );
   });
 });

@@ -3,17 +3,31 @@
  * Handles local JSON Schema refs, OpenAPI nullable syntax, top-level unions,
  * and provider-specific unsupported keyword stripping.
  */
-import { isRecord as isSchemaRecord } from "@openclaw/normalization-core/record-coerce";
+import {
+  isRecord as isSchemaRecord,
+  isStringArray,
+} from "@openclaw/normalization-core/record-coerce";
 import { normalizeLowercaseStringOrEmpty } from "@openclaw/normalization-core/string-coerce";
 import {
+  filterStringEntries,
   normalizeStringEntries,
   uniqueValues,
 } from "@openclaw/normalization-core/string-normalization";
 import type { TSchema } from "typebox";
-import { cleanSchemaForGemini } from "./clean-for-gemini.js";
+import { cleanSchemaForGemini, type GeminiToolSchemaPolicy } from "./clean-for-gemini.js";
 import { cleanSchemaForLlamacppGbnf } from "./clean-for-llamacpp-gbnf.js";
 import { stripUnsupportedSchemaKeywords } from "./schema-keyword-strip.js";
-import { createToolSchemaNormalizationCache } from "./tool-schema-normalization-cache.js";
+import {
+  inheritToolSchemaTruncation,
+  reportToolSchemaTruncation,
+  truncateToolSchemaDepth,
+  wasToolSchemaTruncated,
+} from "./tool-schema-depth.js";
+import { getPublishedRuntimeToolInputSchema } from "./tool-schema-json-projection.js";
+import {
+  createToolSchemaNormalizationCache,
+  isPreparedToolSchemaNormalization,
+} from "./tool-schema-normalization-cache.js";
 import { normalizeToolSchema } from "./tool-schema-normalization.js";
 import {
   setOwnSchemaProperty,
@@ -31,6 +45,7 @@ import {
  */
 export type ToolSchemaModelCompat = {
   toolSchemaProfile?: string;
+  geminiToolSchema?: GeminiToolSchemaPolicy;
   unsupportedToolSchemaKeywords?: string[];
   omitEmptyArrayItems?: boolean;
 };
@@ -69,19 +84,13 @@ export function shouldOmitEmptyArrayItems(
 }
 
 export type ToolParameterSchemaOptions = {
+  toolName?: string;
   modelProvider?: string;
   modelId?: string;
   modelCompat?: ToolSchemaModelCompat;
 };
 
-const MAX_TOOL_PARAMETER_SCHEMA_CACHE_ENTRIES_PER_SCHEMA = 8;
-const toolParameterSchemaCache = createToolSchemaNormalizationCache<TSchema>(
-  MAX_TOOL_PARAMETER_SCHEMA_CACHE_ENTRIES_PER_SCHEMA,
-);
-
-function isGeminiModelId(modelId: string): boolean {
-  return /(?:^|[/:])gemini(?:$|[-/:.])/.test(modelId);
-}
+const toolParameterSchemaCache = createToolSchemaNormalizationCache<TSchema>();
 
 function extractEnumValues(schema: unknown, requireAllVariants = false): unknown[] | undefined {
   if (!schema || typeof schema !== "object") {
@@ -152,16 +161,10 @@ function mergePropertySchemas(
     // The caller checks every alternative before allowing a free string to
     // absorb presets, so a later non-string branch cannot discard those presets.
     if (allowUnconstrainedString) {
-      if (
-        existingEnum?.every((value) => typeof value === "string") &&
-        isUnconstrainedStringSchema(incoming)
-      ) {
+      if (isStringArray(existingEnum) && isUnconstrainedStringSchema(incoming)) {
         return { ...incoming, ...merged };
       }
-      if (
-        incomingEnum?.every((value) => typeof value === "string") &&
-        isUnconstrainedStringSchema(existing)
-      ) {
+      if (isStringArray(incomingEnum) && isUnconstrainedStringSchema(existing)) {
         return { ...existing, ...merged };
       }
     }
@@ -249,11 +252,7 @@ function normalizeArraySchemaItems(schema: unknown, mode: ArrayItemsMode): unkno
   return changed ? normalized : schema;
 }
 
-/** Return a provider-compatible JSON schema for a model-facing tool. */
-export function normalizeToolParameterSchema(
-  schema: unknown,
-  options?: ToolParameterSchemaOptions,
-): TSchema {
+export function prepareToolParameterSchemaNormalizer(options?: ToolParameterSchemaOptions) {
   const normalizedProvider = normalizeLowercaseStringOrEmpty(options?.modelProvider);
   const normalizedModelId = normalizeLowercaseStringOrEmpty(options?.modelId);
   const normalizedToolSchemaProfile = normalizeLowercaseStringOrEmpty(
@@ -261,41 +260,91 @@ export function normalizeToolParameterSchema(
   );
   const unsupportedToolSchemaKeywords = resolveUnsupportedToolSchemaKeywords(options?.modelCompat);
   const omitEmptyArrayItems = shouldOmitEmptyArrayItems(options?.modelCompat);
+  const geminiToolSchema = options?.modelCompat?.geminiToolSchema;
+  const cacheKey = JSON.stringify([
+    normalizedProvider,
+    normalizedModelId,
+    normalizedToolSchemaProfile,
+    geminiToolSchema,
+    [...unsupportedToolSchemaKeywords].toSorted(),
+    omitEmptyArrayItems,
+  ]);
+  const cleanForGemini =
+    geminiToolSchema !== undefined ||
+    (!normalizedProvider.includes("anthropic") &&
+      (normalizedProvider.includes("google") ||
+        normalizedProvider.includes("gemini") ||
+        /(?:^|[/:])gemini(?:$|[-/:.])/.test(normalizedModelId) ||
+        normalizedToolSchemaProfile === "gemini"));
+  const policy = {
+    cacheKey,
+    geminiToolSchema,
+    cleanForGemini,
+    cleanForLlamacpp: normalizedToolSchemaProfile === "llamacpp",
+    preserveRefs:
+      normalizedProvider === "openai" &&
+      !cleanForGemini &&
+      normalizedToolSchemaProfile !== "llamacpp" &&
+      !["$ref", "$defs", "definitions"].some((key) => unsupportedToolSchemaKeywords.has(key)),
+    unsupportedToolSchemaKeywords,
+    omitEmptyArrayItems,
+  };
+  const defaultName = options?.toolName;
+  return (schema: unknown, toolName = defaultName): TSchema =>
+    normalizeToolParameterSchemaForPolicy(schema, toolName, policy);
+}
+
+const defaultToolParameterNormalizer = prepareToolParameterSchemaNormalizer();
+
+export function normalizeToolParameterSchema(
+  schema: unknown,
+  options?: ToolParameterSchemaOptions,
+): TSchema {
+  return options?.modelProvider || options?.modelId || options?.modelCompat
+    ? prepareToolParameterSchemaNormalizer(options)(schema)
+    : defaultToolParameterNormalizer(schema, options?.toolName);
+}
+
+function normalizeToolParameterSchemaForPolicy(
+  schema: unknown,
+  toolName: string | undefined,
+  policy: {
+    cacheKey: string;
+    geminiToolSchema?: GeminiToolSchemaPolicy;
+    cleanForGemini: boolean;
+    cleanForLlamacpp: boolean;
+    preserveRefs: boolean;
+    unsupportedToolSchemaKeywords: ReadonlySet<string>;
+    omitEmptyArrayItems: boolean;
+  },
+): TSchema {
+  const { cacheKey, unsupportedToolSchemaKeywords, omitEmptyArrayItems } = policy;
   const source = schema && typeof schema === "object" ? schema : undefined;
-  const cacheKey = source
-    ? JSON.stringify([
-        normalizedProvider,
-        normalizedModelId,
-        normalizedToolSchemaProfile,
-        [...unsupportedToolSchemaKeywords].toSorted(),
-        omitEmptyArrayItems,
-      ])
-    : "";
   if (source) {
     const cached = toolParameterSchemaCache.get(source, cacheKey);
     if (cached) {
+      if (wasToolSchemaTruncated(cached)) {
+        reportToolSchemaTruncation(source, toolName);
+      }
       return cached;
     }
   }
-  const rememberResult = (normalized: TSchema): TSchema =>
-    source ? toolParameterSchemaCache.remember(source, cacheKey, normalized) : normalized;
-  const isGeminiProvider =
-    normalizedProvider.includes("google") ||
-    normalizedProvider.includes("gemini") ||
-    isGeminiModelId(normalizedModelId) ||
-    normalizedToolSchemaProfile === "gemini";
-  const isAnthropicProvider = normalizedProvider.includes("anthropic");
-  const isLlamacppGbnfProfile = normalizedToolSchemaProfile === "llamacpp";
-  const preserveRefs =
-    normalizedProvider === "openai" &&
-    !isGeminiProvider &&
-    !isLlamacppGbnfProfile &&
-    !["$ref", "$defs", "definitions"].some((key) => unsupportedToolSchemaKeywords.has(key)) &&
-    canPreserveRootSchemaRefs(schema);
+  const prepared =
+    getPublishedRuntimeToolInputSchema(schema) || isPreparedToolSchemaNormalization(schema);
+  const boundedSchema = prepared ? schema : truncateToolSchemaDepth(schema, toolName);
+  if (prepared && wasToolSchemaTruncated(schema)) {
+    reportToolSchemaTruncation(schema, toolName);
+  }
   const inlinedSchema = normalizeToolSchema(
-    preserveRefs ? schema : inlineLocalToolSchemaRefs(schema),
+    policy.preserveRefs && canPreserveRootSchemaRefs(boundedSchema)
+      ? boundedSchema
+      : inlineLocalToolSchemaRefs(boundedSchema, toolName),
     "openapi",
   );
+  const rememberResult = (normalized: TSchema): TSchema => {
+    const result = inheritToolSchemaTruncation(inlinedSchema, normalized);
+    return source ? toolParameterSchemaCache.remember(source, cacheKey, result) : result;
+  };
   const schemaRecord =
     inlinedSchema && typeof inlinedSchema === "object"
       ? (inlinedSchema as Record<string, unknown>)
@@ -309,11 +358,15 @@ export function normalizeToolParameterSchema(
       s,
       omitEmptyArrayItems ? "normalize" : "add",
     );
-    if (isLlamacppGbnfProfile) {
+    if (policy.cleanForLlamacpp) {
       arrayItemsCompatibleSchema = cleanSchemaForLlamacppGbnf(arrayItemsCompatibleSchema);
     }
-    if (isGeminiProvider && !isAnthropicProvider) {
-      arrayItemsCompatibleSchema = cleanSchemaForGemini(arrayItemsCompatibleSchema);
+    if (policy.cleanForGemini) {
+      arrayItemsCompatibleSchema = cleanSchemaForGemini(
+        arrayItemsCompatibleSchema,
+        toolName,
+        policy.geminiToolSchema,
+      );
     }
     if (unsupportedToolSchemaKeywords.size > 0) {
       arrayItemsCompatibleSchema = stripUnsupportedSchemaKeywords(
@@ -394,8 +447,7 @@ export function normalizeToolParameterSchema(
       alternatives.every(
         (alternative) =>
           isUnconstrainedStringSchema(alternative) ||
-          extractEnumValues(alternative, true)?.every((value) => typeof value === "string") ===
-            true,
+          isStringArray(extractEnumValues(alternative, true)),
       );
     let merged = Object.hasOwn(mergedProperties, key) ? mergedProperties[key] : undefined;
     for (const alternative of alternatives) {
@@ -404,11 +456,9 @@ export function normalizeToolParameterSchema(
     setOwnSchemaProperty(mergedProperties, key, merged);
   }
 
-  const baseRequired = Array.isArray(schemaRecord.required)
-    ? schemaRecord.required.filter((key) => typeof key === "string")
-    : undefined;
+  const baseRequired = filterStringEntries(schemaRecord.required);
   const mergedRequired =
-    baseRequired && baseRequired.length > 0
+    baseRequired.length > 0
       ? baseRequired
       : objectVariants > 0
         ? Array.from(requiredCounts.entries())

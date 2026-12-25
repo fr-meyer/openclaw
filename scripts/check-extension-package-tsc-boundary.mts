@@ -12,7 +12,6 @@ import {
   rmSync,
   statSync,
   writeFileSync,
-  writeSync,
 } from "node:fs";
 import os from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -174,14 +173,14 @@ export function formatBoundaryCheckSuccessSummary(params: BoundarySummaryParams 
   if (Number.isInteger(params.canaryCount)) {
     lines.push(`canary plugins: ${params.canaryCount}`);
   }
-  if (isPositiveFinite(params.prepElapsedMs)) {
-    lines.push(`prep elapsed: ${params.prepElapsedMs}ms`);
-  }
-  if (isPositiveFinite(params.compileElapsedMs)) {
-    lines.push(`compile elapsed: ${params.compileElapsedMs}ms`);
-  }
-  if (isPositiveFinite(params.canaryElapsedMs)) {
-    lines.push(`canary elapsed: ${params.canaryElapsedMs}ms`);
+  for (const [phase, elapsed] of [
+    ["prep", params.prepElapsedMs],
+    ["compile", params.compileElapsedMs],
+    ["canary", params.canaryElapsedMs],
+  ] as const) {
+    if (isPositiveFinite(elapsed)) {
+      lines.push(`${phase} elapsed: ${elapsed}ms`);
+    }
   }
   if (Number.isFinite(params.elapsedMs)) {
     lines.push(`elapsed: ${params.elapsedMs}ms`);
@@ -258,94 +257,6 @@ function collectOptInExtensionIds() {
     });
 }
 
-type DiscoveryPhaseRecord = {
-  order: number;
-  phase: "initial" | "post-emit";
-  project: number;
-  role: "selected" | "producer";
-  stage: "acquire" | "sources" | "dispose";
-  state: "start" | "finish" | "error";
-  atMs: number;
-  elapsedMs: number;
-};
-
-/** Retain only this protocol's safe fields, before ordinary output-tail truncation. */
-class DiscoveryPhaseTail {
-  private line = "";
-  private droppingLine = false;
-  private order = 0;
-  private records: DiscoveryPhaseRecord[] = [];
-
-  append(chunk: string) {
-    let offset = 0;
-    while (offset < chunk.length) {
-      const newline = chunk.indexOf("\n", offset);
-      const end = newline < 0 ? chunk.length : newline;
-      if (!this.droppingLine) {
-        if (this.line.length + end - offset > 512) {
-          this.line = "";
-          this.droppingLine = true;
-        } else {
-          this.line += chunk.slice(offset, end);
-        }
-      }
-      if (newline < 0) {
-        return;
-      }
-      if (!this.droppingLine) {
-        this.accept(this.line.replace(/\r$/u, ""));
-      }
-      this.line = "";
-      this.droppingLine = false;
-      offset = newline + 1;
-    }
-  }
-
-  private accept(line: string) {
-    const match =
-      /^\[boundary discovery\] phase=(initial|post-emit) project=([1-9]\d{0,9}) role=(selected|producer) producer=[a-z0-9-]{1,64} stage=(acquire|sources|dispose) state=(start|finish|error) at_ms=(\d{1,16}) elapsed_ms=(\d{1,16})$/u.exec(
-        line,
-      );
-    if (!match) {
-      return;
-    }
-    const project = Number(match[2]);
-    const atMs = Number(match[6]);
-    const elapsedMs = Number(match[7]);
-    if (![project, atMs, elapsedMs].every(Number.isSafeInteger)) {
-      return;
-    }
-    if (this.records.length === 32) {
-      this.records.shift();
-    }
-    this.records.push({
-      order: ++this.order,
-      phase: match[1] as DiscoveryPhaseRecord["phase"],
-      project,
-      role: match[3] as DiscoveryPhaseRecord["role"],
-      stage: match[4] as DiscoveryPhaseRecord["stage"],
-      state: match[5] as DiscoveryPhaseRecord["state"],
-      atMs,
-      elapsedMs,
-    });
-  }
-
-  format() {
-    if (this.records.length === 0) {
-      return "";
-    }
-    return [
-      "[boundary discovery retained tail]",
-      ...this.records.map(
-        (record) =>
-          `[boundary discovery retained] order=${record.order} phase=${record.phase} project=${record.project} role=${record.role} stage=${record.stage} state=${record.state} at_ms=${record.atMs} elapsed_ms=${record.elapsedMs}`,
-      ),
-      "[end boundary discovery retained tail]",
-      "",
-    ].join("\n");
-  }
-}
-
 export async function runNodeStepAsync(
   label: string,
   args: string[],
@@ -356,7 +267,6 @@ export async function runNodeStepAsync(
   const startedAt = Date.now();
   let stdout: StepOutputCapture = { text: "", truncatedChars: 0 };
   let stderr: StepOutputCapture = { text: "", truncatedChars: 0 };
-  const discoveryPhases = new DiscoveryPhaseTail();
   let receivedSignal: NodeJS.Signals | undefined;
   let activeChild: ChildProcess | undefined;
   try {
@@ -386,13 +296,6 @@ export async function runNodeStepAsync(
           stdout = appendBoundedTail(stdout, chunk, STEP_OUTPUT_MAX_CHARS);
         });
         child.stderr!.on("data", (chunk) => {
-          try {
-            if (typeof chunk === "string") {
-              discoveryPhases.append(chunk);
-            }
-          } catch {
-            // Optional diagnostics cannot fail the managed child or its output capture.
-          }
           stderr = appendBoundedTail(stderr, chunk, STEP_OUTPUT_MAX_CHARS);
         });
       },
@@ -412,16 +315,6 @@ export async function runNodeStepAsync(
       elapsedMs: Date.now() - startedAt,
     };
   } catch (error) {
-    try {
-      discoveryPhases.append("\n");
-      const phaseSummary = discoveryPhases.format();
-      if (phaseSummary) {
-        // Publish separately, before long Error messages/fullOutput can omit this tail.
-        writeSync(2, phaseSummary);
-      }
-    } catch {
-      // Even a closed diagnostic FD must preserve the original failure and cleanup cause.
-    }
     const original = toErrorObject(error, "Boundary step failed");
     const code = "code" in original ? original.code : undefined;
     const kind =
@@ -598,7 +491,6 @@ async function runCompileCheck(extensionIds: string[], selectedPreparation: bool
     recordPath: string;
     config: string;
     args: string[];
-    startedAt: number;
     inputReceipt: string;
   }[] = [];
   // Source bytes are a cold-cache scheduling hint, never a coverage selector.
@@ -623,7 +515,6 @@ async function runCompileCheck(extensionIds: string[], selectedPreparation: bool
           emit: false,
         }),
       ];
-      before.signature(config, args, []);
       const recordPath = resolveBoundaryTsStampPath(extensionId);
       mkdirSync(dirname(inputReceipt), { recursive: true });
       if (
@@ -645,18 +536,16 @@ async function runCompileCheck(extensionIds: string[], selectedPreparation: bool
       }
       rmSync(recordPath, { force: true });
       rmSync(inputReceipt, { force: true });
-      let startedAt = 0;
       return {
         label: extensionId,
         onStart() {
-          startedAt = Date.now();
           process.stdout.write(`[${index + 1}/${extensionIds.length}] ${extensionId}\n`);
         },
         onSuccess(result) {
           process.stdout.write(
             `[${index + 1}/${extensionIds.length}] ${extensionId} (${result.elapsedMs}ms)\n`,
           );
-          completed.push({ recordPath, config, args, startedAt, inputReceipt });
+          completed.push({ recordPath, config, args, inputReceipt });
           compileTimings.push({
             extensionId,
             elapsedMs: result.elapsedMs,
@@ -679,16 +568,12 @@ async function runCompileCheck(extensionIds: string[], selectedPreparation: bool
   if (steps.length > 0) {
     await runNodeStepsWithConcurrency(steps, concurrency);
     const after = new BoundaryInputSnapshot(repoRoot, metadataInputs);
+    after.prepareConfigs(completed.map((unit) => unit.config));
     const records = completed.map((unit) =>
       Object.assign(unit, {
-        record: after.record(
-          unit.config,
-          unit.args,
-          unit.inputReceipt,
-          [portableRelativePath(repoRoot, unit.inputReceipt)],
-          before,
-          unit.startedAt,
-        ),
+        record: after.record(unit.config, unit.args, unit.inputReceipt, [
+          portableRelativePath(repoRoot, unit.inputReceipt),
+        ]),
       }),
     );
     for (const unit of records) {
@@ -791,48 +676,41 @@ async function runBoundaryCheck(argv: string[]) {
   const canaryExtensionIds = optInExtensionIds.slice(-1);
   const shouldRunCanary = mode === "all" || mode === "canary";
   const teardownCanaryCleanup = installCanaryArtifactCleanup(optInExtensionIds);
-  let prepElapsedMs: number | undefined;
-  let compileCount = 0;
-  let skippedCompileCount = 0;
-  let compileElapsedMs: number | undefined;
-  let compileTimings: CompileTiming[] = [];
-  let canaryElapsedMs: number | undefined;
+  const summary: BoundarySummaryParams & SlowCompileParams = {
+    mode,
+    compileCount: 0,
+    skippedCompileCount: 0,
+    canaryCount: shouldRunCanary ? canaryExtensionIds.length : 0,
+  };
 
   try {
     cleanupCanaryArtifactsForExtensions(optInExtensionIds);
     if (mode === "all" || mode === "compile") {
       const selection = resolveExtensionBoundarySelection(repoRoot, optInExtensionIds);
-      const summary = formatBoundarySelection(selection);
-      process.stdout.write(summary);
+      const selectionSummary = formatBoundarySelection(selection);
+      process.stdout.write(selectionSummary);
       if (process.env.GITHUB_STEP_SUMMARY) {
-        appendFileSync(process.env.GITHUB_STEP_SUMMARY, summary);
+        appendFileSync(process.env.GITHUB_STEP_SUMMARY, selectionSummary);
       }
-      ({ prepElapsedMs, compileCount, skippedCompileCount, compileElapsedMs, compileTimings } =
+      Object.assign(
+        summary,
         await runCompileCheck(
           selection.selected.map((row) => row.package),
-          selection.mode === "affected",
-        ));
+          // A complete inventory uses full preparation, not per-consumer graph discovery.
+          selection.mode === "affected" && selection.selected.length < optInExtensionIds.length,
+        ),
+      );
     }
     if (shouldRunCanary) {
-      ({ canaryElapsedMs } = await runCanaryCheck(canaryExtensionIds));
+      Object.assign(summary, await runCanaryCheck(canaryExtensionIds));
     }
     process.stdout.write(
       formatBoundaryCheckSuccessSummary({
-        mode,
-        compileCount,
-        skippedCompileCount,
-        canaryCount: shouldRunCanary ? canaryExtensionIds.length : 0,
-        prepElapsedMs,
-        compileElapsedMs,
-        canaryElapsedMs,
+        ...summary,
         elapsedMs: Date.now() - startedAt,
       }),
     );
-    process.stdout.write(
-      formatSlowCompileSummary({
-        compileTimings,
-      }),
-    );
+    process.stdout.write(formatSlowCompileSummary(summary));
   } finally {
     teardownCanaryCleanup();
     cleanupCanaryArtifactsForExtensions(optInExtensionIds);

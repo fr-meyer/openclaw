@@ -1,37 +1,23 @@
 import { normalizeOptionalString } from "@openclaw/normalization-core/string-coerce";
 import type { Command } from "commander";
-import {
-  GATEWAY_CLIENT_MODES,
-  GATEWAY_CLIENT_NAMES,
-} from "../../packages/gateway-protocol/src/client-info.js";
-import type {
-  SkillsWorkshopChangeResult,
-  SkillsWorkshopChangesResult,
-  SkillsWorkshopListResult,
-  SkillsWorkshopReadResult,
-} from "../../packages/gateway-protocol/src/schema/agents-models-skills.js";
+import { terminalText } from "../../packages/terminal-core/src/safe-text.js";
 import { theme } from "../../packages/terminal-core/src/theme.js";
-import {
-  resolveConfiguredAgentId,
-  resolveAgentIdByWorkspacePath,
-  resolveAgentWorkspaceDir,
-  resolveDefaultAgentId,
-} from "../agents/agent-scope.js";
-import { getRuntimeConfig } from "../config/config.js";
-import { resolveGatewayPort } from "../config/paths.js";
+import { listAgentIds } from "../agents/agent-scope.js";
+import { captureRuntimeConfigAsyncReader, readBestEffortConfig } from "../config/config.js";
 import { CLAWHUB_TRUST_ERROR_CODE } from "../infra/clawhub-install-trust.js";
 import {
   CLAWHUB_SKILLS_SH_REF_PREFIX,
-  CLAWHUB_SKILLS_SH_TRUST_LABEL,
   fetchClawHubSkillCard,
   type ClawHubSkillVerificationResponse,
 } from "../infra/clawhub-skills.js";
 import { formatErrorMessage } from "../infra/errors.js";
-import { defaultRuntime } from "../runtime.js";
-import { resolveSkillStatusEntry, type SkillStatusReport } from "../skills/discovery/status.js";
+import { normalizeAgentIdStrict } from "../routing/session-key.js";
+import { defaultRuntime, ExitError } from "../runtime.js";
+import { getAsyncWorkSignal } from "../shared/async-work-scope.js";
+import { resolveSkillStatusEntry } from "../skills/discovery/skill-index.js";
+import type { SkillStatusReport } from "../skills/discovery/status.types.js";
 import {
   installSkillFromClawHub,
-  readVerifiedClawHubSkillSourceUrl,
   readTrackedClawHubSkillSlugs,
   resolveClawHubSkillVerificationTarget,
   updateSkillsFromClawHub,
@@ -41,40 +27,26 @@ import {
   installSkillFromSource,
   isSkillSourceInstallSpec,
 } from "../skills/lifecycle/source-install.js";
-import {
-  archiveWorkshopSkill,
-  listWorkshopChanges,
-  restoreWorkshopSkill,
-  viewWorkshopSkill,
-} from "../skills/workshop/library.js";
-import { buildSkillsWorkshopListResult } from "../skills/workshop/workshop-list.js";
 import { CONFIG_DIR } from "../utils.js";
 import { resolveClawHubInstallConfirmation } from "./clawhub-install-confirmation.js";
 import { resolveOptionFromCommand, runCommandWithRuntime } from "./cli-utils.js";
-import { formatCliCommand } from "./command-format.js";
 import { formatCliJsonFailure } from "./failure-output.js";
 import { canFallbackToImplicitLocalGateway } from "./gateway-rpc.js";
 import { formatDocsHelp } from "./help-format.js";
 import { resolveInstallPolicyWarningAcknowledgementCliOptions } from "./install-policy-warning-acknowledgement.js";
 import { exitCliAfterOutput } from "./one-shot-exit.js";
-import { parseStrictPositiveIntOption } from "./program/helpers.js";
 import { setCommandJsonMode } from "./program/json-mode.js";
-import { applyParentDefaultHelpAction } from "./program/parent-default-help.js";
 import {
-  formatSkillInfo,
-  formatSkillsCheck,
-  formatSkillsList,
-  formatSkillsWorkshopChanges,
-  formatSkillsWorkshopList,
-} from "./skills-cli.format.js";
+  callSkillsGateway,
+  normalizeExplicitAgentId,
+  resolveSkillsWorkspace,
+  type ResolvedSkillsWorkspace,
+} from "./skills-cli-gateway.js";
+import { buildSkillVerificationOutput } from "./skills-cli-verification-output.js";
+import { formatSkillInfo, formatSkillsCheck, formatSkillsList } from "./skills-cli.format.js";
 import { registerSkillsLibraryCli } from "./skills-library-cli.js";
 import { isSkillsMachineOutput } from "./skills-output-mode.js";
 import { registerSkillsSearchCli } from "./skills-search-cli.js";
-
-type ResolvedClawHubSkillVerificationTarget = Extract<
-  Awaited<ReturnType<typeof resolveClawHubSkillVerificationTarget>>,
-  { ok: true }
->;
 
 const skillInstallLogger = {
   info: (message: string) => defaultRuntime.log(message),
@@ -90,69 +62,60 @@ function isClawHubSkillBlockedCliFailure(result: { code?: string; warning?: stri
   );
 }
 
-type ResolveSkillsWorkspaceOptions = {
-  agentId?: string;
-  skipPluginValidation?: boolean;
-};
+const GATEWAY_SKILLS_REFRESH_TIMEOUT_MS = 120_000;
 
-type ResolvedSkillsWorkspace = ReturnType<typeof resolveSkillsWorkspace>;
-
-const GATEWAY_SKILLS_STATUS_TIMEOUT_MS = 1_500;
-const GATEWAY_SKILLS_OFFLINE_LOCK_TIMEOUT_MS = 250;
-const GATEWAY_SKILLS_WORKSHOP_MUTATION_TIMEOUT_MS = 30_000;
-
-async function callSkillsGateway<T>(params: {
-  config: ResolvedSkillsWorkspace["config"];
-  method: string;
-  params: Record<string, unknown>;
-  timeoutMs?: number;
-}): Promise<T> {
-  const { callGateway } = await import("../gateway/call.js");
-  return await callGateway<T>({
-    timeoutMs: GATEWAY_SKILLS_STATUS_TIMEOUT_MS,
-    clientName: GATEWAY_CLIENT_NAMES.CLI,
-    mode: GATEWAY_CLIENT_MODES.CLI,
-    ...params,
-  });
-}
-
-function normalizeExplicitAgentId(agentId?: string): string | undefined {
-  const normalizedAgentId = agentId?.trim();
-  if (agentId !== undefined && !normalizedAgentId) {
-    throw new Error("--agent must not be blank");
-  }
-  return normalizedAgentId;
-}
-
-function resolveSkillsWorkspace(options?: ResolveSkillsWorkspaceOptions) {
-  // Prefer explicit --agent, then infer from cwd, then fall back to configured default agent.
-  const config = getRuntimeConfig(
-    options?.skipPluginValidation ? { skipPluginValidation: true } : undefined,
-  );
-  const explicitAgentId = normalizeExplicitAgentId(options?.agentId);
-  const inferredAgentId = explicitAgentId
-    ? undefined
-    : resolveAgentIdByWorkspacePath(config, process.cwd());
-  const agentId = explicitAgentId
-    ? resolveConfiguredAgentId(config, explicitAgentId)
-    : (inferredAgentId ??
-      resolveDefaultAgentId(config, { surface: "the skills command", hint: "Pass --agent <id>." }));
-  return {
-    config,
-    agentId,
-    workspaceDir: resolveAgentWorkspaceDir(config, agentId),
-  };
-}
-
-async function loadSkillsStatusReport(agentId: string | undefined): Promise<SkillStatusReport> {
-  const resolved = resolveSkillsWorkspace({ agentId, skipPluginValidation: true });
+async function refreshLocalGatewaySkills(
+  target: Pick<ResolvedSkillsWorkspace, "config"> & { agentId?: string },
+): Promise<void> {
   try {
-    return await callSkillsGateway<SkillStatusReport>({
-      config: resolved.config,
+    const { isImplicitLocalGatewayTarget } = await import("../gateway/call.js");
+    if (!(await isImplicitLocalGatewayTarget({ config: target.config }))) {
+      return;
+    }
+    const agentId = target.agentId ?? listAgentIds(target.config)[0];
+    if (!agentId) {
+      return;
+    }
+    await callSkillsGateway({
+      config: target.config,
       method: "skills.status",
-      params: { agentId: resolved.agentId },
+      params: { agentId, refresh: true },
+      timeoutMs: GATEWAY_SKILLS_REFRESH_TIMEOUT_MS,
     });
   } catch (error) {
+    skillInstallLogger.warn(
+      `Skill files changed, but local Gateway refresh failed: ${formatErrorMessage(error)}. Restart the Gateway to refresh skills.`,
+    );
+  }
+}
+
+async function loadSkillsStatusReport(
+  agentId: string | undefined,
+  signal?: AbortSignal,
+): Promise<SkillStatusReport> {
+  const config = await readBestEffortConfig({ observe: false, pluginValidation: "core-only" });
+  const requestStatus = (id?: string) =>
+    callSkillsGateway<SkillStatusReport>({
+      config,
+      method: "skills.status",
+      params: id === undefined ? {} : { agentId: id },
+      signal,
+    });
+  const { isImplicitLocalGatewayTarget } = await import("../gateway/call.js");
+  if (!(await isImplicitLocalGatewayTarget({ config }))) {
+    if (agentId === undefined) {
+      return requestStatus();
+    }
+    const explicit = normalizeAgentIdStrict(agentId);
+    if (explicit.ok) {
+      return requestStatus(explicit.value);
+    }
+  }
+  const resolved = await resolveSkillsWorkspace({ config, agentId, useSystemAgent: true });
+  try {
+    return await requestStatus(resolved.agentId);
+  } catch (error) {
+    signal?.throwIfAborted();
     if (
       !(await canFallbackToImplicitLocalGateway({
         config: resolved.config,
@@ -172,20 +135,31 @@ async function loadSkillsStatusReport(agentId: string | undefined): Promise<Skil
 }
 
 async function runSkillsAction(
-  render: (report: SkillStatusReport) => string,
+  render: (report: SkillStatusReport, agentId?: string) => string,
   agentId: string | undefined,
 ): Promise<void> {
+  const signal = getAsyncWorkSignal();
   await runCommandWithRuntime(defaultRuntime, async () => {
-    const report = await loadSkillsStatusReport(agentId);
-    defaultRuntime.writeStdout(render(report));
+    try {
+      const report = await loadSkillsStatusReport(agentId, signal);
+      if (!signal?.aborted) {
+        defaultRuntime.writeStdout(render(report, agentId));
+      }
+    } catch (error) {
+      if (!signal?.aborted) {
+        throw error;
+      }
+    }
   });
 }
 
-function resolveClawHubTargetWorkspace(
+async function resolveClawHubTargetWorkspace(
   command: Command,
   opts: { global?: boolean },
   reportError: (message: string) => void = defaultRuntime.error,
-): Pick<ResolvedSkillsWorkspace, "config" | "workspaceDir"> | undefined {
+): Promise<
+  (Pick<ResolvedSkillsWorkspace, "config" | "workspaceDir"> & { agentId?: string }) | undefined
+> {
   const agentId = normalizeExplicitAgentId(resolveOptionFromCommand<string>(command, "agent"));
   if (opts.global && agentId) {
     reportError("Use either --global or --agent, not both.");
@@ -193,7 +167,7 @@ function resolveClawHubTargetWorkspace(
     return undefined;
   }
   if (opts.global) {
-    return { config: getRuntimeConfig(), workspaceDir: CONFIG_DIR };
+    return { config: await captureRuntimeConfigAsyncReader()(), workspaceDir: CONFIG_DIR };
   }
   return resolveSkillsWorkspace({ agentId });
 }
@@ -201,34 +175,6 @@ function resolveClawHubTargetWorkspace(
 function shouldFailSkillVerification(result: ClawHubSkillVerificationResponse): boolean {
   const envelope = result as { ok: unknown; decision: unknown };
   return envelope.ok !== true || envelope.decision !== "pass";
-}
-
-function buildSkillVerificationOutput(
-  result: ClawHubSkillVerificationResponse,
-  target: ResolvedClawHubSkillVerificationTarget,
-): Record<string, unknown> {
-  const verifiedSourceUrl = readVerifiedClawHubSkillSourceUrl(result.provenance);
-  return {
-    ...result,
-    openclaw: {
-      resolution: {
-        source: target.resolution.source,
-        selector: target.resolution.selector,
-        registry: target.resolution.registry,
-        installedVersion: target.resolution.installedVersion,
-        ...(target.requestedReference ? { reference: target.requestedReference } : {}),
-      },
-      ...(target.trustState
-        ? {
-            trust: {
-              state: target.trustState,
-              label: CLAWHUB_SKILLS_SH_TRUST_LABEL,
-            },
-          }
-        : {}),
-      ...(verifiedSourceUrl ? { verifiedSourceUrl } : {}),
-    },
-  };
 }
 
 function readVerifiedSkillCardUrl(
@@ -248,53 +194,7 @@ function readVerifiedSkillCardUrl(
   return { ok: true, url };
 }
 
-async function callSkillsWorkshop<T>(
-  resolved: ResolvedSkillsWorkspace,
-  method: "list" | "changes" | "read" | "archive" | "restore",
-  params: Record<string, unknown>,
-  loadLocal: () => Promise<T>,
-): Promise<T> {
-  const request = {
-    config: resolved.config,
-    method: `skills.workshop.${method}`,
-    params: { agentId: resolved.agentId, ...params },
-  };
-  if (method === "archive" || method === "restore") {
-    // A dispatched mutation may already have committed, so choose the route before sending
-    // and never replay it locally: run here only while no Gateway owns the state lock.
-    const { isImplicitLocalGatewayTarget } = await import("../gateway/call.js");
-    const { acquireGatewayLock } = await import("../infra/gateway-lock.js");
-    const lock = (await isImplicitLocalGatewayTarget({ config: resolved.config }))
-      ? await acquireGatewayLock({
-          allowInTests: true,
-          port: resolveGatewayPort(resolved.config, process.env),
-          role: "sqlite-maintenance",
-          timeoutMs: GATEWAY_SKILLS_OFFLINE_LOCK_TIMEOUT_MS,
-        }).catch(() => undefined)
-      : undefined;
-    if (!lock) {
-      return await callSkillsGateway<T>({
-        ...request,
-        timeoutMs: GATEWAY_SKILLS_WORKSHOP_MUTATION_TIMEOUT_MS,
-      });
-    }
-    try {
-      return await lock.run(loadLocal);
-    } finally {
-      await lock.release();
-    }
-  }
-  try {
-    return await callSkillsGateway<T>(request);
-  } catch (error) {
-    if (!(await canFallbackToImplicitLocalGateway({ config: resolved.config, error }))) {
-      throw error;
-    }
-    return await loadLocal();
-  }
-}
-
-export function registerSkillsCli(program: Command) {
+export async function registerSkillsCli(program: Command, argv: readonly string[] = process.argv) {
   const skills = program
     .command("skills")
     .description("List and inspect available skills")
@@ -307,11 +207,13 @@ export function registerSkillsCli(program: Command) {
     (format: typeof formatSkillsList) =>
     (opts: Parameters<typeof formatSkillsList>[1], command: Command) =>
       runSkillsAction(
-        (report) => format(report, { ...opts, json: hasJsonOutput(opts) }),
+        (report, agentId) => format(report, { ...opts, json: hasJsonOutput(opts) }, agentId),
         resolveOptionFromCommand<string>(command, "agent"),
       );
   const runSkillsList = reportAction(formatSkillsList);
-  setCommandJsonMode(skills, "output", ({ argv, command }) => isSkillsMachineOutput(argv, command));
+  setCommandJsonMode(skills, "output", ({ argv: commandArgv, command }) =>
+    isSkillsMachineOutput(commandArgv, command),
+  );
   registerSkillsLibraryCli(skills);
 
   registerSkillsSearchCli(skills);
@@ -357,7 +259,7 @@ export function registerSkillsCli(program: Command) {
         command: Command,
       ) => {
         try {
-          const target = resolveClawHubTargetWorkspace(command, opts);
+          const target = await resolveClawHubTargetWorkspace(command, opts);
           if (!target) {
             return;
           }
@@ -390,11 +292,7 @@ export function registerSkillsCli(program: Command) {
               }),
               logger: skillInstallLogger,
             });
-            if (!result.ok) {
-              defaultRuntime.error(result.error);
-              defaultRuntime.exit(1);
-              return;
-            }
+            await refreshLocalGatewaySkills(target);
             defaultRuntime.log(
               `Installed ${result.slug} from ${result.source} -> ${result.targetDir}`,
             );
@@ -432,8 +330,12 @@ export function registerSkillsCli(program: Command) {
             defaultRuntime.exit(1);
             return;
           }
+          await refreshLocalGatewaySkills(target);
           defaultRuntime.log(`Installed ${result.slug}@${result.version} -> ${result.targetDir}`);
         } catch (err) {
+          if (err instanceof ExitError) {
+            throw err;
+          }
           defaultRuntime.error(formatErrorMessage(err));
           defaultRuntime.exit(1);
         }
@@ -482,7 +384,7 @@ export function registerSkillsCli(program: Command) {
             defaultRuntime.exit(1);
             return;
           }
-          const target = resolveClawHubTargetWorkspace(command, opts);
+          const target = await resolveClawHubTargetWorkspace(command, opts);
           if (!target) {
             return;
           }
@@ -501,7 +403,11 @@ export function registerSkillsCli(program: Command) {
             }),
             logger: skillInstallLogger,
             config: target.config,
+            signal: getAsyncWorkSignal(),
           });
+          if (results.some((result) => result.ok)) {
+            await refreshLocalGatewaySkills(target);
+          }
           let failed = false;
           for (const result of results) {
             if (!result.ok) {
@@ -519,12 +425,15 @@ export function registerSkillsCli(program: Command) {
               );
               continue;
             }
-            defaultRuntime.log(`${result.slug} already at ${result.version}`);
+            defaultRuntime.log(`Reinstalled ${result.slug}@${result.version}`);
           }
           if (failed) {
             defaultRuntime.exit(1);
           }
         } catch (err) {
+          if (err instanceof ExitError) {
+            throw err;
+          }
           defaultRuntime.error(formatErrorMessage(err));
           defaultRuntime.exit(1);
         }
@@ -559,14 +468,18 @@ export function registerSkillsCli(program: Command) {
         },
         command: Command,
       ) => {
+        const signal = getAsyncWorkSignal();
+        if (signal?.aborted) {
+          return;
+        }
         let exitCode: number | undefined;
         const reportError =
           hasJsonOutput(opts) || opts.card !== true
             ? (message: string) => defaultRuntime.writeJson(formatCliJsonFailure(message))
             : defaultRuntime.error;
         try {
-          const workspace = resolveClawHubTargetWorkspace(command, opts, reportError);
-          if (!workspace) {
+          const workspace = await resolveClawHubTargetWorkspace(command, opts, reportError);
+          if (!workspace || signal?.aborted) {
             return;
           }
           const target = await resolveClawHubSkillVerificationTarget({
@@ -575,6 +488,9 @@ export function registerSkillsCli(program: Command) {
             version: opts.version,
             tag: opts.tag,
           });
+          if (signal?.aborted) {
+            return;
+          }
           if (!target.ok) {
             reportError(target.error);
             exitCode = 1;
@@ -588,7 +504,11 @@ export function registerSkillsCli(program: Command) {
               version: target.version,
               tag: target.tag,
               baseUrl: target.baseUrl,
+              signal,
             });
+            if (signal?.aborted) {
+              return;
+            }
             if (!result.ok) {
               reportError(result.error);
               exitCode = 1;
@@ -602,7 +522,11 @@ export function registerSkillsCli(program: Command) {
                 const card = await fetchClawHubSkillCard({
                   url: cardUrl.url,
                   baseUrl: target.baseUrl,
+                  signal,
                 });
+                if (signal?.aborted) {
+                  return;
+                }
                 defaultRuntime.writeStdout(card.endsWith("\n") ? card : `${card}\n`);
                 exitCode = shouldFailSkillVerification(verification) ? 1 : undefined;
               }
@@ -613,6 +537,12 @@ export function registerSkillsCli(program: Command) {
             }
           }
         } catch (err) {
+          if (signal?.aborted) {
+            return;
+          }
+          if (err instanceof ExitError) {
+            throw err;
+          }
           reportError(formatErrorMessage(err));
           exitCode = 1;
         }
@@ -621,163 +551,6 @@ export function registerSkillsCli(program: Command) {
         }
       },
     );
-
-  const workshop = skills
-    .command("workshop")
-    .description("Inspect, archive, and restore learned Workshop skills")
-    .option("--agent <id>", "Target agent (defaults to cwd-inferred, then default agent)");
-
-  const runWorkshopAction = async <T>(
-    opts: { agent?: string; json?: boolean },
-    command: Command,
-    action: (resolved: ResolvedSkillsWorkspace) => Promise<T>,
-    format: (result: T) => string,
-  ): Promise<void> => {
-    await runCommandWithRuntime(defaultRuntime, async () => {
-      const result = await action(
-        resolveSkillsWorkspace({ agentId: resolveOptionFromCommand<string>(command, "agent") }),
-      );
-      if (hasJsonOutput(opts)) {
-        defaultRuntime.writeJson(result);
-        return;
-      }
-      defaultRuntime.writeStdout(format(result));
-    });
-  };
-
-  workshop
-    .command("list")
-    .description("List learned skills and archived skills")
-    .option("--json", "Output as JSON", false)
-    .action((opts: { json?: boolean; agent?: string }, command: Command) =>
-      runWorkshopAction(
-        opts,
-        command,
-        (resolved) =>
-          callSkillsWorkshop<SkillsWorkshopListResult>(resolved, "list", {}, () =>
-            buildSkillsWorkshopListResult(resolved),
-          ),
-        formatSkillsWorkshopList,
-      ),
-    );
-
-  workshop
-    .command("changes")
-    .description("Show recent learned-skill changes")
-    .option("--limit <n>", "Max changes", (value) => parseStrictPositiveIntOption(value, "--limit"))
-    .option("--json", "Output as JSON", false)
-    .action((opts: { limit?: number; json?: boolean; agent?: string }, command: Command) =>
-      runWorkshopAction(
-        opts,
-        command,
-        (resolved) =>
-          callSkillsWorkshop<SkillsWorkshopChangesResult>(
-            resolved,
-            "changes",
-            opts.limit === undefined ? {} : { limit: opts.limit },
-            async () => ({
-              changes: await listWorkshopChanges(resolved.agentId, { limit: opts.limit }),
-            }),
-          ),
-        formatSkillsWorkshopChanges,
-      ),
-    );
-
-  workshop
-    .command("show")
-    .description("Print a learned skill file")
-    .argument("<name>", "Skill name")
-    .option("--file <path>", "Skill file to print (default SKILL.md)")
-    .option("--version <id>", "Print a saved version instead of the live skill")
-    .option("--json", "Output as JSON", false)
-    .action(
-      (
-        name: string,
-        opts: { file?: string; version?: string; json?: boolean; agent?: string },
-        command: Command,
-      ) =>
-        runWorkshopAction(
-          opts,
-          command,
-          (resolved) =>
-            callSkillsWorkshop<SkillsWorkshopReadResult>(
-              resolved,
-              "read",
-              {
-                name,
-                ...(opts.file ? { filePath: opts.file } : {}),
-                ...(opts.version ? { versionId: opts.version } : {}),
-              },
-              () =>
-                viewWorkshopSkill(resolved.config, resolved.agentId, name, opts.file, opts.version),
-            ),
-          (skill) => (skill.content.endsWith("\n") ? skill.content : `${skill.content}\n`),
-        ),
-    );
-
-  workshop
-    .command("archive")
-    .description("Archive a learned skill so its agent no longer sees it")
-    .argument("<name>", "Skill name")
-    .option("--reason <text>", "Why the skill is archived")
-    .option("--json", "Output as JSON", false)
-    .action(
-      (name: string, opts: { reason?: string; json?: boolean; agent?: string }, command: Command) =>
-        runWorkshopAction(
-          opts,
-          command,
-          (resolved) =>
-            callSkillsWorkshop<SkillsWorkshopChangeResult>(
-              resolved,
-              "archive",
-              { name, ...(opts.reason ? { reason: opts.reason } : {}) },
-              async () => ({
-                change: await archiveWorkshopSkill(
-                  { config: resolved.config, agentId: resolved.agentId, actor: "user" },
-                  { name, reason: opts.reason },
-                ),
-              }),
-            ),
-          ({ change }) =>
-            `Archived ${change.skillName}. Undo with: ${formatCliCommand(`openclaw skills workshop restore ${change.skillName}`)}\n`,
-        ),
-    );
-
-  workshop
-    .command("restore")
-    .description("Restore an archived skill or a saved version")
-    .argument("<name>", "Skill name")
-    .option("--version <id>", "Version to restore (default newest)")
-    .option("--json", "Output as JSON", false)
-    .action(
-      (
-        name: string,
-        opts: { version?: string; json?: boolean; agent?: string },
-        command: Command,
-      ) =>
-        runWorkshopAction(
-          opts,
-          command,
-          (resolved) =>
-            callSkillsWorkshop<SkillsWorkshopChangeResult>(
-              resolved,
-              "restore",
-              { name, ...(opts.version ? { versionId: opts.version } : {}) },
-              async () => ({
-                change: await restoreWorkshopSkill(
-                  { config: resolved.config, agentId: resolved.agentId, actor: "user" },
-                  { name, versionId: opts.version },
-                ),
-              }),
-            ),
-          ({ change }) => `Restored ${change.skillName}.\n`,
-        ),
-    );
-
-  for (const command of workshop.commands) {
-    command.option("--agent <id>", "Target agent (defaults to cwd-inferred, then default agent)");
-  }
-  applyParentDefaultHelpAction(workshop);
 
   skills
     .command("list")
@@ -795,19 +568,50 @@ export function registerSkillsCli(program: Command) {
     .option("--json", "Output as JSON", false)
     .option("--agent <id>", "Target agent workspace (defaults to cwd-inferred, then default agent)")
     .action(async (name: string, opts: { json?: boolean; agent?: string }, command: Command) => {
+      const signal = getAsyncWorkSignal();
       let skillFound = false;
       await runSkillsAction(
-        (report) => {
+        (report, agentId) => {
           skillFound = resolveSkillStatusEntry(report.skills, name) !== null;
-          return formatSkillInfo(report, name, {
-            ...opts,
-            json: hasJsonOutput(opts),
-          });
+          return formatSkillInfo(report, name, { json: hasJsonOutput(opts) }, agentId);
         },
         resolveOptionFromCommand<string>(command, "agent"),
       );
-      if (!skillFound) {
+      if (!skillFound && !signal?.aborted) {
         defaultRuntime.exit(1);
+      }
+    });
+
+  skills
+    .command("lint")
+    .description("Find missing file references in a local agent’s skills")
+    .argument(
+      "[project-directory]",
+      "Include skills and source files from this execution workspace",
+    )
+    .option("--agent <id>", "Select the agent whose skills to lint")
+    .option("--json", "Output as JSON", false)
+    .action(async (directory: string | undefined, opts: { json?: boolean }, command: Command) => {
+      const { lintAgentSkills } = await import("./skills-lint.js");
+      const report = await lintAgentSkills(
+        resolveOptionFromCommand<string>(command, "agent"),
+        directory,
+      );
+      const { skills: count, findings } = report;
+      if (hasJsonOutput(opts)) {
+        defaultRuntime.writeJson(report);
+      } else {
+        const lines = findings.map(
+          ({ skill, file, line, target }) => terminalText`${skill} (${file}:${line}): ${target}`,
+        );
+        const missing = findings.length
+          ? `${findings.length} missing file reference${findings.length === 1 ? "" : "s"}.`
+          : "No missing file references.";
+        lines.push(`Checked ${count} skill${count === 1 ? "" : "s"}. ${missing}`);
+        defaultRuntime.writeStdout(lines.join("\n") + "\n");
+      }
+      if (findings.length) {
+        exitCliAfterOutput(defaultRuntime, 1);
       }
     });
 
@@ -819,5 +623,40 @@ export function registerSkillsCli(program: Command) {
     .action(reportAction(formatSkillsCheck));
 
   skills.action(runSkillsList);
+  await registerSkillsPluginSubcommands(program, skills, argv);
 }
-/* oxlint-disable max-lines -- TODO: split this grandfathered oversized file. */
+
+/**
+ * Plugins add subcommand groups under `skills` (manifest `activation.onCommands`). Built-ins
+ * and completion never load the plugin runtime; bare `skills --help` lists plugin groups.
+ */
+async function registerSkillsPluginSubcommands(
+  program: Command,
+  skills: Command,
+  argv: readonly string[],
+): Promise<void> {
+  const { resolveCliArgvInvocation } = await import("./argv-invocation.js");
+  const { commandPath } = resolveCliArgvInvocation([...argv]);
+  if (
+    commandPath[0] !== "skills" ||
+    skills.commands.some((command) => command.name() === commandPath[1])
+  ) {
+    return;
+  }
+  const { hasFlag } = await import("./argv.js");
+  const parentHelp =
+    commandPath.length === 1 && (hasFlag([...argv], "--help") || hasFlag([...argv], "-h"));
+  if (commandPath.length === 1 && !parentHelp) {
+    return; // Bare skills runs the built-in inventory, just like skills list.
+  }
+  const { withConsoleLogsRoutedToStderrForJson } = await import("./json-output-mode.js");
+  const { registerPluginCliCommandsFromValidatedConfig } = await import("../plugins/cli.js");
+  await withConsoleLogsRoutedToStderrForJson(
+    argv,
+    async () =>
+      await registerPluginCliCommandsFromValidatedConfig(program, undefined, undefined, {
+        mode: parentHelp ? "metadata" : "lazy",
+        primary: "skills",
+      }),
+  );
+}

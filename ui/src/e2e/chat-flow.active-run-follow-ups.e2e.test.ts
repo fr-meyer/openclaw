@@ -59,7 +59,7 @@ suite.define(() => {
       sessionInfo,
     });
     await page.goto(`${suite.server.baseUrl}chat`);
-    const stop = page.getByRole("button", { name: "Stop generating" });
+    const stop = page.getByRole("button", { name: "Stop", exact: true });
     await stop.waitFor();
     const steerText = "Keep the numbers in metrics.json, not USER.md.";
     await gateway.deferNext("chat.send");
@@ -178,7 +178,7 @@ suite.define(() => {
       await page.getByRole("button", { name: "Send message" }).click();
 
       await gateway.waitForRequest("chat.send");
-      await page.getByRole("button", { name: "Stop generating" }).waitFor({ timeout: 10_000 });
+      await page.getByRole("button", { name: "Stop", exact: true }).waitFor({ timeout: 10_000 });
 
       const queuedPrompt = "queue this on the server";
       await page.locator(".agent-chat__composer-combobox textarea").fill(queuedPrompt);
@@ -229,9 +229,9 @@ suite.define(() => {
       const configPatchesBefore = (await gateway.getRequests("config.patch")).length;
       await page.locator("[data-settings-follow-up-mode]").selectOption("queue");
       await waitForRequests(gateway, "config.patch", configPatchesBefore + 1);
-      const shortcut = page.locator("[data-settings-send-shortcut]");
-      await shortcut.selectOption("enter");
-      expect(await shortcut.inputValue()).toBe("enter");
+      const shortcut = page.locator('[data-test-id="send-shortcut-enter"]');
+      await shortcut.click();
+      await expect.poll(() => shortcut.locator("input").isChecked()).toBe(true);
       await page.goto(`${suite.server.baseUrl}chat`);
 
       const composer = page.locator(".agent-chat__composer-combobox textarea");
@@ -239,7 +239,7 @@ suite.define(() => {
         .locator(".chat-tool-msg-summary")
         .getByRole("img", { name: "exec", exact: true })
         .waitFor();
-      await page.getByRole("button", { name: "Stop generating" }).waitFor();
+      await page.getByRole("button", { name: "Stop", exact: true }).waitFor();
       let agentSequence = 0;
       const commentaryText = "The active commentary stays visible.";
       await gateway.emitGatewayEvent("agent", {
@@ -520,6 +520,7 @@ suite.define(() => {
       };
       const sessionInfo = { activeRunIds: [runId], hasActiveRun: true, key: "agent:main:main" };
       const gateway = await installMockGateway(page, {
+        subscriptionInitialHistory: false,
         historyMessages: [userMessage],
         inFlightRun: { runId, startedAt, text: "" },
         sessionInfo,
@@ -565,7 +566,7 @@ suite.define(() => {
         await gateway.waitForRequest("chat.startup", { after: startupsBefore });
         await gateway.resolveDeferred("chat.startup");
         await transcript.getByText(steerText, { exact: true }).waitFor();
-        await page.getByRole("button", { name: "Stop generating" }).waitFor();
+        await page.getByRole("button", { name: "Stop", exact: true }).waitFor();
         if (historyOrder === "before") {
           await emitSteer();
         }
@@ -628,6 +629,7 @@ suite.define(() => {
     };
     const sessionInfo = { activeRunIds: [runId], hasActiveRun: true, key: "agent:main:main" };
     const gateway = await installMockGateway(page, {
+      subscriptionInitialHistory: false,
       historyMessages: [userMessage],
       inFlightRun: { runId, startedAt, text: "" },
       sessionInfo,
@@ -737,7 +739,7 @@ suite.define(() => {
       await gateway.waitForRequest("chat.startup", { after: startupsBefore });
       await gateway.resolveDeferred("chat.startup");
       await transcript.getByText(commentaryText, { exact: true }).waitFor();
-      await page.getByRole("button", { name: "Stop generating" }).waitFor();
+      await page.getByRole("button", { name: "Stop", exact: true }).waitFor();
       await emitDelta(afterText);
 
       try {
@@ -803,14 +805,14 @@ suite.define(() => {
     try {
       await page.goto(`${suite.server.baseUrl}settings/appearance`);
       await page.locator("[data-settings-follow-up-mode]").selectOption("queue");
-      await page.locator("[data-settings-send-shortcut]").selectOption("modifier-enter");
+      await page.locator('[data-test-id="send-shortcut-modifier-enter"]').click();
       await page.goto(`${suite.server.baseUrl}chat`);
 
       const composer = page.locator(".agent-chat__composer-combobox textarea");
       await composer.fill("keep the modifier shortcut run active");
       await page.getByRole("button", { name: "Send message" }).click();
       await gateway.waitForRequest("chat.send");
-      await page.getByRole("button", { name: "Stop generating" }).waitFor({ timeout: 10_000 });
+      await page.getByRole("button", { name: "Stop", exact: true }).waitFor({ timeout: 10_000 });
 
       const queuedText = "leave this modifier follow-up queued";
       await composer.fill(queuedText);
@@ -832,7 +834,7 @@ suite.define(() => {
     try {
       await page.goto(`${suite.server.baseUrl}settings/appearance`);
       await page.locator("[data-settings-follow-up-mode]").selectOption("steer");
-      await page.locator("[data-settings-send-shortcut]").selectOption("enter");
+      await page.locator('[data-test-id="send-shortcut-enter"]').click();
       await page.goto(`${suite.server.baseUrl}chat`);
 
       const composer = page.locator(".agent-chat__composer-combobox textarea");
@@ -840,7 +842,7 @@ suite.define(() => {
       await page.getByRole("button", { name: "Send message" }).click();
       const initial = requireRecord((await gateway.waitForRequest("chat.send")).params);
       const activeRunId = requireString(initial.idempotencyKey, "initial accepted run");
-      await page.getByRole("button", { name: "Stop generating" }).waitFor({ timeout: 10_000 });
+      await page.getByRole("button", { name: "Stop", exact: true }).waitFor({ timeout: 10_000 });
 
       // Establish delivery before disconnect; the follow-up is the only unsent turn.
       const acceptedSession = {
@@ -884,15 +886,23 @@ suite.define(() => {
   it("sends a queued follow-up after an exact terminal session publication", async () => {
     const context = await suite.newBrowserContext(createControlUiE2eContextOptions());
     const page = await context.newPage();
+    const sessionInfo = {
+      key: "agent:main:main",
+      sessionId: "session:agent:main:main",
+      kind: "direct",
+      label: "Main",
+      updatedAt: Date.now(),
+      hasActiveRun: false,
+      status: "done",
+    };
     const gateway = await installMockGateway(page, {
-      sessionInfo: { hasActiveRun: false, status: "done" },
+      sessionKey: sessionInfo.key,
+      sessionInfo,
       methodResponses: {
         "sessions.list": {
           cases: [
-            {
-              match: { spawnedBy: "agent:main:main" },
-              response: chatSessionListResponse([]),
-            },
+            { match: { spawnedBy: sessionInfo.key }, response: chatSessionListResponse([]) },
+            { response: chatSessionListResponse([sessionInfo]) },
           ],
         },
       },
@@ -911,7 +921,7 @@ suite.define(() => {
       const initialSendParams = requireRecord(initialSend.params);
       const activeRunId = requireString(initialSendParams.idempotencyKey, "active chat run id");
       const activeSessionKey = requireString(initialSendParams.sessionKey, "active session key");
-      await page.getByRole("button", { name: "Stop generating" }).waitFor({ timeout: 10_000 });
+      await page.getByRole("button", { name: "Stop", exact: true }).waitFor({ timeout: 10_000 });
 
       const followUp = "send after the missed terminal event";
       await composer.fill(followUp);

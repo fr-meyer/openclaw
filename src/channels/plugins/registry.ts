@@ -27,6 +27,7 @@ export function getLoadedChannelPlugin(id: ChannelId): AnyChannelPlugin | undefi
 export function resolveChannelPluginRegistration(
   id: ChannelId,
   options: { loadedOnly?: boolean } = {},
+  requestScope = getPluginRuntimeGatewayRequestScope(),
 ):
   | {
       plugin: AnyChannelPlugin;
@@ -43,13 +44,13 @@ export function resolveChannelPluginRegistration(
   }
   // Resolve implementation and provenance together. Loaded overrides win and
   // must never borrow bundled authority from the fallback with the same id.
-  const scopedRegistry = getPluginRuntimeGatewayRequestScope()?.pluginRegistry;
+  const scopedRegistry = requestScope?.pluginRegistry;
   const scopedEntry = scopedRegistry
     ? getLoadedChannelPluginEntryById(resolvedId, scopedRegistry)
     : undefined;
   const loadedEntry = scopedEntry ?? getLoadedChannelPluginEntryById(resolvedId);
   if (loadedEntry) {
-    const origin = normalizeOptionalString(loadedEntry.origin) ?? undefined;
+    const origin = normalizeOptionalString(loadedEntry.origin);
     return {
       plugin: loadedEntry.plugin,
       ...(loadedEntry.resolveChannelRuntime

@@ -47,7 +47,9 @@ for (const format of ["mjs", "cjs"]) {
     const parent = {
       postMessage(tuple) {
         sent.push(tuple);
-        if (tuple[0] !== 1) return;
+        if (tuple[0] !== 1) {
+          return;
+        }
         const frame = tuple[1];
         const data = refusal
           ? { code: 4000, message: "synthetic refusal" }
@@ -80,7 +82,9 @@ for (const format of ["mjs", "cjs"]) {
         listeners.set(name, callback);
       },
       removeEventListener(name, callback) {
-        if (listeners.get(name) === callback) listeners.delete(name);
+        if (listeners.get(name) === callback) {
+          listeners.delete(name);
+        }
       },
     };
     globalThis.document = { referrer: "https://discord.com" };
@@ -139,11 +143,11 @@ for (const format of ["mjs", "cjs"]) {
             pathToFileURL(join(dirname(packageRequire.resolve("zod/package.json")), "index.js"))
               .href
           );
-    assert.equal(packageRequire("zod/package.json").version, "4.6.6");
+    assert.equal(packageRequire("zod/package.json").version, "4.6.7");
     assert.equal(parser.ZodType, official.ZodType);
     assert.equal(parser.ZodObject, official.ZodObject);
     const { Common } = await load("index");
-    assert.ok(Common.ReceiveFramePayload._zod);
+    assert.ok(Reflect.get(Common.ReceiveFramePayload, "_zod"));
   });
   test(`Discord ${format}: generated bounded schema rejects before visiting excess items`, async () => {
     const { GetRelationshipsResponseSchema } = await load("generated/schemas");
@@ -154,7 +158,9 @@ for (const format of ["mjs", "cjs"]) {
     let itemReads = 0;
     const size = new Proxy([1, 2, 3], {
       get(target, key, receiver) {
-        if (typeof key === "string" && /^(0|[1-9][0-9]*)$/.test(key)) itemReads++;
+        if (typeof key === "string" && /^(0|[1-9][0-9]*)$/.test(key)) {
+          itemReads++;
+        }
         return Reflect.get(target, key, receiver);
       },
     });
@@ -207,7 +213,9 @@ for (const format of ["mjs", "cjs"]) {
       fallbackTransform: () => ({}),
       sendCommand: async (payload) => {
         calls.push(payload);
-        if (payload.args.newField) throw new SDKError(RPCErrorCodes.INVALID_PAYLOAD);
+        if (payload.args.newField) {
+          throw new SDKError(RPCErrorCodes.INVALID_PAYLOAD);
+        }
         return { cmd: "AUTHORIZE", evt: null, nonce: "fixture", data: { code: "fixture" } };
       },
     });

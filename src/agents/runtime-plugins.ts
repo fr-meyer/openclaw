@@ -17,6 +17,7 @@ import { ensureGlobalHookRunner } from "../plugins/hook-runner-global.js";
 import { extractPluginInstallRecordsFromInstalledPluginIndex } from "../plugins/installed-plugin-index-install-records.js";
 import {
   acquirePluginRegistryForInspection,
+  loadOpenClawPluginsAsync,
   loadPluginRegistryHandle,
   type PluginLoadOptions,
 } from "../plugins/loader.js";
@@ -27,6 +28,7 @@ import {
 } from "../plugins/plugin-invocation-scope.js";
 import { loadPluginMetadataSnapshot } from "../plugins/plugin-metadata-snapshot.js";
 import type { PluginMetadataSnapshot } from "../plugins/plugin-metadata-snapshot.types.js";
+import { inheritPreparedSyntheticAuthScope } from "../plugins/provider-synthetic-auth.js";
 import { getPluginRegistryInspectionResources } from "../plugins/registry-inspection-resources.js";
 import {
   bindPluginRegistryGatewayOwner,
@@ -65,8 +67,8 @@ type AgentRuntimePluginRegistryParams = {
   /** Live Gateway registry whose unchanged instances this load borrows instead of loading. */
   borrowRegistry?: PluginRegistry;
   selections?: readonly AgentHarnessPluginSelection[];
-  /** Config-wide harness runtimes carried by a prepared lifecycle batch. */
-  configuredHarnessRuntimes?: readonly string[];
+  /** Read config-wide harnesses from the prepared batch only for plans that select them. */
+  getConfiguredHarnessRuntimes?: () => readonly string[];
   /** Lifecycle-owned selection; standalone/direct generations stay source-default. */
   preferBuiltPluginArtifacts?: boolean;
   metadataSnapshot?: PluginMetadataSnapshot;
@@ -78,12 +80,10 @@ function resolveAgentRuntimePluginRegistryLoad(
 ): PluginLoadOptions {
   const loadOptions: PluginLoadOptions = {
     config: params.config,
+    metadataSnapshot: params.metadataSnapshot,
     activationSourceConfig: params.config && projectConfigOntoRuntimeSourceSnapshot(params.config),
     env: params.env,
-    workspaceDir:
-      typeof params.workspaceDir === "string" && params.workspaceDir.trim()
-        ? resolveUserPath(params.workspaceDir)
-        : undefined,
+    workspaceDir: params.workspaceDir?.trim() ? resolveUserPath(params.workspaceDir) : undefined,
     runtimeOptions: params.allowGatewaySubagentBinding
       ? { allowGatewaySubagentBinding: true }
       : undefined,
@@ -115,6 +115,7 @@ function resolveAgentRuntimePluginRegistryLoad(
               (activePluginIds.length > 0 ? activePluginIds : undefined))));
   const plan = resolveAgentRuntimePluginLoadPlan({
     config: params.config,
+    activationSourceConfig: loadOptions.activationSourceConfig,
     workspaceDir: workspaceDir ?? process.cwd(),
     basePluginIds: startupPluginIds,
     selections: resolveAgentRuntimePluginSelections(
@@ -122,7 +123,7 @@ function resolveAgentRuntimePluginRegistryLoad(
       params.selections ?? [],
       params.purpose === "model-catalog" || params.purpose === "isolated-completion"
         ? []
-        : params.configuredHarnessRuntimes,
+        : params.getConfiguredHarnessRuntimes?.(),
     ),
     metadataSnapshot,
     ...(params.purpose ? { purpose: params.purpose } : {}),
@@ -138,11 +139,13 @@ function resolveAgentRuntimePluginRegistryLoad(
     // SAFETY: Typed config inputs project only the planner's plugin-policy edits onto authored config.
     activationSourceConfig = projectedSource as OpenClawConfig;
   }
+  inheritPreparedSyntheticAuthScope(params.config, plan.config);
   return {
     ...loadOptions,
     config: plan.config,
     activationSourceConfig,
     workspaceDir,
+    metadataSnapshot,
     discovery: metadataSnapshot.discovery,
     installRecords: extractPluginInstallRecordsFromInstalledPluginIndex(metadataSnapshot.index),
     manifestRegistry: metadataSnapshot.manifestRegistry,
@@ -184,50 +187,41 @@ function adoptAgentRuntimeRegistrations(
   if (params.purpose === "model-catalog" || params.purpose === "isolated-completion") {
     return { registry: pluginRegistry };
   }
-  const channelRegistry =
+  const canAdoptGatewayRegistrations =
     params.allowGatewaySubagentBinding === true &&
-    (params.env === undefined || params.env === process.env)
-      ? adoptRuntimeChannelRegistrations(pluginRegistry, channelSource)
-      : pluginRegistry;
+    (params.env === undefined || params.env === process.env);
+  const channelRegistry = canAdoptGatewayRegistrations
+    ? adoptRuntimeChannelRegistrations(pluginRegistry, channelSource)
+    : pluginRegistry;
   const requestRegistry = getPluginRuntimeGatewayRequestScope()?.pluginRegistry;
   const toolDonor = requestRegistry && getPluginRegistryGatewayOwner(requestRegistry)?.current();
   const toolRegistry =
-    toolDonor &&
-    config &&
-    params.allowGatewaySubagentBinding === true &&
-    (params.env === undefined || params.env === process.env)
+    toolDonor && config && canAdoptGatewayRegistrations
       ? adoptRuntimeToolRegistrations(channelRegistry, toolDonor, config)
       : channelRegistry;
-  if (!activeRegistry) {
-    return {
-      registry: bindAdmittingGateway(bindPluginRegistryResourceOwner(toolRegistry, pluginRegistry)),
-      ...(toolRegistry !== channelRegistry ? { toolDonor } : {}),
-    };
-  }
-  const memoryRegistry =
-    params.metadataSnapshot &&
-    params.workspaceDir &&
-    config &&
-    getActivePluginRegistryWorkspaceDir() === resolveUserPath(params.workspaceDir)
-      ? adoptRuntimeMemoryRegistrations(toolRegistry, activeRegistry, config)
-      : toolRegistry;
-  const registry = bindPluginRegistryResourceOwner(
-    adoptRuntimeWidgetPresenterRegistrations(
+  let registry = toolRegistry;
+  if (activeRegistry) {
+    const memoryRegistry =
+      params.metadataSnapshot &&
+      params.workspaceDir &&
+      config &&
+      getActivePluginRegistryWorkspaceDir() === resolveUserPath(params.workspaceDir)
+        ? adoptRuntimeMemoryRegistrations(toolRegistry, activeRegistry, config)
+        : toolRegistry;
+    registry = adoptRuntimeWidgetPresenterRegistrations(
       adoptRuntimeContextEngineRegistrations(
-        config &&
-          params.allowGatewaySubagentBinding === true &&
-          (params.env === undefined || params.env === process.env)
+        config && canAdoptGatewayRegistrations
           ? adoptRuntimeDecisionProviders(memoryRegistry, activeRegistry, config)
           : memoryRegistry,
         activeRegistry,
       ),
       activeRegistry,
-    ),
-    pluginRegistry,
-  );
+    );
+  }
+  bindPluginRegistryResourceOwner(registry, pluginRegistry);
   return {
     registry: bindAdmittingGateway(registry),
-    ...(registry !== pluginRegistry ? { donor: activeRegistry } : {}),
+    ...(activeRegistry && registry !== pluginRegistry ? { donor: activeRegistry } : {}),
     ...(toolRegistry !== channelRegistry ? { toolDonor } : {}),
   };
 }
@@ -275,7 +269,7 @@ export async function acquireAgentRuntimePluginRegistry(
       channelSource,
     );
     // Fence replacement before adopting donors, including the await back to the build owner.
-    releaseWork = retainRuntimePluginWork([registry]);
+    releaseWork = retainRuntimePluginWork([registry], "registry-construction");
     const primaryResources = getPluginRegistryInspectionResources(acquired.registry);
     if (!primaryResources) {
       throw new Error("Acquired prepared registry has no registration resource owner");
@@ -338,6 +332,27 @@ export function loadAgentRuntimePluginRegistryHandle(
     .registry;
 }
 
+/** Async hosts keep cached registry ownership while awaiting cold database admission. */
+export async function loadAgentRuntimePluginRegistryHandleAsync(
+  params: AgentRuntimePluginRegistryParams,
+  onPrimaryRegistry?: (registry: PluginRegistry) => void,
+): Promise<PluginRegistry> {
+  const loadOptions = resolveAgentRuntimePluginRegistryLoad(params);
+  const reusable = reusableAgentRuntimeRegistry(params, loadOptions);
+  if (reusable) {
+    onPrimaryRegistry?.(reusable);
+    return bindAdmittingGateway(reusable);
+  }
+  const load = () => loadOpenClawPluginsAsync({ ...loadOptions, activate: false });
+  const channelSource = captureRuntimeChannelSource(getActivePluginRegistry());
+  const pluginRegistry = await (params.metadataSnapshot
+    ? withPluginMetadataSnapshotScope(params.metadataSnapshot, load)
+    : load());
+  onPrimaryRegistry?.(pluginRegistry);
+  return adoptAgentRuntimeRegistrations(pluginRegistry, params, loadOptions.config, channelSource)
+    .registry;
+}
+
 /** Binds a scoped plugin generation when a direct host has no Gateway owner. */
 export async function withAgentPluginRegistry<T>(params: {
   config: OpenClawConfig;
@@ -366,7 +381,9 @@ export async function withAgentPluginRegistry<T>(params: {
       : { metadataSnapshot: loadPluginMetadataSnapshot(params) }),
   });
   // The resolver inherits request or configured scope; an empty override drops hook-only plugins.
-  const pluginRegistry = loadAgentRuntimePluginRegistryHandle({
+  // Gateway ingress runs land here too: load incrementally so a cold registry never holds the
+  // shared event loop for the whole plugin set.
+  const pluginRegistry = await loadAgentRuntimePluginRegistryHandleAsync({
     config: params.config,
     env: context.env,
     metadataSnapshot: context.metadataSnapshot,

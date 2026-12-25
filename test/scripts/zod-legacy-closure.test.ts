@@ -17,12 +17,9 @@ import {
 } from "../../scripts/pre-commit/pnpm-audit-prod.mjs";
 
 const ROOT = fileURLToPath(new URL("../../", import.meta.url));
-const A2UI_VERSION = "0.12.0";
-const ZOD_VERSION = "4.6.6";
+const ZOD_VERSION = "4.6.7";
 const PATCHED_OWNERS = {
-  "zod@4.6.6": "patches/zod@4.6.6.patch",
-  [`@a2ui/lit@${A2UI_VERSION}`]: `patches/@a2ui__lit@${A2UI_VERSION}.patch`,
-  [`@a2ui/web_core@${A2UI_VERSION}`]: `patches/@a2ui__web_core@${A2UI_VERSION}.patch`,
+  "zod@4.6.7": "patches/zod@4.6.7.patch",
   "@discord/embedded-app-sdk@2.5.0": "patches/@discord__embedded-app-sdk@2.5.0.patch",
 };
 const read = (file: string) => readFileSync(path.join(ROOT, file), "utf8");
@@ -42,12 +39,12 @@ function syntheticLock(edge: string, section = "dependencies") {
 importers:
   .:
     dependencies:
-      zod: {version: 4.6.6(patch_hash=fixed)}
+      zod: {version: 4.6.7(patch_hash=fixed)}
   extensions/fixture:
     ${section}:
       carrier: {version: 1.0.0}
 snapshots:
-  zod@4.6.6(patch_hash=fixed): {}
+  zod@4.6.7(patch_hash=fixed): {}
   carrier@1.0.0:
     optionalDependencies:
       ${edge}
@@ -102,17 +99,15 @@ describe("reviewed legacy Zod closure", () => {
     for (const file of ["package.json", "extensions/canvas/package.json"]) {
       const manifest = JSON.parse(read(file));
       const dependencies = { ...manifest.dependencies, ...manifest.devDependencies };
-      expect(dependencies["@a2ui/lit"]).toBe(A2UI_VERSION);
-      expect(dependencies["@a2ui/web_core"]).toBe(A2UI_VERSION);
+      expect(dependencies["@a2ui/lit"]).toBeUndefined();
+      expect(dependencies["@a2ui/web_core"]).toBeUndefined();
     }
     expect(
       JSON.parse(read("extensions/discord/package.json")).dependencies["@discord/embedded-app-sdk"],
     ).toBe("2.5.0");
-    expect(workspace.overrides[`@a2ui/lit@${A2UI_VERSION}>zod`]).toBe(ZOD_VERSION);
-    expect(workspace.overrides[`@a2ui/web_core@${A2UI_VERSION}>zod`]).toBe(ZOD_VERSION);
-    expect(workspace.overrides[`@a2ui/web_core@${A2UI_VERSION}>zod-to-json-schema`]).toBe("-");
     expect(workspace.overrides["@discord/embedded-app-sdk@2.5.0>zod"]).toBe(ZOD_VERSION);
-    expect(workspace.overrides["zod-to-json-schema@3.25.2>zod"]).toBe("^3.25.28 || ^4");
+    expect(workspace.overrides["zod-to-json-schema@3.25.2>zod"]).toBeUndefined();
+    expect(lock.overrides["zod-to-json-schema@3.25.2>zod"]).toBeUndefined();
     expect(workspace.overrides["zod-to-json-schema"]).toBeUndefined();
     for (const [specifier, filename] of Object.entries(PATCHED_OWNERS)) {
       expect(workspace.patchedDependencies[specifier]).toBe(filename);
@@ -135,13 +130,7 @@ describe("reviewed legacy Zod closure", () => {
       }
     }
     for (const [key, snapshot] of Object.entries(lock.snapshots)) {
-      if (parseSnapshotKey(key).packageName === "@a2ui/web_core") {
-        expect(
-          (snapshot as { dependencies?: Record<string, string> }).dependencies?.[
-            "zod-to-json-schema"
-          ],
-        ).toBeUndefined();
-      }
+      expect(parseSnapshotKey(key).packageName).not.toMatch(/^@a2ui\//);
       if (parseSnapshotKey(key).packageName === "zod-to-json-schema") {
         expect((snapshot as { dependencies: Record<string, string> }).dependencies.zod).toContain(
           ZOD_VERSION,

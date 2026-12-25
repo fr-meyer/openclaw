@@ -1,12 +1,16 @@
 import { asOptionalRecord } from "@openclaw/normalization-core/record-coerce";
+import { extractEmbeddingUsage } from "../../../llm-core/src/usage-cost.js";
+import { resolveAzureApiVersionRequestTarget } from "./azure-api-version-request.js";
 import { readEmbeddingVectors } from "./embedding-vectors.js";
 import {
   addEmbeddingErrorContext,
   debugEmbeddingsLog,
   embeddingResponseLogMeta,
 } from "./embeddings-debug.js";
+import type { EmbeddingProviderCallOptions } from "./embeddings.types.js";
 import type { SsrFPolicy } from "./openclaw-runtime-network.js";
 import { postJson } from "./post-json.js";
+import type { RemoteEmbeddingRequestAuth } from "./remote-http.js";
 
 /** POST an embedding request and return validated vectors in request order. */
 export async function fetchRemoteEmbeddingVectors(params: {
@@ -14,7 +18,9 @@ export async function fetchRemoteEmbeddingVectors(params: {
   headers: Record<string, string>;
   ssrfPolicy?: SsrFPolicy;
   fetchImpl?: typeof fetch;
+  resolveRequestHeaders?: RemoteEmbeddingRequestAuth;
   signal?: AbortSignal;
+  onUsage?: EmbeddingProviderCallOptions["onUsage"];
   body: unknown;
   errorPrefix: string;
 }): Promise<number[][]> {
@@ -24,8 +30,10 @@ export async function fetchRemoteEmbeddingVectors(params: {
   const errorPrefix = `${params.errorPrefix} (model: ${model}, batch size: ${inputCount ?? "unknown"})`;
   const context = { context: errorPrefix, inputCount };
   debugEmbeddingsLog("memory embeddings: remote request", context);
+  const target = resolveAzureApiVersionRequestTarget(params);
   return await postJson({
     ...params,
+    ...target,
     mapResponseError: (error) => addEmbeddingErrorContext(error, params.errorPrefix, errorPrefix),
     onResponse: (res) => {
       debugEmbeddingsLog("memory embeddings: remote response", {
@@ -35,7 +43,9 @@ export async function fetchRemoteEmbeddingVectors(params: {
     },
     parse: (payload) => {
       const data = asOptionalRecord(payload)?.data;
-      return readEmbeddingVectors(data, inputCount, errorPrefix);
+      const vectors = readEmbeddingVectors(data, inputCount, errorPrefix);
+      params.onUsage?.(extractEmbeddingUsage(payload));
+      return vectors;
     },
   });
 }

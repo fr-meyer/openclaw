@@ -1,8 +1,9 @@
 import {
   buildMentionRegexes,
+  projectChannelCommandText,
+  trimChannelCommandSource,
   classifyChannelInboundEvent,
   formatMediaPlaceholderText,
-  formatLocationText,
   implicitMentionKindWhen,
   logInboundDrop,
   matchesMentionWithExplicit,
@@ -40,24 +41,26 @@ import type {
 } from "./bot-message-context.types.js";
 import {
   buildSenderName,
-  extractTelegramLocation,
   getTelegramTextParts,
+  joinTelegramTextParts,
+  resolveTelegramNonTextBody,
   hasLeadingBotCommandAddressedToOtherBot,
-  hasBotMentionInText,
   hasBotMention,
   resolveTelegramPrimaryMedia,
   resolveTelegramRichMessagePlaceholder,
-  resolveTelegramRichMessageText,
 } from "./bot/body-helpers.js";
 import {
   buildTelegramGroupPeerId,
   buildTelegramInboundOriginTarget,
   type TelegramThreadSpec,
 } from "./bot/helpers.js";
-import { renderTelegramTextEntities } from "./bot/inbound-text-entities.js";
+import { renderTelegramCommandSource } from "./bot/inbound-text-entities.js";
 import type { TelegramContext } from "./bot/types.js";
 import { resolveTelegramDirectPeerId } from "./dm-session-key.js";
-import { isTelegramForumServiceMessage } from "./forum-service-message.js";
+import {
+  isTelegramForumServiceMessage,
+  isTelegramForumTopicTitleUpdate,
+} from "./forum-service-message.js";
 import { resolveTelegramGroupIngestEnabled } from "./group-config-helpers.js";
 import {
   resolveTelegramCommandIngressAuthorization,
@@ -131,6 +134,13 @@ export async function resolveTelegramInboundBody(params: {
     providerPolicy: providerMentionPatterns,
   });
   const messageTextParts = getTelegramTextParts(msg);
+  const executableSource = trimChannelCommandSource(
+    renderTelegramCommandSource(
+      messageTextParts.text,
+      messageTextParts.entities,
+      (options?.preparedCommandSource ?? messageTextParts.commandSource)?.ranges,
+    ),
+  );
   if (botUsername && hasLeadingBotCommandAddressedToOtherBot(msg, botUsername)) {
     logInboundDrop({
       log: logVerbose,
@@ -141,9 +151,13 @@ export async function resolveTelegramInboundBody(params: {
     return null;
   }
   const allowForCommands = isGroup ? effectiveGroupAllow : effectiveDmAllow;
-  const hasControlCommandInMessage = hasControlCommand(messageTextParts.text, cfg, {
-    botUsername,
-  });
+  const hasControlCommandInMessage = hasControlCommand(
+    projectChannelCommandText(executableSource),
+    cfg,
+    {
+      botUsername,
+    },
+  );
   const commandGate = await resolveTelegramCommandIngressAuthorization({
     accountId: accountId ?? "default",
     cfg,
@@ -192,22 +206,22 @@ export async function resolveTelegramInboundBody(params: {
     formattedStickerDescription = `[Sticker${stickerContext ? ` ${stickerContext}` : ""}] ${cachedStickerDescription}`;
   }
 
-  const locationData = extractTelegramLocation(msg);
-  const locationText = locationData ? formatLocationText(locationData) : undefined;
-  const rawText = renderTelegramTextEntities(
-    messageTextParts.text,
-    messageTextParts.entities,
-  ).trim();
-  const richText = resolveTelegramRichMessageText(msg);
-  const hasUserText = Boolean(rawText || locationText);
-  let rawBody = [rawText, locationText].filter(Boolean).join("\n").trim();
+  const nonTextBody = resolveTelegramNonTextBody(msg);
+  const rawText = executableSource.text;
+  // Only text and locations participate in the audio transcription preflight.
+  const hasUserText = Boolean(rawText || nonTextBody?.kind === "location");
+  let rawBody = [rawText, nonTextBody?.text].filter(Boolean).join("\n").trim();
   if (!rawBody) {
-    rawBody = richText ?? resolveTelegramRichMessagePlaceholder(msg) ?? "";
+    rawBody = resolveTelegramRichMessagePlaceholder(msg) ?? "";
   }
   if (!rawBody && msg.sticker && !stickerHasMedia && !formattedStickerDescription) {
     rawBody = msg.sticker.emoji?.trim() || formatMediaPlaceholderText(nativeMediaFacts);
   }
-  if (!rawBody && nativeMediaFacts.length === 0) {
+  const privateTopicTitleUpdate =
+    msg.chat.type === "private" &&
+    msg.message_thread_id != null &&
+    isTelegramForumTopicTitleUpdate(msg);
+  if (!rawBody && nativeMediaFacts.length === 0 && !privateTopicTitleUpdate) {
     return null;
   }
 
@@ -244,6 +258,9 @@ export async function resolveTelegramInboundBody(params: {
         OriginatingChannel: "telegram",
         OriginatingTo: originatingTo,
         AccountId: accountId,
+        MessageSid: String(msg.message_id),
+        ChatType: isGroup ? "group" : "direct",
+        SessionKey: sessionKey,
         MessageThreadId: replyThreadId,
         media: materializedMedia,
       };
@@ -265,23 +282,34 @@ export async function resolveTelegramInboundBody(params: {
   const historyBody =
     rawBody || formattedStickerDescription || formatMediaPlaceholderText(nativeMediaFacts);
 
-  const hasAnyMention = messageTextParts.entities.some((ent) => ent.type === "mention");
+  const mentionMessages = options?.bufferedMessages?.some((message) => message.contact)
+    ? options.bufferedMessages
+    : undefined;
+  const mentionTextParts = mentionMessages
+    ? joinTelegramTextParts(
+        mentionMessages.filter((message) => !message.contact),
+        "\n",
+      )
+    : messageTextParts;
+  const hasAnyMention = mentionTextParts.entities.some((ent) => ent.type === "mention");
   const explicitlyMentioned = botUsername
-    ? hasBotMention(msg, botUsername, primaryCtx.me?.id) ||
-      (richText ? hasBotMentionInText(richText, botUsername) : false)
+    ? mentionMessages
+      ? mentionMessages.some((message) => hasBotMention(message, botUsername, primaryCtx.me?.id))
+      : hasBotMention(msg, botUsername, primaryCtx.me?.id)
     : false;
+  const mentionText = mentionMessages || !msg.contact ? mentionTextParts.text : "";
   const groupThread = resolveGroupThreadMentionFacts({
     cfg,
     channel: "telegram",
     peerId: isGroup ? String(chatId) : resolveTelegramDirectPeerId({ chatId, senderId }),
-    text: [messageTextParts.text, richText, preflightTranscript].filter(Boolean).join("\n"),
+    text: [mentionText, preflightTranscript].filter(Boolean).join("\n"),
     sessionKey: params.sessionKey,
     acpBinding: params.acpBinding,
   });
   const computedWasMentioned =
     Boolean(groupThread?.mentionedAgentIds.length) ||
     matchesMentionWithExplicit({
-      text: messageTextParts.text || richText || "",
+      text: mentionText,
       mentionRegexes,
       explicit: {
         hasAnyMention,
@@ -399,7 +427,7 @@ export async function resolveTelegramInboundBody(params: {
     historyKey,
     commandAuthorized,
     effectiveWasMentioned,
-    inboundEventKind,
+    inboundEventKind: privateTopicTitleUpdate ? "room_event" : inboundEventKind,
     groupThread,
     mentionFacts: {
       canDetectMention,
@@ -422,8 +450,9 @@ export async function resolveTelegramInboundBody(params: {
     shouldBypassMention: mentionDecision.shouldBypassMention,
     commandSource,
     nativeCommandBody,
+    executableSource,
     ...(audioTranscribedMediaIndex !== undefined ? { audioTranscribedMediaIndex } : {}),
     stickerCacheHit,
-    locationData: locationData ?? undefined,
+    locationData: nonTextBody?.kind === "location" ? nonTextBody.location : undefined,
   };
 }

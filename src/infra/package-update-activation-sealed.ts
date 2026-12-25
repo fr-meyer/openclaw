@@ -13,6 +13,7 @@ import {
   resolvePackageActivationHelper,
   resolvePackageActivationJournalPath,
 } from "./package-update-activation-journal.js";
+import { selectPackageActivationNativeRoots } from "./package-update-activation-native-loader.js";
 import { assertPackageActivationRecoveryRuntime } from "./package-update-activation-sqlite.js";
 import {
   readPackageActivationStatus,
@@ -44,7 +45,7 @@ async function main() {
   const journal =
     action === "repair"
       ? openPackageActivationSettlementJournal(anchor)
-      : openPackageActivationJournal(anchor);
+      : openPackageActivationJournal(anchor, { readOnly: action === "status" });
   const record = action === "status" ? journal.read() : (await journal.readForRecovery()).record;
   assertPackageActivationOperation(record, operationId);
   const complete = isPackageActivationComplete(anchor, record);
@@ -52,6 +53,7 @@ async function main() {
     (entry) => entry.name === "helper",
   )?.source;
   if (
+    action !== "status" &&
     !complete &&
     ((helper !== resolvePackageActivationHelper(anchor) && helper !== stagedHelper) ||
       packageActivationIdentity(helper, false) !== record.descriptor.helperIdentity ||
@@ -63,6 +65,10 @@ async function main() {
         "Invoked helper is not the recorded package recovery object. Preserve the journal and use the original helper for unfinished recovery.",
       );
     }
+    selectPackageActivationNativeRoots([
+      record.descriptor.authority.installKey,
+      path.join(anchor, "previous"),
+    ]);
     const settled = await settlePendingPackageActivation(
       record.descriptor.authority.installKey,
       undefined,
@@ -86,6 +92,12 @@ async function main() {
     );
     return;
   }
+  // Publication moves the live package to "previous" before the candidate replaces it.
+  selectPackageActivationNativeRoots([
+    record.descriptor.authority.installKey,
+    path.join(anchor, "previous"),
+    path.join(anchor, "candidate"),
+  ]);
   if (action === "repair" && !complete) {
     console.error(
       "Repair may republish the recorded candidate into a missing installation. Keep other package managers stopped. This does not restart or verify the Gateway.",

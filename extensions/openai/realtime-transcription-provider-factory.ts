@@ -1,8 +1,9 @@
-import type {
-  RealtimeTranscriptionProviderConfig,
-  RealtimeTranscriptionProviderPlugin,
-  RealtimeTranscriptionWebSocketTransport,
-} from "openclaw/plugin-sdk/realtime-transcription-session";
+import {
+  measureTranscriptDeltaBytes,
+  type RealtimeTranscriptionProviderConfig,
+  type RealtimeTranscriptionProviderPlugin,
+  type RealtimeTranscriptionWebSocketTransport,
+} from "openclaw/plugin-sdk/realtime-transcription-provider";
 import { normalizeResolvedSecretInputString } from "openclaw/plugin-sdk/secret-input";
 import {
   asFiniteNumberInRange,
@@ -14,6 +15,7 @@ import {
   createOpenAIRealtimeClientSecret,
   readRealtimeErrorDetail,
   resolveOpenAIProviderConfigRecord,
+  resolveOpenAIRealtimeRequestHeaders,
 } from "./realtime-provider-shared.js";
 
 type RealtimeEvent = {
@@ -48,38 +50,23 @@ const OPENAI_REALTIME_TRANSCRIPTION_API_KEY_REQUIRED =
 const OPENAI_REALTIME_TRANSCRIPTION_API_KEY_REJECTED =
   "OpenAI Realtime transcription rejected the selected API key. Update or remove the active OpenAI API-key source";
 
-function appendedUtf8ByteLength(previous: string, appended: string): number {
-  const appendedBytes = Buffer.byteLength(appended, "utf8");
-  if (!previous || !appended) {
-    return appendedBytes;
-  }
-  const previousCodeUnit = previous.charCodeAt(previous.length - 1);
-  const appendedCodeUnit = appended.charCodeAt(0);
-  const joinsSurrogatePair =
-    previousCodeUnit >= 0xd800 &&
-    previousCodeUnit <= 0xdbff &&
-    appendedCodeUnit >= 0xdc00 &&
-    appendedCodeUnit <= 0xdfff;
-  return joinsSurrogatePair ? appendedBytes - 2 : appendedBytes;
-}
-
 function normalizeProviderConfig(config: RealtimeTranscriptionProviderConfig) {
   const raw = resolveOpenAIProviderConfigRecord(config);
   return {
     apiKey:
       normalizeResolvedSecretInputString({
-        value: raw?.apiKey,
+        value: raw.apiKey,
         path: "plugins.entries.voice-call.config.streaming.providers.openai.apiKey",
       }) ??
       normalizeResolvedSecretInputString({
-        value: raw?.openaiApiKey,
+        value: raw.openaiApiKey,
         path: "plugins.entries.voice-call.config.streaming.openaiApiKey",
       }),
-    language: normalizeOptionalString(raw?.language),
-    model: normalizeOptionalString(raw?.model) ?? normalizeOptionalString(raw?.sttModel),
-    prompt: normalizeOptionalString(raw?.prompt),
-    silenceDurationMs: asSafeIntegerInRange(raw?.silenceDurationMs, { min: 0 }),
-    vadThreshold: asFiniteNumberInRange(raw?.vadThreshold, { min: 0, max: 1 }),
+    language: normalizeOptionalString(raw.language),
+    model: normalizeOptionalString(raw.model) ?? normalizeOptionalString(raw.sttModel),
+    prompt: normalizeOptionalString(raw.prompt),
+    silenceDurationMs: asSafeIntegerInRange(raw.silenceDurationMs, { min: 0 }),
+    vadThreshold: asFiniteNumberInRange(raw.vadThreshold, { min: 0, max: 1 }),
   };
 }
 
@@ -93,6 +80,7 @@ export function buildOpenAIRealtimeTranscriptionProvider(
     defaultModel: OPENAI_REALTIME_TRANSCRIPTION_DEFAULT_MODEL,
     autoSelectOrder: 10,
     resolveConfig: ({ rawConfig }) => normalizeProviderConfig(rawConfig),
+    // Retained for synchronous SDK consumers through 2026-12-31.
     isConfigured: ({ cfg, providerConfig }) =>
       Boolean(
         normalizeProviderConfig(providerConfig).apiKey ||
@@ -102,6 +90,16 @@ export function buildOpenAIRealtimeTranscriptionProvider(
           cfg,
           profileTypes: ["api_key"],
         }),
+      ),
+    isConfiguredAsync: async ({ cfg, providerConfig }) =>
+      Boolean(
+        normalizeProviderConfig(providerConfig).apiKey ||
+        process.env.OPENAI_API_KEY?.trim() ||
+        (await runtime.isProviderAuthProfileConfiguredAsync({
+          provider: "openai",
+          cfg,
+          profileTypes: ["api_key"],
+        })),
       ),
     createSession: (req) => {
       const normalized = normalizeProviderConfig(req.providerConfig);
@@ -144,6 +142,8 @@ export function buildOpenAIRealtimeTranscriptionProvider(
       let appendedAudioBytes = 0;
       let committedAudioBytes = 0;
       let lastVadBoundary: { itemId: string; audioEndBytes: number } | undefined;
+      let closing = false;
+      let finalCommit: { earlyTranscriptItemId?: string } | undefined;
 
       const resetTranscriptionState = () => {
         pendingTranscripts.clear();
@@ -156,16 +156,26 @@ export function buildOpenAIRealtimeTranscriptionProvider(
         appendedAudioBytes = 0;
         committedAudioBytes = 0;
         lastVadBoundary = undefined;
+        closing = false;
+        finalCommit = undefined;
+      };
+
+      const closeIfDrained = (transport: RealtimeTranscriptionWebSocketTransport) => {
+        // All committed items are tracked until settlement, as are partial-only items.
+        if (closing && !finalCommit && !lastVadBoundary && trackedItemIds.size === 0) {
+          transport.closeNow();
+        }
       };
 
       const failTerminal = (error: Error, transport: RealtimeTranscriptionWebSocketTransport) => {
         resetTranscriptionState();
-        transport.closeNow();
         try {
           config.onError?.(error);
         } catch {
           // The provider terminal owns this outcome; observer failures must not
           // re-enter shared error dispatch or duplicate the terminal callback.
+        } finally {
+          transport.closeNow();
         }
       };
 
@@ -327,6 +337,10 @@ export function buildOpenAIRealtimeTranscriptionProvider(
             if (!settleItem(itemId, transport)) {
               return false;
             }
+            // Deliver the transcript now, but accept its first commit acknowledgment on stop.
+            if (finalCommit && itemId !== lastVadBoundary?.itemId) {
+              finalCommit.earlyTranscriptItemId = itemId;
+            }
           } else {
             trackedItemIds.delete(key);
           }
@@ -371,18 +385,11 @@ export function buildOpenAIRealtimeTranscriptionProvider(
               }
             }
           }
-          return (
-            runtime.resolveProviderRequestHeaders({
-              provider: "openai",
-              baseUrl: OPENAI_REALTIME_TRANSCRIPTION_URL,
-              capability: "audio",
-              transport: "websocket",
-              defaultHeaders: {
-                Authorization: `Bearer ${bearer}`,
-              },
-            }) ?? {
-              Authorization: `Bearer ${bearer}`,
-            }
+          return resolveOpenAIRealtimeRequestHeaders(
+            runtime,
+            OPENAI_REALTIME_TRANSCRIPTION_URL,
+            { Authorization: `Bearer ${bearer}` },
+            "websocket",
           );
         },
         connectTimeoutMs: 10_000,
@@ -402,6 +409,7 @@ export function buildOpenAIRealtimeTranscriptionProvider(
           }
         },
         onClose: (transport) => {
+          closing = true;
           // Server VAD owns stopped audio before its ack; shorter manual commits are rejected.
           const ownedAudioBytes = Math.max(
             committedAudioBytes,
@@ -422,7 +430,9 @@ export function buildOpenAIRealtimeTranscriptionProvider(
               return;
             }
             committedAudioBytes = appendedAudioBytes;
+            finalCommit = {};
           }
+          closeIfDrained(transport);
         },
         onOpen: (transport: RealtimeTranscriptionWebSocketTransport) => {
           // A reconnect starts a new provider session. Retaining outstanding item
@@ -444,6 +454,7 @@ export function buildOpenAIRealtimeTranscriptionProvider(
               if (
                 event.item_id &&
                 (committedItems.has(event.item_id) || settledItemIds.has(event.item_id)) &&
+                finalCommit?.earlyTranscriptItemId !== event.item_id &&
                 lastVadBoundary?.itemId !== event.item_id
               ) {
                 return;
@@ -455,11 +466,14 @@ export function buildOpenAIRealtimeTranscriptionProvider(
                       Math.min(appendedAudioBytes, lastVadBoundary.audioEndBytes),
                     )
                   : appendedAudioBytes;
-              if (event.item_id === lastVadBoundary?.itemId) {
-                lastVadBoundary = undefined;
-              }
               if (event.item_id) {
+                if (event.item_id === lastVadBoundary?.itemId) {
+                  lastVadBoundary = undefined;
+                } else {
+                  finalCommit = undefined;
+                }
                 commitItem(event.item_id, event.previous_item_id, transport);
+                closeIfDrained(transport);
               }
               return;
 
@@ -486,7 +500,7 @@ export function buildOpenAIRealtimeTranscriptionProvider(
                 }
                 const pendingTranscript = pendingTranscripts.get(key);
                 const previousPartial = pendingTranscript?.text ?? "";
-                const deltaBytes = appendedUtf8ByteLength(previousPartial, event.delta);
+                const deltaBytes = measureTranscriptDeltaBytes(previousPartial, event.delta);
                 if (
                   deltaBytes >
                   OPENAI_REALTIME_TRANSCRIPTION_MAX_RETAINED_TRANSCRIPT_BYTES -
@@ -509,12 +523,15 @@ export function buildOpenAIRealtimeTranscriptionProvider(
               return;
 
             case "conversation.item.input_audio_transcription.completed":
-              completeItem(event.item_id, event.transcript, transport);
+              if (completeItem(event.item_id, event.transcript, transport)) {
+                closeIfDrained(transport);
+              }
               return;
 
             case "conversation.item.input_audio_transcription.failed":
               if (completeItem(event.item_id, undefined, transport)) {
                 config.onError?.(new Error(readRealtimeErrorDetail(event.error)));
+                closeIfDrained(transport);
               }
               return;
 

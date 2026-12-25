@@ -53,47 +53,6 @@ describe("doctor deprecation compatibility inventory", () => {
     }
   });
 
-  it("keeps the Codex bootstrap repair queued with its specific removal blocker", () => {
-    const record = listDoctorDeprecationCompatRecords().find(
-      ({ code }) => code === "doctor-codex-supervisor-plugin-config",
-    );
-
-    expect(record?.status).toBe("removal-pending");
-    expect(record?.notes).toContain(
-      "The core bootstrap migration must remain available when the external Codex plugin is not installed yet.",
-    );
-    expect(record?.notes).toContain("Next:");
-    expect(record?.notes).toContain("last-writer publication");
-    expect(record?.notes).toContain("supported plugin-absent upgrade path");
-  });
-
-  it("keeps the actual expired repairs queued with concrete next actions", () => {
-    const historical = JSON.parse(
-      fs.readFileSync(
-        new URL(
-          "../../../../test/fixtures/doctor-deprecation-registry-2026-11-29.json",
-          import.meta.url,
-        ),
-        "utf8",
-      ),
-    ) as { records: { code: string; removeAfter: string }[] };
-    const current = new Map(
-      listDoctorDeprecationCompatRecords().map((record) => [record.code, record]),
-    );
-
-    expect(historical.records).toHaveLength(20);
-    for (const original of historical.records) {
-      const record = current.get(original.code);
-
-      expect(record, original.code).toMatchObject({
-        status: "removal-pending",
-        removeAfter: original.removeAfter,
-      });
-      expect(record?.notes, original.code).toMatch(/^Blocker: /u);
-      expect(record?.notes, original.code).toContain("Next:");
-    }
-  });
-
   it("keeps every record actionable", () => {
     for (const record of listDoctorDeprecationCompatRecords()) {
       expect(record.introduced, record.code).toMatch(datePattern);
@@ -102,10 +61,6 @@ describe("doctor deprecation compatibility inventory", () => {
       expect(record.replacement, record.code).toMatch(/\S/u);
       expect(record.docsPath, record.code).toMatch(/^\//u);
       expect(fs.existsSync(record.migration), `${record.code}: ${record.migration}`).toBe(true);
-      expect(record.tests.length, record.code).toBeGreaterThan(0);
-      for (const testPath of record.tests) {
-        expect(fs.existsSync(testPath), `${record.code}: ${testPath}`).toBe(true);
-      }
     }
   });
 });

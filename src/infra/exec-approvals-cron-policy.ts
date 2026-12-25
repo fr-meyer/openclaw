@@ -1,6 +1,8 @@
-// Retains cron policy eligibility through policy publication and native launch settlement.
-import type { DatabaseSync } from "node:sqlite";
 import { resolveGlobalSingleton } from "../shared/global-singleton.js";
+import {
+  type OpenClawStateDatabaseAsyncResource,
+  StateDatabaseCustodyRetainedError,
+} from "../state/openclaw-state-db-async-lifecycle.js";
 import {
   registerOpenClawStateDatabaseAsyncResource,
   requireOpenClawStateDatabaseIdentity,
@@ -9,10 +11,11 @@ import { executeExistingOpenClawStateRead } from "../state/openclaw-state-db-rea
 import type { OpenClawStateWorkerContext } from "../state/openclaw-state-worker-context.types.js";
 import { resolveExecApprovalsDisplayPath } from "./exec-approvals-config.js";
 import type { ExecApprovalsFile, ExecAsk, ExecSecurity } from "./exec-approvals-core.js";
-import { assertNoPendingLegacyExecApprovals } from "./exec-approvals-migration-gate.js";
 import { maxAsk, minSecurity } from "./exec-approvals-policy.js";
 import { resolveExecApprovalsFromFileInternal } from "./exec-approvals-resolver.js";
 import { snapshotFromExecApprovalsRow } from "./exec-approvals-sqlite.js";
+// Retains cron policy eligibility through policy publication and native launch settlement.
+import type { EngineConnection } from "./sql-connection.js";
 import { stageSqliteTransactionState } from "./sqlite-post-commit.js";
 
 type CronExecHostPolicyUse = {
@@ -106,6 +109,7 @@ export async function prepareCronExecHostPolicyUse(
   use.retired = [...(pendingPolicyPublications.get(key) ?? [])].some((file) => !use.accepts(file));
   uses.add(use);
   let unregister = () => {};
+  let nativeInitiation: Promise<void> | undefined;
   const release = () => {
     use.retired = true;
     if (use.initiating) {
@@ -123,16 +127,21 @@ export async function prepareCronExecHostPolicyUse(
       throw new Error("Exec approval policy changed before cron execution");
     }
   };
+  const resource: OpenClawStateDatabaseAsyncResource = {
+    async close(identity) {
+      if (identity && identity.key !== key) {
+        return;
+      }
+      if (nativeInitiation) {
+        await nativeInitiation;
+      } else {
+        release();
+      }
+    },
+  };
   try {
-    unregister = registerOpenClawStateDatabaseAsyncResource({
-      async close(identity) {
-        if (!identity || identity.key === key) {
-          use.initiating = false;
-          release();
-        }
-      },
-    });
-    assertNoPendingLegacyExecApprovals({ env: context.environment });
+    unregister = registerOpenClawStateDatabaseAsyncResource(resource);
+    context.maintenanceScope?.own(resource, "shared-resources", () => resource.close());
     const reply = await executeExistingOpenClawStateRead(
       { path: context.admission.databasePath, env: context.environment },
       { type: "exec-approvals.read" },
@@ -143,6 +152,7 @@ export async function prepareCronExecHostPolicyUse(
     }
     const file = snapshotFromExecApprovalsRow({
       path: resolveExecApprovalsDisplayPath(context.environment),
+      env: context.environment,
       row: reply.row,
     }).file;
     // A commit during this read permanently retires the old use, even after policy restoration.
@@ -157,15 +167,19 @@ export async function prepareCronExecHostPolicyUse(
         use.retired = true;
         use.initiating = true;
         if (settlement) {
-          void settlement.then(
+          nativeInitiation = settlement.then(
             () => {
               use.initiating = false;
               release();
             },
-            () => {
-              // Unknown native initiation retains the mutation fence until source retirement.
+            (cause: unknown) => {
+              throw new StateDatabaseCustodyRetainedError(
+                "Cron native launch retirement is unconfirmed; state database custody is retained.",
+                { cause },
+              );
             },
           );
+          void nativeInitiation.catch(() => {});
         }
         try {
           return effect();
@@ -184,7 +198,7 @@ export async function prepareCronExecHostPolicyUse(
 }
 
 export function stageCronExecHostPolicyPublication(
-  db: DatabaseSync,
+  db: EngineConnection,
   file: ExecApprovalsFile,
 ): void {
   if (cronPolicyUses.size === 0) {

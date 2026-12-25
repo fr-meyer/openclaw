@@ -1,54 +1,85 @@
+import type { EmbeddingProviderCallOptions } from "openclaw/plugin-sdk/embedding-providers";
 import { formatErrorMessage } from "openclaw/plugin-sdk/error-runtime";
 import {
   estimateStructuredEmbeddingInputBytes,
   estimateUtf8Bytes,
+  formatEmbeddingModelInput,
+  resolveEmbeddingInputFormatVersion,
   type EmbeddingInput,
+  type MemoryEmbeddingProvider,
   type MemoryEmbeddingProviderRuntime,
 } from "openclaw/plugin-sdk/memory-core-host-engine-embeddings";
+import type { ResolvedMemorySearchConfig } from "openclaw/plugin-sdk/memory-core-host-engine-foundation";
 import { retryAsync } from "openclaw/plugin-sdk/retry-runtime";
 import {
   asOptionalRecord,
   normalizeOptionalString,
 } from "openclaw/plugin-sdk/string-coerce-runtime";
-import { isMemoryAdmissionRefused } from "./bounded-admission.js";
+import type { MemoryEmbeddingBatchConfig } from "./manager-sync-base.js";
+
+export function resolveMemoryIndexConcurrency(
+  batch: Pick<MemoryEmbeddingBatchConfig, "enabled" | "concurrency">,
+  runtime?: MemoryEmbeddingProviderRuntime,
+): number {
+  if (batch.enabled) {
+    return batch.concurrency;
+  }
+  const declared = runtime?.inlineIndexConcurrency;
+  return declared !== undefined && Number.isSafeInteger(declared) && declared > 0 ? declared : 4;
+}
+
+export function embedMemoryQuery(
+  provider: MemoryEmbeddingProvider,
+  text: string,
+  settings: Pick<ResolvedMemorySearchConfig, "queryInstruction" | "inputFormat">,
+  options: EmbeddingProviderCallOptions,
+): Promise<number[]> {
+  const instruction = settings.queryInstruction || settings.inputFormat?.query;
+  return provider.embed(
+    instruction !== undefined
+      ? `${instruction}${text}`
+      : formatEmbeddingModelInput(text, provider.model, "query"),
+    {
+      ...options,
+      inputType: "query",
+      ...(instruction !== undefined ? { queryInstructionApplied: true } : {}),
+    },
+  );
+}
+
+export function embedMemoryDocuments(
+  provider: MemoryEmbeddingProvider,
+  inputs: Array<string | EmbeddingInput>,
+  inputFormat: ResolvedMemorySearchConfig["inputFormat"],
+  options: EmbeddingProviderCallOptions,
+): Promise<number[][]> {
+  return provider.embedBatch(
+    inputs.map((input) =>
+      formatEmbeddingModelInput(input, provider.model, "document", inputFormat),
+    ),
+    {
+      ...options,
+      inputType: "document",
+      ...(inputFormat ? { documentFormatApplied: true } : {}),
+    },
+  );
+}
 
 // Retry attempts are host control state. Provider-thrown values stay opaque so
 // they cannot override the counter or break accounting when they are immutable.
-type MemoryBatchValue = Awaited<
-  ReturnType<NonNullable<MemoryEmbeddingProviderRuntime["batchEmbedPartial"]>>
->;
 type MemoryBatchRetryResult =
-  | { kind: "success"; value: MemoryBatchValue }
+  | { kind: "success"; value: number[][] | null }
   | { kind: "failure"; error: unknown; attempts: 1 | 2 };
-
-export function resolveMemoryEmbeddingBatch(runtime: MemoryEmbeddingProviderRuntime | undefined) {
-  return runtime?.batchEmbedPartial ?? runtime?.batchEmbed;
-}
 
 export async function runMemoryEmbeddingBatchTimeoutRetry(params: {
   onRetry: () => void;
-  failureMode?: MemoryEmbeddingProviderRuntime["batchFailureMode"];
-  run: () => Promise<MemoryBatchValue>;
+  run: () => Promise<number[][] | null>;
 }): Promise<MemoryBatchRetryResult> {
   let attempts: 1 | 2 = 1;
   while (true) {
     try {
-      const value = await params.run();
-      if (
-        value === null &&
-        (params.failureMode === "fail-closed" || params.failureMode === "error")
-      ) {
-        throw new Error(
-          "asynchronous embedding batch returned no result; reconcile before retrying",
-        );
-      }
-      return { kind: "success", value };
+      return { kind: "success", value: await params.run() };
     } catch (error) {
-      // Never blindly replay or replace a whole asynchronous invocation. The
-      // optional partial-result capability selects its own recoverable positions.
-      if (params.failureMode === "fail-closed" || params.failureMode === "error") {
-        throw error;
-      }
       if (attempts === 2 || !/timed out|timeout/i.test(formatErrorMessage(error))) {
         return { kind: "failure", error, attempts };
       }
@@ -62,6 +93,30 @@ type MemoryEmbeddingChunk = {
   text: string;
   embeddingInput?: EmbeddingInput;
 };
+
+export function formatMemoryEmbeddingChunks<T extends MemoryEmbeddingChunk>(
+  chunks: T[],
+  model: string,
+  inputFormat: ResolvedMemorySearchConfig["inputFormat"],
+): T[] {
+  if (!inputFormat && !resolveEmbeddingInputFormatVersion(model)) {
+    return chunks;
+  }
+  return chunks.map((chunk) => ({
+    ...chunk,
+    ...formatEmbeddingModelInput(chunk, model, "document", inputFormat),
+    ...(chunk.embeddingInput
+      ? {
+          embeddingInput: formatEmbeddingModelInput(
+            chunk.embeddingInput,
+            model,
+            "document",
+            inputFormat,
+          ),
+        }
+      : {}),
+  }));
+}
 
 export function buildMemoryEmbeddingBatches<T extends MemoryEmbeddingChunk>(
   chunks: T[],
@@ -101,9 +156,11 @@ const RETRYABLE_MEMORY_EMBEDDING_TRANSPORT_ERROR_RE =
 
 // Zhipu's item cap is reported as `input array max 64` (English) or
 // `input数组最大不得超过64条` (Chinese). Require the whole count and
-// message boundary so per-item and token limits remain terminal.
+// message boundary so per-item and token limits remain terminal. Mistral
+// rejects a batch by its aggregate token count and asks for more batches;
+// that exact phrase is splittable while a per-input token limit is not.
 const SPLITTABLE_MEMORY_EMBEDDING_BATCH_ERROR_RE =
-  /(request_headers_too_large|request header fields too large|other side closed|ECONNRESET|EPIPE|UND_ERR_SOCKET|socket hang up|socket terminated|read ECONN|connection (?:reset|aborted)|\bembeddings (?:api input limit exceeded:\s*max\s+\d+\s*,\s*got\s+\d+|max input length is\s+\d+)\b|\bbatch size is invalid,?\s+it should not be larger than\s+\d+\b|\binput array max\s+\d+(?=\s*(?:["'}]|$))|input\s*数组最大不得超过\s*\d+\s*条)/i;
+  /(^memory embeddings batch timed out\b|too many tokens overall,?\s*split into more batches|request_headers_too_large|request header fields too large|other side closed|ECONNRESET|EPIPE|UND_ERR_SOCKET|socket hang up|socket terminated|read ECONN|connection (?:reset|aborted)|\bembeddings (?:api input limit exceeded:\s*max\s+\d+\s*,\s*got\s+\d+|max input length is\s+\d+)\b|\bbatch size is invalid,?\s+it should not be larger than\s+\d+\b|\binput array max\s+\d+(?=\s*(?:["'}]|$))|input\s*数组最大不得超过\s*\d+\s*条)/i;
 
 const SHORT_MEMORY_EMBEDDING_RETRY_BUDGET = {
   attempts: 3,
@@ -131,14 +188,35 @@ type MemoryEmbeddingRetryBudget = {
   retryAfterMs?: number;
 };
 
+const MEMORY_EMBEDDING_BATCH_ITEM_LIMIT_RE =
+  /\b(?:embeddings api input limit exceeded:\s*max\s+(\d+)\s*,\s*got\s+\d+|embeddings max input length is\s+(\d+(?:\.\d+)?)|batch size is invalid,?\s+it should not be larger than\s+(\d+(?:\.\d+)?)|input array max\s+(\d+)(?=\s*(?:["'}]|$))|input\s*数组最大不得超过\s*(\d+)\s*条)/gi;
+
+function parseMemoryEmbeddingBatchItemLimit(message: string): number | undefined {
+  const limits = new Set<number>();
+  for (const match of message.matchAll(MEMORY_EMBEDDING_BATCH_ITEM_LIMIT_RE)) {
+    const value = Number(match[1] ?? match[2] ?? match[3] ?? match[4] ?? match[5]);
+    if (!Number.isSafeInteger(value) || value <= 0) {
+      return undefined;
+    }
+    limits.add(value);
+  }
+  return limits.size === 1 ? limits.values().next().value : undefined;
+}
+
 function isInvalidEmbeddingResponse(error: unknown): boolean {
   // Diagnostic counts and model names must not be mistaken for HTTP status or input limits.
   return asOptionalRecord(error)?.code === "INVALID_EMBEDDING_RESPONSE";
 }
 
 function embeddingRetryMessage(error: unknown): string {
-  const message = asOptionalRecord(error)?.embeddingErrorMessage;
-  return typeof message === "string" ? message : formatErrorMessage(error);
+  const fields = asOptionalRecord(error);
+  const message = fields?.embeddingErrorMessage;
+  // Wrapped provider errors can put the item cap beyond the message preview.
+  // The bounded raw-body preview may still contain it.
+  const errorBody = typeof fields?.errorBody === "string" ? fields.errorBody : undefined;
+  return [typeof message === "string" ? message : formatErrorMessage(error), errorBody]
+    .filter((part): part is string => Boolean(part))
+    .join("\n");
 }
 
 function resolveMemoryEmbeddingRetryBudget(
@@ -150,6 +228,10 @@ function resolveMemoryEmbeddingRetryBudget(
   }
   const fields = asOptionalRecord(error);
   const message = embeddingRetryMessage(error);
+  // The watchdog exhausted this request's budget; let indexing try smaller batches.
+  if (message.startsWith("memory embeddings batch timed out")) {
+    return undefined;
+  }
   const cooldown = fields?.retryAfterMs;
   const retryAfterMs =
     typeof cooldown === "number" && Number.isSafeInteger(cooldown) && cooldown >= 0
@@ -192,6 +274,8 @@ export async function runMemoryEmbeddingRetryLoop<T>(params: {
 }): Promise<T> {
   const profile = MEMORY_EMBEDDING_RETRY_PROFILES[params.profile];
   let remainingWaitMs = profile.maxTotalWaitMs;
+  // The scheduler consumes this attempt's budget synchronously before the retry wait.
+  let retryBudget: MemoryEmbeddingRetryBudget | undefined;
   return await retryAsync(params.run, {
     attempts: profile.rateLimit.attempts,
     minDelayMs: profile.transient.baseDelayMs,
@@ -201,19 +285,23 @@ export async function runMemoryEmbeddingRetryLoop<T>(params: {
     // Caller cancellation wins even when its timeout resembles a retryable
     // provider error; otherwise abandoned searches start another request.
     shouldRetry: (err, attempt) => {
-      if (params.signal?.aborted || isMemoryAdmissionRefused(err)) {
+      if (params.signal?.aborted) {
         return false;
       }
-      const retryBudget = resolveMemoryEmbeddingRetryBudget(profile, err);
-      return retryBudget !== undefined && attempt < retryBudget.attempts;
+      retryBudget = resolveMemoryEmbeddingRetryBudget(profile, err);
+      // A provider's minimum must fit the remaining budget, not just one retry's cap.
+      return (
+        retryBudget !== undefined &&
+        attempt < retryBudget.attempts &&
+        (retryBudget.retryAfterMs === undefined || retryBudget.retryAfterMs <= remainingWaitMs)
+      );
     },
-    delayMs: ({ attempt, err }) => {
-      const retryBudget = resolveMemoryEmbeddingRetryBudget(profile, err);
+    delayMs: ({ attempt }) => {
       return retryBudget
         ? Math.min(retryBudget.maxDelayMs, retryBudget.baseDelayMs * 2 ** (attempt - 1))
         : 0;
     },
-    retryAfterMs: (err) => resolveMemoryEmbeddingRetryBudget(profile, err)?.retryAfterMs,
+    retryAfterMs: () => retryBudget?.retryAfterMs,
     sleep: async (delayMs) => {
       const boundedDelayMs = Math.min(delayMs, remainingWaitMs);
       remainingWaitMs -= boundedDelayMs;
@@ -224,22 +312,41 @@ export async function runMemoryEmbeddingRetryLoop<T>(params: {
 
 export async function runMemoryEmbeddingBatchRetryWithSplit<TInput, TOutput>(params: {
   items: TInput[];
+  signal?: AbortSignal;
+  maxInputsPerRequest?: number;
   run: (items: TInput[]) => Promise<TOutput[]>;
   onSuccess?: (items: TInput[], outputs: TOutput[]) => void | Promise<void>;
   waitForRetry: (delayMs: number) => Promise<void>;
   onSplit?: (info: { itemCount: number; splitAt: number; message: string }) => void;
 }): Promise<TOutput[]> {
+  params.signal?.throwIfAborted();
+  const split = async (splitAt: number): Promise<TOutput[]> => {
+    const results: TOutput[] = [];
+    for (let start = 0; start < params.items.length; start += splitAt) {
+      results.push(
+        ...(await runMemoryEmbeddingBatchRetryWithSplit({
+          ...params,
+          items: params.items.slice(start, start + splitAt),
+        })),
+      );
+    }
+    return results;
+  };
+  const cap = params.maxInputsPerRequest;
+  if (cap !== undefined && Number.isSafeInteger(cap) && cap > 0 && params.items.length > cap) {
+    return await split(cap);
+  }
+
   let outputs: TOutput[];
   try {
     outputs = await runMemoryEmbeddingRetryLoop({
       profile: "index",
+      signal: params.signal,
       run: async () => await params.run(params.items),
       waitForRetry: params.waitForRetry,
     });
   } catch (err) {
-    if (isMemoryAdmissionRefused(err)) {
-      throw err;
-    }
+    params.signal?.throwIfAborted();
     const message = embeddingRetryMessage(err);
     if (
       isInvalidEmbeddingResponse(err) ||
@@ -249,17 +356,13 @@ export async function runMemoryEmbeddingBatchRetryWithSplit<TInput, TOutput>(par
       throw err;
     }
 
-    const splitAt = Math.ceil(params.items.length / 2);
+    const itemLimit = parseMemoryEmbeddingBatchItemLimit(message);
+    const splitAt =
+      itemLimit !== undefined && itemLimit < params.items.length
+        ? itemLimit
+        : Math.ceil(params.items.length / 2);
     params.onSplit?.({ itemCount: params.items.length, splitAt, message });
-    const left = await runMemoryEmbeddingBatchRetryWithSplit({
-      ...params,
-      items: params.items.slice(0, splitAt),
-    });
-    const right = await runMemoryEmbeddingBatchRetryWithSplit({
-      ...params,
-      items: params.items.slice(splitAt),
-    });
-    return [...left, ...right];
+    return await split(splitAt);
   }
   await params.onSuccess?.(params.items, outputs);
   return outputs;

@@ -1,8 +1,8 @@
 import { statSync } from "node:fs";
 import path from "node:path";
-import type { DatabaseSync } from "node:sqlite";
-import { resolveIdentityPathViaExistingAncestorSync } from "../infra/boundary-path.js";
 import { executeSqliteQuerySync, getNodeSqliteKysely } from "../infra/kysely-sync.js";
+import { resolveIdentityPathViaExistingAncestorSync } from "../infra/path-existence.js";
+import type { EngineConnection } from "../infra/sql-connection.js";
 import { stageSqliteTransactionState } from "../infra/sqlite-post-commit.js";
 import {
   assertAgentDeletionPathFence,
@@ -17,6 +17,7 @@ import {
   recordOpenClawAgentDatabaseRegistryMutation,
 } from "./openclaw-agent-db-registry-listing.js";
 import {
+  adoptOpenClawAgentDatabaseSchema,
   invalidateOpenClawAgentDatabaseValidation,
   invalidateOpenClawAgentDatabaseValidationsForAgent,
   setOpenClawAgentDatabaseValidation,
@@ -73,7 +74,7 @@ export function registerOpenClawAgentDatabase(
     env?: NodeJS.ProcessEnv;
     schemaVersion?: number;
     /** Supplied only by the opener after integrity and canonical schema admission. */
-    admittedDb?: DatabaseSync;
+    admittedDb?: EngineConnection;
   },
   observer?: OpenClawAgentDatabaseRegistrationObserver,
 ): void {
@@ -143,12 +144,18 @@ export function registerOpenClawAgentDatabase(
       }
       emitOpenClawAgentDatabaseRegistryChange(params.agentId, database.db);
     },
-    { env: params.env },
+    { env: params.env, initializationAgentPaths: [params.path] },
   );
   if (params.admittedDb) {
-    setOpenClawAgentDatabaseValidation({ ...params, db: params.admittedDb });
+    const database = { ...params, db: params.admittedDb };
+    if (!adoptOpenClawAgentDatabaseSchema(database)) {
+      setOpenClawAgentDatabaseValidation(database);
+    }
   } else {
-    invalidateOpenClawAgentDatabaseValidation(params.path);
+    invalidateOpenClawAgentDatabaseValidation(
+      params.path,
+      "registration without an admitted connection",
+    );
   }
 }
 
@@ -174,7 +181,7 @@ export function unregisterOpenClawAgentDatabase(params: {
     },
     { env: params.env, initializationAgentPaths: [params.path] },
   );
-  invalidateOpenClawAgentDatabaseValidation(params.path);
+  invalidateOpenClawAgentDatabaseValidation(params.path, "agent database unregistration");
 }
 
 /** Remove every durable database registration owned by a deleted agent. */

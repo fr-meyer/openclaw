@@ -4,8 +4,8 @@ import {
 } from "openclaw/plugin-sdk/approval-client-runtime";
 import type { ChannelApprovalKind } from "openclaw/plugin-sdk/approval-handler-runtime";
 import {
-  createNativeApprovalChannelRouteGates,
-  doesApprovalRequestSelectChannelAccount,
+  createNativeApprovalChannelRouteGatesAsync,
+  doesApprovalRequestSelectChannelAccountAsync,
   resolveApprovalKind,
   resolveApprovalRequestSessionConversation,
 } from "openclaw/plugin-sdk/approval-native-runtime";
@@ -37,6 +37,7 @@ import {
   resolveSlackApprovalTeamId,
 } from "./approval-auth.js";
 import { resolvePluginApprovalSlackApprovers } from "./approval-plugin-policy.js";
+import { resolveSlackDirectTarget } from "./direct-target.js";
 import {
   getSlackExecApprovalApprovers,
   isSlackExecApprovalClientEnabled,
@@ -72,10 +73,10 @@ export type SlackOriginTarget = {
   threadId?: string | number | null;
 };
 
-export function resolveSlackApproverDmTargets(
+export async function resolveSlackApproverDmTargets(
   params: SlackApprovalRequestContext,
-): SlackOriginTarget[] {
-  if (!shouldHandleSlackNativeApprovalRequest(params)) {
+): Promise<SlackOriginTarget[]> {
+  if (!(await shouldHandleSlackNativeApprovalRequest(params))) {
     return [];
   }
   const teamId = resolveSlackApprovalTeamId(params);
@@ -86,18 +87,11 @@ export function resolveSlackApproverDmTargets(
         : []
       : getSlackExecApprovalApprovers(params);
   return approvers.map((approver) => {
-    const target = parseSlackTarget(approver, { defaultKind: "user" });
-    if (!target || target.kind !== "user") {
+    const target = resolveSlackDirectTarget({ senderId: approver, teamId });
+    if (target?.kind !== "direct") {
       throw new Error("Slack approval approver target must be a user");
     }
-    return {
-      to: formatSlackTarget({
-        kind: "user",
-        id: target.id,
-        teamId: target.teamId ?? teamId,
-        explicitKind: true,
-      }),
-    };
+    return { to: target.to };
   });
 }
 
@@ -257,7 +251,7 @@ export function normalizeSlackForwardTarget(
   };
 }
 
-const slackApprovalRouteGates = createNativeApprovalChannelRouteGates({
+const slackApprovalRouteGates = createNativeApprovalChannelRouteGatesAsync({
   channel: "slack",
   defaultForwardingMode: "session",
   isTransportEnabled: isSlackApprovalTransportEnabled,
@@ -293,14 +287,16 @@ function isSlackPluginNativeApprovalClientConfigEnabled(params: SlackApprovalCon
   );
 }
 
-function shouldHandleSlackViaNativeClientConfig(params: SlackApprovalRequestContext): boolean {
+async function shouldHandleSlackViaNativeClientConfig(
+  params: SlackApprovalRequestContext,
+): Promise<boolean> {
   if (
-    !doesApprovalRequestSelectChannelAccount({
+    !(await doesApprovalRequestSelectChannelAccountAsync({
       ...params,
       channel: "slack",
       defaultAccountId: resolveDefaultSlackAccountId(params.cfg),
       eligibleAccountIds: listSlackNativeApprovalEligibleAccountIds(params),
-    })
+    }))
   ) {
     return false;
   }
@@ -353,9 +349,9 @@ function listSlackNativeApprovalEligibleAccountIds(params: SlackApprovalRequestC
   return isSlackNativeApprovalAccountEligible({ ...params, accountId }) ? [accountId] : [];
 }
 
-export function shouldHandleSlackPluginViaForwardingSession(
+export async function shouldHandleSlackPluginViaForwardingSession(
   params: SlackApprovalContext & { request: SlackNativeApprovalRequest },
-): boolean {
+): Promise<boolean> {
   return isForwardedSlackSessionApprovalEligible({
     ...params,
     approvalKind: "plugin",
@@ -373,12 +369,12 @@ export function isSlackAnyNativeApprovalClientEnabled(params: SlackApprovalConte
   );
 }
 
-export function shouldHandleSlackNativeApprovalRequest(
+export async function shouldHandleSlackNativeApprovalRequest(
   params: SlackApprovalContext & {
     approvalKind?: ChannelApprovalKind;
     request: SlackNativeApprovalRequest;
   },
-): boolean {
+): Promise<boolean> {
   const account = resolveSlackAccount(params);
   if (
     getSlackInstallationKind(account.accountId) === "enterprise" &&
@@ -397,8 +393,8 @@ export function shouldHandleSlackNativeApprovalRequest(
       return shouldHandleSlackViaNativeClientConfig({ ...params, approvalKind });
     }
     return (
-      shouldHandleSlackViaNativeClientConfig({ ...params, approvalKind }) ||
-      shouldHandleSlackPluginViaForwardingSession(params) ||
+      (await shouldHandleSlackViaNativeClientConfig({ ...params, approvalKind })) ||
+      (await shouldHandleSlackPluginViaForwardingSession(params)) ||
       (params.cfg.approvals?.plugin?.targets ?? []).some((target) =>
         isForwardedSlackExplicitTargetEligible({ ...params, approvalKind, target }),
       )

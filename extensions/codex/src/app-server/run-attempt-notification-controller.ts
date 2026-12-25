@@ -11,11 +11,10 @@ import {
   readRawResponseToolCallId,
   updateActiveTurnItemIds,
 } from "./attempt-notifications.js";
-import { isCodexNotificationForTurn } from "./notification-correlation.js";
-import { readCodexTurnCompletedNotification } from "./protocol-validators.js";
-import type { CodexServerNotification } from "./protocol.js";
+import { emitCodexAgentEvent } from "./event-projector-events.js";
+import type { CodexPreparedServerNotification } from "./protocol.js";
 import type { CodexAttemptLifecycleController } from "./run-attempt-lifecycle-controller.js";
-import type { CodexAttemptResources } from "./run-attempt-resources.js";
+import type { StartedCodexAttemptResources } from "./run-attempt-start.js";
 import type { CodexAttemptTurnState } from "./run-attempt-turn-state.js";
 import { projectCodexSessionWarning } from "./session-warnings.js";
 import { waitForPromiseOrAbort } from "./timeout.js";
@@ -23,7 +22,7 @@ import { CODEX_APP_SERVER_NATIVE_TURN_WAIT_TIMEOUT_MS } from "./turn-router.js";
 import type { CodexThreadRouteScope } from "./turn-router.js";
 
 export function createCodexAttemptNotificationController(
-  resources: CodexAttemptResources,
+  resources: StartedCodexAttemptResources,
   turnRuntime: CodexAttemptTurnState,
   lifecycle: CodexAttemptLifecycleController,
 ) {
@@ -44,6 +43,7 @@ export function createCodexAttemptNotificationController(
     deadlines,
   } = turnRuntime;
   const {
+    recordModelResponseNotification,
     scheduleTerminalDynamicToolReleaseCheck,
     reportExecutionNotification,
     maybeAnnounceFastModeAutoOff,
@@ -61,16 +61,7 @@ export function createCodexAttemptNotificationController(
       signal.throwIfAborted();
     }
   };
-  const readTerminalTurn = (notification: CodexServerNotification, notificationTurnId: string) =>
-    notification.method === "turn/completed" &&
-    isCodexNotificationForTurn(
-      notification.params,
-      resourceState.thread.threadId,
-      notificationTurnId,
-    )
-      ? readCodexTurnCompletedNotification(notification.params)?.turn
-      : undefined;
-  const handleNotification = async (notification: CodexServerNotification) => {
+  const handleNotification = async (notification: CodexPreparedServerNotification) => {
     if (state.projectionClosed) {
       return;
     }
@@ -82,12 +73,9 @@ export function createCodexAttemptNotificationController(
       }
       return;
     }
-    const isCurrentTurn = isCodexNotificationForTurn(
-      notification.params,
-      resourceState.thread.threadId,
-      turnId,
-    );
-    const completedTurn = readTerminalTurn(notification, turnId);
+    const isCurrentTurn =
+      notification.threadId === resourceState.thread.threadId && notification.turnId === turnId;
+    const completedTurn = isCurrentTurn ? notification.completedTurn : undefined;
     if (
       (state.timeout || state.localCompletionRequested) &&
       completedTurn?.status === "interrupted"
@@ -132,7 +120,11 @@ export function createCodexAttemptNotificationController(
             }
           }
           if (item?.type === "userMessage" && typeof item.clientId === "string") {
-            steeringQueueRef.current?.confirmConsumed(item.clientId);
+            if (steeringQueueRef.current?.confirmConsumed(item.clientId)) {
+              // A confirmed steer starts a new input's answer. Historical send
+              // receipts remain intact; only the current answer's suppression ends.
+              attemptTools.toolBridge.telemetry.finalSourceReplyDelivered = undefined;
+            }
           }
         }
         if (
@@ -172,6 +164,16 @@ export function createCodexAttemptNotificationController(
         });
       } else {
         await projector.handleNotification(notification);
+      }
+      if (isCurrentTurn && state.workspaceSandboxWarning && !state.projectionClosed) {
+        const check = state.workspaceSandboxWarning(notification, projector.rawToolName);
+        const message = check && (await check);
+        if (message && !state.projectionClosed && !runAbortController.signal.aborted) {
+          emitCodexAgentEvent(runtime.connection.params, {
+            stream: "notice",
+            data: { phase: "warning", message },
+          });
+        }
       }
       if (
         isCurrentTurn &&
@@ -227,7 +229,7 @@ export function createCodexAttemptNotificationController(
     }
   };
   const noteNotificationReceived = (
-    notification: CodexServerNotification,
+    notification: CodexPreparedServerNotification,
     scope: CodexThreadRouteScope,
     receivedAtMs: number,
   ) => {
@@ -237,7 +239,7 @@ export function createCodexAttemptNotificationController(
       return;
     }
     projector.recordMcpToolCallReceipt(notification);
-    const completedTurn = readTerminalTurn(notification, turnId);
+    const completedTurn = scope.turnId === turnId ? notification.completedTurn : undefined;
     if (completedTurn) {
       projector.settlement.terminalReceipt = completedTurn;
       state.terminalTurnNotificationQueued = true;
@@ -245,6 +247,8 @@ export function createCodexAttemptNotificationController(
       deadlines.beginSettlement(receivedAtMs);
     }
     if (scope.turnId === turnId) {
+      // Admission observes receipts before queued projection or concurrent tool responses.
+      recordModelResponseNotification(notification);
       const modelToolCallId = readRawResponseToolCallId(notification);
       if (modelToolCallId) {
         allocateCodexToolOutcomeOrdinal?.(modelToolCallId);
@@ -260,16 +264,6 @@ export function createCodexAttemptNotificationController(
       }
     }
   };
-  const enqueueNotification = async (
-    notification: CodexServerNotification,
-    scope: CodexThreadRouteScope,
-  ) => {
-    embeddedAgentLog.trace("codex app-server raw notification received", {
-      method: notification.method,
-      ...scope,
-    });
-    await handleNotification(notification);
-  };
   const drainNotificationQueue = async () => {
     await resourceState.turnRoute?.drain();
   };
@@ -277,7 +271,7 @@ export function createCodexAttemptNotificationController(
     waitForActiveNativeTurnCompletion,
     waitForNativeTerminalItems,
     noteNotificationReceived,
-    enqueueNotification,
+    enqueueNotification: handleNotification,
     drainNotificationQueue,
   };
 }

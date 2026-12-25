@@ -3,14 +3,12 @@
 // public plugin-sdk dts graph (check-plugin-sdk-exports guards this).
 import type { NodePluginToolDescriptor } from "../../../packages/gateway-protocol/src/schema/nodes.js";
 import type { AgentWaitResult } from "../../agents/run-wait.types.js";
+import type { SessionPendingInputReceipt } from "../../config/sessions/session-history-read.types.js";
 import type { OpenClawConfig } from "../../config/types.openclaw.js";
 import type { OperatorScope } from "../../gateway/operator-scopes.js";
-import type {
-  BoundManagedTaskFlows,
-  BoundManagedTaskRuns,
-} from "../../tasks/managed-task-flow-contract.js";
-import type { SubagentExecution } from "./subagent-execution.types.js";
+import type { LlmCompleteUsage } from "./runtime-llm.types.js";
 import type { PluginRuntimeCore, RuntimeLogger } from "./types-core.js";
+import type { NativeSubagentRuntime } from "./types-native-subagent.js";
 import type {
   RuntimeSessionFactsResult,
   RuntimeSessionFactsSelection,
@@ -18,44 +16,13 @@ import type {
 } from "./types-session-facts.js";
 
 export type { RuntimeLogger };
-export type { SubagentExecution } from "./subagent-execution.types.js";
 
 type PluginRuntimeChannel = import("./types-channel.js").PluginRuntimeChannel;
-
-/** Identity evidence from the real Gateway provider, not a native launch grant. */
-export type PluginLifecycleControllerCapability = Readonly<{
-  authorityVersion: 1;
-  pluginId: "pr-lifecycle-taskflow";
-  source: string;
-  rootDir: string;
-  managedFlows: true;
-  taskRuns: true;
-  nativeLaunch: true;
-}>;
-
-/** Narrow released-controller compatibility, not the removed canonical Tasks/TaskFlow API. */
-type PluginManagedTaskFlowRuntime = {
-  readonly authorityVersion: 1;
-  readonly lifecycleController?: PluginLifecycleControllerCapability;
-  readonly availability: Readonly<{
-    managedFlows: boolean;
-    taskRuns: boolean;
-    controllerParity: boolean;
-    canonicalTaskCreate: false;
-    workerLaunch: false;
-  }>;
-  managedFlows: { bindSession(input: { sessionKey: string }): BoundManagedTaskFlows };
-  runs: { bindSession(input: { sessionKey: string; agentId?: string }): BoundManagedTaskRuns };
-};
-
-// ── Subagent runtime types ──────────────────────────────────────────
 
 type SubagentRunParams = {
   /** Revalidate command authority at the host's run admission boundary. */
   assertCurrent?: () => void;
   sessionKey: string;
-  /** Opaque owner-bound capability from a managed flow's exact prelaunch window. */
-  managedFlowLaunch?: object;
   message: string;
   /** Run with an exact empty tool surface. */
   disableTools?: boolean;
@@ -72,8 +39,6 @@ type SubagentRunParams = {
   /** Deliver the completion to the authenticated requester of the current hook invocation. */
   completionDelivery?: "current-requester";
   idempotencyKey?: string;
-  /** Existing Gateway agent timeout in seconds; preserved for released plugin runs. */
-  runTimeoutSeconds?: number;
   cwd?: string;
 };
 
@@ -86,6 +51,64 @@ type SubagentCompleteParams = {
   signal?: AbortSignal;
 };
 
+/** The stored session generation a forked turn read, for follow-up writes to that same generation. */
+export type SubagentForkedTurnSource = {
+  sessionId: string;
+  lifecycleRevision: string | null;
+};
+
+/**
+ * `cancelled` marks an expected stop (the caller's signal, a Gateway restart drain, or the
+ * source session changing); any other failure is a real error.
+ */
+type SubagentForkedTurnOutcome = {
+  runId: string;
+  /** Absent when the fork stopped before it admitted the source session. */
+  source?: SubagentForkedTurnSource;
+} & ({ ok: true; text?: string } | { ok: false; error: unknown; cancelled: boolean });
+
+export type SubagentForkedTurnParams<T> = {
+  sessionKey: string;
+  /**
+   * The completed transcript entry the fork reads through; the session's latest message when
+   * omitted. Refused when `sessionId` is no longer the session's current id or the entry is no
+   * longer on its active transcript. A reset that keeps the session id is reported through
+   * `outcome.source.lifecycleRevision`.
+   */
+  through?: { sessionId: string; entryId: string };
+  prompt: string;
+  /**
+   * Tools the fork may run: tools the calling plugin registered, plus `read`, `ls` and `exec`.
+   * Every tool the session lists stays visible to the model so the provider serves the
+   * session's cached prefix; only these run. The session's tool policy must allow each one, or
+   * the run is not admitted; `read`, `ls` and `exec` are never added to it. `exec` is admitted
+   * only on the owner's turns (through a `sessionAccess` method, only on the signed-in caller's
+   * own turns) and never asks for approval: a command that needs approval is denied.
+   * Other core tools and tools another plugin registered are refused.
+   */
+  tools: readonly string[];
+  /** Full provider/model override; requires the same trust as `subagent.run` overrides. */
+  provider?: string;
+  model?: string;
+  /** Caller-chosen id so tools' records can be found even when the run fails; unique per run. */
+  runId?: string;
+  /** Defaults to 120 seconds; a larger value runs longer (the agent timeout, for example). */
+  timeoutMs?: number;
+  /** Output token limit; the session's own when omitted. */
+  maxTokens?: number;
+  signal?: AbortSignal;
+  /**
+   * Runs after the fork stops, inside the same Gateway work admission, so a graceful restart
+   * waits for it. Its return value is the call's `value`.
+   */
+  onSettled: (outcome: SubagentForkedTurnOutcome) => Promise<T> | T;
+};
+
+export type SubagentForkedTurnResult<T> =
+  | { status: "settled"; runId: string; value: T }
+  /** The session's tool policy does not allow every requested tool; nothing ran. */
+  | { status: "refused"; reason: "tool_policy" };
+
 type PluginManagedWorktree = {
   id: string;
   path: string;
@@ -93,8 +116,6 @@ type PluginManagedWorktree = {
 };
 
 type SubagentRunResult = {
-  /** Optional host-owned live observation. Custom runtimes and cached runs may omit it. */
-  execution?: SubagentExecution;
   runId: string;
   /** Canonical accepted session identity. Optional for explicit/custom runtimes. */
   sessionKey?: string;
@@ -113,10 +134,12 @@ type SubagentWaitParams = {
 type SubagentGetSessionMessagesParams = {
   sessionKey: string;
   limit?: number;
+  inputRunIds?: string[];
 };
 
 type SubagentGetSessionMessagesResult = {
   messages: unknown[];
+  inputReceipts?: SessionPendingInputReceipt[];
 };
 
 type SubagentDeleteSessionParams = {
@@ -157,6 +180,8 @@ type RuntimeNodeInvokeParams = {
   sessionKey?: string;
   /** Cancel the invocation and any work already dispatched to a first-party node. */
   signal?: AbortSignal;
+  /** Caller-owned authority remains current through dispatch and duplex delivery. */
+  assertCurrent?: () => void;
   /** Requested Gateway scopes. Honored only for bundled or trusted official plugins. */
   scopes?: OperatorScope[];
 };
@@ -170,7 +195,11 @@ type RuntimeNodeDuplexChannel = {
 };
 
 export type RuntimeGatewayRequestOptions = {
+  /** Own this plugin-owned child's follow-up notice; throws outside tools.invoke sessions_send, never an access grant. */
+  completionOwner?: "caller";
   timeoutMs?: number;
+  /** Cancel this request without extending the current caller or plugin lifetime. */
+  signal?: AbortSignal;
   /** Requested Gateway scopes. Honored only for bundled or trusted official plugins. */
   scopes?: OperatorScope[];
   /** Fence an in-process channel send to the exact current requester session incarnation. */
@@ -181,9 +210,22 @@ export type RuntimeGatewayRequestOptions = {
   };
 };
 
+/** One plugin-written agent message; see `api.runtime.gateway.appendAgentMessage`. */
+export type RuntimeAgentMessage = {
+  sessionKey: string;
+  agentId?: string;
+  /** Displayed Markdown, normalized like typed chat input; mention spans are UTF-16 offsets into it. */
+  text: string;
+  /** Spans selecting `@label` text for people to notify; the caller cannot mention themselves. */
+  mentions?: ReadonlyArray<{ profileId: string; start: number; end: number }>;
+  /** Stable per message; a retry replays the same transcript row and Inbox entry. */
+  idempotencyKey: string;
+};
+
+export type RuntimeAgentMessageResult = { messageId: string; replayed: boolean };
+
 /** Trusted in-process runtime surface injected into native plugins. */
 export type PluginRuntime = PluginRuntimeCore & {
-  tasks?: PluginManagedTaskFlowRuntime;
   gateway: {
     /** Whether this process owns an active Gateway request context. */
     isAvailable: () => Promise<boolean>;
@@ -202,12 +244,18 @@ export type PluginRuntime = PluginRuntimeCore & {
     /** Bounded redacted facts for up to 40 sessions; excludes incognito and rechecks the bound caller/lifecycle. */
     readSessionFacts: (params: {
       sessionKeys: readonly string[];
+      confirmAbsence?: boolean;
     }) => Promise<RuntimeSessionFactsResult>;
     /** Select immutable current session facts, retaining caller authority through the consumer. */
     withSessionFacts: <T>(
       select: RuntimeSessionFactsSelection,
       run: (snapshot: RuntimeSessionFactsSelectionResult) => Promise<T>,
     ) => Promise<T>;
+    /**
+     * Inside an authenticated RPC handler, add one agent-authored message to a session the
+     * caller may write, without a model run. The caller is named as the Inbox sender.
+     */
+    appendAgentMessage: (params: RuntimeAgentMessage) => Promise<RuntimeAgentMessageResult>;
     /** Keyed fact invalidations; callers own unsubscribe. Broad store changes are excluded. */
     subscribeSessionChanges: (
       listener: (event: { agentId: string; sessionKey: string; factsInvalidated?: string }) => void,
@@ -234,9 +282,33 @@ export type PluginRuntime = PluginRuntimeCore & {
     >;
   };
   subagent: {
+    /** Native collector children; only callable during requester-bound reply_dispatch. */
+    native?: NativeSubagentRuntime;
     /** Fresh, tool-free background inference under the existing subagent model policy. */
     complete: (params: SubagentCompleteParams) => Promise<{ text: string }>;
+    /**
+     * Tool-free fork of the session's current conversation on its model: sends the session's
+     * own request plus `message`, so the provider serves its cached prefix.
+     */
+    forkSession: (params: {
+      sessionKey: string;
+      message: string;
+      signal?: AbortSignal;
+      timeoutMs?: number;
+    }) => Promise<{ text: string; usage?: LlmCompleteUsage }>;
+    /**
+     * Hidden background turn on a copy of a stored session, through one completed entry. Sends
+     * the session's own request; only the caller's own tools run. Never writes the source
+     * transcript.
+     */
+    runForkedTurn: <T>(params: SubagentForkedTurnParams<T>) => Promise<SubagentForkedTurnResult<T>>;
     run: (params: SubagentRunParams) => Promise<SubagentRunResult>;
+    getCurrentExecution?: (params: {
+      sessionKey: string;
+      sessionId: string;
+      lifecycleRevision: string | null;
+      taskRunId: string;
+    }) => Promise<{ runId: string; generation: number } | null>;
     waitForRun: (params: SubagentWaitParams) => Promise<AgentWaitResult>;
     getSessionMessages: (
       params: SubagentGetSessionMessagesParams,
@@ -258,6 +330,7 @@ export type PluginRuntime = PluginRuntimeCore & {
     resolveWorkspaceAuthority: (params: {
       config: OpenClawConfig;
       agentId?: string;
+      storePath?: string;
       confinedToolNames?: readonly string[];
       requiredToolNames?: readonly string[];
       modelProvider?: string;
@@ -292,6 +365,27 @@ export type PluginRuntime = PluginRuntimeCore & {
       ownerId: string;
     }) => Promise<boolean>;
   };
+  /** Core-owned per-skill usage, keyed by SKILL.md path; written for every demonstrated skill use. */
+  skills: {
+    /**
+     * Usage for the given SKILL.md paths, keyed by the paths as given. Files without recorded
+     * use are absent. When `tracked` is false this process does not persist skill use, so an
+     * absent entry is not evidence that the skill went unused.
+     */
+    readUsage: (params: { skillFiles: readonly string[] }) => Promise<{
+      tracked: boolean;
+      usage: ReadonlyMap<string, { useCount: number; lastUsedAtMs: number }>;
+    }>;
+    /**
+     * Records one read of an absolute SKILL.md path by the executing tool call. Run, session,
+     * and agent attribution come from that call. Returns false outside a live tool execution.
+     */
+    recordUsed: (params: {
+      skillFile: string;
+      skillName: string;
+      skillSource?: "bundled" | "workspace";
+    }) => boolean;
+  };
   channel: PluginRuntimeChannel;
 };
 
@@ -301,15 +395,20 @@ export type CreatePluginRuntimeOptions = {
   hooks?: PluginRuntime["hooks"];
   subagent?: PluginRuntime["subagent"];
   nodes?: PluginRuntime["nodes"];
-  tasks?: PluginRuntime["tasks"];
   /** Native policy facades avoid re-evaluating SDK dependencies during registration. */
   modelAuth?: PluginRuntime["modelAuth"];
   modelConfig?: PluginRuntime["modelConfig"];
   allowGatewaySubagentBinding?: boolean;
 };
 
+/** Host-owned facades retained by the path-loaded runtime. */
+export type PluginRuntimeBase = Pick<
+  PluginRuntime,
+  "capabilities" | "config" | "llm" | "state" | "system"
+>;
+
 /** Checked contract for both the path-loaded factory and its implementation. */
 export type PluginRuntimeFactory = (
   options?: CreatePluginRuntimeOptions,
-  base?: Pick<PluginRuntime, "capabilities" | "config" | "state" | "system">,
+  base?: PluginRuntimeBase,
 ) => PluginRuntime;

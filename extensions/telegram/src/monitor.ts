@@ -2,7 +2,7 @@ import { CHANNEL_APPROVAL_NATIVE_RUNTIME_CONTEXT_CAPABILITY } from "openclaw/plu
 import type { PluginRuntime } from "openclaw/plugin-sdk/channel-core";
 import { registerChannelRuntimeContext } from "openclaw/plugin-sdk/channel-runtime-context";
 import { makeProxyFetch } from "openclaw/plugin-sdk/fetch-runtime";
-import { getRuntimeConfig } from "openclaw/plugin-sdk/runtime-config-snapshot";
+import { captureRuntimeConfigAsyncReader } from "openclaw/plugin-sdk/runtime-config-snapshot";
 import { waitForAbortSignal } from "openclaw/plugin-sdk/runtime-env";
 import { formatErrorMessage } from "openclaw/plugin-sdk/ssrf-runtime";
 import { resolveTelegramAccountOwnerAgentId } from "./account-owner.js";
@@ -31,7 +31,7 @@ export async function monitorTelegramProvider(opts: MonitorTelegramOpts = {}) {
   const logInfo = (line: string) => (opts.runtime?.log ?? console.log)(line);
   const logError = (line: string) => (opts.runtime?.error ?? console.error)(line);
   const log = (line: string) => (line.includes("[telegram][diag]") ? logInfo : logError)(line);
-  const cfg = opts.config ?? getRuntimeConfig();
+  const cfg = opts.config ?? (await captureRuntimeConfigAsyncReader()());
   const account = resolveTelegramAccount({
     cfg,
     accountId: opts.accountId,
@@ -50,7 +50,7 @@ export async function monitorTelegramProvider(opts: MonitorTelegramOpts = {}) {
     opts.proxyFetch ?? (account.config.proxy ? makeProxyFetch(account.config.proxy) : undefined);
 
   // SAFETY: Gateway startup supplies the full plugin channel runtime; the surface type is the minimal external view.
-  const pluginChannelRuntime = opts.channelRuntime as PluginRuntime["channel"] | undefined;
+  const pluginChannelRuntime = opts.channelRuntime as PluginRuntime["channel"];
 
   const pollingLease = opts.useWebhook
     ? undefined
@@ -102,7 +102,7 @@ export async function monitorTelegramProvider(opts: MonitorTelegramOpts = {}) {
       ownerAgentId,
       config: cfg,
       runtime: opts.runtime,
-      buildContext: pluginChannelRuntime?.inbound.buildContext,
+      buildContext: pluginChannelRuntime.inbound.buildContext,
       // Pass the owning runtime's bound dispatcher through to the turn plan.
       dispatchReplyFromConfig: pluginChannelRuntime?.reply?.dispatchReplyFromConfig,
       abortSignal: opts.abortSignal,
@@ -147,9 +147,9 @@ export async function monitorTelegramProvider(opts: MonitorTelegramOpts = {}) {
       onInvalidUpdateId: (updateId) => {
         log(`[telegram] Ignoring invalid update_id value: ${String(updateId)}`);
       },
-      onRetry: ({ attempt, delayMs, error, updateId }) => {
+      onError: ({ error, updateId }) => {
         logError(
-          `telegram: failed to persist update offset ${updateId}; retry ${attempt} in ${delayMs}ms: ${formatErrorMessage(error)}`,
+          `telegram: failed to persist update offset ${updateId}; a later update will retry: ${formatErrorMessage(error)}`,
         );
       },
       abortSignal: opts.abortSignal,

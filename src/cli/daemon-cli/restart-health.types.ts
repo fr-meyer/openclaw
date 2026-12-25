@@ -5,12 +5,14 @@ import type { PortUsage } from "../../infra/ports.js";
 
 export const GATEWAY_RESTART_WAIT_OUTCOMES = [
   "healthy",
-  "plugin-errors",
+  "auth-rejected",
+  "connected-no-operator-scope",
   "channel-errors",
   "version-mismatch",
   "build-id-mismatch",
   "stale-pids",
   "stopped-free",
+  "port-held",
   "service-definition-refused",
   "timeout",
   "still-starting",
@@ -33,11 +35,15 @@ export type GatewayRestartSnapshot = {
   runtime: GatewayServiceRuntime;
   portUsage: PortUsage;
   healthy: boolean;
+  healthRpcVerified?: true;
   staleGatewayPids: number[];
   gatewayVersion?: string | null;
   gatewayBootId?: string;
   gatewayBuildId?: string | null;
   probeError?: string;
+  authenticationError?: string;
+  operatorScopeWarning?: string;
+  protocolMismatch?: string;
   staleConnection?: GatewayStaleConnectionReason;
   activatedPluginErrors?: PluginHealthErrorSummary[];
   unavailablePlugins?: UnavailablePluginHealthSummary[];
@@ -49,7 +55,6 @@ export type GatewayRestartSnapshot = {
     expected: string;
     actual: string | null;
   };
-  expectedBuildId?: string;
   buildIdMismatch?: {
     expected: string;
     actual: string | null;

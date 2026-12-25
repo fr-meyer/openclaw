@@ -1,14 +1,17 @@
 import { normalizeLowercaseStringOrEmpty } from "@openclaw/normalization-core/string-coerce";
 import { resolveAgentDir } from "../../agents/agent-scope.js";
-import { renderExecTargetLabel } from "../../agents/bash-tools.exec-runtime.js";
-import { resolveExecDefaults } from "../../agents/exec-defaults.js";
+import { prepareAuthProfileProvider } from "../../agents/auth-profiles/store-runtime.js";
+import { resolveExecDefaultsAsync } from "../../agents/exec-defaults.js";
 import {
   formatFastModeCommandOptions,
   formatFastModeCurrentStatus,
   formatFastModeValue,
   resolveFastModeState,
 } from "../../agents/fast-mode.js";
-import { resolveSandboxRuntimeStatus } from "../../agents/sandbox.js";
+import { NO_MODEL_CONFIGURED_MESSAGE } from "../../agents/model-selection-config.js";
+import { resolveAgentHarnessOperatorPolicyError } from "../../agents/operator-access-program.js";
+import { resolveSandboxRuntimeStatusAsync } from "../../agents/sandbox/runtime-status.js";
+import { resolveSessionSpeedModelRef } from "../../agents/session-model-ref.js";
 import { persistStickyModelSelectionBestEffort } from "../../agents/sticky-model-selection.js";
 import { resolveEffectiveAgentRuntime } from "../../agents/thinking-runtime.js";
 import { resolveCollapsedSessionAuthPinSource } from "../../config/sessions/auth-profile-override-provenance.js";
@@ -24,6 +27,7 @@ import {
 import { emitSessionLifecycleEvent } from "../../sessions/session-lifecycle-events.js";
 import { readSessionInputProfileId } from "../../sessions/session-participant-input.js";
 import { formatFastModeConfirmation } from "../../shared/fast-mode.js";
+import { sameModelRoute } from "../../shared/model-key.js";
 import {
   formatThinkingLevels,
   isThinkingLevelSupported,
@@ -48,18 +52,15 @@ import {
   formatElevatedEvent,
   formatElevatedUnavailableText,
   formatModelSelectionScopeAck,
-  formatReasoningEvent,
   persistSessionDirectiveSnapshot,
   resolveDirectiveTouchedSessionFields,
   withOptions,
 } from "./directive-handling.shared.js";
-import type { ThinkLevel } from "./directives.js";
 import {
   findSelectedCatalogEntry,
   prepareModelSelectionRuntime,
 } from "./model-runtime-normalization.js";
 import { refreshQueuedFollowupSession } from "./queue.js";
-import { resolveRuntimePolicySessionKey } from "./runtime-policy-session-key.js";
 
 const LEVEL_QUERY_OPTIONS = {
   Verbose: ["off, on, full", "on, full, off"],
@@ -133,13 +134,17 @@ export async function handleDirectiveOnly(
   }
   const activeAgentId = params.agentId;
   const agentDir = resolveAgentDir(params.cfg, activeAgentId);
-  const runtimePolicySessionKey = resolveRuntimePolicySessionKey(params);
-  const runtimeIsSandboxed = resolveSandboxRuntimeStatus({
+  const { runtimePolicySessionKey } = params;
+  const sandboxRuntime = await resolveSandboxRuntimeStatusAsync({
     cfg: params.cfg,
     agentId: activeAgentId,
     sessionKey,
     classificationSessionKey: runtimePolicySessionKey,
-  }).sandboxed;
+    ...(runtimePolicySessionKey === sessionKey
+      ? { preparedSessionEntry: params.sessionEntry ?? null }
+      : {}),
+  });
+  const runtimeIsSandboxed = sandboxRuntime.sandboxed;
   const shouldHintDirectRuntime = directives.hasElevatedDirective && !runtimeIsSandboxed;
   let thinkingCatalog = params.thinkingCatalog?.length
     ? params.thinkingCatalog
@@ -181,13 +186,18 @@ export async function handleDirectiveOnly(
 
   const resolvedProvider = modelSelection?.provider ?? provider;
   const resolvedModel = modelSelection?.model ?? model;
+  // Thinking and fast mode are capabilities of a model; the other session settings apply without one.
+  if (!resolvedModel && (directives.hasThinkDirective || directives.hasFastDirective)) {
+    return rejectModelTransaction(NO_MODEL_CONFIGURED_MESSAGE);
+  }
   const preparedModel = modelSelection
     ? await prepareModelSelectionRuntime({
         cfg: params.cfg,
         agentId: activeAgentId,
         workspaceDir: params.workspaceDir,
-        provider: resolvedProvider,
-        model: resolvedModel,
+        provider: modelSelection.provider,
+        previousProvider: provider,
+        model: modelSelection.model,
         catalog: thinkingCatalog ?? [],
         rawRuntime: directives.rawModelRuntime,
         sessionEntry,
@@ -200,25 +210,31 @@ export async function handleDirectiveOnly(
   thinkingCatalog = preparedModel?.catalog ?? thinkingCatalog;
   const modelRuntimeResolution = preparedModel?.runtime ?? { kind: "unchanged" as const };
   const validateSelection = () =>
-    modelResolution.validateModelSelection?.() ?? preparedModel?.validateRuntimeSelection?.();
+    modelResolution.validateModelSelection?.() ??
+    resolveAgentHarnessOperatorPolicyError(preparedModel?.harness, params.operatorAuthority) ??
+    preparedModel?.validateRuntimeSelection?.();
   const prospectiveSessionEntry = { ...sessionEntry };
   applyModelRuntimeDirective(prospectiveSessionEntry, modelRuntimeResolution);
-  const selectedCatalogEntry = findSelectedCatalogEntry({
-    catalog: thinkingCatalog,
-    provider: resolvedProvider,
-    model: resolvedModel,
-  });
+  const selectedCatalogEntry = resolvedModel
+    ? findSelectedCatalogEntry({
+        catalog: thinkingCatalog,
+        provider: resolvedProvider,
+        model: resolvedModel,
+      })
+    : undefined;
   const resolveThinkingRuntime = (entry: typeof sessionEntry) =>
-    resolveEffectiveAgentRuntime({
-      cfg: params.cfg,
-      provider: resolvedProvider,
-      modelId: resolvedModel,
-      modelApi: selectedCatalogEntry?.api,
-      modelBaseUrl: selectedCatalogEntry?.baseUrl,
-      agentId: activeAgentId,
-      sessionKey: runtimePolicySessionKey,
-      sessionEntry: entry,
-    });
+    resolvedModel
+      ? resolveEffectiveAgentRuntime({
+          cfg: params.cfg,
+          provider: resolvedProvider,
+          modelId: resolvedModel,
+          modelApi: selectedCatalogEntry?.api,
+          modelBaseUrl: selectedCatalogEntry?.baseUrl,
+          agentId: activeAgentId,
+          sessionKey: runtimePolicySessionKey,
+          sessionEntry: entry,
+        })
+      : undefined;
   const thinkingRuntime = resolveThinkingRuntime(prospectiveSessionEntry);
   const thinkingPolicy = {
     provider: resolvedProvider,
@@ -226,16 +242,20 @@ export async function handleDirectiveOnly(
     catalog: thinkingCatalog,
     agentRuntime: thinkingRuntime,
   };
+  const speedModel = resolveSessionSpeedModelRef(params.cfg, sessionEntry, activeAgentId);
+  const speedModelChanged =
+    modelSelection && speedModel && !sameModelRoute(modelSelection, speedModel);
   const fastModeState = resolveFastModeState({
     cfg: params.cfg,
     provider: resolvedProvider,
     model: resolvedModel,
     agentId: activeAgentId,
     sessionEntry: directives.clearFastMode ? undefined : sessionEntry,
+    sessionModel: speedModel,
   });
   const effectiveFastMode =
     directives.fastMode ??
-    (directives.clearFastMode ? fastModeState.mode : currentFastMode) ??
+    (directives.clearFastMode || speedModelChanged ? fastModeState.mode : currentFastMode) ??
     fastModeState.mode;
 
   if (directives.hasThinkDirective && !directives.thinkLevel && !directives.clearThinkLevel) {
@@ -336,7 +356,7 @@ export async function handleDirectiveOnly(
       return unexpectedExecArguments;
     }
     if (!directives.hasExecOptions) {
-      const execDefaults = resolveExecDefaults({
+      const execDefaults = await resolveExecDefaultsAsync({
         cfg: params.cfg,
         sessionEntry,
         agentId: activeAgentId,
@@ -345,7 +365,7 @@ export async function handleDirectiveOnly(
       const nodeLabel = execDefaults.node ? `node=${execDefaults.node}` : "node=(unset)";
       return acknowledgeIgnoredDirective(
         withOptions(
-          `Current exec defaults: host=${renderExecTargetLabel(execDefaults.host)}, effective=${execDefaults.effectiveHost}, security=${execDefaults.security}, ask=${execDefaults.ask}, ${nodeLabel}.`,
+          `Current exec defaults: host=${execDefaults.host}, effective=${execDefaults.effectiveHost}, security=${execDefaults.security}, ask=${execDefaults.ask}, ${nodeLabel}.`,
           "host=auto|sandbox|gateway|node, security=deny|allowlist|full, ask=off|on-miss|always, node=<id>",
         ),
         "hasExecDirective",
@@ -356,7 +376,8 @@ export async function handleDirectiveOnly(
   const queueAck = maybeHandleQueueDirective({
     directives,
     cfg: params.cfg,
-    channel: provider,
+    channel: params.messageProvider ?? params.ctx?.Provider ?? params.surface ?? provider,
+    chatType: params.ctx?.ChatType,
     sessionEntry,
   });
   if (queueAck) {
@@ -382,19 +403,6 @@ export async function handleDirectiveOnly(
     );
   }
 
-  // Model changes normalize stored choices; inherited defaults must remain unpinned.
-  const nextThinkLevel = sessionEntry.thinkingLevel as ThinkLevel | undefined;
-  const remappedUnsupportedThinkLevel =
-    nextThinkLevel && (params.persistenceState ? modelSelection : !directives.hasThinkDirective)
-      ? resolveSupportedThinkingLevel({
-          ...thinkingPolicy,
-          level: nextThinkLevel,
-        })
-      : undefined;
-  const shouldRemapUnsupportedThinkLevel =
-    Boolean(remappedUnsupportedThinkLevel) && remappedUnsupportedThinkLevel !== nextThinkLevel;
-
-  const prevReasoningLevel = currentReasoningLevel ?? sessionEntry.reasoningLevel ?? "off";
   const elevatedChanged =
     directives.hasElevatedDirective &&
     directives.elevatedLevel !== undefined &&
@@ -408,20 +416,18 @@ export async function handleDirectiveOnly(
     allowPrivilegedPersistence,
     directiveOnly: !params.persistenceState,
   });
-  if (shouldRemapUnsupportedThinkLevel && !touchedSessionFields.includes("thinkingLevel")) {
-    touchedSessionFields.push("thinkingLevel");
-  }
   const fastModeChanged =
     (directives.hasFastDirective &&
       directives.fastMode !== undefined &&
       directives.fastMode !== currentFastMode) ||
     (directives.clearFastMode && currentFastMode !== fastModeState.mode);
-  const reasoningChanged =
-    directives.hasReasoningDirective &&
-    directives.reasoningLevel !== undefined &&
-    directives.reasoningLevel !== prevReasoningLevel;
   // Validated, authorized directives have already named every field they can mutate.
   if (touchedSessionFields.length > 0) {
+    const pinnedProfile =
+      modelSelection && !profileOverride && sessionEntry.authProfileOverride?.trim();
+    const recordedProvider = pinnedProfile
+      ? await prepareAuthProfileProvider({ agentDir, profileId: pinnedProfile })
+      : undefined;
     const authProfileError = validateSelection();
     if (authProfileError) {
       return rejectModelTransaction(authProfileError);
@@ -435,10 +441,13 @@ export async function handleDirectiveOnly(
         allowPrivilegedPersistence,
         allowElevatedPersistence: elevatedEnabled && elevatedAllowed,
       });
-    if (shouldRemapUnsupportedThinkLevel && remappedUnsupportedThinkLevel) {
-      sessionEntry.thinkingLevel = remappedUnsupportedThinkLevel;
-    }
     if (modelSelection) {
+      if (speedModelChanged && (params.persistenceState || !directives.hasFastDirective)) {
+        delete sessionEntry.fastMode;
+        if (!touchedSessionFields.includes("fastMode")) {
+          touchedSessionFields.push("fastMode");
+        }
+      }
       const applied = applyModelOverrideWithAuthProfileCompatibility({
         cfg: params.cfg,
         agentDir,
@@ -447,6 +456,7 @@ export async function handleDirectiveOnly(
         selection: modelSelection,
         explicitDefaultSelection: modelSelection.isDefault,
         profileOverride,
+        recordedProvider,
         markLiveSwitchPending: true,
       });
       const appliedRuntime = applyModelRuntimeDirective(sessionEntry, modelRuntimeResolution);
@@ -466,7 +476,7 @@ export async function handleDirectiveOnly(
           modelSelectionUpdated && sessionEntry.liveModelSwitchPending === true,
         touchedFields: touchedSessionFields,
         commitGuard: modelResolution.modelSelectionSource,
-        validateCommit: preparedModel?.validateRuntimeSelection,
+        validateCommit: validateSelection,
       });
       if (persistence.status !== "applied") {
         const errorText =
@@ -496,8 +506,7 @@ export async function handleDirectiveOnly(
       });
     }
     // List projections must observe committed settings, not only model selections.
-    const sessionSettingsUpdated = directiveFieldsUpdated || shouldRemapUnsupportedThinkLevel;
-    if (sessionKey && (sessionSettingsUpdated || modelSelectionUpdated)) {
+    if (sessionKey && (directiveFieldsUpdated || modelSelectionUpdated)) {
       emitSessionLifecycleEvent({
         sessionKey,
         agentId: activeAgentId,
@@ -516,17 +525,25 @@ export async function handleDirectiveOnly(
             directives.rawModelDirective ?? `${modelSelection.provider}/${modelSelection.model}`,
         },
       });
-      // `/model` should retarget queued/future work without interrupting the
-      // active run. Refresh queued followups so they pick up the persisted
-      // selection once the current turn finishes.
+    }
+    if (
+      sessionKey &&
+      ((modelSelection && modelSelectionUpdated) || touchedSessionFields.includes("thinkingLevel"))
+    ) {
+      // Publish committed preferences to waiting turns without interrupting the
+      // active run. Thinking-only edits retain queued model/auth/fallback state.
       refreshQueuedFollowupSession({
         key: sessionKey,
-        nextProvider: modelSelection.provider,
-        nextModel: modelSelection.model,
-        nextRouteResolution: "resolved",
-        nextModelOverrideSource: modelSelection.isDefault ? undefined : "user",
-        nextAuthProfileId: sessionEntry.authProfileOverride,
-        nextAuthProfileIdSource: resolveCollapsedSessionAuthPinSource(sessionEntry),
+        ...(modelSelection && modelSelectionUpdated
+          ? {
+              nextProvider: modelSelection.provider,
+              nextModel: modelSelection.model,
+              nextRouteResolution: "resolved",
+              nextModelOverrideSource: modelSelection.isDefault ? undefined : "user",
+              nextAuthProfileId: sessionEntry.authProfileOverride,
+              nextAuthProfileIdSource: resolveCollapsedSessionAuthPinSource(sessionEntry),
+            }
+          : {}),
         nextThinking: {
           level: sessionEntry.thinkingLevel,
           catalog: thinkingCatalog,
@@ -544,16 +561,13 @@ export async function handleDirectiveOnly(
       });
     }
   }
-  if (!params.persistenceState) {
-    const eventSessionKey = resolveSystemEventQueueKey(sessionKey, activeAgentId);
-    for (const [changed, mode, format] of [
-      [elevatedChanged, "elevated", () => formatElevatedEvent(sessionEntry.elevatedLevel)],
-      [reasoningChanged, "reasoning", () => formatReasoningEvent(sessionEntry.reasoningLevel)],
-    ] as const) {
-      if (changed) {
-        enqueueSystemEvent(format(), { sessionKey: eventSessionKey, contextKey: `mode:${mode}` });
-      }
-    }
+  // Reasoning visibility is display-only, so a /reasoning change queues no model-facing event:
+  // telling a native-thinking model to write out its reasoning gets the turn refused.
+  if (!params.persistenceState && elevatedChanged) {
+    enqueueSystemEvent(formatElevatedEvent(sessionEntry.elevatedLevel), {
+      sessionKey: resolveSystemEventQueueKey(sessionKey, activeAgentId),
+      contextKey: "mode:elevated",
+    });
   }
   if (params.persistenceState) {
     params.persistenceState.outcome = {
@@ -643,13 +657,6 @@ export async function handleDirectiveOnly(
     } else if (modelRuntimeResolution.kind === "set") {
       parts.push(`Runtime set to ${modelRuntimeResolution.runtime} for this session.`);
     }
-  }
-  // Report the model change before the thinking remap it triggered: the remap is a
-  // consequence of the model switch, so the cause should be announced first.
-  if (shouldRemapUnsupportedThinkLevel && remappedUnsupportedThinkLevel) {
-    parts.push(
-      `Thinking level set to ${remappedUnsupportedThinkLevel} (${nextThinkLevel} not supported for ${resolvedProvider}/${resolvedModel}).`,
-    );
   }
   if (directives.hasQueueDirective && directives.queueMode) {
     addSystemAck(`Queue mode set to ${directives.queueMode}.`);

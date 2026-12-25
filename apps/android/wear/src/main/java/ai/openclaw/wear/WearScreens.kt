@@ -26,6 +26,8 @@ import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.calculateEndPadding
+import androidx.compose.foundation.layout.calculateStartPadding
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -36,6 +38,7 @@ import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -47,23 +50,29 @@ import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -73,22 +82,31 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.wear.compose.foundation.lazy.TransformingLazyColumn
+import androidx.wear.compose.foundation.lazy.TransformingLazyColumnScope
 import androidx.wear.compose.foundation.lazy.TransformingLazyColumnState
 import androidx.wear.compose.foundation.lazy.rememberTransformingLazyColumnState
 import androidx.wear.compose.foundation.pager.HorizontalPager
 import androidx.wear.compose.foundation.pager.rememberPagerState
 import androidx.wear.compose.material3.Button
 import androidx.wear.compose.material3.ButtonDefaults
+import androidx.wear.compose.material3.EdgeButton
+import androidx.wear.compose.material3.EdgeButtonSize
 import androidx.wear.compose.material3.HorizontalPagerScaffold
 import androidx.wear.compose.material3.LocalTextConfiguration
 import androidx.wear.compose.material3.ScreenScaffold
+import androidx.wear.compose.material3.SurfaceTransformation
 import androidx.wear.compose.material3.Text
+import androidx.wear.compose.material3.lazy.TransformationSpec
+import androidx.wear.compose.material3.lazy.rememberTransformationSpec
+import androidx.wear.compose.material3.lazy.transformedHeight
 import androidx.wear.compose.material3.minimumInteractiveComponentSize
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlin.math.ceil
+import kotlin.math.sqrt
 
 internal enum class WearHomePage {
   Chat,
@@ -128,6 +146,10 @@ internal fun OpenClawWearScreens(
   notificationsGranted: Boolean,
   initialPage: WearHomePage = WearHomePage.Chat,
   navigationRequest: WearNavigationRequest? = null,
+  draftText: String? = null,
+  recoveryActions: (@Composable () -> Unit)? = null,
+  onDraftChange: (String) -> Unit = {},
+  onSendDraft: () -> Unit = {},
   voiceSwipeHintEnabled: Boolean = true,
   speechFailed: Boolean = false,
   realtimeStopping: Boolean = false,
@@ -150,6 +172,7 @@ internal fun OpenClawWearScreens(
   onAgentPulseVisibilityChanged: (Boolean) -> Unit = {},
   onAgentPulseRefresh: () -> Unit = {},
   onRefresh: () -> Unit,
+  onConnectionRetry: () -> Unit = onRefresh,
   onGatewayEnabledChange: (Boolean) -> Unit,
   onThemeModeChange: (WearThemeMode) -> Unit,
   onAutoSpeakChange: (Boolean) -> Unit,
@@ -163,10 +186,11 @@ internal fun OpenClawWearScreens(
   val agentPulseSupported = snapshot?.agentPulseSupported == true
   val homePages = remember(agentPulseSupported) { wearHomePages(agentPulseSupported) }
   val initialPageIndex = homePages.indexOf(initialPage).takeIf { it >= 0 } ?: 0
+  var pageCount by rememberSaveable { mutableIntStateOf(homePages.size) }
   val pagerState =
     rememberPagerState(
       initialPage = initialPageIndex,
-      pageCount = { homePages.size },
+      pageCount = { pageCount },
     )
   var lifecycleResumed by remember(lifecycleOwner) {
     mutableStateOf(
@@ -190,9 +214,12 @@ internal fun OpenClawWearScreens(
     }
   }
   LaunchedEffect(homePages) {
+    // Move off a removed page before shrinking the count: the indicator indexes both together.
+    // Save the published count with the pager so restoration preserves that ordering too.
     if (homePages.getOrNull(pagerState.currentPage) == null) {
       pagerState.scrollToPage(homePages.indexOf(WearHomePage.Chat))
     }
+    pageCount = homePages.size
   }
   LaunchedEffect(pagerState, lifecycleResumed, snapshot != null, homePages) {
     snapshotFlow { homePages.getOrNull(pagerState.currentPage) == WearHomePage.Pulse }
@@ -204,7 +231,7 @@ internal fun OpenClawWearScreens(
     ConnectionStateScreen(
       loading = loading,
       failure = failure,
-      onRefresh = onRefresh,
+      onRetry = onConnectionRetry,
     )
     return
   }
@@ -241,12 +268,18 @@ internal fun OpenClawWearScreens(
   var showVoiceSwipeHint by remember { mutableStateOf(voiceSwipeHintEnabled) }
   var realtimeStartedAtMillis by remember { mutableLongStateOf(0L) }
   var realtimeElapsedSeconds by remember { mutableLongStateOf(0L) }
-  LaunchedEffect(navigationRequest?.id) {
+  val chatPicker = remember { mutableStateOf<WearContextPicker?>(null) }
+  LaunchedEffect(navigationRequest?.id, realtimeActive) {
     val request = navigationRequest ?: return@LaunchedEffect
     openReply = null
     val destination = wearLaunchPage(request.target, realtimeActive)
     val destinationIndex = homePages.indexOf(destination).takeIf { it >= 0 } ?: 0
     pagerState.scrollToPage(destinationIndex)
+    val chooseChat = request.target == WearLaunchTarget.ChooseChat
+    if (chooseChat && realtimeActive) return@LaunchedEffect
+    if (chatPicker.value == WearContextPicker.Model) onClearModelSearch()
+    if (chatPicker.value != null || chooseChat) onClearSessionSearch()
+    chatPicker.value = WearContextPicker.Session.takeIf { chooseChat }
     onNavigationRequestHandled(request.id)
   }
   LaunchedEffect(pagerState.currentPage, showVoiceSwipeHint) {
@@ -292,12 +325,17 @@ internal fun OpenClawWearScreens(
         when (homePages.getOrNull(page)) {
           WearHomePage.Chat -> {
             ChatPage(
+              pickerState = chatPicker,
               snapshot = snapshot,
               interaction = interaction,
               speaking = speaking,
               actionBusy = actionBusy,
               inputEnabled = inputEnabled,
               canAbort = canAbort,
+              draftText = draftText,
+              recoveryActions = recoveryActions,
+              onDraftChange = onDraftChange,
+              onSendDraft = onSendDraft,
               onTalk = onTalk,
               onType = onType,
               onAbort = onAbort,
@@ -387,6 +425,7 @@ internal fun wearLaunchPage(
 
 @Composable
 private fun ChatPage(
+  pickerState: MutableState<WearContextPicker?>,
   onOpenReply: (WearChatMessage) -> Unit,
   snapshot: WearConversationSnapshot,
   speechFailed: Boolean,
@@ -395,6 +434,10 @@ private fun ChatPage(
   actionBusy: Boolean,
   inputEnabled: Boolean,
   canAbort: Boolean,
+  draftText: String?,
+  recoveryActions: (@Composable () -> Unit)?,
+  onDraftChange: (String) -> Unit,
+  onSendDraft: () -> Unit,
   onTalk: () -> Unit,
   onType: () -> Unit,
   onAbort: () -> Unit,
@@ -429,7 +472,7 @@ private fun ChatPage(
     )
   val followState =
     rememberThreadFollowState(listState, contentRevision, latestAnchorIndex, sessionId = snapshot.activeSessionId)
-  var contextPicker by remember { mutableStateOf<WearContextPicker?>(null) }
+  var contextPicker by pickerState
 
   fun clearContextPickerSearch() {
     when (contextPicker) {
@@ -480,7 +523,9 @@ private fun ChatPage(
         }
       } else {
         visibleMessages.forEach { message ->
-          item(key = message.id ?: "${message.role}:${message.timestamp}:${message.text.hashCode()}") {
+          // Repeated unidentified messages are valid; let the list assign positional keys.
+          // Namespace transcript identities separately from the list's own anchors.
+          item(key = (message.entryId ?: message.id)?.let { "chat-message:$it" }) {
             MessageBubble(
               role = message.chatRole,
               text = message.text,
@@ -509,28 +554,59 @@ private fun ChatPage(
           )
         }
       }
-      item {
-        Row(
-          modifier =
-            Modifier
-              .fillMaxWidth()
-              .padding(horizontal = 12.dp),
-          horizontalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-          WearButton(
-            primary = true,
-            label = stringResource(R.string.talk),
-            enabled = inputEnabled && !actionBusy && !speaking,
-            onClick = onTalk,
-            modifier = Modifier.weight(1f),
-          )
-          WearButton(
-            primary = true,
-            label = stringResource(R.string.type),
-            enabled = inputEnabled && !actionBusy && !speaking,
-            onClick = onType,
-            modifier = Modifier.weight(1f),
-          )
+      if (draftText != null) {
+        item(key = snapshot.draftTarget) {
+          if (recoveryActions != null) {
+            Box(Modifier.fillMaxWidth().padding(horizontal = 12.dp)) { recoveryActions() }
+            return@item
+          }
+          val colors = OpenClawWearTheme.colors
+          val label = stringResource(R.string.draft)
+          Column(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+          ) {
+            Text(label, color = OpenClawWearTheme.canvasColors.textMuted)
+            BasicTextField(
+              value = draftText,
+              onValueChange = onDraftChange,
+              modifier =
+                Modifier
+                  .fillMaxWidth()
+                  .background(colors.surfaceRaised, RoundedCornerShape(12.dp))
+                  .semantics { contentDescription = label }
+                  .padding(12.dp),
+              textStyle = TextStyle(color = colors.text, fontSize = 14.sp),
+              cursorBrush = SolidColor(colors.text),
+              maxLines = 4,
+            )
+            WearButton(primary = true, label = stringResource(R.string.send), enabled = inputEnabled && !actionBusy && draftText.isNotBlank(), onClick = onSendDraft)
+          }
+        }
+      } else {
+        item {
+          Row(
+            modifier =
+              Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+          ) {
+            WearButton(
+              primary = true,
+              label = stringResource(R.string.talk),
+              enabled = inputEnabled && !actionBusy && !speaking,
+              onClick = onTalk,
+              modifier = Modifier.weight(1f),
+            )
+            WearButton(
+              primary = true,
+              label = stringResource(R.string.type),
+              enabled = inputEnabled && !actionBusy && !speaking,
+              onClick = onType,
+              modifier = Modifier.weight(1f),
+            )
+          }
         }
       }
       item {
@@ -1343,21 +1419,61 @@ private fun AgentPulseMetricRow(
 private fun ConnectionStateScreen(
   loading: Boolean,
   failure: WearConversationFailure?,
-  onRefresh: () -> Unit,
+  onRetry: () -> Unit,
 ) {
-  WearPage(pageLabel = stringResource(R.string.chat)) {
-    item {
-      EmptyPanel(
-        title = stringResource(if (loading) R.string.checking_phone else (failure ?: WearConversationFailure.INTERNAL_ERROR).title),
-        detail = stringResource(if (loading) R.string.reading_conversation else (failure ?: WearConversationFailure.INTERNAL_ERROR).detail),
-      )
-    }
-    item {
-      SecondaryButton(
-        label = stringResource(R.string.retry),
+  val colors = OpenClawWearTheme.colors
+  val canvasColors = OpenClawWearTheme.canvasColors
+  val listState = rememberTransformingLazyColumnState()
+  ScreenScaffold(
+    scrollState = listState,
+    contentPadding = PaddingValues(horizontal = 24.dp),
+    edgeButtonSpacing = 8.dp,
+    edgeButton = {
+      EdgeButton(
+        onClick = onRetry,
         enabled = !loading,
-        onClick = onRefresh,
-      )
+        buttonSize = EdgeButtonSize.ExtraSmall,
+        colors =
+          ButtonDefaults.buttonColors(
+            containerColor = colors.surfaceRaised,
+            contentColor = colors.text,
+            disabledContainerColor = colors.surface,
+            disabledContentColor = colors.textMuted,
+          ),
+      ) {
+        Text(text = stringResource(R.string.retry))
+      }
+    },
+  ) { contentPadding ->
+    TransformingLazyColumn(
+      modifier = Modifier.fillMaxSize().padding(top = 32.dp).clipToBounds(),
+      state = listState,
+      contentPadding = contentPadding,
+      horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+      item {
+        // The recovery screen has one status, so leave room for its action on small watches.
+        Column(
+          modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
+          horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+          Text(
+            text = stringResource(if (loading) R.string.checking_phone else (failure ?: WearConversationFailure.INTERNAL_ERROR).title),
+            color = canvasColors.text,
+            fontSize = 17.sp,
+            fontWeight = FontWeight.SemiBold,
+            textAlign = TextAlign.Center,
+          )
+          Spacer(modifier = Modifier.height(3.dp))
+          Text(
+            text = stringResource(if (loading) R.string.reading_conversation else (failure ?: WearConversationFailure.INTERNAL_ERROR).detail),
+            color = canvasColors.textMuted,
+            fontSize = 12.sp,
+            lineHeight = 16.sp,
+            textAlign = TextAlign.Center,
+          )
+        }
+      }
     }
   }
 }
@@ -1366,26 +1482,72 @@ private fun ConnectionStateScreen(
 internal fun WearPage(
   pageLabel: String,
   modifier: Modifier = Modifier,
-  listState: androidx.wear.compose.foundation.lazy.TransformingLazyColumnState? = null,
-  content: androidx.wear.compose.foundation.lazy.TransformingLazyColumnScope.() -> Unit,
+  listState: TransformingLazyColumnState? = null,
+  content: WearPageScope.() -> Unit,
 ) {
   val colors = OpenClawWearTheme.colors
   val resolvedListState = listState ?: rememberTransformingLazyColumnState()
+  val transformationSpec = rememberTransformationSpec()
+  val configuration = LocalConfiguration.current
+  val verticalInset = 32.dp
+  val viewportHeight = (configuration.screenHeightDp - 64).coerceAtLeast(0).toFloat()
+  val width = configuration.screenWidthDp.toFloat()
+  // Shared surfaces have a 12dp side margin. Keep their visible rectangle inside the
+  // circular display even with reduced motion, without shortening the reading area further.
+  val horizontalInset =
+    if (configuration.isScreenRound) {
+      (ceil((width - sqrt((width * width - viewportHeight * viewportHeight).coerceAtLeast(0f))) / 2f) + 1f).dp - 12.dp
+    } else {
+      0.dp
+    }
+  val layoutDirection = LocalLayoutDirection.current
   ScreenScaffold(scrollState = resolvedListState) { contentPadding ->
     TransformingLazyColumn(
       modifier =
         modifier
           .fillMaxSize()
-          .background(colors.canvas),
+          .background(colors.canvas)
+          // Keep the viewport below the clock even when its first item scrolls away.
+          .padding(vertical = verticalInset)
+          .clipToBounds(),
       state = resolvedListState,
-      contentPadding = contentPadding,
+      contentPadding =
+        PaddingValues(
+          top = 8.dp,
+          bottom = 8.dp,
+          start = maxOf(contentPadding.calculateStartPadding(layoutDirection), horizontalInset),
+          end = maxOf(contentPadding.calculateEndPadding(layoutDirection), horizontalInset),
+        ),
       horizontalAlignment = Alignment.CenterHorizontally,
       verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-      item {
-        OpenClawHeader(pageLabel = pageLabel)
+      with(WearPageScope(this, transformationSpec)) {
+        item { OpenClawHeader(pageLabel = pageLabel) }
+        content()
       }
-      content()
+    }
+  }
+}
+
+internal class WearPageScope(
+  private val list: TransformingLazyColumnScope,
+  private val transformationSpec: TransformationSpec,
+) {
+  fun item(
+    key: Any? = null,
+    content: @Composable () -> Unit,
+  ) {
+    list.item(key = key) {
+      val transformation = SurfaceTransformation(transformationSpec)
+      // Custom cards scale as one surface, including their borders and hit targets.
+      Column(
+        modifier =
+          Modifier
+            .transformedHeight(this, transformationSpec)
+            .graphicsLayer { with(transformation) { applyContainerTransformation() } },
+      ) {
+        content()
+      }
     }
   }
 }
@@ -1453,12 +1615,12 @@ private fun ConversationContextPicker(
 
 @Composable
 private fun selectedAgentName(snapshot: WearConversationSnapshot): String {
-  val agent = snapshot.agents.firstOrNull(WearAgent::selected) ?: snapshot.agents.firstOrNull()
-  return listOfNotNull(agent?.emoji?.takeIf(String::isNotBlank), agent?.name ?: stringResource(R.string.agent)).joinToString(" ")
+  val agent = snapshot.agents.firstOrNull { it.id == snapshot.activeAgentId }
+  return listOfNotNull(agent?.emoji?.takeIf(String::isNotBlank), agent?.name ?: snapshot.activeAgentId ?: stringResource(R.string.agent)).joinToString(" ")
 }
 
 @Composable
-private fun selectedModelName(snapshot: WearConversationSnapshot): String = snapshot.models.firstOrNull(WearModelSummary::selected)?.name ?: snapshot.selectedModelRef ?: stringResource(R.string.model)
+private fun selectedModelName(snapshot: WearConversationSnapshot): String = snapshot.models.firstOrNull { it.ref == snapshot.selectedModelRef }?.name ?: snapshot.selectedModelRef ?: stringResource(R.string.model)
 
 internal enum class WearContextPicker {
   Agent,
@@ -1544,7 +1706,7 @@ private fun ContextPickerOverlay(
               title = listOfNotNull(agent.emoji?.takeIf(String::isNotBlank), agent.name).joinToString(" "),
               detail = agent.id,
               status = null,
-              selected = agent.selected,
+              selected = agent.id == snapshot.activeAgentId,
               enabled = !actionBusy,
               onClick = { onSelectAgent(agent.id) },
             )
@@ -1607,7 +1769,7 @@ private fun ContextPickerOverlay(
               title = model.name,
               detail = model.ref,
               status = null,
-              selected = model.selected,
+              selected = model.ref == snapshot.selectedModelRef,
               enabled = !actionBusy,
               onClick = { onSelectModel(model.ref) },
             )
@@ -1622,6 +1784,7 @@ private fun ContextPickerOverlay(
 private fun PickerQueryLabel(query: String) {
   Text(
     text = query,
+    modifier = Modifier.padding(horizontal = 12.dp),
     color = OpenClawWearTheme.canvasColors.textMuted,
     fontSize = 11.sp,
     maxLines = 1,
@@ -1633,6 +1796,7 @@ private fun PickerQueryLabel(query: String) {
 private fun PickerEmptyResult() {
   Text(
     text = stringResource(R.string.no_matches),
+    modifier = Modifier.padding(horizontal = 12.dp),
     color = OpenClawWearTheme.canvasColors.textMuted,
     fontSize = 12.sp,
     textAlign = TextAlign.Center,
@@ -2050,7 +2214,7 @@ private fun SelectionButton(
 }
 
 @Composable
-private fun WearButton(
+internal fun WearButton(
   label: String,
   enabled: Boolean,
   onClick: () -> Unit,

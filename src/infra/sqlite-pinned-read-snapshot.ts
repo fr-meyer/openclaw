@@ -1,6 +1,8 @@
 import type { DatabaseSync } from "node:sqlite";
+import { isMainThread } from "node:worker_threads";
 import { resolveGlobalSingleton } from "../shared/global-singleton.js";
 import { executeWithCachedStatement } from "./kysely-sync-cache-state.js";
+import { sqliteErrorCode, sqliteExtendedResultCode } from "./sqlite-error-diagnostics.js";
 
 const snapshots = resolveGlobalSingleton(
   Symbol.for("openclaw.sqlitePinnedReadSnapshots"),
@@ -11,83 +13,72 @@ export function getSqlitePinnedReadSnapshot(db: DatabaseSync): object | undefine
   return snapshots.get(db);
 }
 
-export function readSqliteVersionObservation(database: DatabaseSync, previousDataVersion: number) {
-  const parameters = [previousDataVersion, previousDataVersion];
-  // One statement pins both markers; unchanged reads never evaluate their CASE branches.
-  // Function syntax refuses a table that shadows a pragma's name.
-  const row = executeWithCachedStatement(
-    database,
-    `SELECT data_version,
-      CASE WHEN data_version <> ? THEN
-        (SELECT schema_version FROM main.pragma_schema_version()) END AS schema_version,
-      CASE WHEN data_version <> ? THEN
-        (SELECT user_version FROM main.pragma_user_version()) END AS user_version
-      FROM main.pragma_data_version()`,
-    parameters,
-    (statement) => statement.get(...parameters),
-  );
-  if (typeof row?.data_version !== "number") {
-    throw new Error("SQLite did not return a numeric PRAGMA data_version");
-  }
-  return {
-    dataVersion: row.data_version,
-    schemaVersion: row.schema_version,
-    userVersion: row.user_version,
-  };
-}
-
 export type SqliteSchemaMarkers = { readonly schemaVersion: number; readonly userVersion: number };
 
-export function readChangedSqliteSchemaMarkers(
-  database: DatabaseSync,
-  facts: SqliteSchemaMarkers,
-  observation?: ReturnType<typeof readSqliteVersionObservation>,
-): SqliteSchemaMarkers | undefined {
-  if (observation) {
-    const matches =
-      facts.schemaVersion === observation.schemaVersion &&
-      facts.userVersion === observation.userVersion;
-    return matches
-      ? undefined
-      : {
-          schemaVersion: Number(observation.schemaVersion),
-          userVersion: Number(observation.userVersion),
-        };
-  }
-  return runSqlitePinnedReadSnapshotSync(database, (schemaVersion) => {
-    const userVersion = executeWithCachedStatement(database, "PRAGMA user_version", [], (s) =>
-      s.get(),
-    );
-    const matches =
-      facts.schemaVersion === schemaVersion && facts.userVersion === userVersion?.user_version;
-    return matches ? undefined : { schemaVersion, userVersion: Number(userVersion?.user_version) };
-  });
+export function readSqliteSchemaCookie(db: DatabaseSync) {
+  return executeWithCachedStatement(
+    db,
+    "PRAGMA schema_version",
+    [],
+    (statement) => statement.get()?.schema_version,
+  );
 }
 
-/** Pin an implicit read snapshot without requiring transaction-control authorization. */
-export function runSqlitePinnedReadSnapshotSync<T>(
+export function readSqliteSnapshotSchemaVersion(db: DatabaseSync): number {
+  const cookie = readSqliteSchemaCookie(db);
+  if (cookie === undefined) {
+    throw new Error("SQLite schema_version query returned no row");
+  }
+  return Number(cookie);
+}
+
+export function runSqliteSchemaReadSnapshotSync<T>(
   db: DatabaseSync,
-  operation: (schemaVersion: number) => T,
+  operation: (pinnedSchemaVersion?: number) => T,
 ): T {
   const parent = snapshots.get(db);
-  snapshots.set(db, parent ?? {});
-  try {
-    return executeWithCachedStatement(db, "PRAGMA schema_version", [], (statement) => {
-      // sqlite-allow-raw: Stepping this pragma pins the connection's implicit read transaction.
-      const snapshot = statement.iterate();
-      try {
-        const first = snapshot.next();
-        if (first.done) {
-          throw new Error("SQLite schema version query returned no row");
-        }
-        return operation(Number(first.value.schema_version));
-      } finally {
-        snapshot.return?.();
+  for (let attempt = 0; ; attempt += 1) {
+    snapshots.set(db, parent ?? {});
+    let acquiring = true;
+    try {
+      if (db.isTransaction) {
+        const cookie = readSqliteSnapshotSchemaVersion(db);
+        acquiring = false;
+        return operation(cookie);
       }
-    });
-  } finally {
-    if (!parent) {
-      snapshots.delete(db);
+      return executeWithCachedStatement(
+        db,
+        "SELECT EXISTS(SELECT 1 FROM main.sqlite_schema)",
+        [],
+        (statement) => {
+          // sqlite-allow-raw: Keep the native catalog read open until the callback finishes.
+          const cursor = statement.iterate();
+          try {
+            cursor.next();
+            acquiring = false;
+            return operation();
+          } finally {
+            const wasAcquiring = acquiring;
+            acquiring = false;
+            cursor.return?.();
+            acquiring = wasAcquiring;
+          }
+        },
+      );
+    } catch (error) {
+      if (
+        !acquiring ||
+        isMainThread ||
+        attempt >= 4 ||
+        (sqliteExtendedResultCode(error) !== 261 &&
+          sqliteErrorCode(error) !== "SQLITE_BUSY_RECOVERY")
+      ) {
+        throw error;
+      }
+    } finally {
+      if (!parent) {
+        snapshots.delete(db);
+      }
     }
   }
 }

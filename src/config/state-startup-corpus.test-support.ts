@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
+import type stateManifest from "../../test/fixtures/state-corpus/2026.9.2/manifest.json";
 import { createFixtureDiagnostics } from "../../test/helpers/fixture-diagnostics.js";
 import { createFixtureLifetime } from "../../test/helpers/fixture-lifetime.js";
 import { stateStartupCorpusTestFiles } from "../../test/vitest/vitest.startup-corpus-paths.mjs";
@@ -17,6 +18,7 @@ import { runStartupSessionMaintenanceForTest } from "../gateway/server-startup-s
 import { openNodeSqliteDatabase } from "../infra/node-sqlite.js";
 import { createSqliteReadOnlyWorkerScope } from "../infra/sqlite-readonly-worker.js";
 import { resolveBundledDirFromPackageRoot } from "../plugins/bundled-dir.js";
+import { readPluginDoctorContracts } from "../plugins/doctor-contract-registry.js";
 import {
   closeOpenClawAgentDatabasesAsync,
   OPENCLAW_AGENT_SCHEMA_VERSION,
@@ -25,12 +27,14 @@ import {
 import { OPENCLAW_STATE_SCHEMA_VERSION } from "../state/openclaw-state-db-contract.js";
 import { closeOpenClawStateDatabaseAsync } from "../state/openclaw-state-db.js";
 import { resolveOpenClawStateSqlitePath } from "../state/openclaw-state-db.paths.js";
+import { withStateMigrationBackupForTest } from "../state/openclaw-state-schema.test-support.js";
 import { getUserPreferences } from "../state/user-preferences.test-support.js";
 import {
   listConfigCorpusFixtureNames,
   readConfigCorpusFixture,
 } from "./config-corpus.test-support.js";
 import { createConfigIO } from "./io.js";
+import { clearRuntimeConfigSnapshot, setRuntimeConfigSnapshot } from "./runtime-snapshot.js";
 import {
   readRecentUserAssistantTextForSession,
   resolveDefaultSessionStorePath,
@@ -44,27 +48,7 @@ if (!bundledPluginsDir) {
   throw new Error("Missing bundled plugin fixtures for startup corpus");
 }
 
-type StateFixture = {
-  release: string;
-  sessions: Array<{
-    agentId: string;
-    sessionKey: string;
-    sessionId: string;
-    transcriptText: string;
-  }>;
-  profiles: Record<string, Record<string, unknown>>;
-  cronJob: {
-    id: string;
-    name: string;
-    enabled: false;
-    schedule: { kind: "every"; everyMs: number };
-    sessionTarget: "main";
-    wakeMode: "next-heartbeat";
-    payload: { kind: "systemEvent"; text: string };
-  };
-  cronStorePath: string;
-  controlUi: { userId: string; settings: Record<string, unknown> };
-};
+type StateFixture = typeof stateManifest;
 
 const corpusDir = fileURLToPath(new URL("../../test/fixtures/state-corpus/", import.meta.url));
 const releases = fs
@@ -107,7 +91,6 @@ function prepareState(home: string, release: string, configName: string) {
   );
   fs.writeFileSync(configPath, JSON.stringify(config));
   return {
-    home,
     stateDir,
     configPath,
     fixture,
@@ -121,6 +104,12 @@ function prepareState(home: string, release: string, configName: string) {
       OPENCLAW_DISABLE_BUNDLED_PLUGINS: "0",
     },
   };
+}
+
+function throwFailures(errors: unknown[], message: string) {
+  if (errors.length) {
+    throw errors.length === 1 ? errors[0] : new AggregateError(errors, message);
+  }
 }
 
 function assertDatabaseIntegrity(stateDir: string, fixture: StateFixture) {
@@ -173,95 +162,6 @@ export function createStateStartupCorpusFixture() {
           signal.throwIfAborted();
           diagnostics.stage(name);
         };
-        const doctorSteps = new Map<string, string>([
-          ["doctor.config-preflight.state-write-admission", "doctor-state-write-admission"],
-          ["doctor.config-preflight.stale-update-runs", "doctor-stale-update-runs"],
-          ["doctor.config-preflight.config-snapshot", "doctor-config-snapshot"],
-          ["doctor.config-preflight.state-migrations-import", "doctor-state-migrations-import"],
-          ["doctor.config-preflight.state-dir-migrations", "doctor-state-dir-migrations"],
-          ["doctor.config-preflight.state-schema", "doctor-state-schema"],
-          ["doctor.config-preflight.session-entry-state", "doctor-session-entry-state"],
-          ["doctor.config-preflight.exec-approvals-migration", "doctor-exec-approvals-migration"],
-          ["doctor.config-preflight.cron-repair-import", "doctor-cron-repair-import"],
-          ["doctor.config-preflight.cron-repair", "doctor-cron-repair"],
-          ["doctor.config-preflight.cron-policy-scan", "doctor-cron-policy-scan"],
-          ["doctor.config-preflight.legacy-state-migrations", "doctor-legacy-state-migrations"],
-          [
-            "doctor.config-preflight.media-persistence-migration",
-            "doctor-media-persistence-migration",
-          ],
-          ["doctor.config-preflight.automatic-config-repair", "doctor-automatic-config-repair"],
-        ]);
-        type Observation = { label: string; active: boolean; parent?: Observation };
-        let currentObservation: Observation | undefined;
-        const observe = (callback: () => unknown) => {
-          try {
-            // Only the observer is normalized, never the operation or its result.
-            void Promise.resolve(callback()).catch(() => {});
-          } catch {
-            // Optional diagnostics cannot replace work, rejection, or cleanup outcomes.
-          }
-        };
-        const observeOperation = <T>(
-          label: string | undefined,
-          pass: number,
-          parentLabel: "doctor-repair" | "state-assertions",
-          run: () => T,
-        ): T => {
-          if (label === undefined) {
-            return run();
-          }
-          let finish: (event?: "end" | "error") => void = () => {};
-          try {
-            const observation: Observation = {
-              label: `${label}-p${pass + 1}`,
-              active: true,
-              parent: currentObservation,
-            };
-            currentObservation = observation;
-            observe(() => diagnostics.stage(`${observation.label}-start`));
-            finish = (event) => {
-              observe(() => {
-                try {
-                  if (event !== undefined) {
-                    observe(() => diagnostics.stage(`${observation.label}-${event}`));
-                  }
-                } finally {
-                  observation.active = false;
-                  if (currentObservation === observation) {
-                    let parent = observation.parent;
-                    while (parent && !parent.active) {
-                      parent = parent.parent;
-                    }
-                    currentObservation = parent;
-                    observe(() => diagnostics.stage(parent?.label ?? parentLabel));
-                  }
-                }
-              });
-            };
-          } catch {
-            // A diagnostic setup failure must still invoke the operation once.
-          }
-          let result: T;
-          try {
-            result = run();
-          } catch (error) {
-            finish("error");
-            throw error;
-          }
-          try {
-            // Observe native promises without reading/consuming arbitrary thenables.
-            void Promise.prototype.then.call(
-              result,
-              () => finish("end"),
-              () => finish("error"),
-            );
-          } catch {
-            // Unsupported results/observers do not imply operation success or failure.
-            finish();
-          }
-          return result;
-        };
         const errors: unknown[] = [];
         try {
           await scope.run(async () => {
@@ -285,6 +185,11 @@ export function createStateStartupCorpusFixture() {
             phase("config-migration");
             const migrated = applyLegacyCompatibilityStep({
               snapshot,
+              contracts: await readPluginDoctorContracts({
+                config: snapshot.sourceConfig,
+                env: process.env,
+                surface: "configRepair",
+              }),
               state: {
                 cfg: snapshot.sourceConfig,
                 candidate: snapshot.sourceConfig,
@@ -294,22 +199,23 @@ export function createStateStartupCorpusFixture() {
               shouldRepair: true,
               doctorFixCommand: "openclaw doctor --fix",
             });
-            const normalized = normalizeCompatibilityConfigValues(migrated.state.candidate, {
+            const normalized = await normalizeCompatibilityConfigValues(migrated.state.candidate, {
               sourceRaw: snapshot.parsed,
             });
             fs.writeFileSync(configPath, JSON.stringify(normalized.config));
             // Repeat the real repair path: a second run must preserve the same records.
+            let config = normalized.config;
             for (let pass = 0; pass < 2; pass += 1) {
+              setRuntimeConfigSnapshot(config);
               phase("doctor-repair");
-              await runDoctorConfigPreflight({
-                observe: false,
-                repairPrefixedConfig: true,
-                doctorOnlyStateMigrations: true,
-                preparePluginMetadataSnapshot: true,
-                // Doctor awaits this Promise-returning seam; preserve values and rejection reasons.
-                measure: async <T>(name: string, run: () => T | Promise<T>): Promise<T> =>
-                  observeOperation(doctorSteps.get(name), pass, "doctor-repair", run),
-              });
+              await withStateMigrationBackupForTest({ env }, () =>
+                runDoctorConfigPreflight({
+                  observe: false,
+                  repairPrefixedConfig: true,
+                  doctorOnlyStateMigrations: true,
+                  preparePluginMetadataSnapshot: true,
+                }),
+              );
               phase("startup-config-read");
               const initialSnapshotRead = await io.readConfigFileSnapshotWithPluginMetadata();
               phase("startup-config");
@@ -319,7 +225,8 @@ export function createStateStartupCorpusFixture() {
                 ambientEnvTriggers: "suppress",
                 log: console,
               });
-              const config = startup.snapshot.config;
+              config = startup.snapshot.config;
+              setRuntimeConfigSnapshot(config);
               phase("startup-session-migration");
               await runStartupSessionMaintenanceForTest({ cfg: config, log: console });
               phase("state-assertions");
@@ -334,9 +241,7 @@ export function createStateStartupCorpusFixture() {
                   sessionId: session.sessionId,
                 });
                 expect(
-                  await observeOperation("transcript-read", pass, "state-assertions", () =>
-                    readRecentUserAssistantTextForSession(target),
-                  ),
+                  await readRecentUserAssistantTextForSession(target),
                   session.sessionKey,
                 ).toContainEqual(expect.objectContaining({ text: session.transcriptText }));
               }
@@ -349,9 +254,7 @@ export function createStateStartupCorpusFixture() {
               }
               const cronPath = resolveCronJobsStorePathFromConfig(config);
               expect(cronPath).toBe(fixture.cronStorePath);
-              const cron = await observeOperation("cron-store-read", pass, "state-assertions", () =>
-                loadCronJobsStore(cronPath),
-              );
+              const cron = await loadCronJobsStore(cronPath);
               signal.throwIfAborted();
               expect(cron.jobs.find((job) => job.id === fixture.cronJob.id)).toMatchObject(
                 fixture.cronJob,
@@ -381,7 +284,10 @@ export function createStateStartupCorpusFixture() {
                 try {
                   signal.throwIfAborted();
                   if (configName === "generic-github-token.json") {
-                    expect(lease.snapshot.modelCatalog.entries).toEqual([]);
+                    // The saved OpenAI login restores the legacy primary; the GitHub token adds nothing.
+                    expect(lease.snapshot.modelCatalog.entries).toEqual([
+                      expect.objectContaining({ provider: "openai", id: "gpt-6-astra" }),
+                    ]);
                   } else {
                     expect(lease.snapshot.modelCatalog.entries.length).toBeGreaterThan(0);
                   }
@@ -393,12 +299,7 @@ export function createStateStartupCorpusFixture() {
                 } catch (error) {
                   leaseErrors.push(error);
                 }
-                if (leaseErrors.length === 1) {
-                  throw leaseErrors[0];
-                }
-                if (leaseErrors.length > 1) {
-                  throw new AggregateError(leaseErrors, "Model inspection and cleanup failed");
-                }
+                throwFailures(leaseErrors, "Model inspection and cleanup failed");
               }
               phase("database-close");
               await lifetime.verifyCleanup(() => closeOpenClawAgentDatabasesAsync(stateDir));
@@ -425,18 +326,14 @@ export function createStateStartupCorpusFixture() {
           }
         }
         signal.removeEventListener("abort", onAbort);
-        if (errors.length === 1) {
-          throw errors[0];
-        }
-        if (errors.length > 1) {
-          throw new AggregateError(errors, "Startup corpus fixture and cleanup failed");
-        }
+        throwFailures(errors, "Startup corpus fixture and cleanup failed");
       });
     },
     cleanup(): Promise<void> {
       // A rejected drain abandons its local handles, not its ownership evidence.
       // Retain that receipt so another hook or case cannot certify the lost join.
       return (cleanupReceipt ??= lifetime.cleanup().then(() => {
+        clearRuntimeConfigSnapshot();
         for (const [key, value] of originalEnv) {
           if (value === undefined) {
             delete process.env[key];
@@ -475,10 +372,13 @@ export function defineStateStartupCorpusTests(fileUrl: string) {
     }
 
     // These released snapshots retain POSIX cron partition keys, not Windows-native paths.
-    it.skipIf(process.platform === "win32").for(cases)(
-      "%s × %s preserves state through Doctor and Gateway startup",
-      { timeout: 120_000 },
-      ([release, configName], { signal }) => fixture.runCase(release, configName, signal),
-    );
+    for (const [release, configName] of cases) {
+      // 2026.9.2 Doctor repair/startup exceeded 120s hosted and took 170s on one loaded core.
+      it.skipIf(process.platform === "win32")(
+        `${release} × ${configName} preserves state through Doctor and Gateway startup`,
+        { timeout: release === "2026.9.2" ? 240_000 : 120_000 },
+        ({ signal }) => fixture.runCase(release, configName, signal),
+      );
+    }
   });
 }

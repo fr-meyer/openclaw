@@ -1,6 +1,7 @@
 /**
  * Gateway request context construction tests.
  */
+
 import { writeFileSync } from "node:fs";
 import { describe, expect, it, onTestFinished, vi } from "vitest";
 import {
@@ -8,6 +9,13 @@ import {
   GATEWAY_CLIENT_IDS,
   GATEWAY_CLIENT_MODES,
 } from "../../packages/gateway-protocol/src/client-info.js";
+import { setRuntimeConfigSnapshot } from "../config/runtime-snapshot.js";
+import { heartbeatNotifications } from "../infra/heartbeat-events.js";
+import {
+  resetGatewayWorkAdmission,
+  runWithGatewayShutdownCleanupAdmission,
+} from "../process/gateway-work-admission.js";
+import { AsyncWorkScope } from "../shared/async-work-scope.js";
 import { createDeferredCore } from "../shared/deferred.js";
 import { runInDetachedAsyncContext } from "../shared/detached-async-context.js";
 import {
@@ -22,31 +30,22 @@ import * as deletionJournal from "../state/agent-deletion-journal.read.js";
 import * as userProfileCatalog from "../state/user-profile-list.js";
 import { linkEmail } from "../state/user-profile-writes.worker.js";
 import { ensureProfileForEmail } from "../state/user-profiles.js";
-import { createTestGatewayScheduler } from "../test-utils/gateway-scheduler-clock.js";
 import { withOpenClawTestState } from "../test-utils/openclaw-test-state.js";
 import { captureGatewayDeviceRevocation } from "./device-revocation.js";
 import { prepareGatewayRecipientProfile } from "./expected-profile.js";
 import { createGatewayBroadcaster } from "./server-broadcast.js";
-import {
-  createChatRunState,
-  createSessionEventSubscriberRegistry,
-  createSessionMessageSubscriberRegistry,
-} from "./server-chat-state.js";
-import { coreGatewayHandlers, handleGatewayRequest } from "./server-methods.js";
-import type {
-  GatewayClient,
-  GatewayRequestContext,
-  GatewayRequestHandler,
-  GatewayRequestHandlerOptions,
-} from "./server-methods/types.js";
+import { handleGatewayRequest } from "./server-methods.js";
+import type { GatewayRequestContext, GatewayRequestHandler } from "./server-methods/types.js";
 import { createGatewayRequestContext } from "./server-request-context.js";
 import {
   makeContextParams,
   makeCronState,
+  makeDeviceClient,
   makeGatewayClient,
-  type RequestRuntime,
 } from "./server-request-context.test-support.js";
 import { startGatewayEventSubscriptions } from "./server-runtime-subscriptions.js";
+import { createSubscriptionTestParams } from "./server-runtime-subscriptions.params.test-support.js";
+import { gatewayProfile, dispatchProfile } from "./server/client-fixtures.test-support.js";
 import { GatewayClientRegistry } from "./server/client-registry.js";
 import type { GatewayWsClient } from "./server/ws-types.js";
 
@@ -56,145 +55,7 @@ vi.mock("./server/health-state.js", () => ({
   incrementPresenceVersion: vi.fn(() => 1),
 }));
 
-function makeDeviceClient(connId: string, deviceId: string, role = "primary") {
-  return {
-    connId,
-    connect: { device: { id: deviceId }, role },
-    socket: { close: vi.fn() },
-  };
-}
-
 describe("createGatewayRequestContext", () => {
-  function workerNamespaceRequest() {
-    const connection = new AbortController();
-    const client: GatewayClient = {
-      ...makeGatewayClient({
-        connId: "namespace-connection",
-        clientId: GATEWAY_CLIENT_IDS.CLI,
-        scopes: ["operator.read"],
-      }),
-      authenticatedMethod: "token",
-      gatewayBootId: "namespace-boot",
-      connectionSignal: connection.signal,
-      internal: { authenticatedOperator: true },
-    };
-    const respond = vi.fn();
-    const request: GatewayRequestHandlerOptions = {
-      req: { type: "req", id: "namespace", method: "gateway.workerNamespace.get" },
-      params: {},
-      client,
-      respond,
-      context: createGatewayRequestContext(
-        makeContextParams({ nodeWorkerGatewayNamespace: "gateway-owned-namespace" }),
-      ),
-      isWebchatConnect: () => false,
-      hasCurrentClientAuthority: () => true,
-    };
-    const handler = coreGatewayHandlers["gateway.workerNamespace.get"];
-    if (!handler) {
-      throw new Error("worker namespace handler is not registered");
-    }
-    return { request, client, respond, connection, handler };
-  }
-
-  it("carries the startup worker namespace into the registered authenticated read", async () => {
-    const { request, respond, handler } = workerNamespaceRequest();
-    await handler(request);
-    expect(respond).toHaveBeenCalledExactlyOnceWith(
-      true,
-      { bootId: "namespace-boot", namespace: "gateway-owned-namespace" },
-      undefined,
-    );
-  });
-
-  it.each([
-    "missing-client",
-    "node-role",
-    "unattested-operator",
-    "unauthenticated",
-    "missing-auth-method",
-    "missing-read-scope",
-    "missing-connection",
-    "missing-boot",
-    "missing-lifetime",
-    "retired-connection",
-    "invalidated-client",
-    "cancelled-request",
-    "lost-authority",
-    "missing-authority",
-  ] as const)("refuses worker namespace disclosure for %s", async (state) => {
-    const { request, client, respond, connection, handler } = workerNamespaceRequest();
-    switch (state) {
-      case "missing-client":
-        request.client = null;
-        break;
-      case "node-role":
-        client.connect.role = "node";
-        break;
-      case "unattested-operator":
-        client.internal = undefined;
-        break;
-      case "unauthenticated":
-        client.authenticatedMethod = "none";
-        break;
-      case "missing-auth-method":
-        client.authenticatedMethod = undefined;
-        break;
-      case "missing-read-scope":
-        client.connect.scopes = ["operator.admin"];
-        break;
-      case "missing-connection":
-        client.connId = undefined;
-        break;
-      case "missing-boot":
-        client.gatewayBootId = undefined;
-        break;
-      case "missing-lifetime":
-        client.connectionSignal = undefined;
-        break;
-      case "retired-connection":
-        connection.abort();
-        break;
-      case "invalidated-client":
-        client.invalidated = true;
-        break;
-      case "cancelled-request":
-        request.signal = AbortSignal.abort();
-        break;
-      case "lost-authority":
-        request.hasCurrentClientAuthority = () => false;
-        break;
-      case "missing-authority":
-        request.hasCurrentClientAuthority = undefined;
-        break;
-    }
-    await handler(request);
-    expect(respond).toHaveBeenCalledExactlyOnceWith(
-      false,
-      undefined,
-      expect.objectContaining({ code: "FORBIDDEN", message: "verified read unavailable" }),
-    );
-  });
-
-  it("refuses caller-selected namespace parameters and absent runtime ownership", async () => {
-    const { request, respond, handler } = workerNamespaceRequest();
-    request.params = { namespace: "caller-controlled" };
-    await handler(request);
-    expect(respond).toHaveBeenLastCalledWith(
-      false,
-      undefined,
-      expect.objectContaining({ code: "INVALID_REQUEST" }),
-    );
-    request.params = {};
-    request.context.nodeWorkerGatewayNamespace = undefined;
-    await handler(request);
-    expect(respond).toHaveBeenLastCalledWith(
-      false,
-      undefined,
-      expect.objectContaining({ code: "UNAVAILABLE", message: "worker namespace unavailable" }),
-    );
-  });
-
   it("keeps startup observation bound to copied contexts after transport context loss", async () => {
     await withOpenClawTestState({ scenario: "minimal" }, async (state) => {
       vi.useFakeTimers();
@@ -285,11 +146,37 @@ describe("createGatewayRequestContext", () => {
     });
   });
 
+  it("tracks shutdown cleanup chain executions into the caller scope after connection work drains", async () => {
+    const connectionWork = new AsyncWorkScope();
+    await connectionWork.drain();
+    const context = createGatewayRequestContext(
+      makeContextParams({
+        connectionWork: { track: (run) => connectionWork.track(run) },
+      }),
+    );
+    await expect(context.trackExecution(() => Promise.resolve("external"))).rejects.toThrow(
+      "Async work scope is closed",
+    );
+    try {
+      await expect(
+        runWithGatewayShutdownCleanupAdmission(() =>
+          context.trackExecution(() => Promise.resolve("cleanup")),
+        ),
+      ).resolves.toBe("cleanup");
+    } finally {
+      resetGatewayWorkAdmission();
+    }
+  });
+
   it("prepares every recipient before the real merge's first notification and contains resolution failure", async () => {
     await withOpenClawTestState({ scenario: "minimal" }, async () => {
+      setRuntimeConfigSnapshot({});
       const source = ensureProfileForEmail("event-source@example.test");
       const target = ensureProfileForEmail("event-target@example.test");
       const third = ensureProfileForEmail("event-third@example.test");
+      using _ = {
+        [Symbol.dispose]: (await userProfileCatalog.prepareUserProfileCatalog()).release,
+      };
       const frames: Array<{ connId: string; event: string; recipientProfileId?: string }> = [];
       const clients = new GatewayClientRegistry();
       for (const [index, profile] of [source, target, third].entries()) {
@@ -301,13 +188,7 @@ describe("createGatewayRequestContext", () => {
           }),
           usesSharedGatewayAuth: false,
           presenceKey: `event-${index}`,
-          authenticatedUserProfile: {
-            profileId: profile.id,
-            displayName: null,
-            avatarRevision: "1",
-            hasAvatar: false,
-            updatedAt: profile.updatedAt,
-          },
+          authenticatedUserProfile: dispatchProfile(profile.id, { updatedAt: profile.updatedAt }),
           socket: {
             readyState: 1,
             bufferedAmount: 0,
@@ -324,6 +205,8 @@ describe("createGatewayRequestContext", () => {
         });
       }
       const peers = [...clients];
+      const profiles = await userProfileCatalog.prepareUserProfileCatalog();
+      onTestFinished(profiles.release);
       const broadcaster = createGatewayBroadcaster({
         clients,
         preparePresenceProjection: (presence) => () => presence,
@@ -333,27 +216,15 @@ describe("createGatewayRequestContext", () => {
       for (const peer of peers) {
         prepareGatewayRecipientProfile(peer);
       }
-      const subscribers = createSessionEventSubscriberRegistry();
-      for (const peer of peers) {
-        subscribers.subscribe(peer.connId);
-      }
-      const chatRunState = createChatRunState();
-      const subscriptions = startGatewayEventSubscriptions({
-        scheduler: createTestGatewayScheduler(),
+      const subscriptionParams = {
+        ...createSubscriptionTestParams(params.log),
         ...broadcaster,
-        signal: new AbortController().signal,
-        log: params.log,
-        nodeHasSessionSubscribers: () => false,
-        nodeSendToSession: vi.fn(),
-        agentRunSeq: new Map(),
-        chatRunState,
-        toolEventRecipients: chatRunState.toolEventRecipients,
-        sessionEventSubscribers: subscribers,
-        sessionMessageSubscribers: createSessionMessageSubscriberRegistry(),
-        chatAbortControllers: new Map(),
-        restartRecoveryCandidates: new Map(),
         refreshConnectedUserProfiles: () => context.refreshConnectedUserProfile?.(),
-      });
+      };
+      for (const peer of peers) {
+        subscriptionParams.sessionEventSubscribers.subscribe(peer.connId);
+      }
+      const subscriptions = startGatewayEventSubscriptions(subscriptionParams);
       try {
         linkEmail("event-source@example.test", target.id);
         for (const [index, profileId] of [target.id, target.id, third.id].entries()) {
@@ -368,7 +239,7 @@ describe("createGatewayRequestContext", () => {
         expect(frames.some((frame) => frame.event === "sessions.changed")).toBe(true);
         const authenticated = peers.map((peer) => peer.authenticatedUserProfile);
         const resolve = vi
-          .spyOn(userProfileCatalog, "readUserProfileIdentity")
+          .spyOn(userProfileCatalog, "readResidentUserProfileIdentity")
           .mockImplementationOnce(() => {
             throw new Error("fixture storage unavailable");
           });
@@ -386,7 +257,7 @@ describe("createGatewayRequestContext", () => {
         }
       } finally {
         subscriptions.lifecycleUnsub();
-        subscriptions.heartbeatUnsub();
+        heartbeatNotifications.onEvent = () => {};
         subscriptions.transcriptUnsub();
         await subscriptions.agentUnsub();
       }
@@ -444,6 +315,7 @@ describe("createGatewayRequestContext", () => {
         throw new Error("unused");
       }),
       list: vi.fn(() => []),
+      listClosedPermanent: vi.fn(() => []),
       listWorkerPortals: vi.fn(() => []),
       close: vi.fn(async () => {}),
       closeWorkerPortals: vi.fn(async () => {}),
@@ -455,21 +327,13 @@ describe("createGatewayRequestContext", () => {
   });
 
   it("reads cron state live from runtime state", () => {
-    const cronA = { start: vi.fn(), stop: vi.fn() } as never;
-    const cronB = { start: vi.fn(), stop: vi.fn() } as never;
-    const runtimeState: RequestRuntime["runtimeState"] = {
-      cronState: makeCronState({ cron: cronA, storePath: "/tmp/cron-a" }),
-      configReloader: { isConfigReloadSettled: () => true },
-    };
-
-    const context = createGatewayRequestContext(makeContextParams({ runtimeState }));
-
-    expect(context.cron).toBe(cronA);
-    expect(context.cronStorePath).toBe("/tmp/cron-a");
-
-    runtimeState.cronState = makeCronState({ cron: cronB, storePath: "/tmp/cron-b" });
-
-    expect(context.cron).toBe(cronB);
+    const params = makeContextParams();
+    const context = createGatewayRequestContext(params);
+    expect(context.cron).toBe(params.runtime.runtimeState.cronState.cron);
+    expect(context.cronStorePath).toBe("/tmp/cron");
+    const replacement = makeCronState({ storePath: "/tmp/cron-b" });
+    params.runtime.runtimeState.cronState = replacement;
+    expect(context.cron).toBe(replacement.cron);
     expect(context.cronStorePath).toBe("/tmp/cron-b");
   });
 
@@ -506,7 +370,7 @@ describe("createGatewayRequestContext", () => {
 
   it("publishes worker services through the kernel bridge", () => {
     const workerPlacementDiskSpaceReader = { read: vi.fn(), version: vi.fn(() => 1) };
-    const repositoryWorkspaceMutationService = { mutate: vi.fn() };
+    const repositoryWorkspaceMutationService = { mutate: vi.fn(), fork: vi.fn() };
     const context = createGatewayRequestContext(
       makeContextParams({
         workerPlacementRuntime: {
@@ -695,24 +559,14 @@ describe("createGatewayRequestContext", () => {
           clientId: GATEWAY_CLIENT_IDS.CONTROL_UI,
           scopes: ["operator.admin"],
         }),
-        authenticatedUserProfile: {
-          profileId: "profile-ada",
-          displayName: "Ada",
-          hasAvatar: false,
-          updatedAt: 1,
-        },
+        authenticatedUserProfile: gatewayProfile("profile-ada", "Ada"),
       };
       const unrelated = {
         ...makeGatewayClient({
           connId: "profile-unrelated",
           clientId: GATEWAY_CLIENT_IDS.CONTROL_UI,
         }),
-        authenticatedUserProfile: {
-          profileId: "profile-grace",
-          displayName: "Grace",
-          hasAvatar: false,
-          updatedAt: 1,
-        },
+        authenticatedUserProfile: gatewayProfile("profile-grace", "Grace"),
       };
       const unidentified = makeGatewayClient({
         connId: "shared-secret",

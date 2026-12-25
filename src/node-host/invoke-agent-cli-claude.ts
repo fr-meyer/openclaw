@@ -4,6 +4,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { StringDecoder } from "node:string_decoder";
+import { safeParseJsonRecord } from "@openclaw/normalization-core/json-coercion";
 import { logWarn } from "../logger.js";
 import type { OpenClawPluginNodeHostCommandIo } from "../plugins/types.js";
 import { getProcessSupervisor } from "../process/supervisor/index.js";
@@ -23,12 +24,7 @@ function isClaudeResultLine(line: string): boolean {
   if (Buffer.byteLength(line, "utf8") > TERMINAL_EVENT_MAX_BYTES) {
     return false;
   }
-  try {
-    const value = JSON.parse(line) as { type?: unknown };
-    return value?.type === "result";
-  } catch {
-    return false;
-  }
+  return safeParseJsonRecord(line)?.type === "result";
 }
 
 /** Spawn the node-resolved Claude binary and stream bounded UTF-8 stdout. */
@@ -81,7 +77,7 @@ export async function runClaudeCliNodeCommand(params: {
       promptDir = await fs.mkdtemp(path.join(os.tmpdir(), "openclaw-node-claude-prompt-"));
       const promptPath = path.join(promptDir, "system-prompt.md");
       await fs.writeFile(promptPath, systemPrompt, { mode: 0o600 });
-      argv = [...argv, "--append-system-prompt-file", promptPath];
+      argv = [...argv, "--system-prompt-file", promptPath];
     }
     if (params.signal?.aborted) {
       return cancelledResult();
@@ -102,6 +98,7 @@ export async function runClaudeCliNodeCommand(params: {
       client: params.client,
       frame: params.frame,
       idleTimeoutMs: params.request.idleTimeoutMs,
+      signal: params.signal,
       onError: () => supervisor.cancel(runId),
     });
     // The runtime owns one progress sequence for duplex invocations. Do not

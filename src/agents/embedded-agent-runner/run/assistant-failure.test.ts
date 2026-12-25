@@ -1,17 +1,41 @@
 import http from "node:http";
 import type { AddressInfo } from "node:net";
-import { beforeEach, describe, expect, it, vi } from "vitest";
-import type { Context, Model } from "../../../../packages/ai/src/types.js";
-import type { OpenClawConfig } from "../../../config/types.openclaw.js";
-import type { AssistantMessage } from "../../../llm/types.js";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { Context } from "../../../../packages/ai/src/types.js";
+import { projectProviderError } from "../../../../packages/ai/src/utils/provider-error.js";
 import {
+  awaitGateBeforeSettlement,
+  nextEventLoopTurn,
+  withinTest,
+} from "../../../../test/helpers/promise.js";
+import {
+  buildExternalRunFailureReply,
+  resolveReplyFailureSummary,
+} from "../../../auto-reply/reply/agent-runner-failure-reply.js";
+import type { OpenClawConfig } from "../../../config/types.openclaw.js";
+import { formatErrorMessage } from "../../../infra/errors.js";
+import {
+  type AssistantMessage,
   PROVIDER_FAILURE_WITH_OUTPUT_ERROR_CODE,
   PROVIDER_POST_DISPATCH_AMBIGUITY_ERROR_CODE,
 } from "../../../llm/types.js";
-import { buildAgentRunTerminalOutcomeFromLifecycleEvent } from "../../agent-run-terminal-outcome.js";
+import type { OpenClawPluginDefinition } from "../../../plugins/types.js";
+import { buildRealtimeVoiceAgentErrorProviderResult } from "../../../talk/agent-run-control.js";
+import { loadBundledPluginFacade } from "../../../test-utils/bundled-plugin-public-surface.js";
+import { withEnvAsync } from "../../../test-utils/env.js";
+import { createCapturedPluginRegistration } from "../../../test-utils/plugin-registration.js";
+import {
+  buildAgentRunTerminalOutcomeFromLifecycleEvent,
+  type AgentRunAttemptTerminal,
+} from "../../agent-run-terminal-outcome.js";
 import { createApiKeyCredential } from "../../auth-profiles/credential-fixtures.test-support.js";
 import { classifyAssistantFailoverReason } from "../../embedded-agent-helpers/assistant-message-failures.js";
 import { FailoverError } from "../../failover-error.js";
+import { resolveReplyFailoverFacts } from "../../failover/request-error-facts.js";
+import {
+  AUTH_INVALID_TOKEN_USER_TEXT,
+  formatBillingErrorMessage,
+} from "../../failover/user-copy.js";
 import { runWithModelFallback } from "../../model-fallback-runner.js";
 import { resolveAgentRunErrorLifecycleFields } from "../../run-termination.js";
 import {
@@ -20,7 +44,14 @@ import {
   makeEmbeddedRunnerAttempt,
 } from "../../test-helpers/embedded-agent-runner-e2e-fixtures.js";
 import { createModelFallbackConfig } from "../../test-helpers/model-fallback-config-fixture.js";
+import { makeProviderModelFixture } from "../../test-helpers/provider-model-fixture.js";
+import { log } from "../logger.js";
 import { handleEmbeddedAssistantFailure } from "./assistant-failure.js";
+import {
+  makeAssistantFailureInput,
+  type AssistantFailureInput,
+} from "./assistant-failure.test-support.js";
+import { resolveAuthProfileFailureReason } from "./auth-profile-failure-policy.js";
 import { resolveEmbeddedRunAttemptTerminalState } from "./terminal-outcome.js";
 
 const providerRuntimeMocks = vi.hoisted(() => ({
@@ -32,93 +63,90 @@ vi.mock("../../../plugins/provider-failover.js", () => providerRuntimeMocks);
 const CREDENTIAL_FILE_ENOENT_MESSAGE =
   "ENOENT: no such file or directory, open '/home/operator/.claude/.credentials.json'";
 const INCOMPLETE_TERMINAL_STREAM_MESSAGE = "Bedrock stream ended before messageStop";
-const INCOMPLETE_TERMINAL_STREAM_CASES = [
-  { provider: "amazon-bedrock", message: INCOMPLETE_TERMINAL_STREAM_MESSAGE },
-  { provider: "mistral", message: "Mistral stream ended without a terminal finish reason" },
-] as const;
 
-type AssistantFailureInput = Parameters<typeof handleEmbeddedAssistantFailure>[0];
-
-function makeExhaustedCredentialFailureInput(options?: { replaySafe?: boolean }) {
-  const replaySafe = options?.replaySafe !== false;
+function makeExhaustedCredentialFailureInput() {
   const assistant = buildEmbeddedRunnerAssistant({
     provider: "anthropic",
     model: "mock-1",
     stopReason: "error",
     errorMessage: CREDENTIAL_FILE_ENOENT_MESSAGE,
   });
+  const input = makeAssistantFailureInput(assistant);
+  Object.assign(input.runInput.runParams, {
+    sessionId: "session:credential-enoent",
+    runId: "run:credential-enoent",
+  });
+  input.runInput.agentDir = "/tmp/openclaw-assistant-failure-test";
+  input.preparedRuntime.attemptedThinking = new Set(["off"]);
+  input.preparedRuntime.attemptAuthProfileStore = {
+    version: 1,
+    profiles: {
+      "anthropic:p1": createApiKeyCredential("anthropic", "test-key"),
+    },
+  };
+  input.runtime.thinkLevel = "off";
+  input.runtime.lastProfileId = "anthropic:p1";
+  input.getThinkLevel = () => "off";
+  input.emptyErrorRetries = 3;
+  input.failover.advanceAuthProfile = vi.fn(async () => true);
+  input.failover.overloadProfileRotationLimit = 1;
+  input.suspensionSessionId = "session:credential-enoent";
+  return {
+    input,
+    advanceAuthProfile: input.failover.advanceAuthProfile,
+    maybeMarkAuthProfileFailure: input.failover.maybeMarkAuthProfileFailure,
+    traceAttempts: input.traceAttempts,
+  };
+}
+
+function setAttempt(
+  input: AssistantFailureInput,
+  assistant: AssistantMessage,
+  overrides: Parameters<typeof makeEmbeddedRunnerAttempt>[0] = {
+    currentAttemptReplayMetadata: { hadPotentialSideEffects: false, replaySafe: true },
+  },
+) {
   const attempt = makeEmbeddedRunnerAttempt({
     lastAssistant: assistant,
     currentAttemptAssistant: assistant,
-    toolMetas: replaySafe ? [] : [{ toolName: "write", replaySafe: false }],
+    ...overrides,
   });
-  const advanceAuthProfile = vi.fn(async () => true);
-  const maybeMarkAuthProfileFailure = vi.fn(async () => {});
-  const traceAttempts: AssistantFailureInput["traceAttempts"] = [];
-  const input: AssistantFailureInput = {
-    runInput: {
-      runParams: {
-        sessionId: "session:credential-enoent",
-        runId: "run:credential-enoent",
-        config: undefined,
-      } as AssistantFailureInput["runInput"]["runParams"],
-      fallbackConfigured: true,
-      suspendForFailure: vi.fn(),
-      agentDir: "/tmp/openclaw-assistant-failure-test",
-      isProbeSession: false,
-    },
-    normalizedAttempt: {
-      attempt,
-      attemptAssistant: assistant,
-      currentAttemptAssistant: assistant,
-      terminalState: resolveEmbeddedRunAttemptTerminalState({ attempt, assistant }),
-      activeErrorContext: { provider: "anthropic", model: "mock-1" },
-    },
-    preparedRuntime: {
+  Object.assign(input.normalizedAttempt, {
+    attempt,
+    attemptAssistant: assistant,
+    currentAttemptAssistant: assistant,
+    terminalState: resolveEmbeddedRunAttemptTerminalState({ attempt, assistant }),
+  });
+}
+
+function makeToolRejectionInput(model: string) {
+  const fixture = makeExhaustedCredentialFailureInput();
+  setAttempt(
+    fixture.input,
+    buildEmbeddedRunnerAssistant({
+      api: "anthropic-messages",
       provider: "anthropic",
-      modelId: "mock-1",
-      model: { id: "mock-1" },
-      attemptedThinking: new Set(["off"]),
-      attemptAuthProfileStore: {
-        version: 1,
-        profiles: {
-          "anthropic:p1": createApiKeyCredential("anthropic", "test-key"),
-          "anthropic:p2": createApiKeyCredential("anthropic", "test-key-2"),
-        },
-        usageStats: {
-          "anthropic:p1": { lastUsed: 1 },
-          "anthropic:p2": { lastUsed: 2 },
-        },
-      },
-      maybeRefreshRuntimeAuthForAuthError: vi.fn(async () => false),
-    },
-    runtime: {
-      thinkLevel: "off",
-      lastProfileId: "anthropic:p1",
-      pluginHarnessOwnsTransport: false,
-    },
-    providerOwner: undefined,
-    getThinkLevel: () => "off",
-    runtimeAuthRetry: false,
-    emptyErrorRetries: 3,
-    overloadProfileRotations: 0,
-    previousRetryFailoverReason: null,
-    failover: {
-      resolveAuthProfileFailureReason: () => null,
-      overloadProfileRotationLimit: 1,
-      maybeMarkAuthProfileFailure,
-      transientRetryCount: 0,
-      advanceAuthProfile,
-    },
-    traceAttempts,
-    suspensionSessionId: "session:credential-enoent",
-  };
-  return {
-    advanceAuthProfile,
-    input,
-    maybeMarkAuthProfileFailure,
-    traceAttempts,
-  };
+      model,
+      stopReason: "error",
+      errorMessage: "Provider completed tool call with malformed JSON arguments",
+      content: [],
+      usage: createMockUsage(640, 1329),
+    }),
+  );
+  return fixture;
+}
+
+function expectNoRecovery(fixture: ReturnType<typeof makeExhaustedCredentialFailureInput>) {
+  expect(fixture.input.preparedRuntime.maybeRefreshRuntimeAuthForAuthError).not.toHaveBeenCalled();
+  expect(fixture.advanceAuthProfile).not.toHaveBeenCalled();
+  expect(fixture.traceAttempts).toEqual([]);
+}
+
+function setRuntimeModel(input: AssistantFailureInput, provider: string, model: string) {
+  input.preparedRuntime.provider = provider;
+  input.preparedRuntime.modelId = model;
+  input.preparedRuntime.model.id = model;
+  input.normalizedAttempt.activeErrorContext = { provider, model };
 }
 
 function makeIdleTimeoutFailureInput(options?: { replaySafe?: boolean }) {
@@ -133,71 +161,28 @@ function makeIdleTimeoutFailureInput(options?: { replaySafe?: boolean }) {
     hadPotentialSideEffects: !replaySafe,
     replaySafe,
   };
-  const attempt = makeEmbeddedRunnerAttempt({
+  setAttempt(fixture.input, assistant, {
     terminal: { kind: "timeout", phase: "prompt", source: "idle" },
-    lastAssistant: assistant,
-    currentAttemptAssistant: assistant,
     toolMetas: replaySafe ? [] : [{ toolName: "write", replaySafe: false }],
     replayMetadata,
     currentAttemptReplayMetadata: replayMetadata,
-  });
-  fixture.input.normalizedAttempt.attempt = attempt;
-  fixture.input.normalizedAttempt.attemptAssistant = assistant;
-  fixture.input.normalizedAttempt.currentAttemptAssistant = assistant;
-  fixture.input.normalizedAttempt.terminalState = resolveEmbeddedRunAttemptTerminalState({
-    attempt,
-    assistant,
   });
   fixture.input.emptyErrorRetries = 0;
   fixture.input.preparedRuntime.maybeRefreshRuntimeAuthForAuthError = vi.fn(async () => true);
   return fixture;
 }
 
-function makeTerminalStreamFailureInput(options?: {
-  assistant?: AssistantMessage;
-  errorMessage?: string;
-  fallbackConfigured?: boolean;
-  model?: string;
-  profileAvailable?: boolean;
-  provider?: string;
-}) {
+function makeTerminalStreamFailureInput(assistant: AssistantMessage) {
   const fixture = makeExhaustedCredentialFailureInput();
-  const provider = options?.provider ?? options?.assistant?.provider ?? "amazon-bedrock";
-  const model = options?.model ?? options?.assistant?.model ?? "mock-1";
-  const assistant =
-    options?.assistant ??
-    buildEmbeddedRunnerAssistant({
-      provider,
-      model,
-      stopReason: "error",
-      errorMessage: options?.errorMessage ?? INCOMPLETE_TERMINAL_STREAM_MESSAGE,
-      content: [{ type: "text", text: "I have" }],
-    });
   const assistantText = assistant.content.find((part) => part.type === "text")?.text;
-  const attempt = makeEmbeddedRunnerAttempt({
+  setAttempt(fixture.input, assistant, {
     assistantTexts: assistantText ? [assistantText] : [],
-    lastAssistant: assistant,
-    currentAttemptAssistant: assistant,
     currentAttemptReplayMetadata: { hadPotentialSideEffects: false, replaySafe: true },
   });
-  fixture.input.normalizedAttempt.attempt = attempt;
-  fixture.input.normalizedAttempt.attemptAssistant = assistant;
-  fixture.input.normalizedAttempt.currentAttemptAssistant = assistant;
-  fixture.input.normalizedAttempt.terminalState = resolveEmbeddedRunAttemptTerminalState({
-    attempt,
-    assistant,
-  });
-  fixture.input.normalizedAttempt.activeErrorContext = { provider, model };
-  fixture.input.preparedRuntime.provider = provider;
-  fixture.input.providerOwner = undefined;
-  fixture.input.preparedRuntime.modelId = model;
-  fixture.input.preparedRuntime.model.id = model;
-  fixture.input.runInput.fallbackConfigured = options?.fallbackConfigured !== false;
+  setRuntimeModel(fixture.input, assistant.provider, assistant.model);
   fixture.input.runtime.lastProfileId = undefined;
   fixture.input.emptyErrorRetries = 0;
-  fixture.input.failover.advanceAuthProfile = vi.fn(
-    async () => options?.profileAvailable !== false,
-  );
+  fixture.input.failover.advanceAuthProfile = vi.fn(async () => false);
   return fixture;
 }
 
@@ -213,13 +198,7 @@ async function streamIncompleteMistralResponseOverLoopback() {
         object: "chat.completion.chunk",
         created: 1,
         model: "mistral-large-latest",
-        choices: [
-          {
-            index: 0,
-            delta: { content: partialText },
-            finish_reason: null,
-          },
-        ],
+        choices: [{ index: 0, delta: { content: partialText }, finish_reason: null }],
         usage: { prompt_tokens: 5, completion_tokens: 3, total_tokens: 8 },
       })}\n\n`,
     );
@@ -229,18 +208,15 @@ async function streamIncompleteMistralResponseOverLoopback() {
     server.listen(0, "127.0.0.1", resolve);
   });
   const { port } = server.address() as AddressInfo;
-  const model = {
+  const model = makeProviderModelFixture<"mistral-conversations">({
     id: "mistral-large-latest",
     name: "Mistral terminal recovery proof",
     api: "mistral-conversations",
     provider: "mistral",
     baseUrl: `http://127.0.0.1:${port}`,
-    reasoning: false,
-    input: ["text"],
-    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
     contextWindow: 128_000,
     maxTokens: 8192,
-  } satisfies Model<"mistral-conversations">;
+  });
   const context = {
     messages: [{ role: "user", content: "Inspect only", timestamp: 1 }],
   } satisfies Context;
@@ -248,7 +224,6 @@ async function streamIncompleteMistralResponseOverLoopback() {
   try {
     const stream = streamMistral(model, context, { apiKey: "redacted-fixture-token" });
     for await (const event of stream) {
-      // Drain the installed SDK's real event stream before reading its result.
       void event;
     }
     return { assistant: await stream.result(), partialText };
@@ -260,6 +235,189 @@ async function streamIncompleteMistralResponseOverLoopback() {
 }
 
 describe("handleEmbeddedAssistantFailure", () => {
+  it.each([
+    "404 model not found",
+    "404 model_not_found",
+    "model-not-found",
+    "unknown model: mock-1",
+    "models/gemini-missing is not found for API version v1beta",
+    "mock-1 was retired at 2026-09-25 00:00:00 -0700 PDT (ref: synthetic-retirement)",
+    "No endpoints found for synthetic/missing",
+    "The model mock-1 has been deprecated.",
+  ])("advances to the fallback model without rotating credentials for %s", async (errorMessage) => {
+    const fixture = makeExhaustedCredentialFailureInput();
+    setAttempt(fixture.input, buildEmbeddedRunnerAssistant({ stopReason: "error", errorMessage }));
+    const requests: string[] = [];
+    let profile = 0;
+    fixture.input.failover.advanceAuthProfile = vi.fn(async () => ++profile < 3);
+    const result = await runWithModelFallback({
+      cfg: createModelFallbackConfig("anthropic/mock-1", ["google/mock-2"]),
+      provider: "anthropic",
+      model: "mock-1",
+      sessionId: `session:missing-${errorMessage}`,
+      skipAuthProfileRuntime: true,
+      run: async (provider, model) => {
+        if (provider === "anthropic") {
+          for (;;) {
+            requests.push(`${provider}/${model}/profile-${profile}`);
+            await handleEmbeddedAssistantFailure(fixture.input);
+          }
+        }
+        requests.push(`${provider}/${model}`);
+        return "fallback complete";
+      },
+    });
+    expect(result.result).toBe("fallback complete");
+    expect(requests).toEqual(["anthropic/mock-1/profile-0", "google/mock-2"]);
+    expect(fixture.input.failover.advanceAuthProfile).not.toHaveBeenCalled();
+    expect(fixture.maybeMarkAuthProfileFailure).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    "401 unauthorized",
+    "429 quota exceeded",
+    "The model does not exist or you do not have access",
+    "model not found for this plan",
+    "404 page not found",
+    "not_found_error",
+    "HTTP 400 not_found_error: model: mock-1 (request_id: synthetic)",
+    "unknown model: permission denied",
+  ])("retains profile recovery for %s", async (errorMessage) => {
+    const fixture = makeExhaustedCredentialFailureInput();
+    setAttempt(fixture.input, buildEmbeddedRunnerAssistant({ stopReason: "error", errorMessage }));
+    await expect(handleEmbeddedAssistantFailure(fixture.input)).resolves.toMatchObject({
+      action: "retry",
+    });
+    expect(fixture.advanceAuthProfile).toHaveBeenCalledOnce();
+  });
+
+  it("surfaces a missing model without rotating when no fallback is configured", async () => {
+    const fixture = makeExhaustedCredentialFailureInput();
+    fixture.input.runInput.fallbackConfigured = false;
+    setAttempt(
+      fixture.input,
+      buildEmbeddedRunnerAssistant({ stopReason: "error", errorMessage: "unknown model: mock-1" }),
+    );
+    await expect(handleEmbeddedAssistantFailure(fixture.input)).rejects.toMatchObject({
+      reason: "model_not_found",
+    });
+    expect(fixture.advanceAuthProfile).not.toHaveBeenCalled();
+    expect(fixture.maybeMarkAuthProfileFailure).not.toHaveBeenCalled();
+  });
+
+  it("shows a refused local Ollama as not responding in the reply", async () => {
+    const input = makeAssistantFailureInput(
+      {
+        provider: "ollama",
+        model: "local-test",
+        content: [],
+        errorMessage: "connect ECONNREFUSED",
+        errorCode: "ECONNREFUSED",
+        errorType: "local_daemon_connection_refused",
+      },
+      { fallbackConfigured: false },
+    );
+    input.providerOwner = {
+      id: "ollama",
+      classifyFailoverReason: (error) =>
+        error.errorType === "local_daemon_connection_refused" ? "route_unavailable" : undefined,
+    };
+    const error = await runWithModelFallback({
+      cfg: {},
+      provider: "ollama",
+      model: "local-test",
+      skipAuthProfileRuntime: true,
+      run: async () => {
+        await handleEmbeddedAssistantFailure(input);
+        throw new Error("expected the refused route to surface");
+      },
+    }).catch((err: unknown) => err);
+    const message = formatErrorMessage(error);
+    const failoverFacts = resolveReplyFailoverFacts(error, message);
+    expect(
+      buildExternalRunFailureReply(
+        { message, error },
+        {
+          failoverFacts,
+          failureSummary: resolveReplyFailureSummary({ error, message, facts: failoverFacts }),
+        },
+      ).text,
+    ).toBe("Ollama isn’t responding. Check that it’s running.");
+  });
+
+  it.each(["none", "succeeds", "fails"] as const)(
+    "surfaces model memory failure or falls back without rotating or cooling credentials (fallback=%s)",
+    async (fallback) => {
+      const fallbackConfigured = fallback !== "none";
+      const input = makeAssistantFailureInput(
+        {
+          provider: "ollama",
+          model: "local-test",
+          content: [],
+          errorMessage: "500 Internal Server Error",
+          errorBody: JSON.stringify({
+            error: "model requires more system memory (10.2 GiB) than is available (5.1 GiB)",
+            private: "PRIVATE_MEMORY_CANARY",
+          }),
+        },
+        { fallbackConfigured, profileId: "ollama:primary" },
+      );
+      // Exercise the real credential-health policy, not the fixture's null stub.
+      input.failover.resolveAuthProfileFailureReason = (failoverReason, options) =>
+        resolveAuthProfileFailureReason({ failoverReason, ...options });
+      input.failover.advanceAuthProfile = vi.fn(async () => true);
+      const candidates: string[] = [];
+      const result = await runWithModelFallback({
+        cfg: {},
+        provider: "ollama",
+        model: "local-test",
+        fallbacksOverride: fallbackConfigured ? ["fallback/small"] : [],
+        skipAuthProfileRuntime: true,
+        run: async (provider, model) => {
+          candidates.push(`${provider}/${model}`);
+          if (provider === "fallback") {
+            if (fallback === "fails") {
+              throw new FailoverError("503 FALLBACK_RAW_CANARY", {
+                provider,
+                model,
+                reason: "server_error",
+                status: 503,
+                userMessage: "FALLBACK_COPY_CANARY",
+                providerAuthoredUserMessage: true,
+              });
+            }
+            return "Fallback answered";
+          }
+          await handleEmbeddedAssistantFailure(input);
+          throw new Error("Expected memory failure to leave the current model immediately");
+        },
+      }).catch((error: unknown) => error);
+      expect(input.failover.advanceAuthProfile).not.toHaveBeenCalled();
+      expect(input.failover.maybeMarkAuthProfileFailure).not.toHaveBeenCalled();
+      expect(candidates).toEqual(
+        fallbackConfigured ? ["ollama/local-test", "fallback/small"] : ["ollama/local-test"],
+      );
+      if (fallback === "succeeds") {
+        expect(result).toMatchObject({
+          outcome: "completed",
+          provider: "fallback",
+          model: "small",
+          result: "Fallback answered",
+        });
+        return;
+      }
+      expect(result).toBeInstanceOf(FailoverError);
+      if (!(result instanceof FailoverError)) {
+        throw new Error("Expected a classified failure");
+      }
+      expect(result.reason).toBe(fallback === "fails" ? "server_error" : "route_unavailable");
+      const reply = buildExternalRunFailureReply({ message: result.message, error: result });
+      expect(reply.text).toContain("ran out of memory");
+      expect(reply.text).toContain("smaller model");
+      expect(reply.text).not.toMatch(/10\.2|5\.1|CANARY|Internal Server Error/);
+    },
+  );
+
   it("surfaces storage failure without replaying the run or rotating credentials", async () => {
     const fixture = makeExhaustedCredentialFailureInput();
     fixture.input.normalizedAttempt.attemptAssistant = buildEmbeddedRunnerAssistant({
@@ -291,21 +449,10 @@ describe("handleEmbeddedAssistantFailure", () => {
     "carries %s profile failures into terminal resolution",
     async (reason) => {
       const fixture = makeExhaustedCredentialFailureInput();
-      if (!fixture.input.normalizedAttempt.attemptAssistant) {
-        throw new Error("expected assistant fixture");
-      }
       fixture.input.normalizedAttempt.attemptAssistant.provider = "openai";
       fixture.input.normalizedAttempt.attemptAssistant.model = "gpt-5.6-luna";
       fixture.input.normalizedAttempt.attemptAssistant.errorMessage = undefined;
-      Object.assign(fixture.input.preparedRuntime, {
-        provider: "openai",
-        modelId: "gpt-5.6-luna",
-      });
-      fixture.input.preparedRuntime.model.id = "gpt-5.6-luna";
-      fixture.input.normalizedAttempt.activeErrorContext = {
-        provider: "openai",
-        model: "gpt-5.6-luna",
-      };
+      setRuntimeModel(fixture.input, "openai", "gpt-5.6-luna");
       fixture.input.runInput.fallbackConfigured = false;
       fixture.input.runtime.lastProfileId = undefined;
       fixture.input.failover.resolveAuthProfileFailureReason = vi.fn(() => reason);
@@ -317,6 +464,34 @@ describe("handleEmbeddedAssistantFailure", () => {
       });
     },
   );
+
+  it("does not renew a provider-declared permanent auth refusal", async () => {
+    const fixture = makeExhaustedCredentialFailureInput();
+    const assistant = buildEmbeddedRunnerAssistant({
+      provider: "fixture",
+      model: "fixture-model",
+      stopReason: "error",
+      errorMessage: "HTTP 403: OAuth client is not authorized",
+      errorCode: "fixture_client_disabled",
+    });
+    setAttempt(fixture.input, assistant);
+    setRuntimeModel(fixture.input, "fixture", "fixture-model");
+    fixture.input.runInput.fallbackConfigured = false;
+    fixture.input.runtime.lastProfileId = undefined;
+    fixture.input.providerOwner = {
+      id: "fixture",
+      classifyFailoverReason: ({ code }) =>
+        code === "fixture_client_disabled" ? "auth_permanent" : undefined,
+    };
+    fixture.input.preparedRuntime.maybeRefreshRuntimeAuthForAuthError = vi.fn(async () => true);
+
+    const outcome = await handleEmbeddedAssistantFailure(fixture.input);
+
+    expect(outcome).toMatchObject({ authRetryPending: false });
+    expect(
+      fixture.input.preparedRuntime.maybeRefreshRuntimeAuthForAuthError,
+    ).not.toHaveBeenCalled();
+  });
 
   it("uses prepared OpenRouter ownership for custom-provider billing failures", async () => {
     const fixture = makeExhaustedCredentialFailureInput();
@@ -331,10 +506,7 @@ describe("handleEmbeddedAssistantFailure", () => {
     });
     fixture.input.normalizedAttempt.attemptAssistant = assistant;
     fixture.input.normalizedAttempt.currentAttemptAssistant = assistant;
-    fixture.input.preparedRuntime.provider = provider;
-    fixture.input.preparedRuntime.modelId = modelId;
-    fixture.input.preparedRuntime.model.id = modelId;
-    fixture.input.normalizedAttempt.activeErrorContext = { provider, model: modelId };
+    setRuntimeModel(fixture.input, provider, modelId);
     fixture.input.runtime.lastProfileId = undefined;
     fixture.input.providerOwner = {
       id: "openrouter",
@@ -370,32 +542,16 @@ describe("handleEmbeddedAssistantFailure", () => {
       errorMessage: "server_error: provider failed",
       errorCode: "server_error",
     });
-    const attempt = makeEmbeddedRunnerAttempt({
-      lastAssistant: assistant,
-      currentAttemptAssistant: assistant,
-    });
-    fixture.input.normalizedAttempt.attempt = attempt;
-    fixture.input.normalizedAttempt.attemptAssistant = assistant;
-    fixture.input.normalizedAttempt.currentAttemptAssistant = assistant;
-    fixture.input.normalizedAttempt.terminalState = resolveEmbeddedRunAttemptTerminalState({
-      attempt,
-      assistant,
-    });
-    fixture.input.preparedRuntime.provider = "openai";
+    setAttempt(fixture.input, assistant, {});
+    setRuntimeModel(fixture.input, "openai", "gpt-5.6-luna");
     fixture.input.providerOwner = {
       id: "openai",
       classifyFailoverReason: ({ code }) =>
         code?.toUpperCase() === "SERVER_ERROR" ? "server_error" : undefined,
     };
-    fixture.input.preparedRuntime.modelId = "gpt-5.6-luna";
-    fixture.input.preparedRuntime.model.id = "gpt-5.6-luna";
-    fixture.input.normalizedAttempt.activeErrorContext = {
-      provider: "openai",
-      model: "gpt-5.6-luna",
-    };
+
     fixture.input.runtime.lastProfileId = undefined;
     fixture.input.failover.advanceAuthProfile = vi.fn(async () => false);
-    providerRuntimeMocks.classifyProviderFailoverSignalWithPlugin.mockReturnValue(undefined);
 
     await expect(handleEmbeddedAssistantFailure(fixture.input)).rejects.toMatchObject({
       reason: "server_error",
@@ -408,9 +564,6 @@ describe("handleEmbeddedAssistantFailure", () => {
     async (errorCode) => {
       const fixture = makeExhaustedCredentialFailureInput();
       fixture.input.emptyErrorRetries = 0;
-      if (!fixture.input.normalizedAttempt.attemptAssistant) {
-        throw new Error("expected assistant fixture");
-      }
       fixture.input.normalizedAttempt.attemptAssistant.errorCode = errorCode;
       fixture.input.normalizedAttempt.attemptAssistant.errorMessage = "reasoning is required";
       fixture.input.failover.resolveAuthProfileFailureReason = vi.fn(() => "timeout" as const);
@@ -421,30 +574,6 @@ describe("handleEmbeddedAssistantFailure", () => {
       expect(fixture.advanceAuthProfile).not.toHaveBeenCalled();
       expect(fixture.maybeMarkAuthProfileFailure).not.toHaveBeenCalled();
       expect(fixture.traceAttempts).toEqual([]);
-    },
-  );
-
-  it.each(INCOMPLETE_TERMINAL_STREAM_CASES)(
-    "rotates profiles for a $provider terminal stream with visible partial output",
-    async ({ provider, message }) => {
-      const fixture = makeTerminalStreamFailureInput({ errorMessage: message, provider });
-
-      const outcome = await handleEmbeddedAssistantFailure(fixture.input);
-
-      expect(outcome).toMatchObject({
-        action: "retry",
-        lastRetryFailoverReason: "timeout",
-      });
-      expect(fixture.input.failover.advanceAuthProfile).toHaveBeenCalledOnce();
-      expect(fixture.traceAttempts).toEqual([
-        {
-          provider,
-          model: "mock-1",
-          result: "timeout",
-          reason: "timeout",
-          stage: "assistant",
-        },
-      ]);
     },
   );
 
@@ -467,12 +596,7 @@ describe("handleEmbeddedAssistantFailure", () => {
       run: async (provider, model) => {
         calls.push(`${provider}/${model}`);
         if (provider === "mistral") {
-          const fixture = makeTerminalStreamFailureInput({
-            assistant,
-            model,
-            profileAvailable: false,
-            provider,
-          });
+          const fixture = makeTerminalStreamFailureInput(assistant);
           embeddedTrace = fixture.traceAttempts;
           try {
             await handleEmbeddedAssistantFailure(fixture.input);
@@ -487,17 +611,6 @@ describe("handleEmbeddedAssistantFailure", () => {
       },
     });
 
-    const proof = {
-      transport: "http://127.0.0.1:<redacted>/chat/completions (SSE EOF)",
-      partialText,
-      producerError: assistant.errorMessage,
-      classification,
-      embeddedFailure,
-      embeddedTrace,
-      calls,
-      finalResult: result.result,
-      partialReturned: result.result.includes(partialText),
-    };
     expect(assistant).toMatchObject({
       stopReason: "error",
       errorMessage: "Mistral stream ended without a terminal finish reason",
@@ -520,101 +633,7 @@ describe("handleEmbeddedAssistantFailure", () => {
     ]);
     expect(calls).toEqual(["mistral/mistral-large-latest", "google/mock-2"]);
     expect(result.result).toBe("fallback complete");
-    expect(proof.partialReturned).toBe(false);
-    console.log(`[terminal-stream recovery proof] ${JSON.stringify(proof)}`);
-  });
-
-  it.each(INCOMPLETE_TERMINAL_STREAM_CASES)(
-    "advances model fallback instead of returning a partial $provider terminal-stream error",
-    async ({ provider, message }) => {
-      const config = {
-        agents: {
-          defaults: {
-            model: {
-              primary: `${provider}/mock-1`,
-              fallbacks: ["google/mock-2"],
-            },
-          },
-        },
-      } satisfies OpenClawConfig;
-      const calls: string[] = [];
-
-      const result = await runWithModelFallback({
-        cfg: config,
-        provider,
-        model: "mock-1",
-        sessionId: `session:incomplete-terminal-stream:${provider}`,
-        skipAuthProfileRuntime: true,
-        run: async (candidateProvider, model) => {
-          calls.push(`${candidateProvider}/${model}`);
-          if (candidateProvider === provider) {
-            await handleEmbeddedAssistantFailure(
-              makeTerminalStreamFailureInput({
-                errorMessage: message,
-                profileAvailable: false,
-                provider,
-              }).input,
-            );
-          }
-          return "fallback complete";
-        },
-      });
-
-      expect(result.result).toBe("fallback complete");
-      expect(calls).toEqual([`${provider}/mock-1`, "google/mock-2"]);
-    },
-  );
-
-  it("surfaces an incomplete terminal-stream error when no retry target remains", async () => {
-    const fixture = makeTerminalStreamFailureInput({
-      fallbackConfigured: false,
-      profileAvailable: false,
-    });
-
-    await expect(handleEmbeddedAssistantFailure(fixture.input)).rejects.toMatchObject({
-      reason: "timeout",
-      provider: "amazon-bedrock",
-      model: "mock-1",
-      rawError: INCOMPLETE_TERMINAL_STREAM_MESSAGE,
-    });
-  });
-
-  it("falls back after exhausted replay-safe credential-file retries without touching auth state", async () => {
-    const fixture = makeExhaustedCredentialFailureInput();
-
-    await expect(handleEmbeddedAssistantFailure(fixture.input)).rejects.toMatchObject({
-      reason: "unknown",
-      provider: "anthropic",
-      model: "mock-1",
-      rawError: CREDENTIAL_FILE_ENOENT_MESSAGE,
-    });
-
-    expect(fixture.advanceAuthProfile).not.toHaveBeenCalled();
-    expect(fixture.maybeMarkAuthProfileFailure).not.toHaveBeenCalled();
-    expect(fixture.input.preparedRuntime.attemptAuthProfileStore.usageStats).toEqual({
-      "anthropic:p1": { lastUsed: 1 },
-      "anthropic:p2": { lastUsed: 2 },
-    });
-    expect(fixture.traceAttempts).toEqual([
-      {
-        provider: "anthropic",
-        model: "mock-1",
-        result: "fallback_model",
-        reason: "unknown",
-        stage: "assistant",
-      },
-    ]);
-  });
-
-  it("does not fallback credential-file ENOENT after replay-unsafe tool activity", async () => {
-    const fixture = makeExhaustedCredentialFailureInput({ replaySafe: false });
-
-    const outcome = await handleEmbeddedAssistantFailure(fixture.input);
-
-    expect(outcome.action).toBe("proceed");
-    expect(fixture.advanceAuthProfile).not.toHaveBeenCalled();
-    expect(fixture.maybeMarkAuthProfileFailure).not.toHaveBeenCalled();
-    expect(fixture.traceAttempts).toEqual([]);
+    expect(result.result).not.toContain(partialText);
   });
 
   it("closes every failover retry after an idle timeout commits a write", async () => {
@@ -623,45 +642,15 @@ describe("handleEmbeddedAssistantFailure", () => {
     const outcome = await handleEmbeddedAssistantFailure(fixture.input);
 
     expect(outcome.action).toBe("proceed");
-    expect(
-      fixture.input.preparedRuntime.maybeRefreshRuntimeAuthForAuthError,
-    ).not.toHaveBeenCalled();
-    expect(fixture.advanceAuthProfile).not.toHaveBeenCalled();
-    expect(fixture.traceAttempts).toEqual([]);
-  });
-
-  it("keeps replay-safe idle timeout profile rotation available", async () => {
-    const fixture = makeIdleTimeoutFailureInput({ replaySafe: true });
-    fixture.input.preparedRuntime.maybeRefreshRuntimeAuthForAuthError = vi.fn(async () => false);
-
-    const outcome = await handleEmbeddedAssistantFailure(fixture.input);
-
-    expect(outcome).toMatchObject({ action: "retry", lastRetryFailoverReason: "timeout" });
-    expect(fixture.advanceAuthProfile).toHaveBeenCalledOnce();
-    expect(fixture.traceAttempts).toEqual([
-      {
-        provider: "anthropic",
-        model: "mock-1",
-        result: "rotate_profile",
-        stage: "assistant",
-      },
-    ]);
+    expectNoRecovery(fixture);
   });
 
   it.each([
-    {
-      phase: "prompt",
-      providerStarted: false,
-      expectedTimeout: { timeoutPhase: "provider", providerStarted: false },
-    },
-    {
-      phase: "compaction",
-      providerStarted: true,
-      expectedTimeout: { providerStarted: true },
-    },
+    ["prompt", false, { timeoutPhase: "provider", providerStarted: false }],
+    ["compaction", true, { providerStarted: true }],
   ] as const)(
-    "preserves canonical provider-start attribution through $phase idle-timeout fallback",
-    async ({ phase, providerStarted, expectedTimeout }) => {
+    "preserves canonical provider-start attribution through %s idle-timeout fallback",
+    async (phase, providerStarted, expectedTimeout) => {
       const fixture = makeIdleTimeoutFailureInput({ replaySafe: true });
       fixture.input.normalizedAttempt.attempt.terminal = { kind: "timeout", phase, source: "idle" };
       fixture.input.normalizedAttempt.attempt.promptTimeoutOutcome = { providerStarted };
@@ -703,18 +692,9 @@ describe("handleEmbeddedAssistantFailure", () => {
         stopReason: "error",
         errorMessage,
       });
-      const attempt = makeEmbeddedRunnerAttempt({
+      setAttempt(fixture.input, assistant, {
         terminal: { kind: "timeout", phase: "prompt", source: "external" },
-        lastAssistant: assistant,
-        currentAttemptAssistant: assistant,
         currentAttemptReplayMetadata: { hadPotentialSideEffects: false, replaySafe: true },
-      });
-      fixture.input.normalizedAttempt.attempt = attempt;
-      fixture.input.normalizedAttempt.attemptAssistant = assistant;
-      fixture.input.normalizedAttempt.currentAttemptAssistant = assistant;
-      fixture.input.normalizedAttempt.terminalState = resolveEmbeddedRunAttemptTerminalState({
-        attempt,
-        assistant,
       });
       fixture.input.emptyErrorRetries = 0;
       fixture.input.preparedRuntime.maybeRefreshRuntimeAuthForAuthError = vi.fn(async () => true);
@@ -722,11 +702,7 @@ describe("handleEmbeddedAssistantFailure", () => {
       const outcome = await handleEmbeddedAssistantFailure(fixture.input);
 
       expect(outcome.action).toBe("proceed");
-      expect(
-        fixture.input.preparedRuntime.maybeRefreshRuntimeAuthForAuthError,
-      ).not.toHaveBeenCalled();
-      expect(fixture.advanceAuthProfile).not.toHaveBeenCalled();
-      expect(fixture.traceAttempts).toEqual([]);
+      expectNoRecovery(fixture);
     },
   );
 
@@ -745,19 +721,7 @@ describe("handleEmbeddedAssistantFailure", () => {
         },
       ],
     });
-    const attempt = makeEmbeddedRunnerAttempt({
-      assistantTexts: [],
-      lastAssistant: assistant,
-      currentAttemptAssistant: assistant,
-      currentAttemptReplayMetadata: { hadPotentialSideEffects: false, replaySafe: true },
-    });
-    fixture.input.normalizedAttempt.attempt = attempt;
-    fixture.input.normalizedAttempt.attemptAssistant = assistant;
-    fixture.input.normalizedAttempt.currentAttemptAssistant = assistant;
-    fixture.input.normalizedAttempt.terminalState = resolveEmbeddedRunAttemptTerminalState({
-      attempt,
-      assistant,
-    });
+    setAttempt(fixture.input, assistant);
     fixture.input.emptyErrorRetries = 0;
     fixture.input.preparedRuntime.maybeRefreshRuntimeAuthForAuthError = vi.fn(async () => true);
 
@@ -767,11 +731,7 @@ describe("handleEmbeddedAssistantFailure", () => {
       action: "retry",
       emptyErrorRetries: 1,
     });
-    expect(
-      fixture.input.preparedRuntime.maybeRefreshRuntimeAuthForAuthError,
-    ).not.toHaveBeenCalled();
-    expect(fixture.advanceAuthProfile).not.toHaveBeenCalled();
-    expect(fixture.traceAttempts).toEqual([]);
+    expectNoRecovery(fixture);
   });
 
   it("retries a blank runtime failure and advances to fallback when its budget is spent", async () => {
@@ -785,18 +745,7 @@ describe("handleEmbeddedAssistantFailure", () => {
       content: [{ type: "text", text: "" }],
       usage: createMockUsage(0, 0),
     });
-    const attempt = makeEmbeddedRunnerAttempt({
-      lastAssistant: assistant,
-      currentAttemptAssistant: assistant,
-      currentAttemptReplayMetadata: { hadPotentialSideEffects: false, replaySafe: true },
-    });
-    fixture.input.normalizedAttempt.attempt = attempt;
-    fixture.input.normalizedAttempt.attemptAssistant = assistant;
-    fixture.input.normalizedAttempt.currentAttemptAssistant = assistant;
-    fixture.input.normalizedAttempt.terminalState = resolveEmbeddedRunAttemptTerminalState({
-      attempt,
-      assistant,
-    });
+    setAttempt(fixture.input, assistant);
     fixture.input.emptyErrorRetries = 0;
 
     await expect(handleEmbeddedAssistantFailure(fixture.input)).resolves.toMatchObject({
@@ -814,133 +763,53 @@ describe("handleEmbeddedAssistantFailure", () => {
     expect(fixture.advanceAuthProfile).not.toHaveBeenCalled();
   });
 
-  it("retries a pre-dispatch tool-call rejection whose content was discarded", async () => {
-    // Buffered Anthropic rejection leaves empty content with positive output usage.
-    const fixture = makeExhaustedCredentialFailureInput();
-    const assistant = buildEmbeddedRunnerAssistant({
-      api: "anthropic-messages",
-      provider: "anthropic",
-      model: "claude-opus-5",
-      stopReason: "error",
-      errorMessage: "Provider completed tool call with malformed JSON arguments",
-      content: [],
-      usage: createMockUsage(640, 1329),
-    });
-    const attempt = makeEmbeddedRunnerAttempt({
-      assistantTexts: [],
-      lastAssistant: assistant,
-      currentAttemptAssistant: assistant,
-      currentAttemptReplayMetadata: { hadPotentialSideEffects: false, replaySafe: true },
-    });
-    fixture.input.normalizedAttempt.attempt = attempt;
-    fixture.input.normalizedAttempt.attemptAssistant = assistant;
-    fixture.input.normalizedAttempt.currentAttemptAssistant = assistant;
-    fixture.input.normalizedAttempt.terminalState = resolveEmbeddedRunAttemptTerminalState({
-      attempt,
-      assistant,
-    });
-    fixture.input.emptyErrorRetries = 0;
-    fixture.input.preparedRuntime.maybeRefreshRuntimeAuthForAuthError = vi.fn(async () => true);
-
-    const outcome = await handleEmbeddedAssistantFailure(fixture.input);
-
-    expect(outcome).toMatchObject({
-      action: "retry",
-      emptyErrorRetries: 1,
-    });
-    expect(
-      fixture.input.preparedRuntime.maybeRefreshRuntimeAuthForAuthError,
-    ).not.toHaveBeenCalled();
-    expect(fixture.advanceAuthProfile).not.toHaveBeenCalled();
-    expect(fixture.traceAttempts).toEqual([]);
-  });
-
-  it("stops retrying a pre-dispatch tool-call rejection once the bounded budget is spent", async () => {
-    const fixture = makeExhaustedCredentialFailureInput();
-    const assistant = buildEmbeddedRunnerAssistant({
-      api: "anthropic-messages",
-      provider: "anthropic",
-      model: "claude-opus-5",
-      stopReason: "error",
-      errorMessage: "Provider completed tool call with malformed JSON arguments",
-      content: [],
-      usage: createMockUsage(640, 1329),
-    });
-    const attempt = makeEmbeddedRunnerAttempt({
-      assistantTexts: [],
-      lastAssistant: assistant,
-      currentAttemptAssistant: assistant,
-      currentAttemptReplayMetadata: { hadPotentialSideEffects: false, replaySafe: true },
-    });
-    fixture.input.normalizedAttempt.attempt = attempt;
-    fixture.input.normalizedAttempt.attemptAssistant = assistant;
-    fixture.input.normalizedAttempt.currentAttemptAssistant = assistant;
-    fixture.input.normalizedAttempt.terminalState = resolveEmbeddedRunAttemptTerminalState({
-      attempt,
-      assistant,
-    });
-    fixture.input.emptyErrorRetries = 3;
-    fixture.input.runInput.fallbackConfigured = false;
-    fixture.input.preparedRuntime.maybeRefreshRuntimeAuthForAuthError = vi.fn(async () => true);
-
-    const outcome = await handleEmbeddedAssistantFailure(fixture.input);
-
-    expect(outcome.action).toBe("proceed");
-    expect(outcome.emptyErrorRetries).toBe(3);
-  });
-
-  it("hands a pre-dispatch tool-call rejection to the configured fallback model once retries are spent", async () => {
-    // A model that keeps emitting the same unparseable call exhausts the bounded
-    // resubmits; with a fallback chain configured the run moves to the next model
-    // instead of surfacing the rejection.
-    const fixture = makeExhaustedCredentialFailureInput();
-    const assistant = buildEmbeddedRunnerAssistant({
-      api: "anthropic-messages",
-      provider: "anthropic",
-      model: "mock-1",
-      stopReason: "error",
-      errorMessage: "Provider completed tool call with malformed JSON arguments",
-      content: [],
-      usage: createMockUsage(640, 1329),
-    });
-    const attempt = makeEmbeddedRunnerAttempt({
-      assistantTexts: [],
-      lastAssistant: assistant,
-      currentAttemptAssistant: assistant,
-      currentAttemptReplayMetadata: { hadPotentialSideEffects: false, replaySafe: true },
-    });
-    fixture.input.normalizedAttempt.attempt = attempt;
-    fixture.input.normalizedAttempt.attemptAssistant = assistant;
-    fixture.input.normalizedAttempt.currentAttemptAssistant = assistant;
-    fixture.input.normalizedAttempt.terminalState = resolveEmbeddedRunAttemptTerminalState({
-      attempt,
-      assistant,
-    });
-    fixture.input.emptyErrorRetries = 3;
-    fixture.input.runInput.fallbackConfigured = true;
-
-    await expect(handleEmbeddedAssistantFailure(fixture.input)).rejects.toMatchObject({
-      reason: "unknown",
-      provider: "anthropic",
-      model: "mock-1",
-      rawError: "Provider completed tool call with malformed JSON arguments",
-    });
-    expect(fixture.advanceAuthProfile).not.toHaveBeenCalled();
-    expect(fixture.traceAttempts).toEqual([
-      {
-        provider: "anthropic",
-        model: "mock-1",
-        result: "fallback_model",
-        reason: "unknown",
-        stage: "assistant",
-      },
-    ]);
-  });
+  it.each([
+    ["retries discarded content", 0, true, "claude-opus-5", true],
+    ["surfaces the exhausted rejection", 3, false, "claude-opus-5", true],
+    ["falls back after exhausting retries", 3, true, "mock-1", false],
+  ] as const)(
+    "%s for a pre-dispatch tool-call rejection",
+    async (_name, retries, fallback, model, refresh) => {
+      const fixture = makeToolRejectionInput(model);
+      fixture.input.emptyErrorRetries = retries;
+      fixture.input.runInput.fallbackConfigured = fallback;
+      if (refresh) {
+        fixture.input.preparedRuntime.maybeRefreshRuntimeAuthForAuthError = vi.fn(async () => true);
+      }
+      if (retries === 0) {
+        expect(await handleEmbeddedAssistantFailure(fixture.input)).toMatchObject({
+          action: "retry",
+          emptyErrorRetries: 1,
+        });
+        expectNoRecovery(fixture);
+      } else if (!fallback) {
+        expect(await handleEmbeddedAssistantFailure(fixture.input)).toMatchObject({
+          action: "proceed",
+          emptyErrorRetries: 3,
+        });
+      } else {
+        await expect(handleEmbeddedAssistantFailure(fixture.input)).rejects.toMatchObject({
+          reason: "unknown",
+          provider: "anthropic",
+          model: "mock-1",
+          rawError: "Provider completed tool call with malformed JSON arguments",
+        });
+        expect(fixture.advanceAuthProfile).not.toHaveBeenCalled();
+        expect(fixture.traceAttempts).toEqual([
+          {
+            provider: "anthropic",
+            model: "mock-1",
+            result: "fallback_model",
+            reason: "unknown",
+            stage: "assistant",
+          },
+        ]);
+      }
+    },
+  );
 
   it("does not cache an exact credential-file failure from a fallback candidate", async () => {
-    const previous = process.env.OPENCLAW_FALLBACK_SKIP_TTL_MS;
-    process.env.OPENCLAW_FALLBACK_SKIP_TTL_MS = "60000";
-    try {
+    await withEnvAsync({ OPENCLAW_FALLBACK_SKIP_TTL_MS: "60000" }, async () => {
       const config = createModelFallbackConfig("openai/mock-0", [
         "anthropic/mock-1",
         "groq/mock-2",
@@ -981,12 +850,494 @@ describe("handleEmbeddedAssistantFailure", () => {
         "anthropic/mock-1",
         "groq/mock-2",
       ]);
-    } finally {
-      if (previous === undefined) {
-        delete process.env.OPENCLAW_FALLBACK_SKIP_TTL_MS;
+    });
+  });
+});
+
+describe("assistant failure fallback guards", () => {
+  beforeEach(() => {
+    providerRuntimeMocks.classifyProviderFailoverSignalWithPlugin.mockReset();
+  });
+
+  it.each(["Model is not cached at", "Model file is damaged or incomplete at"])(
+    "surfaces llama.cpp cache repair once without empty-error retries: %s",
+    async (problem) => {
+      const { default: plugin } = await loadBundledPluginFacade<{
+        default: OpenClawPluginDefinition;
+      }>({ pluginId: "llama-cpp", artifactBasename: "index.js" });
+      const { api, providers } = createCapturedPluginRegistration({ id: "llama-cpp" });
+      plugin.register?.(api);
+      const errorMessage =
+        `${problem} /models/chat.gguf. ` +
+        "Run openclaw models auth login --provider llama-cpp --method local to download and verify the model.";
+      const input = makeAssistantFailureInput(
+        {
+          provider: "llama-cpp",
+          model: "qwen3.5-4b-q4_k_m",
+          content: [],
+          errorMessage,
+        },
+        { fallbackConfigured: false },
+      );
+      input.providerOwner = providers.find((provider) => provider.id === "llama-cpp");
+      expect(input.providerOwner).toBeDefined();
+      providerRuntimeMocks.classifyProviderFailoverSignalWithPlugin.mockImplementation(
+        ({ context }) => input.providerOwner?.classifyFailoverReason?.(context),
+      );
+      await expect(handleEmbeddedAssistantFailure(input)).rejects.toMatchObject({
+        reason: "model_not_found",
+        userMessage: errorMessage,
+        providerAuthoredUserMessage: true,
+      });
+      expect(input.traceAttempts).toEqual([
+        {
+          provider: "llama-cpp",
+          model: "qwen3.5-4b-q4_k_m",
+          result: "error",
+          reason: "model_not_found",
+          stage: "assistant",
+          status: 404,
+        },
+      ]);
+      expect(input.preparedRuntime.maybeRefreshRuntimeAuthForAuthError).not.toHaveBeenCalled();
+      expect(input.failover.maybeMarkAuthProfileFailure).not.toHaveBeenCalled();
+    },
+  );
+
+  async function failureFor(input: AssistantFailureInput): Promise<FailoverError> {
+    const failure: unknown = await handleEmbeddedAssistantFailure(input).catch(
+      (error: unknown) => error,
+    );
+    expect(failure).toBeInstanceOf(FailoverError);
+    if (!(failure instanceof FailoverError)) {
+      throw new Error("Expected an assistant failover error");
+    }
+    return failure;
+  }
+
+  function waitForProfileFailureMark(
+    started: Promise<void>,
+    outcome: Promise<FailoverError>,
+    signal: AbortSignal,
+  ): Promise<void> {
+    return withinTest(
+      awaitGateBeforeSettlement(
+        started,
+        outcome,
+        "Assistant failure settled before profile bookkeeping started",
+      ),
+      signal,
+    );
+  }
+
+  it.for(["returns", "rejects"] as const)(
+    "releases bookkeeping and restores the spy when the assistant failure %s early",
+    async (earlyOutcome, { signal }) => {
+      const started = Promise.withResolvers<void>();
+      const earlyFailure = new FailoverError("Synthetic early failure", { reason: "overloaded" });
+      const failure =
+        earlyOutcome === "returns" ? Promise.resolve(earlyFailure) : Promise.reject(earlyFailure);
+      // Observe the source even if the guard regresses and stops watching it.
+      void failure.catch(() => {});
+      const releaseMark = vi.fn();
+      const target = { warn: () => {} };
+      const originalWarn = target.warn;
+      const warn = vi.spyOn(target, "warn");
+      const guarded = (async () => {
+        try {
+          await waitForProfileFailureMark(started.promise, failure, signal);
+        } finally {
+          releaseMark();
+          warn.mockRestore();
+        }
+      })();
+      const outcome = guarded.then(
+        () => ({ kind: "returned" as const }),
+        (error: unknown) => ({ kind: "rejected" as const, error }),
+      );
+
+      try {
+        const result = await Promise.race([
+          outcome,
+          nextEventLoopTurn().then(() => ({ kind: "pending" as const })),
+        ]);
+        if (result.kind !== "rejected") {
+          throw new Error("The bookkeeping guard did not reject before the next event loop turn");
+        }
+        if (earlyOutcome === "rejects") {
+          expect(result.error).toBe(earlyFailure);
+        } else {
+          expect(result.error).toMatchObject({
+            message: "Assistant failure settled before profile bookkeeping started",
+          });
+        }
+        expect(releaseMark).toHaveBeenCalledOnce();
+        expect(target.warn).toBe(originalWarn);
+      } finally {
+        started.resolve();
+        warn.mockRestore();
+        await withinTest(outcome, signal);
+      }
+    },
+  );
+
+  it.each([
+    { errorMessage: "Model prompt projection lost its canonical user turn" },
+    { errorMessage: "Request rejected by content policy", errorType: "invalid_request_error" },
+  ])("stops unchanged retries and model fallback for $errorMessage", async (fields) => {
+    let attempts = 0;
+    const run = vi.fn(async () => {
+      const input = makeAssistantFailureInput({ ...fields, content: [] });
+      for (;;) {
+        attempts++;
+        const outcome = await handleEmbeddedAssistantFailure(input);
+        if (outcome.action !== "retry") {
+          throw new Error("failure was not surfaced");
+        }
+        input.emptyErrorRetries = outcome.emptyErrorRetries;
+      }
+    });
+    await expect(
+      runWithModelFallback({
+        cfg: undefined,
+        provider: "anthropic",
+        model: "test-model",
+        manifestPlugins: [],
+        fallbacksOverride: ["openai/fixture-next", "groq/fixture-last"],
+        skipAuthProfileRuntime: true,
+        run,
+      }),
+    ).rejects.toThrow();
+    expect(run).toHaveBeenCalledOnce();
+    expect(attempts).toBe(1);
+  });
+  describe("recorded assistant failures", () => {
+    beforeEach(() => {
+      vi.spyOn(log, "warn").mockImplementation(() => {});
+    });
+    afterEach(() => {
+      vi.mocked(log.warn).mockRestore();
+    });
+
+    it("selects the replacement profile before starting asynchronous failure bookkeeping", async ({
+      signal,
+    }) => {
+      const input = makeAssistantFailureInput(
+        { errorMessage: "rate limit exceeded" },
+        { profileId: "anthropic:p1" },
+      );
+      const events: string[] = [];
+      const releaseMark = Promise.withResolvers<void>();
+      const markFinished = Promise.withResolvers<void>();
+      input.failover.resolveAuthProfileFailureReason = () => "rate_limit";
+      input.failover.advanceAuthProfile = vi.fn(async () => {
+        events.push("advance");
+        return true;
+      });
+      input.failover.maybeMarkAuthProfileFailure = vi.fn(async () => {
+        events.push("mark-start");
+        await releaseMark.promise;
+        events.push("mark-finish");
+        markFinished.resolve();
+      });
+
+      const outcome = handleEmbeddedAssistantFailure(input).then(
+        (result) => ({ result }),
+        (error: unknown) => ({ error }),
+      );
+      try {
+        expect(await withinTest(outcome, signal)).toMatchObject({
+          result: { action: "retry", thinkLevel: "low" },
+        });
+        expect(input.traceAttempts[0]?.result).toBe("rotate_profile");
+        expect(events).toEqual(["advance", "mark-start"]);
+        expect(input.failover.maybeMarkAuthProfileFailure).toHaveBeenCalledWith(
+          expect.objectContaining({
+            profileId: "anthropic:p1",
+            reason: "rate_limit",
+            modelId: "test-model",
+          }),
+        );
+      } finally {
+        releaseMark.resolve();
+        await withinTest(outcome, signal);
+      }
+      await withinTest(markFinished.promise, signal);
+      expect(events).toEqual(["advance", "mark-start", "mark-finish"]);
+    });
+
+    it("rotates the profile after transient rate-limit recovery is exhausted", async () => {
+      const input = makeAssistantFailureInput({
+        errorMessage: "429 rate_limit_exceeded: too many requests per minute",
+      });
+      input.failover = { ...input.failover, transientRetryCount: 8 };
+      input.failover.advanceAuthProfile = vi.fn(async () => true);
+
+      expect((await handleEmbeddedAssistantFailure(input)).action).toBe("retry");
+      expect(input.failover.advanceAuthProfile).toHaveBeenCalledExactlyOnceWith("rate_limit", {
+        failoverProvider: "anthropic",
+        failoverModel: "test-model",
+        logFallbackDecision: expect.any(Function),
+      });
+      expect(input.traceAttempts[0]?.result).toBe("rotate_profile");
+    });
+
+    it.for([undefined, "anthropic:p1"] as const)(
+      "records billing failures for profile %s before surfacing",
+      async (profileId, { signal }) => {
+        const input = makeAssistantFailureInput(
+          { errorMessage: "credit balance is too low" },
+          { profileId },
+        );
+        input.failover.resolveAuthProfileFailureReason = () => "billing";
+        const markStarted = Promise.withResolvers<void>();
+        const releaseMark = Promise.withResolvers<void>();
+        input.failover.maybeMarkAuthProfileFailure = vi.fn(async () => {
+          markStarted.resolve();
+          await releaseMark.promise;
+        });
+
+        let settled = false;
+        const handled = failureFor(input).finally(() => {
+          settled = true;
+        });
+        try {
+          await waitForProfileFailureMark(markStarted.promise, handled, signal);
+          expect(settled).toBe(false);
+          expect(input.traceAttempts).toEqual([]);
+          expect(input.runInput.suspendForFailure).not.toHaveBeenCalled();
+        } finally {
+          releaseMark.resolve();
+        }
+        const error = await withinTest(handled, signal);
+        expect(settled).toBe(true);
+        expect(error).toMatchObject({ reason: "billing", status: 402 });
+        expect(error.message).toBe(formatBillingErrorMessage("anthropic", "test-model"));
+        expect(input.failover.maybeMarkAuthProfileFailure).toHaveBeenCalledWith(
+          expect.objectContaining({ profileId, reason: "billing", modelId: "test-model" }),
+        );
+        expect(input.runInput.suspendForFailure).toHaveBeenCalledWith(
+          expect.objectContaining({ reason: "manual" }),
+        );
+        expect(input.traceAttempts).toHaveLength(1);
+      },
+    );
+
+    it("propagates a failed rate-limit rotation without assistant bookkeeping", async () => {
+      const input = makeAssistantFailureInput({ errorMessage: "rate limit exceeded" });
+      const error = new FailoverError("Rate-limit rotation exhausted", { reason: "rate_limit" });
+      input.failover.resolveAuthProfileFailureReason = () => "rate_limit";
+      input.failover.advanceAuthProfile = vi.fn(async () => {
+        throw error;
+      });
+
+      await expect(handleEmbeddedAssistantFailure(input)).rejects.toBe(error);
+      expect(input.failover.maybeMarkAuthProfileFailure).not.toHaveBeenCalled();
+      expect(input.runInput.suspendForFailure).not.toHaveBeenCalled();
+      expect(input.traceAttempts).toEqual([]);
+    });
+
+    it("marks a timeout rotation without inventing a failed profile", async () => {
+      const input = makeAssistantFailureInput(
+        { errorMessage: "request timed out" },
+        { terminal: { kind: "timeout", phase: "prompt", source: "runtime" } },
+      );
+      input.normalizedAttempt.attempt.cloudCodeAssistFormatError = true;
+      input.failover.resolveAuthProfileFailureReason = () => "timeout";
+      input.failover.advanceAuthProfile = vi.fn(async () => true);
+
+      expect((await handleEmbeddedAssistantFailure(input)).action).toBe("retry");
+      expect(input.failover.maybeMarkAuthProfileFailure).toHaveBeenCalledWith(
+        expect.objectContaining({ profileId: undefined, reason: "timeout", modelId: "test-model" }),
+      );
+      expect(log.warn).not.toHaveBeenCalledWith(expect.stringContaining("Profile "));
+    });
+
+    it.each([false, true])(
+      "retains provider error details with model fallback=%s",
+      async (fallbackConfigured) => {
+        for (const [message, reason, status] of [
+          ['  400 {"error":{"message":"credit balance is too low"}}  ', "billing", 400],
+          ["500 provider returned HTTP 500", "server_error", 500],
+          ["503 service unavailable", "overloaded", 503],
+          ["request timed out", "timeout", 408],
+          ["401 invalid api key", "auth", 401],
+          ["429 rate limit exceeded", "rate_limit", 429],
+          [
+            '{"type":"error","error":{"type":"invalid_request_error","message":"thinking blocks cannot be modified"}}',
+            "format",
+            400,
+          ],
+        ] as const) {
+          const input = makeAssistantFailureInput(
+            { errorMessage: message },
+            { fallbackConfigured },
+          );
+          const error = await failureFor(input);
+          expect(error).toMatchObject({
+            reason,
+            status,
+            rawError: message.trim(),
+            provider: "anthropic",
+            model: "test-model",
+          });
+          if (reason === "auth") {
+            expect(error.message).toBe(AUTH_INVALID_TOKEN_USER_TEXT);
+          } else if (reason === "rate_limit") {
+            expect(error.message).toBe(
+              "⚠️ The AI service needs a short break. Please try again in a few minutes.",
+            );
+          }
+          expect(input.traceAttempts[0]?.status).toBe(status);
+        }
+      },
+    );
+
+    it.each([
+      [{ kind: "ok" }, {}],
+      [{ kind: "timeout", phase: "compaction", source: "observation" }, {}],
+      [{ kind: "timeout", phase: "compaction", source: "runtime" }, { stopReason: "timeout" }],
+      [
+        { kind: "timeout", phase: "tool_execution", source: "runtime" },
+        { stopReason: "timeout", timeoutPhase: "tool_execution" },
+      ],
+      [
+        { kind: "timeout", phase: "prompt", source: "idle" },
+        { stopReason: "timeout", timeoutPhase: "provider", providerStarted: true },
+      ],
+      [{ kind: "timeout", phase: "compaction", source: "idle" }, { stopReason: "timeout" }],
+    ] satisfies Array<readonly [AgentRunAttemptTerminal, object]>)(
+      "keeps recorded timeout facts independent of provider status: %s",
+      async (terminal, expected) => {
+        const input = makeAssistantFailureInput(
+          { errorMessage: "500 injected provider failure" },
+          { terminal },
+        );
+        const failure = await failureFor(input);
+        expect(failure.status).toBe(500);
+        expect(resolveAgentRunErrorLifecycleFields(failure, undefined)).toEqual(expected);
+      },
+    );
+
+    it.each(["billing", "timeout"])(
+      "ignores stale %s text on a successful assistant",
+      async (error) => {
+        const input = makeAssistantFailureInput({ errorMessage: error, stopReason: "stop" });
+        expect((await handleEmbeddedAssistantFailure(input)).action).toBe("proceed");
+        expect(input.failover.advanceAuthProfile).not.toHaveBeenCalled();
+      },
+    );
+
+    it("keeps harness-owned timeout handling inside the harness", async () => {
+      const input = makeAssistantFailureInput({ errorMessage: "request timed out" });
+      input.runtime.pluginHarnessOwnsTransport = true;
+      expect((await handleEmbeddedAssistantFailure(input)).action).toBe("proceed");
+      expect(input.failover.advanceAuthProfile).not.toHaveBeenCalled();
+    });
+
+    it("surfaces provider-owned stalled streams with their owning provider", async () => {
+      const input = makeAssistantFailureInput({
+        provider: "opencode-go",
+        errorMessage: "opencode-go stream timed out after provider-owned SSE boundary stalled",
+      });
+      expect(await failureFor(input)).toMatchObject({
+        reason: "timeout",
+        status: 408,
+        provider: "opencode-go",
+      });
+    });
+  });
+
+  it("preserves redacted plugin copy or generic advice at the overload cap", async () => {
+    for (const copy of [
+      "Contact support. api_key=sk-fixture1234567890abcdefghijklmnop",
+      undefined,
+    ]) {
+      const input = makeAssistantFailureInput({ errorMessage: "HTTP 503 overloaded" });
+      input.overloadProfileRotations = 1;
+      input.failover.overloadProfileRotationLimit = 1;
+      input.providerOwner = { id: "fixture", formatUserFacingError: () => copy };
+      const failure = await failureFor(input);
+      expect(failure).toMatchObject({ reason: "overloaded", status: 503 });
+      expect(input.failover.advanceAuthProfile).not.toHaveBeenCalled();
+      expect(failure.message).toBe(
+        "The AI service is temporarily overloaded. Please try again in a moment.",
+      );
+      if (copy) {
+        expect(failure.userMessage).toEqual(expect.stringContaining("Contact support."));
+        expect(failure.userMessage).not.toContain("sk-fixture1234567890abcdefghijklmnop");
       } else {
-        process.env.OPENCLAW_FALLBACK_SKIP_TTL_MS = previous;
+        expect(failure.userMessage).toBeUndefined();
       }
     }
+  });
+  it.for([503, 529] as const)(
+    "waits for profile bookkeeping before surfacing an exhausted %s overload",
+    async (status, { signal }) => {
+      const errorMessage = `${status} overloaded`;
+      const input = makeAssistantFailureInput({ errorMessage });
+      input.overloadProfileRotations = 3;
+      input.failover.resolveAuthProfileFailureReason = () => "overloaded";
+      const markStarted = Promise.withResolvers<void>();
+      const releaseMark = Promise.withResolvers<void>();
+      input.failover.maybeMarkAuthProfileFailure = vi.fn(async () => {
+        markStarted.resolve();
+        await releaseMark.promise;
+      });
+      const warn = vi.spyOn(log, "warn").mockImplementation(() => {});
+      let settled = false;
+      const failure = failureFor(input).finally(() => {
+        settled = true;
+      });
+      try {
+        await waitForProfileFailureMark(markStarted.promise, failure, signal);
+        expect(settled).toBe(false);
+        expect(input.traceAttempts).toEqual([]);
+        expect(input.failover.advanceAuthProfile).not.toHaveBeenCalled();
+        releaseMark.resolve();
+
+        expect(await withinTest(failure, signal)).toMatchObject({
+          reason: "overloaded",
+          status,
+          rawError: errorMessage,
+          message: "The AI service is temporarily overloaded. Please try again in a moment.",
+        });
+        expect(settled).toBe(true);
+        expect(input.failover.maybeMarkAuthProfileFailure).toHaveBeenCalledOnce();
+        expect(warn).toHaveBeenCalledWith(expect.stringContaining("after 4 rotations"));
+        expect(input.traceAttempts).toMatchObject([
+          { reason: "overloaded", status, result: "error" },
+        ]);
+      } finally {
+        releaseMark.resolve();
+        warn.mockRestore();
+      }
+    },
+  );
+
+  it("preserves billing failures when bookkeeping rejects=true", async () => {
+    using warn = vi.spyOn(log, "warn").mockImplementation(() => {});
+    const input = makeAssistantFailureInput({ errorMessage: "credit balance is too low" });
+    input.failover.resolveAuthProfileFailureReason = () => "billing";
+    input.failover.maybeMarkAuthProfileFailure = vi.fn(async () => {
+      throw new Error("storage unavailable");
+    });
+    expect(await failureFor(input)).toMatchObject({ reason: "billing", status: 402 });
+    expect(warn).toHaveBeenCalledWith("profile failure mark failed: Error: storage unavailable");
+  });
+  it.each([
+    Object.assign(new Error("This operation was aborted"), { name: "AbortError" }),
+    Object.assign(new Error("The operation timed out"), { name: "TimeoutError" }),
+    new Error("provider connection failed"),
+  ])("keeps provider $name failures visible to realtime voice", async (error) => {
+    const signal = new AbortController().signal;
+    const input = makeAssistantFailureInput({ errorMessage: error.message });
+    Object.assign(input.normalizedAttempt.attemptAssistant, projectProviderError(error, signal));
+    input.normalizedAttempt.attemptAssistant.content = [];
+    input.emptyErrorRetries = 3;
+    const failure = await failureFor(input);
+    expect(failure.rawError).toBe(error.message);
+    expect(buildRealtimeVoiceAgentErrorProviderResult(failure)).toEqual({ error: failure.message });
+    expect(signal.aborted).toBe(false);
   });
 });

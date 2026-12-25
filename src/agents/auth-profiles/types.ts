@@ -7,6 +7,8 @@ import type { z } from "zod";
 import type { SchemaContract } from "../../../packages/gateway-protocol/src/schema-contract.js";
 import type { OpenClawConfig } from "../../config/types.openclaw.js";
 import type { SecretRef } from "../../config/types.secrets.js";
+import type { DatabasePathIdentity } from "../../infra/sqlite-worker-identity.js";
+import type { AgentDatabaseExecutionFileIdentity } from "../../state/openclaw-agent-execution-identity.types.js";
 import type {
   inlineAuthProfileCredentialSchema,
   OAuthCredentialMetadata,
@@ -20,6 +22,7 @@ export type SharedAuthStoreOwnership = { location: "legacy-main" } | { location:
 /** Internal prepared ownership, carried through commit publication and compensation. */
 export type AuthProfileStoreOwner = {
   databasePath: string;
+  databaseIdentity?: DatabasePathIdentity | AgentDatabaseExecutionFileIdentity;
   sharedDatabasePath: string;
   location: SharedAuthStoreOwnership["location"];
 };
@@ -30,13 +33,14 @@ export type PreparedAuthProfileStoreOwner = AuthProfileStoreOwner & { env: NodeJ
 export type OAuthProvider = string;
 
 /** Refreshable OAuth credential fields persisted for provider auth profiles. */
-export type OAuthCredentials = OAuthCredentialMetadata & {
-  access: string;
-  refresh: string;
-  expires: number;
-  provider?: OAuthProvider;
-  email?: string;
-};
+export type OAuthCredentials = OAuthCredentialMetadata &
+  Pick<
+    Extract<InlineAuthProfileCredential, { type: "oauth" }>,
+    "access" | "refresh" | "expires" | "dpop" | "refreshExpiresAt"
+  > & {
+    provider?: OAuthProvider;
+    email?: string;
+  };
 
 export type ApiKeyCredential = SchemaContract<
   Omit<Extract<InlineAuthProfileCredential, { type: "api_key" }>, "key">
@@ -104,6 +108,15 @@ export type AuthProfileCooldownClassification = "wham_token_expired" | "wham_acc
 export type AuthProfileBlockedReason = "subscription_limit";
 export type AuthProfileBlockedSource = "codex_rate_limits" | "wham";
 
+export type ProviderRateLimitReset = { at: number; model?: string; sharedUntil?: number };
+
+export type ModelCooldown = {
+  model: string;
+  at: number;
+  reason: "rate_limit" | "timeout" | "model_not_found";
+  reset?: ProviderRateLimitReset;
+};
+
 /** Per-profile usage statistics for round-robin and cooldown tracking */
 export type ProfileUsageStats = {
   lastUsed?: number;
@@ -116,11 +129,16 @@ export type ProfileUsageStats = {
   cooldownReason?: AuthProfileFailureReason;
   cooldownClassification?: AuthProfileCooldownClassification;
   cooldownModel?: string;
+  rateLimitReset?: ProviderRateLimitReset;
+  otherModelCooldowns?: ModelCooldown[];
   disabledUntil?: number;
   disabledReason?: AuthProfileFailureReason;
+  /** Counts only locally timed failures; provider timing alone bounds rate limits. */
   errorCount?: number;
-  failureCounts?: Partial<Record<AuthProfileFailureReason, number>>;
+  failureCounts?: Partial<Record<Exclude<AuthProfileFailureReason, "rate_limit">, number>>;
   lastFailureAt?: number;
+  /** Latest provider rate limit since this profile's last successful request. */
+  lastRateLimitAt?: number;
   /** Most recent quota probe or successful provider use. */
   lastProbeAt?: number;
 };
@@ -185,8 +203,6 @@ export type AuthProfileCredentialSource = {
 export type RuntimeAuthProfileStore = AuthProfileStore & {
   /** Physical sources of the selected rows; retained only in session read views. */
   runtimeCredentialSources?: Record<string, AuthProfileCredentialSource>;
-  /** Runtime-only built-in CLI winners; internal provenance, never exposed or persisted. */
-  runtimeExternalCliProfileIds?: string[];
   runtimeLocalProfileIds?: string[];
   /** Canonical local OAuth rows may be hidden by shared-store reconciliation. */
   runtimeHasLocalOAuthProfiles?: boolean;
@@ -199,6 +215,4 @@ export type AuthProfileIdRepairResult = {
   config: OpenClawConfig;
   changes: string[];
   migrated: boolean;
-  fromProfileId?: string;
-  toProfileId?: string;
 };

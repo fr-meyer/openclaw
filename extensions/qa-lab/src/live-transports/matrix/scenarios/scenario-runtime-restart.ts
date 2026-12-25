@@ -11,7 +11,6 @@ import {
   buildMatrixReplyArtifact,
   isMatrixQaExactMarkerReply,
   assertTopLevelReplyArtifact,
-  advanceMatrixQaActorCursor,
   primeMatrixQaDriverScenarioClient,
   resolveMatrixQaNoReplyWindowMs,
   runAssertedDriverTopLevelScenario,
@@ -19,15 +18,12 @@ import {
 } from "./scenario-runtime-shared.js";
 import {
   rewriteMatrixSyncStoreCursor,
-  waitForMatrixInboundDedupeEntry,
+  waitForMatrixIngressCompletion,
   waitForMatrixSyncStoreWithCursor,
 } from "./scenario-runtime-state-files.js";
 import type { MatrixQaScenarioExecution } from "./scenario-types.js";
 
 export async function runHomeserverRestartResumeScenario(context: MatrixQaScenarioContext) {
-  if (!context.interruptTransport) {
-    throw new Error("Matrix homeserver restart scenario requires a transport interruption hook");
-  }
   const roomId = resolveMatrixQaScenarioRoomId(context, MATRIX_QA_HOMESERVER_ROOM_KEY);
   await context.interruptTransport();
   const resumed = await runAssertedDriverTopLevelScenario({
@@ -37,13 +33,6 @@ export async function runHomeserverRestartResumeScenario(context: MatrixQaScenar
     tokenPrefix: "MATRIX_QA_HOMESERVER",
   });
   return {
-    artifacts: {
-      driverEventId: resumed.driverEventId,
-      reply: resumed.reply,
-      roomId,
-      token: resumed.token,
-      transportInterruption: "homeserver-restart",
-    },
     details: [
       `room id: ${roomId}`,
       "transport interruption: homeserver-restart",
@@ -54,11 +43,6 @@ export async function runHomeserverRestartResumeScenario(context: MatrixQaScenar
 }
 
 export async function runInitialCatchupThenIncrementalScenario(context: MatrixQaScenarioContext) {
-  if (!context.restartGatewayWithQueuedMessage) {
-    throw new Error(
-      "Matrix initial catchup scenario requires a queued-message gateway restart callback",
-    );
-  }
   const roomId = resolveMatrixQaScenarioRoomId(context, MATRIX_QA_RESTART_ROOM_KEY);
   const { client, startSince } = await primeMatrixQaDriverScenarioClient(context);
   const catchupToken = buildMatrixQaToken("MATRIX_QA_CATCHUP");
@@ -85,12 +69,6 @@ export async function runInitialCatchupThenIncrementalScenario(context: MatrixQa
     since: startSince,
     timeoutMs: context.timeoutMs,
   });
-  advanceMatrixQaActorCursor({
-    actorId: "driver",
-    syncState: context.syncState,
-    nextSince: catchupMatched.since,
-    startSince,
-  });
   const catchupReply = buildMatrixReplyArtifact(catchupMatched.event, catchupToken);
   assertTopLevelReplyArtifact("catchup reply", catchupReply);
 
@@ -102,16 +80,6 @@ export async function runInitialCatchupThenIncrementalScenario(context: MatrixQa
   });
 
   return {
-    artifacts: {
-      catchupDriverEventId,
-      catchupReply,
-      catchupToken,
-      incrementalDriverEventId: incremental.driverEventId,
-      incrementalReply: incremental.reply,
-      incrementalToken: incremental.token,
-      restartSignal: "SIGUSR2",
-      roomId,
-    },
     details: [
       `room id: ${roomId}`,
       "restart signal: SIGUSR2",
@@ -124,11 +92,6 @@ export async function runInitialCatchupThenIncrementalScenario(context: MatrixQa
 }
 
 export async function runStaleSyncReplayDedupeScenario(context: MatrixQaScenarioContext) {
-  if (!context.restartGatewayAfterStateMutation) {
-    throw new Error(
-      "Matrix stale sync replay dedupe scenario requires a persisted-state restart callback",
-    );
-  }
   if (!context.gatewayStateDir) {
     throw new Error("Matrix stale sync replay dedupe scenario requires a gateway state directory");
   }
@@ -155,9 +118,9 @@ export async function runStaleSyncReplayDedupeScenario(context: MatrixQaScenario
     tokenPrefix: "MATRIX_QA_STALE_SYNC_DEDUPE",
   });
 
-  await waitForMatrixInboundDedupeEntry({
+  await waitForMatrixIngressCompletion({
+    accountId: context.sutAccountId,
     eventId: replayDriverEventId,
-    roomId,
     stateDir,
     timeoutMs: Math.min(5_000, context.timeoutMs),
   });
@@ -166,73 +129,61 @@ export async function runStaleSyncReplayDedupeScenario(context: MatrixQaScenario
     await rewriteMatrixSyncStoreCursor({
       cursor: staleCursor,
       pathname: syncStore.pathname,
-      source: syncStore.source,
       stateKey: syncStore.stateKey,
     });
   });
 
-  const duplicate = await client.waitForOptionalRoomEvent({
-    observedEvents: context.observedEvents,
-    predicate: (event) =>
-      event.eventId !== firstReply.eventId &&
-      isMatrixQaExactMarkerReply(event, {
-        roomId,
-        sutUserId: context.sutUserId,
-        token: replayToken,
-      }),
-    roomId,
-    since: firstMatchedSince ?? startSince,
-    timeoutMs: resolveMatrixQaNoReplyWindowMs(context.timeoutMs),
-  });
-  if (duplicate.matched) {
-    throw new Error(
-      [
-        "Matrix stale sync cursor replayed an already handled event",
-        `original driver event: ${replayDriverEventId}`,
-        `stale sync cursor: ${staleCursor}`,
-        ...buildMatrixReplyDetails("first reply", firstReply),
-        ...buildMatrixReplyDetails(
-          "duplicate reply",
-          buildMatrixReplyArtifact(duplicate.event, replayToken),
-        ),
-      ].join("\n"),
-    );
-  }
-  advanceMatrixQaActorCursor({
-    actorId: "driver",
-    syncState: context.syncState,
-    nextSince: duplicate.since,
-    startSince: firstMatchedSince ?? startSince,
-  });
-
-  const postRestart = await runAssertedDriverTopLevelScenario({
-    context,
-    label: "fresh post-stale-sync-restart reply",
-    roomId,
-    tokenPrefix: "MATRIX_QA_STALE_SYNC_DEDUPE_FRESH",
-  });
+  const noReplyWindowMs = resolveMatrixQaNoReplyWindowMs(context.timeoutMs);
+  // Start the replay watch before sending fresh traffic. Both waits share the driver
+  // observer, so a fresh reply need not wait for (or end) the full duplicate window.
+  const noDuplicate = client
+    .waitForOptionalRoomEvent({
+      observedEvents: context.observedEvents,
+      predicate: (event) =>
+        event.eventId !== firstReply.eventId &&
+        isMatrixQaExactMarkerReply(event, {
+          roomId,
+          sutUserId: context.sutUserId,
+          token: replayToken,
+        }),
+      roomId,
+      since: firstMatchedSince ?? startSince,
+      timeoutMs: noReplyWindowMs,
+    })
+    .then((duplicate) => {
+      if (duplicate.matched) {
+        throw new Error(
+          [
+            "Matrix stale sync cursor replayed an already handled event",
+            `original driver event: ${replayDriverEventId}`,
+            `stale sync cursor: ${staleCursor}`,
+            ...buildMatrixReplyDetails("first reply", firstReply),
+            ...buildMatrixReplyDetails(
+              "duplicate reply",
+              buildMatrixReplyArtifact(duplicate.event, replayToken),
+            ),
+          ].join("\n"),
+        );
+      }
+    });
+  const [postRestart] = await Promise.all([
+    runAssertedDriverTopLevelScenario({
+      context,
+      label: "fresh post-stale-sync-restart reply",
+      roomId,
+      tokenPrefix: "MATRIX_QA_STALE_SYNC_DEDUPE_FRESH",
+    }),
+    noDuplicate,
+  ]);
 
   return {
-    artifacts: {
-      dedupeCommitObserved: true,
-      duplicateWindowMs: resolveMatrixQaNoReplyWindowMs(context.timeoutMs),
-      firstDriverEventId: replayDriverEventId,
-      firstReply,
-      firstToken: replayToken,
-      freshDriverEventId: postRestart.driverEventId,
-      freshReply: postRestart.reply,
-      freshToken: postRestart.token,
-      restartSignal: "hard-restart",
-      roomId,
-      staleSyncCursor: staleCursor,
-    },
     details: [
       `room id: ${roomId}`,
       "restart signal: hard-restart",
       `stale sync cursor: ${staleCursor}`,
       `first driver event: ${replayDriverEventId}`,
       ...buildMatrixReplyDetails("first reply", firstReply),
-      `duplicate replay window: ${resolveMatrixQaNoReplyWindowMs(context.timeoutMs)}ms`,
+      `duplicate replay window: ${noReplyWindowMs}ms`,
       `fresh post-restart driver event: ${postRestart.driverEventId}`,
       ...buildMatrixReplyDetails("fresh reply", postRestart.reply),
     ].join("\n"),

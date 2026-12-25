@@ -7,13 +7,14 @@ import {
   type InstalledPluginIndexWriteReceipt,
 } from "./installed-plugin-index-store-write.js";
 import type { RefreshInstalledPluginIndexParams } from "./installed-plugin-index.js";
-import type { PluginLifecycleLeaseContext } from "./plugin-lifecycle-lease.js";
+import type { PluginMetadataLeaseContext } from "./plugin-lifecycle-lease.js";
+import { resolveControlPlaneRegistryParams } from "./plugin-registry-snapshot.js";
 export { recordPluginInstallInRecords } from "./installs.js";
 export {
   clearLoadInstalledPluginIndexInstallRecordsCache,
   loadInstalledPluginIndexInstallRecords,
   loadInstalledPluginIndexInstallRecordsSync,
-  readPersistedInstalledPluginIndexInstallRecords,
+  readPersistedInstalledPluginIndexInstallRecordsAsync,
 } from "./installed-plugin-index-record-reader.js";
 
 /** Config path for legacy plugin install records kept for migration/doctor flows. */
@@ -35,13 +36,13 @@ type InstalledPluginIndexRecordRefreshOptions = InstalledPluginIndexRecordStoreO
 export async function writePersistedInstalledPluginIndexInstallRecordsWithLease(
   records: Record<string, PluginInstallRecord>,
   options: InstalledPluginIndexRecordRefreshOptions & {
-    lease: PluginLifecycleLeaseContext;
+    lease: PluginMetadataLeaseContext;
     assertCurrent?: () => void;
     onAcknowledged?: (receipt: InstalledPluginIndexWriteReceipt) => void;
   },
 ): Promise<InstalledPluginIndexWriteReceipt> {
   const { index: _index, ...receipt } = await refreshPersistedInstalledPluginIndexWithReceipt({
-    ...options,
+    ...resolveControlPlaneRegistryParams(options),
     reason: "source-changed",
     installRecords: records,
   });

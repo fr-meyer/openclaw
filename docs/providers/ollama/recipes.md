@@ -111,7 +111,7 @@ Replace model IDs with exact names from `ollama list` or
             timeoutSeconds: 300,
             models: [
               { id: "gemma4", name: "gemma4", input: ["text"] },
-              { id: "kimi-k2.5:cloud", name: "kimi-k2.5:cloud", input: ["text", "image"] },
+              { id: "kimi-k2.6:cloud", name: "kimi-k2.6:cloud", input: ["text", "image"] },
             ],
           },
         },
@@ -120,7 +120,7 @@ Replace model IDs with exact names from `ollama list` or
         defaults: {
           model: {
             primary: "ollama/gemma4",
-            fallbacks: ["ollama/kimi-k2.5:cloud"],
+            fallbacks: ["ollama/kimi-k2.6:cloud"],
           },
         },
       },
@@ -168,9 +168,15 @@ Replace model IDs with exact names from `ollama list` or
     }
     ```
 
-    OpenClaw strips the active provider prefix (falling back to a bare
-    `ollama/` prefix) before calling Ollama, so `ollama-large/qwen3.5:27b`
-    reaches Ollama as `qwen3.5:27b`.
+    Native chat strips the active provider prefix: `ollama-large/qwen3.5:27b`
+    reaches Ollama as `qwen3.5:27b`. If the installed tag itself starts with
+    `ollama/`, keep that namespace after the provider: for example,
+    `openclaw models set ollama/ollama/team-vision:latest`. With a custom provider, chat tries a model
+    name starting with `ollama/` exactly as written. For example,
+    `ollama-fast/ollama/team-vision:latest` uses `ollama/team-vision:latest`
+    when installed. Only if Ollama reports that exact model missing does chat
+    retry without `ollama/`, so `ollama-fast/ollama/qwen2.5:0.5b` also works
+    when only `qwen2.5:0.5b` is installed.
 
   </Accordion>
 

@@ -5,24 +5,55 @@ import { DatabaseSync } from "node:sqlite";
 import { createDeferred } from "openclaw/plugin-sdk/extension-shared";
 import {
   encodeMemoryEmbedding,
-  INVALID_PROJECT_ANNOTATION_KEY,
+  loadSqliteVecExtension,
   MEMORY_INDEX_CHUNK_PROVENANCE_TABLE,
   type MemorySyncParams,
 } from "openclaw/plugin-sdk/memory-core-host-engine-storage";
 import { resolveSessionTranscriptsDirForAgent } from "openclaw/plugin-sdk/memory-core-host-runtime-core";
 import { deleteSessionEntry } from "openclaw/plugin-sdk/session-store-runtime";
-import { resolveOpenClawAgentSqlitePath } from "openclaw/plugin-sdk/sqlite-runtime";
+import {
+  resolveOpenClawAgentSqlitePath,
+  withOpenClawAgentDatabaseWrite,
+} from "openclaw/plugin-sdk/sqlite-runtime";
 import {
   closeOpenClawAgentDatabasesForTest,
   openOpenClawAgentDatabase,
+  useSqliteWorkerFault,
 } from "openclaw/plugin-sdk/sqlite-runtime-testing";
 import { describe, expect, it, vi } from "vitest";
 import { runInMemoryTestBackgroundContext } from "./background-context.test-support.js";
 import { writeMemoryIndexArchiveTranscript } from "./index-archive.test-support.js";
-import { createManagerIndexFixture } from "./manager-index.test-support.js";
+import {
+  countMemoryIndexFtsMatches,
+  createManagerIndexFixture,
+  memoryIndexFixtureWriter,
+} from "./manager-index.test-support.js";
+import type { MemoryTargetedSessionSyncQueue } from "./manager-sync-control.js";
 import type { MemoryIndexManager } from "./manager.js";
 
+const fault = useSqliteWorkerFault([
+  {
+    name: "fail_queued_session_publication",
+    match: /^insert into memory_index_chunks\b/u,
+    sql: `CREATE TEMP TRIGGER fail_queued_session_publication AFTER INSERT ON main.memory_index_chunks
+      BEGIN SELECT RAISE(FAIL, 'forced queued session publication failure'); END;`,
+  },
+]);
+
 const { closeAllMemorySearchManagers, getMemorySearchManager } = await import("./index.js");
+
+function sessionTarget(sessionId: string, sessionKey: string) {
+  return { agentId: "main", sessionId, sessionKey };
+}
+
+type SyncOwner = {
+  sessionSyncQueue: MemoryTargetedSessionSyncQueue;
+  syncing: Promise<void> | null;
+  closing: boolean;
+  closed: boolean;
+  syncAdmitted: (params?: MemorySyncParams) => Promise<void>;
+  runSync: (params?: MemorySyncParams) => Promise<void>;
+};
 
 describe("memory index", () => {
   const fixture = createManagerIndexFixture({
@@ -46,12 +77,12 @@ describe("memory index", () => {
       .run("test", "keep-me", JSON.stringify({ value: "keep-me" }), 1);
     closeOpenClawAgentDatabasesForTest();
 
-    const manager = await getFreshManager(createCfg({}));
+    const manager = await getManager();
     try {
       await manager.sync({ reason: "test", force: true });
       expect(manager.status().dbPath).toBe(agentDbPath);
     } finally {
-      await manager.close?.();
+      await manager.close();
     }
 
     const reopened = openOpenClawAgentDatabase({ agentId: "main" });
@@ -59,39 +90,83 @@ describe("memory index", () => {
       reopened.db
         .prepare("SELECT value_json FROM cache_entries WHERE scope = ? AND key = ?")
         .get("test", "keep-me"),
-    ).toEqual({
-      value_json: JSON.stringify({ value: "keep-me" }),
-    });
+    ).toEqual({ value_json: JSON.stringify({ value: "keep-me" }) });
   });
 
   const writeMemory = (filename: string, content: string) =>
     fs.writeFile(path.join(fixture.paths.memory, filename), content);
+  const writeWorkspace = (filename: string, content: string) =>
+    fs.writeFile(path.join(fixture.paths.workspace, filename), content);
+  const getManager = (
+    options: Parameters<typeof createCfg>[0] = {},
+    purpose?: Parameters<typeof getFreshManager>[1],
+  ) => getFreshManager(createCfg(options), purpose);
+  const getSessionManager = (purpose?: Parameters<typeof getFreshManager>[1]) =>
+    getManager({ provider: "none", sources: ["sessions"], sessionMemory: true }, purpose);
+  const getBatchManager = () => getManager({ provider: "batch-wide-test", batchEnabled: true });
+  const read = (manager: MemoryIndexManager, sql: string) =>
+    (Reflect.get(manager, "db") as DatabaseSync).prepare(sql);
+  const rebuildMarker = (manager: MemoryIndexManager) =>
+    read(
+      manager,
+      "SELECT value FROM memory_index_meta WHERE key = 'memory_vector_rebuild_v1'",
+    ).get();
+  function expectStatusIdentity(manager: MemoryIndexManager, dirty: boolean, identity: unknown) {
+    const status = manager.status();
+    expect(status.dirty).toBe(dirty);
+    expect(status.custom?.indexIdentity).toEqual(identity);
+  }
+
+  async function indexAndClose(manager: MemoryIndexManager) {
+    await manager.sync({ reason: "test", force: true });
+    await manager.close();
+  }
+
+  async function queueFixture(namespace: string, purpose?: Parameters<typeof getFreshManager>[1]) {
+    const manager = await getSessionManager(purpose);
+    const owner = manager as unknown as SyncOwner;
+    const sessionKey = (id: string) => `${namespace}:${id}`;
+    const target = (id: string) => sessionTarget(id, sessionKey(id));
+    const syncTarget = (id: string, params: Omit<MemorySyncParams, "sessions">) =>
+      manager.sync({ ...params, sessions: [target(id)] });
+    return { manager, owner, sessionKey, syncTarget };
+  }
 
   async function seedSession(
     sessionId: string,
     content: string,
-    options: { role: "user" | "assistant"; timestamp: number | string; sessionKey?: string },
+    options: {
+      role?: "user" | "assistant";
+      timestamp: number | string;
+      sessionKey?: string;
+      senderIsOwner?: boolean;
+    },
   ) {
-    const { sessionKey, ...message } = options;
+    const { sessionKey, role = "user", ...message } = options;
     await seedMemoryIndexSessionTranscript({
       sessionId,
       sessionKey,
-      messages: [{ ...message, content }],
+      messages: [{ ...message, role, content }],
     });
+  }
+
+  async function seedTargets(markers: Record<string, string>, sessionKey: (id: string) => string) {
+    for (const [id, marker] of Object.entries(markers)) {
+      await seedSession(id, marker, { timestamp: Date.now(), sessionKey: sessionKey(id) });
+    }
   }
 
   async function getReconfiguredSessionManager(sources: Array<"memory" | "sessions">) {
     const config = { sources, sessionMemory: true, model: "old-embed" };
-    const previous = await getFreshManager(createCfg(config));
-    await previous.sync({ reason: "test", force: true });
-    await previous.close();
-    return getFreshManager(createCfg({ ...config, provider: "gemini", model: "new-embed" }));
+    await indexAndClose(await getManager(config));
+    return getManager({ ...config, provider: "gemini", model: "new-embed" });
   }
 
   it("rebuilds a missing vector table through forced sync with cached readiness", async () => {
-    const manager = await getFreshManager(createCfg({ vectorEnabled: true }));
+    const manager = await getManager({ vectorEnabled: true });
     await manager.sync({ reason: "test", force: true });
-    const db = Reflect.get(manager, "db") as DatabaseSync;
+    const db = memoryIndexFixtureWriter(manager);
+    expect((await loadSqliteVecExtension({ db })).ok).toBe(true);
     expect(db.prepare("SELECT COUNT(*) AS count FROM memory_index_chunks_vec").get()).toEqual({
       count: 1,
     });
@@ -110,43 +185,25 @@ describe("memory index", () => {
     expect(db.prepare("SELECT id FROM memory_index_chunks_vec ORDER BY id").all()).toEqual(
       chunks.map(({ id }) => ({ id })),
     );
-    expect(await manager.search("alpha")).toEqual(
-      expect.arrayContaining([expect.objectContaining({ path: "memory/2026-01-12.md" })]),
+    expect(await manager.search("alpha")).toContainEqual(
+      expect.objectContaining({ path: "memory/2026-01-12.md" }),
     );
   });
 
   it("round-trips mixed-case project keys through indexed recall consumers", async () => {
     const projectKey = "github.com/OpenClaw/OpenClaw";
-    await fs.writeFile(
-      path.join(fixture.paths.workspace, "MEMORY.md"),
+    await writeWorkspace(
+      "MEMORY.md",
       `- Follow the kraken deploy ritual. <!-- trigger: kraken deploy ritual --> <!-- importance: 8 --> <!-- project: ${projectKey} -->\n`,
     );
 
-    const manager = await getFreshManager(createCfg({}));
+    const manager = await getManager();
     await manager.sync({ reason: "test", force: true });
-    const db = Reflect.get(manager, "db") as DatabaseSync;
-    expect(
-      db
-        .prepare(
-          `SELECT metadata.project_key AS projectKey
-           FROM memory_index_chunks AS chunk
-           JOIN memory_index_chunk_recall_metadata AS metadata
-             ON metadata.chunk_id = chunk.id
-           WHERE chunk.path = 'MEMORY.md'
-             AND metadata.triggers = 'kraken deploy ritual'`,
-        )
-        .get(),
-    ).toEqual({ projectKey });
-
     const activeProjectKeys = [projectKey];
     const curated = await manager.listCuratedProjectCandidates({ activeProjectKeys });
     const triggers = await manager.listTriggerCandidates({ activeProjectKeys });
     const expectedCandidates = [
-      {
-        projectKey,
-        triggers: "kraken deploy ritual",
-        provenance: { originClass: "agent" },
-      },
+      { projectKey, triggers: "kraken deploy ritual", provenance: { originClass: "agent" } },
     ];
     expect(curated).toMatchObject(expectedCandidates);
     expect(triggers).toMatchObject(expectedCandidates);
@@ -169,20 +226,21 @@ describe("memory index", () => {
 
   it("keeps quarantined curated memory searchable but out of automatic candidates", async () => {
     const projectKey = "github.com/openclaw/openclaw";
-    await fs.writeFile(
-      path.join(fixture.paths.workspace, "MEMORY.md"),
+    await writeWorkspace(
+      "MEMORY.md",
       `- Quarantined release instruction. <!-- trigger: release instruction --> <!-- project: ${projectKey} -->\n`,
     );
-    const manager = await getFreshManager(createCfg({ provider: "none" }));
+    const manager = await getManager({ provider: "none" });
     await manager.sync({ reason: "test", force: true });
-    const db = Reflect.get(manager, "db") as DatabaseSync;
-    db.prepare(
-      `UPDATE ${MEMORY_INDEX_CHUNK_PROVENANCE_TABLE}
+    memoryIndexFixtureWriter(manager)
+      .prepare(
+        `UPDATE ${MEMORY_INDEX_CHUNK_PROVENANCE_TABLE}
        SET origin_class = 'untrusted'
        WHERE chunk_id IN (
          SELECT id FROM memory_index_chunks WHERE path = 'MEMORY.md' AND source = 'memory'
        )`,
-    ).run();
+      )
+      .run();
     await expect(
       manager.listCuratedProjectCandidates({ activeProjectKeys: [projectKey] }),
     ).resolves.toEqual([]);
@@ -196,18 +254,16 @@ describe("memory index", () => {
       maxResults: 10,
       sources: ["memory"],
     });
-    expect(explicit).toEqual(
-      expect.arrayContaining([
-        expect.objectContaining({
-          provenance: expect.objectContaining({ originClass: "untrusted" }),
-        }),
-      ]),
+    expect(explicit).toContainEqual(
+      expect.objectContaining({
+        provenance: expect.objectContaining({ originClass: "untrusted" }),
+      }),
     );
   });
 
   it("keeps invalid project annotations scoped but unsatisfiable", async () => {
-    await fs.writeFile(
-      path.join(fixture.paths.workspace, "MEMORY.md"),
+    await writeWorkspace(
+      "MEMORY.md",
       [
         "- Invalid fact. <!-- trigger: invalid fact --> <!-- project: bad< -->",
         "- Mixed fact. <!-- trigger: mixed fact --> <!-- project: alpha-key; bad< -->",
@@ -215,26 +271,8 @@ describe("memory index", () => {
         "- Global fact. <!-- trigger: global fact -->",
       ].join("\n"),
     );
-    const manager = await getFreshManager(createCfg({ provider: "none" }));
+    const manager = await getManager({ provider: "none" });
     await manager.sync({ reason: "test", force: true });
-    const db = Reflect.get(manager, "db") as DatabaseSync;
-    expect(
-      db
-        .prepare(
-          `SELECT metadata.triggers, metadata.project_key AS projectKey
-           FROM memory_index_chunks AS chunk
-           LEFT JOIN memory_index_chunk_recall_metadata AS metadata
-             ON metadata.chunk_id = chunk.id
-           WHERE chunk.path = 'MEMORY.md'
-           ORDER BY chunk.start_line`,
-        )
-        .all(),
-    ).toEqual([
-      { triggers: "invalid fact", projectKey: INVALID_PROJECT_ANNOTATION_KEY },
-      { triggers: "mixed fact", projectKey: INVALID_PROJECT_ANNOTATION_KEY },
-      { triggers: null, projectKey: INVALID_PROJECT_ANNOTATION_KEY },
-      { triggers: "global fact", projectKey: null },
-    ]);
     const activeProjectKeys = ["alpha-key"];
     const triggerCandidates = await manager.listTriggerCandidates({ activeProjectKeys });
     expect(triggerCandidates).toMatchObject([{ triggers: "global fact" }]);
@@ -252,7 +290,7 @@ describe("memory index", () => {
     const memoryPath = path.join(fixture.paths.workspace, "MEMORY.md");
     const query = "harbor seal migration ritual";
     await fs.writeFile(memoryPath, `Remember the ${query}.\n`);
-    const manager = await getFreshManager(createCfg({}));
+    const manager = await getManager();
     await manager.sync({ reason: "test", force: true });
     await expect(manager.search(query)).resolves.toEqual([
       expect.objectContaining({ path: "MEMORY.md" }),
@@ -311,151 +349,31 @@ describe("memory index", () => {
     }
   });
 
-  it("maps source-wide batch fallback results to missing chunks after cache hits", async () => {
-    const manager = await getFreshManager(
-      createCfg({ provider: "batch-wide-test", batchEnabled: true }),
-    );
-    await manager.sync({ reason: "test" });
-
-    await writeMemory("2026-01-13.md", "# Log\nBeta memory line.");
-    providerFixture.providerRuntimeBatchCalls = [];
-    providerFixture.providerRuntimeBatchFailuresRemaining = 1;
-    providerFixture.embedBatchCalls = 0;
-
-    await manager.sync({ reason: "test", force: true });
-
-    expect(providerFixture.providerRuntimeBatchCalls).toEqual([["# Log\nBeta memory line."]]);
-    expect(providerFixture.embedBatchCalls).toBe(1);
-    const betaRow = (Reflect.get(manager, "db") as DatabaseSync)
-      .prepare("SELECT embedding FROM memory_index_chunks WHERE path LIKE ? AND source = ?")
-      .get("%2026-01-13.md", "memory") as { embedding: Uint8Array } | undefined;
-
-    expect(betaRow).toBeDefined();
-    expect(betaRow?.embedding).toEqual(encodeMemoryEmbedding([0, 1, 0, 0]));
-  });
-
-  it("durably quarantines ambiguous native submissions across retries and manager restarts", async () => {
-    providerFixture.providerRuntimeBatchFailureMode = "error";
-    providerFixture.providerRuntimeSubmissionMode = "ambiguous";
-    providerFixture.providerRuntimeBatchErrors = [
-      new Error("memory embeddings batch timed out"),
-      new Error("memory embeddings batch timed out again"),
-    ];
-    const cfg = createCfg({ provider: "batch-wide-test", batchEnabled: true });
-    const manager = await getFreshManager(cfg);
-    try {
-      await expect(manager.sync({ reason: "test" })).rejects.toThrow(
-        "memory embeddings batch timed out",
-      );
-      expect(manager.status().batch?.submissionQuarantine).toMatchObject({
-        malformed: false,
-        submissions: [{ submissionId: "openclaw-memory-test-1" }],
-      });
-      await expect(manager.sync({ reason: "test", force: true })).rejects.toThrow(
-        "memory embedding batch submission quarantined",
-      );
-      expect(providerFixture.providerRuntimeBatchCalls).toHaveLength(1);
-      expect(providerFixture.embedBatchCalls).toBe(0);
-      expect(manager.status().batch).toMatchObject({
-        enabled: true,
-        failures: 1,
-        lastError: "memory embeddings batch timed out",
-        submissionQuarantine: {
-          malformed: false,
-          submissions: [
-            {
-              provider: "batch-wide-test",
-              submissionId: "openclaw-memory-test-1",
-            },
-          ],
-        },
-      });
-    } finally {
-      await manager.close?.();
-    }
-
-    const restarted = await getFreshManager(cfg);
-    try {
-      await expect(restarted.sync({ reason: "test", force: true })).rejects.toThrow(
-        "memory embedding batch submission quarantined",
-      );
-      expect(providerFixture.providerRuntimeBatchCalls).toHaveLength(1);
-      expect(await restarted.clearBatchSubmissionQuarantine()).toBe(true);
-      await expect(restarted.sync({ reason: "test", force: true })).rejects.toThrow(
-        "memory embeddings batch timed out again",
-      );
-      expect(providerFixture.providerRuntimeBatchCalls).toHaveLength(2);
-      expect(restarted.status().batch?.submissionQuarantine?.submissions).toHaveLength(1);
-    } finally {
-      await restarted.close?.();
-    }
-  });
-
-  it("keeps accepted batch ownership until local embeddings commit, then clears it", async () => {
-    providerFixture.providerRuntimeBatchFailureMode = "error";
-    providerFixture.providerRuntimeSubmissionMode = "accepted";
-    const manager = await getFreshManager(
-      createCfg({ provider: "batch-wide-test", batchEnabled: true }),
-    );
-    try {
+  it.each(["failure", "decline"])(
+    "maps source-wide batch %s fallback results to missing chunks after cache hits",
+    async (completion) => {
+      const manager = await getBatchManager();
       await manager.sync({ reason: "test" });
+
+      await writeMemory("2026-01-13.md", "# Log\nBeta memory line.");
+      providerFixture.providerRuntimeBatchCalls = [];
+      providerFixture.providerRuntimeBatchFailuresRemaining = completion === "failure" ? 1 : 0;
+      providerFixture.providerRuntimeBatchDeclines = completion === "decline";
+      providerFixture.embedBatchCalls = 0;
+
+      await manager.sync({ reason: "test", force: true });
+
       expect(providerFixture.providerRuntimeBatchCalls).toHaveLength(1);
-      expect(manager.status().batch?.submissionQuarantine).toBeUndefined();
-      expect(providerFixture.embedBatchCalls).toBe(0);
-    } finally {
-      await manager.close?.();
-    }
-  });
+      expect(providerFixture.embedBatchCalls).toBe(1);
+      const betaRow = read(
+        manager,
+        "SELECT embedding FROM memory_index_chunks WHERE path LIKE ? AND source = ?",
+      ).get("%2026-01-13.md", "memory") as { embedding: Uint8Array } | undefined;
 
-  it("does not quarantine a definitive native batch create rejection", async () => {
-    providerFixture.providerRuntimeBatchFailureMode = "error";
-    providerFixture.providerRuntimeSubmissionMode = "rejected";
-    providerFixture.providerRuntimeBatchErrors = [new Error("definitive create rejection")];
-    const manager = await getFreshManager(
-      createCfg({ provider: "batch-wide-test", batchEnabled: true }),
-    );
-    try {
-      await expect(manager.sync({ reason: "test" })).rejects.toThrow("definitive create rejection");
-      expect(manager.status().batch?.submissionQuarantine).toBeUndefined();
-      await expect(manager.sync({ reason: "test", force: true })).resolves.toBeUndefined();
-      expect(providerFixture.providerRuntimeBatchCalls).toHaveLength(2);
-    } finally {
-      await manager.close?.();
-    }
-  });
-
-  it("aborts a blocked native batch when the manager closes without fallback or partial writes", async () => {
-    providerFixture.providerRuntimeBatchFailureMode = "error";
-    providerFixture.providerRuntimeBatchWaitForAbort = true;
-    const manager = await getFreshManager(
-      createCfg({ provider: "batch-wide-test", batchEnabled: true }),
-    );
-    const databasePath = (Reflect.get(manager, "settings") as { store: { databasePath: string } })
-      .store.databasePath;
-    const syncPromise = manager.sync({ reason: "test" });
-    await vi.waitFor(() => expect(providerFixture.providerRuntimeActiveBatchCalls).toBe(1));
-
-    const closePromise = manager.close();
-    await expect(syncPromise).rejects.toThrow(/abort/i);
-    await expect(closePromise).resolves.toBeUndefined();
-
-    expect(providerFixture.providerRuntimeBatchInvocations).toBe(1);
-    expect(providerFixture.providerRuntimeBatchSignals[0]?.aborted).toBe(true);
-    expect(providerFixture.embedBatchCalls).toBe(0);
-    const db = new DatabaseSync(databasePath, { readOnly: true });
-    try {
-      const chunkCount = db.prepare("SELECT COUNT(*) AS count FROM memory_index_chunks").get() as {
-        count: number;
-      };
-      const cacheCount = db
-        .prepare("SELECT COUNT(*) AS count FROM memory_embedding_cache")
-        .get() as { count: number };
-      expect(chunkCount.count).toBe(0);
-      expect(cacheCount.count).toBe(0);
-    } finally {
-      db.close();
-    }
-  });
+      expect(betaRow).toBeDefined();
+      expect(betaRow?.embedding).toEqual(encodeMemoryEmbedding([0, 1, 0, 0]));
+    },
+  );
 
   it("counts local batch attempts and bypasses batching after repeated failures", async () => {
     providerFixture.providerRuntimeBatchErrors = [
@@ -463,9 +381,7 @@ describe("memory index", () => {
         batchAttempts: Number.MAX_SAFE_INTEGER,
       }),
     ];
-    const manager = await getFreshManager(
-      createCfg({ provider: "batch-wide-test", batchEnabled: true }),
-    );
+    const manager = await getBatchManager();
     await manager.sync({ reason: "test" });
 
     expect(providerFixture.providerRuntimeBatchCalls).toHaveLength(1);
@@ -491,50 +407,39 @@ describe("memory index", () => {
     }
   });
 
-  it("disables batch immediately when the provider reports it unavailable", async () => {
-    providerFixture.providerRuntimeBatchErrors = [
-      Object.assign(new Error("provider batch unavailable"), {
-        code: "embedding_batch_unavailable",
-      }),
-    ];
-    const manager = await getFreshManager(
-      createCfg({ provider: "batch-wide-test", batchEnabled: true }),
-    );
-    await manager.sync({ reason: "test" });
-
-    expect(providerFixture.providerRuntimeBatchCalls).toHaveLength(1);
-    expect(providerFixture.embedBatchCalls).toBe(1);
-    expect(manager.status().batch).toMatchObject({
-      enabled: false,
-      failures: 2,
+  it.each([
+    {
+      name: "disables batch immediately when the provider reports it unavailable",
+      errors: [
+        Object.assign(new Error("provider batch unavailable"), {
+          code: "embedding_batch_unavailable",
+        }),
+      ],
+      attempts: 1,
       lastError: "provider batch unavailable",
-    });
-  });
-
-  it("preserves frozen errors while recording both attempts", async () => {
-    providerFixture.providerRuntimeBatchErrors = [
-      new Error("memory embeddings batch timed out"),
-      Object.freeze(new Error("provider runtime retry failed")),
-    ];
-    const manager = await getFreshManager(
-      createCfg({ provider: "batch-wide-test", batchEnabled: true }),
-    );
+    },
+    {
+      name: "preserves frozen errors while recording both attempts",
+      errors: [
+        new Error("memory embeddings batch timed out"),
+        Object.freeze(new Error("provider runtime retry failed")),
+      ],
+      attempts: 2,
+      lastError: "provider runtime retry failed",
+    },
+  ])("$name", async ({ errors, attempts, lastError }) => {
+    providerFixture.providerRuntimeBatchErrors = errors;
+    const manager = await getBatchManager();
     await manager.sync({ reason: "test" });
 
-    expect(providerFixture.providerRuntimeBatchCalls).toHaveLength(2);
+    expect(providerFixture.providerRuntimeBatchCalls).toHaveLength(attempts);
     expect(providerFixture.embedBatchCalls).toBe(1);
-    expect(manager.status().batch).toMatchObject({
-      enabled: false,
-      failures: 2,
-      lastError: "provider runtime retry failed",
-    });
+    expect(manager.status().batch).toMatchObject({ enabled: false, failures: 2, lastError });
   });
 
   it("resets batch failures when a timeout retry recovers", async () => {
     providerFixture.providerRuntimeBatchErrors = [new Error("provider runtime batch failed")];
-    const manager = await getFreshManager(
-      createCfg({ provider: "batch-wide-test", batchEnabled: true }),
-    );
+    const manager = await getBatchManager();
     await manager.sync({ reason: "test" });
     expect(manager.status().batch?.failures).toBe(1);
 
@@ -560,9 +465,7 @@ describe("memory index", () => {
   ] as const)(
     "keeps custom batches concurrent through %s",
     async ([_outcome, priorFailures, errors, expected], { signal }) => {
-      const manager = await getFreshManager(
-        createCfg({ provider: "batch-test", batchEnabled: true }),
-      );
+      const manager = await getManager({ provider: "batch-test", batchEnabled: true });
       providerFixture.providerRuntimeBatchFailuresRemaining = priorFailures;
       await manager.sync({ reason: "test" });
       expect(manager.status().batch?.failures).toBe(priorFailures);
@@ -607,20 +510,18 @@ describe("memory index", () => {
   it("batches forced memory and session indexing across files", async () => {
     await writeMemory("2026-01-13.md", "# Log\nBeta memory line.");
     await seedSession("session-alpha", "Session alpha memory line.", {
-      role: "user",
       timestamp: "2026-04-07T15:25:04.113Z",
     });
     await seedSession("session-beta", "Session beta memory line.", {
       role: "assistant",
       timestamp: "2026-04-07T15:25:04.113Z",
     });
-    const cfg = createCfg({
+    const manager = await getManager({
       provider: "batch-wide-test",
       batchEnabled: true,
       sources: ["memory", "sessions"],
       sessionMemory: true,
     });
-    const manager = await getFreshManager(cfg);
     await manager.sync({ reason: "cli", force: true });
 
     expect(providerFixture.providerRuntimeBatchCalls).toHaveLength(1);
@@ -634,73 +535,235 @@ describe("memory index", () => {
   });
 
   it("keeps status clean when configured model defaults to the adapter model (#90413)", async () => {
-    const indexManager = await getFreshManager(
-      createCfg({ provider: "gemini", model: "gemini-embed" }),
-    );
-    await indexManager.sync({ reason: "test", force: true });
-    await indexManager.close?.();
+    await indexAndClose(await getManager({ provider: "gemini", model: "gemini-embed" }));
 
-    const statusManager = await getFreshManager(
-      createCfg({ provider: "gemini", model: "" }),
-      "status",
-    );
-    const status = statusManager.status();
-
-    expect(status.dirty).toBe(false);
-    expect(status.custom?.indexIdentity).toEqual({ status: "valid" });
+    const statusManager = await getManager({ provider: "gemini", model: "" }, "status");
+    expectStatusIdentity(statusManager, false, { status: "valid" });
   });
 
   it("rebuilds missing metadata with existing chunks before search", async () => {
     const cfg = createCfg({});
-    await fs.writeFile(path.join(fixture.paths.workspace, "USER.md"), "Beta memory line.");
-    const oldManager = await getFreshManager(cfg);
-    await oldManager.sync({ reason: "test", force: true });
-    await oldManager.close?.();
+    await writeWorkspace("USER.md", "Beta memory line.");
+    await indexAndClose(await getFreshManager(cfg));
     await fs.rm(path.join(fixture.paths.memory, "2026-01-12.md"));
 
-    const nextManager = await getFreshManager(cfg);
-    (Reflect.get(nextManager, "db") as DatabaseSync).exec(
-      `DELETE FROM memory_index_meta WHERE key = 'memory_index_meta_v1'`,
+    await withOpenClawAgentDatabaseWrite({ agentId: "main" }, ({ db }) =>
+      db.exec(`DELETE FROM memory_index_meta WHERE key = 'memory_index_meta_v1'`),
     );
-    expect(nextManager.status().custom?.indexIdentity).toEqual({
-      status: "missing",
-      reason: "index metadata is missing",
-      code: "metadata_missing",
-      owner: "openclaw",
-    });
+    const nextManager = await getFreshManager(cfg);
+    expect(nextManager.status().custom?.indexIdentity).toMatchObject({ status: "missing" });
 
     const results = await nextManager.search("alpha");
 
-    expect(nextManager.status().dirty).toBe(false);
-    expect(nextManager.status().custom?.indexIdentity).toEqual({ status: "valid" });
+    expectStatusIdentity(nextManager, false, { status: "valid" });
     expect(results.some((result) => result.path.endsWith("memory/2026-01-12.md"))).toBe(false);
     expect(results.some((result) => result.path === "USER.md")).toBe(true);
   });
 
-  it("does not rebuild missing semantic metadata when embeddings are unavailable", async () => {
-    const oldCfg = createCfg({
-      model: "semantic-embed",
+  it("clears dirty after sessions-only identity reindex", async () => {
+    await seedSession("session-identity", "Session-only identity marker.", {
+      role: "assistant",
+      timestamp: "2026-04-07T15:25:04.113Z",
     });
-    const oldManager = await getFreshManager(oldCfg);
-    await oldManager.sync({ reason: "test", force: true });
-    await oldManager.close?.();
 
-    providerFixture.forceNoProvider = true;
-    const nextManager = await getFreshManager(oldCfg);
-    const db = Reflect.get(nextManager, "db") as DatabaseSync;
-    db.exec(`DELETE FROM memory_index_meta WHERE key = 'memory_index_meta_v1'`);
-
-    await nextManager.sync({ reason: "test" });
-
+    const nextManager = await getReconfiguredSessionManager(["sessions"]);
     expect(nextManager.status().dirty).toBe(true);
-    expect(nextManager.status().custom?.indexIdentity).toEqual({
-      status: "missing",
-      reason: "index metadata is missing",
-      code: "metadata_missing",
-      owner: "openclaw",
-    });
-    const row = db.prepare("SELECT model FROM memory_index_chunks LIMIT 1").get();
-    expect(row?.model).toBe("semantic-embed");
+
+    await nextManager.sync({ reason: "test", force: true });
+
+    expect(nextManager.status().dirty).toBe(false);
+    expect(nextManager.status().custom?.indexIdentity).toEqual({ status: "valid" });
+  });
+
+  it("drains retained queued targets through the next idle sync call", async () => {
+    const markers = {
+      blocker: "BLOCKER FAILED SYNC 729",
+      retained: "RETAINED RETRY TARGET 729",
+      trigger: "IDLE TRIGGER TARGET 729",
+    };
+    const { manager, sessionKey, syncTarget } = await queueFixture("agent:main:proof", "cli");
+    const dbPath = resolveOpenClawAgentSqlitePath({ agentId: "main" });
+    try {
+      await manager.sync({ reason: "test-baseline", force: true });
+      await seedTargets(markers, sessionKey);
+
+      fault.enable();
+
+      const active = syncTarget("blocker", { reason: "test-failed-owner" });
+      const failedQueued = syncTarget("retained", { reason: "test-queued-retained" });
+      const failures = await Promise.allSettled([active, failedQueued]);
+      for (const result of failures) {
+        assert.ok(result.status === "rejected", "expected failed SQLite publication to reject");
+        expect(result.reason).toMatchObject({
+          message: "forced queued session publication failure",
+        });
+      }
+      fault.disable();
+
+      expect(countMemoryIndexFtsMatches(dbPath, markers.retained)).toBe(0);
+      expect(countMemoryIndexFtsMatches(dbPath, markers.trigger)).toBe(0);
+      // Hand ordinary dirty state to maintenance so recovery must use the retained queue.
+      manager.takeReindexRetryStateForMaintenance();
+
+      const recoveryProgress = vi.fn();
+      const recovery = syncTarget("trigger", {
+        reason: "test-recovery-trigger",
+        progress: recoveryProgress,
+      });
+      // A full sync can claim `syncing` before the retained queue owner resumes.
+      // Both owners must settle without the queue awaiting its own promise.
+      const competingFullSync = manager.sync({ reason: "test-competing-full-sync" });
+      const recoveryResults = await Promise.allSettled([recovery, competingFullSync]);
+      expect(recoveryResults.map((result) => result.status)).toEqual(["fulfilled", "fulfilled"]);
+
+      expect(countMemoryIndexFtsMatches(dbPath, markers.retained)).toBeGreaterThan(0);
+      expect(countMemoryIndexFtsMatches(dbPath, markers.trigger)).toBeGreaterThan(0);
+      expect(recoveryProgress).toHaveBeenCalled();
+    } finally {
+      fault.disable();
+      await manager.close?.();
+    }
+  });
+
+  it("drains retained queued targets from a live rejection transition", async () => {
+    const markers = {
+      retained: "LIVE REJECTION RETAINED TARGET 729",
+      transition: "LIVE REJECTION TRANSITION TARGET 729",
+      trigger: "LIVE REJECTION RECOVERY TARGET 729",
+    };
+    // Startup catchup must not consume the controlled sync mocks.
+    const { manager, owner, sessionKey, syncTarget } = await queueFixture(
+      "agent:main:live-rejection",
+      "cli",
+    );
+    const activeSyncGate = createDeferred<void>();
+    const queuedSyncGate = createDeferred<void>();
+    const originalRunSync = owner.runSync.bind(owner);
+    const runSyncSpy = vi
+      .spyOn(owner, "runSync")
+      .mockImplementationOnce(async (params) => await originalRunSync(params))
+      .mockImplementationOnce(async () => await activeSyncGate.promise)
+      .mockImplementationOnce(async () => await queuedSyncGate.promise)
+      .mockImplementation(async (params) => await originalRunSync(params));
+    const queuedError = new Error("controlled queued rejection");
+    try {
+      await manager.sync({ reason: "test-live-rejection-baseline", force: true });
+      await seedTargets(markers, sessionKey);
+
+      const active = syncTarget("active", { reason: "test-live-rejection-owner" });
+      const queuedProgress = vi.fn();
+      const failedQueued = syncTarget("retained", {
+        reason: "test-live-rejection-queued",
+        force: true,
+        progress: queuedProgress,
+      });
+      const failuresPromise = Promise.allSettled([active, failedQueued]);
+      activeSyncGate.resolve();
+      await vi.waitFor(() => {
+        expect(runSyncSpy).toHaveBeenCalledTimes(3);
+        expect(owner.syncing).not.toBeNull();
+        expect(owner.sessionSyncQueue.pending).not.toBeNull();
+      });
+      const rejectingQueuedSync = owner.syncing;
+      assert.ok(rejectingQueuedSync, "expected a live queued sync");
+
+      const transitionResult = createDeferred<PromiseSettledResult<void>>();
+      const transitionProgress = vi.fn();
+      void rejectingQueuedSync.catch(() => {
+        const transitionCall = syncTarget("transition", {
+          reason: "test-live-rejection-transition",
+          progress: transitionProgress,
+        });
+        void transitionCall.then(
+          (value) => transitionResult.resolve({ status: "fulfilled", value }),
+          (reason: unknown) => transitionResult.resolve({ status: "rejected", reason }),
+        );
+      });
+
+      queuedSyncGate.reject(queuedError);
+      const failures = await failuresPromise;
+      const transitionFailure = await transitionResult.promise;
+      expect(failures[0]?.status).toBe("fulfilled");
+      for (const failure of [failures[1], transitionFailure]) {
+        expect(failure?.status).toBe("rejected");
+        assert.ok(failure?.status === "rejected", "expected shared queued rejection");
+        expect(failure.reason).toBe(queuedError);
+      }
+      expect(queuedProgress).not.toHaveBeenCalled();
+      expect(transitionProgress).not.toHaveBeenCalled();
+
+      const recoveryProgress = vi.fn();
+      await syncTarget("trigger", {
+        reason: "test-live-rejection-recovery",
+        progress: recoveryProgress,
+      });
+
+      const dbPath = resolveOpenClawAgentSqlitePath({ agentId: "main" });
+      const observer = new DatabaseSync(dbPath, { readOnly: true });
+      try {
+        const count = observer.prepare(
+          "SELECT COUNT(*) AS count FROM memory_index_chunks WHERE text LIKE ?",
+        );
+        for (const marker of Object.values(markers)) {
+          expect(count.get(`%${marker}%`)?.count).toBeGreaterThan(0);
+        }
+      } finally {
+        observer.close();
+      }
+      expect(recoveryProgress).toHaveBeenCalled();
+      expect(transitionProgress).not.toHaveBeenCalled();
+    } finally {
+      activeSyncGate.resolve();
+      queuedSyncGate.reject(queuedError);
+      await manager.close?.();
+      runSyncSpy.mockRestore();
+    }
+  });
+
+  it("clears retained queued targets when close interrupts a competing sync", async () => {
+    const { manager, owner, syncTarget } = await queueFixture("agent:main");
+    const fullSyncGate = createDeferred<void>();
+    const syncAdmitted = vi.spyOn(owner, "syncAdmitted");
+    const runSyncSpy = vi.spyOn(owner, "runSync").mockReturnValueOnce(fullSyncGate.promise);
+    const progress = vi.fn();
+    owner.sessionSyncQueue.sessions.set(
+      "retained",
+      sessionTarget("retained-close", "agent:main:retained-close"),
+    );
+
+    try {
+      const recovery = syncTarget("trigger-close", {
+        reason: "test-close-recovery",
+        force: true,
+        progress,
+      });
+      const competingFullSync = manager.sync({ reason: "test-close-competing-full-sync" });
+
+      await vi.waitFor(() => {
+        expect(syncAdmitted).toHaveBeenCalledTimes(2);
+      });
+      const closing = manager.close?.() ?? Promise.resolve();
+      expect(owner.closing).toBe(true);
+      fullSyncGate.resolve();
+
+      await expect(Promise.all([recovery, competingFullSync, closing])).resolves.toEqual([
+        undefined,
+        undefined,
+        undefined,
+      ]);
+      expect(runSyncSpy).toHaveBeenCalledTimes(1);
+      expect(syncAdmitted).toHaveBeenCalledTimes(2);
+      expect(owner.closed).toBe(true);
+      expect(owner.sessionSyncQueue.sessions.size).toBe(0);
+      expect(owner.sessionSyncQueue.progressCallbacks.size).toBe(0);
+      expect(owner.sessionSyncQueue.force).toBe(false);
+      expect(progress).not.toHaveBeenCalled();
+    } finally {
+      fullSyncGate.resolve();
+      await manager.close?.();
+      runSyncSpy.mockRestore();
+      syncAdmitted.mockRestore();
+    }
   });
 
   it("keeps provider cutover vector search paused during targeted session sync", async () => {
@@ -716,15 +779,13 @@ describe("memory index", () => {
     await nextManager.sync({ reason: "test", archiveFiles: [sessionFile] });
 
     expect(providerFixture.embedBatchCalls).toBe(0);
-    expect(nextManager.status().dirty).toBe(true);
-    expect(nextManager.status().custom?.indexIdentity).toEqual({
+    expectStatusIdentity(nextManager, true, {
       status: "mismatched",
       reason: "index was built for model old-embed, expected new-embed",
       code: "model",
       owner: "configuration",
     });
-    const results = await nextManager.search("alpha");
-    expect(results).toStrictEqual([]);
+    await expect(nextManager.search("alpha")).resolves.toStrictEqual([]);
   });
 
   it("preserves memory dirty events raised during session identity reindex", async () => {
@@ -746,23 +807,13 @@ describe("memory index", () => {
 
     await nextManager.sync({ reason: "test", force: true });
 
-    expect(nextManager.status().dirty).toBe(true);
-    expect(nextManager.status().custom?.indexIdentity).toEqual({ status: "valid" });
-  });
-
-  it("closes embedding providers when memory index managers close", async () => {
-    const manager = await getFreshManager(createCfg({}));
-    await manager.probeEmbeddingAvailability();
-    expect(providerFixture.providerCloseCalls).toBe(0);
-    await manager.close();
-    await manager.close();
-    expect(providerFixture.providerCloseCalls).toBe(1);
+    expectStatusIdentity(nextManager, true, { status: "valid" });
   });
 
   it("waits for sync that attaches after provider initialization before closing providers", async () => {
     const providerInit = createDeferred<void>();
     providerFixture.providerInitGate = providerInit.promise;
-    const manager = await getFreshManager(createCfg({}));
+    const manager = await getManager();
     const releaseSync = createDeferred<void>();
     const syncStarted = createDeferred<void>();
     const owner = manager as unknown as {
@@ -792,6 +843,7 @@ describe("memory index", () => {
     }
     await syncPromise;
     await closePromise;
+    await manager.close();
     expect(providerFixture.providerCloseCalls).toBe(1);
   });
 
@@ -813,28 +865,17 @@ describe("memory index", () => {
     await manager.sync({ reason: "test" });
 
     expect(providerFixture.embedBatchInputCalls).toBeGreaterThan(0);
+    const mediaInputs = providerFixture.embeddedBatchInputs
+      .flat()
+      .flatMap((input) => (typeof input === "string" ? [] : (input.parts ?? [])))
+      .flatMap((part) => (part.type === "inline-data" ? [`${part.mimeType}:${part.data}`] : []));
+    expect(mediaInputs).toEqual(expect.arrayContaining(["image/png:cG5n", "audio/wav:d2F2"]));
     expect(
-      providerFixture.embeddedBatchInputs
-        .flat()
-        .flatMap((input) =>
-          typeof input === "string"
-            ? []
-            : (input.parts ?? []).flatMap((part) =>
-                part.type === "inline-data" ? [`${part.mimeType}:${part.data}`] : [],
-              ),
-        ),
-    ).toEqual(expect.arrayContaining(["image/png:cG5n", "audio/wav:d2F2"]));
-
-    const db = Reflect.get(manager, "db") as DatabaseSync;
-    const indexedMediaPaths = () =>
-      (
-        db
-          .prepare(
-            "SELECT path FROM memory_index_chunks WHERE source = 'memory' AND path LIKE '%.png' ORDER BY path",
-          )
-          .all() as Array<{ path: string }>
-      ).map((row) => row.path);
-    expect(indexedMediaPaths()).toEqual(["media-memory/diagram.png"]);
+      read(
+        manager,
+        "SELECT path FROM memory_index_chunks WHERE source = 'memory' AND path LIKE '%.png' ORDER BY path",
+      ).all(),
+    ).toEqual([{ path: "media-memory/diagram.png" }]);
 
     const imageResults = await manager.search("image");
     expect(imageResults.some((result) => result.path.endsWith("diagram.png"))).toBe(true);
@@ -867,11 +908,11 @@ describe("memory index", () => {
       await diagnostic.sync({ reason: "cli", force: true });
 
       const db = Reflect.get(diagnostic, "db") as DatabaseSync;
-      db.prepare(`INSERT INTO memory_embedding_cache
+      memoryIndexFixtureWriter(diagnostic)
+        .prepare(`INSERT INTO memory_embedding_cache
         (provider, model, provider_key, hash, embedding, dims, updated_at)
-        VALUES ('previous-provider', 'previous-model', 'previous-key', 'retained', ?, 2, 1)`).run(
-        encodeMemoryEmbedding([0, 1]),
-      );
+        VALUES ('previous-provider', 'previous-model', 'previous-key', 'retained', ?, 2, 1)`)
+        .run(encodeMemoryEmbedding([0, 1]));
       expect(diagnostic.status().storage).toMatchObject({
         embeddingCacheEntries: 1,
         embeddingCacheBytes: 16,
@@ -908,7 +949,8 @@ describe("memory index", () => {
       await legacyManager.close?.();
       return;
     }
-    const legacyDb = Reflect.get(legacyManager, "db") as DatabaseSync;
+    const legacyDb = memoryIndexFixtureWriter(legacyManager);
+    expect((await loadSqliteVecExtension({ db: legacyDb })).ok).toBe(true);
     legacyDb.exec(`
       CREATE VIRTUAL TABLE memory_index_chunks_vec USING vec0(
         id TEXT PRIMARY KEY,
@@ -923,84 +965,48 @@ describe("memory index", () => {
     expect(Reflect.get(manager, "memoryFullRetryDirty")).toBe(true);
   });
 
-  it("prepares the native vector connection after child retrieval and retires the legacy table", async () => {
-    const manager = await getPersistentManager(createCfg({ vectorEnabled: true }));
-    await manager.sync({ reason: "test", force: true });
-    await expect(manager.search("alpha")).resolves.not.toHaveLength(0);
-    expect(manager.status().vector?.storeAvailable).toBe(true);
-    const db = Reflect.get(manager, "db") as DatabaseSync;
-    db.exec("CREATE TABLE chunks_vec (id TEXT PRIMARY KEY, embedding BLOB)");
+  it("retires a legacy vector table when reopening an indexed database", async () => {
+    const cfg = createCfg({ vectorEnabled: true });
+    await indexAndClose(await getPersistentManager(cfg));
+    await withOpenClawAgentDatabaseWrite({ agentId: "main" }, ({ db }) =>
+      db.exec("CREATE TABLE chunks_vec (id TEXT PRIMARY KEY, embedding BLOB)"),
+    );
+    const manager = await getPersistentManager(cfg);
 
     await expect(manager.probeVectorStoreAvailability?.()).resolves.toBe(true);
 
     expect(
-      db
-        .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'chunks_vec'")
-        .get(),
+      read(
+        manager,
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'chunks_vec'",
+      ).get(),
     ).toBeUndefined();
     expect(Reflect.get(manager, "memoryFullRetryDirty")).toBe(true);
-  });
-
-  it("reports persisted vector index state on the unprobed status path", async () => {
-    const cfg = createCfg({ provider: "gemini", vectorEnabled: true });
-    const emptyManager = await getFreshManager(cfg, "status");
-    try {
-      const emptyStatus = emptyManager.status();
-      expect(emptyStatus.chunks).toBe(0);
-      expect(emptyStatus.vector?.storeAvailable).toBeUndefined();
-      expect(emptyStatus.vector?.index).toEqual({ state: "empty" });
-    } finally {
-      await emptyManager.close?.();
-    }
-
-    const indexingManager = await getFreshManager(cfg);
-    try {
-      await indexingManager.sync({ reason: "test", force: true });
-      expect(indexingManager.status().chunks).toBeGreaterThan(0);
-    } finally {
-      await indexingManager.close?.();
-    }
-
-    const statusManager = await getFreshManager(cfg, "status");
-    expect(Reflect.get(statusManager, "vector")).toMatchObject({ available: null, dims: 4 });
-    expect(statusManager.status().vector).toMatchObject({
-      index: { state: "complete" },
-      storeAvailable: undefined,
-    });
-
-    const writer = new DatabaseSync(resolveOpenClawAgentSqlitePath({ agentId: "main" }));
-    try {
-      writer
-        .prepare("UPDATE memory_index_meta SET value = '1' WHERE key = ?")
-        .run("memory_vector_rebuild_v1");
-    } finally {
-      writer.close();
-    }
-    expect(statusManager.status().vector?.index).toEqual({ state: "incomplete" });
+    await expect(manager.search("alpha")).resolves.not.toHaveLength(0);
   });
 
   it("forces a rebuild after incremental writes while vectors are disabled", async () => {
     const enabledCfg = createCfg({ provider: "gemini", vectorEnabled: true });
-    const initialManager = await getFreshManager(enabledCfg);
-    await initialManager.sync({ reason: "test", force: true });
-    await initialManager.close?.();
+    await indexAndClose(await getFreshManager(enabledCfg));
+    const complete = await getFreshManager(enabledCfg, "status");
+    expect(complete.status().vector).toMatchObject({
+      index: { state: "complete" },
+      storeAvailable: undefined,
+    });
+    await complete.close();
 
     await writeMemory(
       "2026-01-12.md",
       "# Updated\n\nvector writes were disabled for this update\n",
     );
-    const disabledManager = await getFreshManager(
-      createCfg({ provider: "gemini", vectorEnabled: false }),
-    );
+    const disabledManager = await getManager({ provider: "gemini", vectorEnabled: false });
     Reflect.set(disabledManager, "dirty", true);
     await disabledManager.sync({ reason: "test" });
-    const disabledDb = Reflect.get(disabledManager, "db") as DatabaseSync;
-    expect(
-      disabledDb
-        .prepare("SELECT value FROM memory_index_meta WHERE key = 'memory_vector_rebuild_v1'")
-        .get(),
-    ).toEqual({ value: "1" });
+    expect(rebuildMarker(disabledManager)).toEqual({ value: "1" });
     await disabledManager.close?.();
+    const incomplete = await getFreshManager(enabledCfg, "status");
+    expect(incomplete.status().vector?.index).toEqual({ state: "incomplete" });
+    await incomplete.close();
 
     const reloadedManager = await getFreshManager(enabledCfg);
     await expect(reloadedManager.probeVectorStoreAvailability?.()).resolves.toBe(false);
@@ -1008,12 +1014,7 @@ describe("memory index", () => {
     expect(reloadedManager.status().dirty).toBe(true);
 
     await reloadedManager.sync({ reason: "test" });
-    const rebuiltDb = Reflect.get(reloadedManager, "db") as DatabaseSync;
-    expect(
-      rebuiltDb
-        .prepare("SELECT value FROM memory_index_meta WHERE key = 'memory_vector_rebuild_v1'")
-        .get(),
-    ).toEqual({ value: "clean" });
+    expect(rebuildMarker(reloadedManager)).toEqual({ value: "clean" });
     await expect(reloadedManager.probeVectorStoreAvailability?.()).resolves.toBe(true);
   });
 
@@ -1023,23 +1024,13 @@ describe("memory index", () => {
       return;
     }
 
-    await seedMemoryIndexSessionTranscript({
-      sessionId: "session-provenance",
-      messages: [
-        {
-          role: "user",
-          senderIsOwner: true,
-          timestamp: "2026-07-01T10:00:00.000Z",
-          content: "The owner prefers green tea.",
-        },
-      ],
+    await seedSession("session-provenance", "The owner prefers green tea.", {
+      senderIsOwner: true,
+      timestamp: "2026-07-01T10:00:00.000Z",
     });
 
     await manager.sync({ reason: "test", force: true });
-    const results = await manager.search("owner prefers green tea", {
-      minScore: 0,
-      maxResults: 3,
-    });
+    const results = await manager.search("owner prefers green tea", { minScore: 0, maxResults: 3 });
 
     expect(results[0]?.source).toBe("sessions");
     expect(results[0]?.provenance).toEqual({
@@ -1063,11 +1054,9 @@ describe("memory index", () => {
     const storePath = path.join(resolveSessionTranscriptsDirForAgent("main"), "sessions.json");
     await seedSession(sessionId, "Deleted session index canary ORBIT-DELETE-91.", {
       sessionKey,
-      role: "user",
       timestamp: 1,
     });
     await seedSession(survivorId, "Surviving session index canary ORBIT-SURVIVE-92.", {
-      role: "user",
       timestamp: 2,
       sessionKey: survivorKey,
     });
@@ -1098,21 +1087,17 @@ describe("memory index", () => {
     await statusManager.close?.();
 
     const repairManager = await getFreshManager(cfg, "cli");
+    const searchSessions = (query: string) =>
+      repairManager.search(query, { minScore: 0, sources: ["sessions"] });
     await repairManager.sync({ reason: "cli" });
     expect(providerFixture.embedBatchCalls).toBe(0);
-    const deletedResults = await repairManager.search("ORBIT-DELETE-91", {
-      minScore: 0,
-      sources: ["sessions"],
-    });
+    const deletedResults = await searchSessions("ORBIT-DELETE-91");
     expect(deletedResults.some((result) => result.path.includes(sessionId))).toBe(false);
-    await expect(
-      repairManager.search("ORBIT-SURVIVE-92", { minScore: 0, sources: ["sessions"] }),
-    ).resolves.not.toEqual([]);
-    const db = Reflect.get(repairManager, "db") as DatabaseSync;
-    const sourceCount = db
-      .prepare("SELECT COUNT(*) AS count FROM memory_index_sources WHERE source = 'sessions'")
-      .get() as { count: number };
+    await expect(searchSessions("ORBIT-SURVIVE-92")).resolves.not.toEqual([]);
+    const sourceCount = read(
+      repairManager,
+      "SELECT COUNT(*) AS count FROM memory_index_sources WHERE source = 'sessions'",
+    ).get() as { count: number };
     expect(sourceCount.count).toBe(1);
   });
 });
-/* oxlint-disable max-lines -- TODO: split this grandfathered oversized file. */

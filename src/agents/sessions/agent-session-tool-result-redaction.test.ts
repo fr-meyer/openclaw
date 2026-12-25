@@ -353,17 +353,11 @@ describe("AgentSession model-visible tool-result redaction", () => {
     });
     const sessionManager = guardSessionManager(SessionManager.inMemory(cwd), {
       config: {},
-      allowedToolNames: [toolName],
     });
     const resourceLoader = new DefaultResourceLoader({
       cwd,
       agentDir: cwd,
-      extensionFactories: buildEmbeddedExtensionFactories({
-        cfg: {},
-        workspaceDir: cwd,
-        sessionManager,
-        model,
-      }),
+      extensionFactories: buildEmbeddedExtensionFactories({ sessionManager }),
     });
     await resourceLoader.reload();
     let providerPayload: unknown;

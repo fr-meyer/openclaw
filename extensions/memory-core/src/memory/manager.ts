@@ -1,117 +1,121 @@
-import fs from "node:fs/promises";
-import path from "node:path";
+import type { AcquireConfiguredProviderLocalService } from "openclaw/plugin-sdk/embedding-providers";
 import { formatErrorMessage, toErrorObject } from "openclaw/plugin-sdk/error-runtime";
 import {
+  createSubsystemLogger,
   resolveAgentWorkspaceDir,
   resolveMemorySearchConfig,
   resolveUserPath,
   type OpenClawConfig,
+  type ResolvedMemorySearchConfig,
 } from "openclaw/plugin-sdk/memory-core-host-engine-foundation";
-import type {
-  MemoryProviderStatus,
-  MemorySearchManager,
-  MemorySyncParams,
-  MemoryWorkspaceFiles,
+import {
+  warnPluginSdkDeprecation,
+  type MemoryProviderStatus,
+  type MemorySearchManager,
+  type MemorySyncParams,
+  type MemoryWorkspaceFiles,
 } from "openclaw/plugin-sdk/memory-core-host-engine-storage";
 import { normalizeAgentId } from "openclaw/plugin-sdk/routing";
-import { assertBoundedMemoryBootstrap } from "./bounded-admission-bootstrap.js";
-import {
-  assertBoundedMemoryOperation,
-  boundedMemoryAdmissionActive,
-  MemoryAdmissionRefused,
-  preflightBoundedMemorySources,
-  claimBoundedMemorySync,
-  withBoundedMemoryWork,
-  assertBoundedMemoryIdentity,
-  bootstrapBoundedMemoryProvider,
-} from "./bounded-admission.js";
-import type { MemoryCoreAcquireLocalService } from "./embedding-local-service.js";
-import type { EmbeddingProviderResult } from "./embeddings.js";
-import { MemoryCandidateOrchestration } from "./manager-candidate-orchestration.js";
+import { createPluginRuntimeStore } from "openclaw/plugin-sdk/runtime-store";
+import type { openOpenClawAgentSqliteWorkerStoreV2 } from "openclaw/plugin-sdk/sqlite-runtime";
+import { getMemoryManagerLifecycle, markMemoryIndexingLive } from "./lifecycle.js";
+import { runMemoryStatus } from "./manager-cpu-worker-runtime.js";
+import { captureMemoryDatabaseWriteOptions } from "./manager-database-admission.js";
 import { MemoryIndexDatabase } from "./manager-database-context.js";
 import { isMemoryEmbeddingOperationError } from "./manager-embedding-errors.js";
-import { memoryManagerLog as log, type MemoryManagerStateOptions } from "./manager-owner-state.js";
+import type { MemoryEmbeddingProviderRequirement } from "./manager-embedding-refusal-ops.js";
 import {
   resolveEffectiveMemorySearchSettings,
   resolveMemoryEmbeddingProviderRequirement,
 } from "./manager-provider-lifecycle.js";
-import { collectPublishedMemoryStatus } from "./manager-published-status.js";
-import { createMemoryIndexManagerRegistryGetter } from "./manager-registry-store.js";
+import { getLocalEmbeddingRuntimeFacts } from "./manager-provider-runtime-facts.js";
+import type { MemoryProviderLifecycleState } from "./manager-provider-state.js";
 import {
+  MemoryManagerRegistry,
+  type MemoryManagerProviderFactory,
   normalizeMemoryIndexManagerPurpose,
   resolveMemoryIndexManagerCacheKey,
   type MemoryIndexManagerPurpose,
-  type MemoryManagerAdmission,
-  type MemoryManagerRegistry,
 } from "./manager-registry.js";
 import { waitForMemoryReindexLock } from "./manager-reindex-lock.js";
-import { resolveMemoryIndexProviderIdentities } from "./manager-reindex-state.js";
-import { runMemorySearchMaintenance } from "./manager-search-maintenance.js";
-import { hasTargetedSessionSyncParams } from "./manager-sync-control.js";
+import type { MemoryIndexIdentityState } from "./manager-reindex-state.js";
+import * as searchMaintenance from "./manager-search-maintenance.js";
+import { MemorySearchOrchestration } from "./manager-search-orchestration.js";
+import { collectMemoryStatusSnapshot, resolveStatusProviderInfo } from "./manager-status-state.js";
+import type { MemoryEmbeddingBatchConfig } from "./manager-sync-base.js";
+import {
+  MemoryTargetedSessionSyncQueue,
+  hasTargetedSessionSyncParams,
+} from "./manager-sync-control.js";
+import type { MemorySyncOutcome } from "./manager-sync-outcome.js";
 import type { MemoryCoreRuntimeHost } from "./runtime-host.js";
-const getMemoryIndexManagerRegistry = createMemoryIndexManagerRegistryGetter<MemoryIndexManager>();
-export { getMemoryIndexManagerRegistry };
 
-const candidateStoreAdmission = Symbol("memory-candidate-store");
+const log = createSubsystemLogger("memory");
 
-export class MemoryIndexManager
-  extends MemoryCandidateOrchestration
-  implements MemorySearchManager
-{
-  protected readonly managerRegistry: MemoryManagerRegistry<MemoryIndexManager>;
-
-  protected get managerOwner(): MemoryIndexManager {
-    return this;
+export class MemoryIndexManager extends MemorySearchOrchestration implements MemorySearchManager {
+  private readonly managerRegistry: MemoryManagerRegistry<MemoryIndexManager>;
+  protected readonly createProvider: MemoryManagerProviderFactory = (adapter, create) =>
+    this.managerRegistry.createProvider(this, adapter, create);
+  protected getEmbeddingProbeOwners() {
+    return this.managerRegistry.getProbeOwners(this);
   }
+  protected get embeddingProbeCache() {
+    return this.managerRegistry.embeddingProbeCache;
+  }
+  protected readonly cacheKey: string;
+  protected readonly purpose: MemoryIndexManagerPurpose;
+  protected override readonly acquireLocalService?: AcquireConfiguredProviderLocalService;
+  private readonly backgroundRunner?: MemoryCoreRuntimeHost["runInBackgroundContext"];
+  protected readonly runInBackgroundContext = <T>(run: () => T): T => {
+    if (!this.backgroundRunner) {
+      throw new Error("Memory background work requires a plugin lifecycle owner");
+    }
+    return this.backgroundRunner(run);
+  };
+  protected override readonly memoryFiles?: MemoryWorkspaceFiles;
+  protected readonly cfg: OpenClawConfig;
+  protected readonly agentId: string;
+  protected readonly workspaceDir: string;
+  protected readonly settings: ResolvedMemorySearchConfig;
+  protected readonly providerRequirement: MemoryEmbeddingProviderRequirement;
+  private closePromise: Promise<void> | null = null;
+  private publishedDatabaseReleased = false;
+  protected providerUnavailableReason?: string;
+  protected override providerLifecycle: MemoryProviderLifecycleState;
+  protected batch: MemoryEmbeddingBatchConfig;
+  protected publishedDatabase: MemoryIndexDatabase;
+  protected readonly cache: { enabled: boolean; maxEntries?: number };
+  private syncing: Promise<void> | null = null;
+  private syncingMemoryWatchGeneration = 0;
+  private readonly sessionSyncQueue = new MemoryTargetedSessionSyncQueue({
+    isClosed: () => this.closing || this.closed,
+    getSyncing: () => this.syncing,
+    sync: (params) => this.syncAdmitted(params, { queuedSessionOwner: true }),
+  });
+  protected indexIdentityState: MemoryIndexIdentityState;
+
   static async get(params: {
     memoryFiles?: MemoryWorkspaceFiles;
     cfg: OpenClawConfig;
     agentId: string;
     purpose?: MemoryIndexManagerPurpose;
-    admission?: MemoryManagerAdmission;
     inspectSources?: boolean;
-    acquireLocalService?: MemoryCoreAcquireLocalService;
+    acquireLocalService?: AcquireConfiguredProviderLocalService;
     runInBackgroundContext?: MemoryCoreRuntimeHost["runInBackgroundContext"];
     maintenanceSource?: MemoryIndexManager;
-    candidateStore?: {
-      path: string;
-      operationId: string;
-      admission: typeof candidateStoreAdmission;
-    };
   }): Promise<MemoryIndexManager | null> {
-    if (
-      params.candidateStore &&
-      (params.candidateStore.admission !== candidateStoreAdmission ||
-        params.purpose !== "cli" ||
-        params.maintenanceSource)
-    ) {
-      throw new Error("Invalid isolated candidate store admission");
-    }
     const source = params.maintenanceSource;
-    // Do not derive an ordinary maintenance manager from candidate custody.
-    // Refuse before registry/provider/database acquisition rather than dropping
-    // the candidate restriction on a newly constructed owner.
-    source?.assertOrdinaryMemoryAdmission();
     const memoryFiles = source?.memoryFiles ?? params.memoryFiles;
     memoryFiles?.assertCurrent();
     const cfg = source?.cfg ?? params.cfg;
     const agentId = source?.agentId ?? normalizeAgentId(params.agentId);
-    assertBoundedMemoryOperation(agentId);
-    await preflightBoundedMemorySources(agentId);
     const purpose = normalizeMemoryIndexManagerPurpose(params.purpose);
     const managerRegistry = source?.managerRegistry ?? getMemoryIndexManagerRegistry();
     return await managerRegistry.acquire(
-      { agentId, purpose, ...(params.admission ? { admission: params.admission } : {}) },
+      { agentId, purpose },
       {
         prepare: () => {
-          const configuredSettings = source?.settings ?? resolveMemorySearchConfig(cfg, agentId);
-          const settings =
-            configuredSettings && params.candidateStore
-              ? {
-                  ...configuredSettings,
-                  store: { ...configuredSettings.store, databasePath: params.candidateStore.path },
-                }
-              : configuredSettings;
+          const settings = source?.settings ?? resolveMemorySearchConfig(cfg, agentId);
           if (!settings) {
             return null;
           }
@@ -131,7 +135,7 @@ export class MemoryIndexManager
             purpose,
             acquireLocalService: params.acquireLocalService,
           });
-          const databaseOptions = MemoryIndexDatabase.captureWriteOptions(
+          const databaseOptions = captureMemoryDatabaseWriteOptions(
             agentId,
             settings.store.databasePath,
             source?.publishedDatabase,
@@ -140,14 +144,14 @@ export class MemoryIndexManager
             key,
             create: async () => {
               let manager: MemoryIndexManager | undefined;
+              let publishedDatabase: MemoryIndexDatabase | undefined;
               try {
-                if (source && (!source.publishedDatabase.db.isOpen || purpose !== "maintenance")) {
+                if (source && (!source.publishedDatabase.isOpen || purpose !== "maintenance")) {
                   throw new Error("Memory maintenance source connection is unavailable");
                 }
                 const effectiveSettings = resolveEffectiveMemorySearchSettings(settings);
-                const publishedDatabase = await MemoryIndexDatabase.openPublished({
+                publishedDatabase = await MemoryIndexDatabase.openPublished({
                   agentId,
-                  beforeSchema: (db) => assertBoundedMemoryBootstrap(db, agentId, settings),
                   writeOptions: databaseOptions,
                   readOnly: purpose === "status",
                   allowExtension: effectiveSettings.store.vector.enabled,
@@ -171,7 +175,6 @@ export class MemoryIndexManager
                   acquireLocalService: params.acquireLocalService,
                   runInBackgroundContext: source?.backgroundRunner ?? params.runInBackgroundContext,
                   maintenanceSource: source,
-                  candidateOperationId: params.candidateStore?.operationId,
                   databaseOptions,
                   publishedDatabase,
                 });
@@ -179,7 +182,6 @@ export class MemoryIndexManager
                 // Filesystem discovery is asynchronous and must not hold the
                 // agent database's write admission while attaching watchers.
                 await manager.memoryWatcherReady;
-                await manager.loadBatchSubmissionStatus();
                 if (params.inspectSources) {
                   await manager.inspectDiagnosticSourceState();
                 }
@@ -187,7 +189,15 @@ export class MemoryIndexManager
                 return manager;
               } catch (error) {
                 try {
-                  await manager?.close();
+                  if (manager) {
+                    await manager.close();
+                  } else if (publishedDatabase) {
+                    try {
+                      await publishedDatabase.closePublicationWorker();
+                    } finally {
+                      publishedDatabase.release();
+                    }
+                  }
                 } catch (cleanupError) {
                   throw new AggregateError(
                     [error, cleanupError],
@@ -198,10 +208,10 @@ export class MemoryIndexManager
                 throw error;
               }
             },
-            reuse: ({ closing, closed, db, memoryFiles: files, backgroundRunner }) =>
+            reuse: ({ closing, closed, publishedDatabase, memoryFiles: files, backgroundRunner }) =>
               !closing &&
               !closed &&
-              db.isOpen &&
+              publishedDatabase.isOpen &&
               files === memoryFiles &&
               backgroundRunner === (source?.backgroundRunner ?? params.runInBackgroundContext),
           };
@@ -209,139 +219,104 @@ export class MemoryIndexManager
       },
     );
   }
-  private constructor(
-    params: MemoryManagerStateOptions & {
-      managerRegistry: MemoryManagerRegistry<MemoryIndexManager>;
-    },
-  ) {
-    super(params);
-    this.managerRegistry = params.managerRegistry;
-  }
 
-  /** Allocate a named isolated export using the native manager and DB owners.
-   * Existing export custody blocks restart before any provider initialization.
-   * The config is candidate-only input, never installed as serving configuration.
-   */
-  async createCandidateManager(params: {
+  private constructor(params: {
+    memoryFiles?: MemoryWorkspaceFiles;
+    managerRegistry: MemoryManagerRegistry<MemoryIndexManager>;
+    cacheKey: string;
     cfg: OpenClawConfig;
-    operationId: string;
-  }): Promise<MemoryIndexManager> {
+    agentId: string;
+    workspaceDir: string;
+    settings: ResolvedMemorySearchConfig;
+    providerRequirement: MemoryEmbeddingProviderRequirement;
+    purpose: MemoryIndexManagerPurpose;
+    acquireLocalService?: AcquireConfiguredProviderLocalService;
+    runInBackgroundContext?: MemoryCoreRuntimeHost["runInBackgroundContext"];
+    maintenanceSource?: MemoryIndexManager;
+    databaseOptions: Parameters<typeof openOpenClawAgentSqliteWorkerStoreV2>[0] & { path: string };
+    publishedDatabase: MemoryIndexDatabase;
+  }) {
+    super(params.maintenanceSource?.automaticRebuildNotice);
+    this.managerRegistry = params.managerRegistry;
+    const effectiveSettings = resolveEffectiveMemorySearchSettings(params.settings);
+    this.cacheKey = params.cacheKey;
+    this.acquireLocalService = params.acquireLocalService;
+    this.backgroundRunner = params.runInBackgroundContext;
+    this.purpose = params.purpose;
+    this.cfg = params.cfg;
+    this.agentId = params.agentId;
+    this.workspaceDir = params.workspaceDir;
+    this.memoryFiles = params.memoryFiles;
+    this.settings = {
+      ...effectiveSettings,
+      store: { ...effectiveSettings.store, databasePath: params.databaseOptions.path },
+    };
+    this.providerRequirement = params.providerRequirement;
+    this.providerLifecycle = { mode: "pending", requestedProvider: this.settings.provider };
+    const source = params.maintenanceSource;
+    const cachedProbe = source?.embeddingProbeCache.get(source.cacheKey);
     if (
-      this.closed ||
-      this.closing ||
-      this.candidateOperationId ||
-      !/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/.test(params.operationId)
+      source?.embeddingBootstrapFailure &&
+      cachedProbe?.result.ok === false &&
+      cachedProbe.expireAtMs > performance.now()
     ) {
-      throw new Error("Invalid serving owner or candidate operation identity");
+      // Detached maintenance inherits the remaining cooldown, never a fresh deadline.
+      this.embeddingBootstrapFailure = source.embeddingBootstrapFailure;
+      this.providerUnavailableReason = source.embeddingBootstrapFailure.reason;
+      this.embeddingProbeCache.set(this.cacheKey, cachedProbe);
     }
-    return await this.withManagerOperation(async () => {
-      const servingPath = await fs.realpath(resolveUserPath(this.settings.store.databasePath));
-      const directory = servingPath + ".memory-candidate-" + params.operationId;
-      await fs.mkdir(directory, { mode: 0o700 });
-      // Empty directories on initialization failure remain an explicit recovery
-      // decision, not a reason to recursively remove unknown/accepted work.
-      const manager = await MemoryIndexManager.get({
-        cfg: params.cfg,
-        agentId: this.agentId,
-        purpose: "cli",
-        candidateStore: {
-          path: path.join(directory, "store.sqlite"),
-          operationId: params.operationId,
-          admission: candidateStoreAdmission,
-        },
-        acquireLocalService: this.acquireLocalService,
-        runInBackgroundContext: this.backgroundRunner,
-        memoryFiles: this.memoryFiles,
-      });
-      if (!manager) {
-        throw new Error("Candidate memory configuration is disabled");
-      }
-      return manager;
-    });
-  }
-
-  override async search(
-    ...args: Parameters<MemoryCandidateOrchestration["search"]>
-  ): ReturnType<MemoryCandidateOrchestration["search"]> {
-    // Refuse before inherited retrieval can initialize/query a provider or
-    // bootstrap an empty index through syncAdmitted rather than public sync.
-    this.assertOrdinaryMemoryAdmission();
-    return await super.search(...args);
-  }
-
-  async bootstrapBoundedProvider(): Promise<void> {
-    assertBoundedMemoryOperation(this.agentId);
-    // Exact installed OpenAI adapter only. Its constructor resolves transport
-    // but performs no embedding dispatch; all embedding calls start below.
-    if (this.settings.provider !== "openai") {
-      throw new MemoryAdmissionRefused();
+    for (const memorySource of effectiveSettings.sources) {
+      this.sources.add(memorySource);
     }
-    const result = await bootstrapBoundedMemoryProvider(this.agentId, async () =>
-      this.createConfiguredEmbeddingProvider(),
-    );
-    await this.adoptBoundedProvider(result);
-  }
-  async adoptBoundedProvider(result: EmbeddingProviderResult): Promise<void> {
-    assertBoundedMemoryOperation(this.agentId);
-    if (
-      !boundedMemoryAdmissionActive(this.agentId) ||
-      this.syncing ||
-      this.providerInitialized ||
-      !result.provider ||
-      result.fallbackFrom
-    ) {
-      throw new MemoryAdmissionRefused();
-    }
-    const identity = resolveMemoryIndexProviderIdentities({
-      provider: result.provider,
-      cacheKeyData: result.runtime?.cacheKeyData,
-    }).at(0);
-    assertBoundedMemoryIdentity(this.agentId, result.provider, identity?.providerKey ?? null);
-    this.applyProviderResult(result);
+    this.publishedDatabase = params.publishedDatabase;
     this.providerKey = this.computeProviderKey();
+    this.cache = {
+      enabled: effectiveSettings.cache.enabled,
+      maxEntries: effectiveSettings.cache.maxEntries,
+    };
+    this.vector.enabled = effectiveSettings.store.vector.enabled;
+    this.vector.extensionPath = effectiveSettings.store.vector.extensionPath;
+    const meta = this.database.facts.meta;
+    if (meta?.vectorDims) {
+      this.vector.dims = meta.vectorDims;
+    }
+    this.indexIdentityState = this.resolveCurrentIndexIdentityState({
+      meta,
+      providerKeyKnown: false,
+    });
+    this.indexIdentityDirty =
+      this.indexIdentityState.status === "mismatched" ||
+      (this.indexIdentityState.status === "missing" && this.sources.has("memory"));
+    const transient = this.purpose !== "default";
+    const invalidatedSources = new Set(this.database.facts.invalidatedSources);
+    this.memorySourceProvenanceRepairPending =
+      this.sources.has("memory") && invalidatedSources.has("memory");
+    this.dirty =
+      (this.sources.has("memory") && (!transient || !meta)) ||
+      this.memorySourceProvenanceRepairPending;
+    if (this.sources.has("sessions") && invalidatedSources.has("sessions")) {
+      // Migration cannot map a durable session source path back to one live
+      // transcript file. Carry a full-session retry so unchanged and deleted
+      // transcripts both converge on the next startup/search sync.
+      this.sessionsDirty = true;
+      this.sessionsFullRetryDirty = true;
+    }
     this.batch = this.resolveBatchConfig();
-    if (this.batch.enabled) {
-      throw new MemoryAdmissionRefused();
+    if (!transient) {
+      markMemoryIndexingLive(this.agentId);
+      this.runInBackgroundContext(() => {
+        this.ensureWatcher();
+        this.ensureSessionListener();
+        void this.runInBackgroundContext(() => this.ensureSessionStartupCatchup()).catch(
+          (err: unknown) => {
+            log.warn("memory session startup catch-up failed: " + String(err));
+          },
+        );
+      });
     }
   }
+
   async sync(params?: MemorySyncParams): Promise<void> {
-    this.assertOrdinaryMemoryAdmission();
-    assertBoundedMemoryOperation(this.agentId);
-    if (boundedMemoryAdmissionActive(this.agentId)) {
-      claimBoundedMemorySync(this.agentId);
-      if (
-        this.syncing ||
-        this.closed ||
-        this.closing ||
-        params?.force ||
-        params?.sessions ||
-        params?.archiveFiles ||
-        this.batch.enabled ||
-        this.memoryFullRetryDirty ||
-        this.sessionsFullRetryDirty ||
-        !this.providerInitialized ||
-        !this.provider
-      ) {
-        throw new MemoryAdmissionRefused();
-      }
-      assertBoundedMemoryIdentity(this.agentId, this.provider, this.providerKey);
-      if (
-        this.resolveCurrentIndexIdentityState({ meta: this.readMeta(), providerKeyKnown: true })
-          .status !== "valid"
-      ) {
-        throw new MemoryAdmissionRefused();
-      }
-      return await this.withManagerOperation(() =>
-        withBoundedMemoryWork(this.agentId, async () => {
-          this.beginSyncProviderGeneration();
-          try {
-            await this.syncMemoryFiles({ needsFullReindex: false });
-          } finally {
-            this.endSyncProviderGeneration();
-          }
-        }),
-      );
-    }
     if (this.purpose === "status") {
       throw new Error("Memory status managers are read-only");
     }
@@ -358,14 +333,19 @@ export class MemoryIndexManager
       return await this.syncAdmitted(params);
     });
   }
+
   protected async syncPublishedIndexInBackground(params: { reason: string }): Promise<void> {
-    this.assertOrdinaryMemoryAdmission();
-    if (this.syncing) {
-      return await this.syncing;
+    await this.syncing?.catch(() => undefined);
+    if (this.reindexProgress) {
+      return await this.syncBackground(params);
     }
     await this.syncOutcomes.track(() =>
-      runMemorySearchMaintenance({
+      searchMaintenance.runMemorySearchMaintenance({
         reason: params.reason,
+        owner: this,
+        isOwnerClosing: () => this.closing || this.closed,
+        syncManager: (manager, syncParams) => manager.syncBackground(syncParams),
+        abortManager: (manager) => manager.beginClosing(),
         takeDirtyGeneration: () => this.takeSearchMaintenanceRequest(),
         restoreDirtyGeneration: (generation) => this.adoptReindexRetryState(generation),
         acquireManager: () =>
@@ -376,22 +356,23 @@ export class MemoryIndexManager
             acquireLocalService: this.acquireLocalService,
             maintenanceSource: this,
           }),
+        onEmbeddingError:
+          this.providerRequirement.mode === "optional"
+            ? (e) =>
+                this.markEmbeddingBootstrapFailure(e, { retainProvider: Boolean(this.provider) })
+            : undefined,
       }),
     );
   }
+
   protected async syncAdmitted(
     params?: MemorySyncParams,
     options?: {
       allowEmbeddingBootstrapFallback?: boolean;
       queuedSessionOwner?: boolean;
+      background?: boolean;
     },
   ): Promise<void> {
-    assertBoundedMemoryOperation(this.agentId);
-    if (boundedMemoryAdmissionActive(this.agentId)) {
-      throw new MemoryAdmissionRefused();
-    }
-    // Covers search bootstrap, queued sessions and all inherited sync callers.
-    this.assertOrdinaryMemoryAdmission();
     if (this.syncing) {
       if (hasTargetedSessionSyncParams(params)) {
         if (options?.queuedSessionOwner) {
@@ -407,17 +388,18 @@ export class MemoryIndexManager
         return this.sessionSyncQueue.enqueue(params);
       }
       try {
-        await this.syncing;
-        // Watch events accepted after source planning belong to the next pass.
-        // Joining the old promise alone would strand them until another search.
-        if (
-          params?.reason === "watch" &&
-          this.dirty &&
-          !this.closing &&
-          !this.closed &&
-          this.memoryWatchGeneration > this.syncingMemoryWatchGeneration
-        ) {
-          return await this.syncAdmitted(params, options);
+        const joinedWatchGeneration = this.syncingMemoryWatchGeneration;
+        await this.joinIndexSync(this.syncing, options?.background);
+        if (!this.closing && !this.closed) {
+          // MemoryManagerSessionSyncOps resumes yielded work via syncBackground after idle.
+          // Join only newer watch generations; another waiter may already own that pass.
+          const nextSync = this.syncing;
+          if (nextSync !== null && this.syncingMemoryWatchGeneration > joinedWatchGeneration) {
+            return await this.joinIndexSync(nextSync, options?.background);
+          }
+          if (this.dirty && this.memoryWatchGeneration > joinedWatchGeneration) {
+            return await this.syncAdmitted(params, options);
+          }
         }
         return;
       } catch (err) {
@@ -434,11 +416,11 @@ export class MemoryIndexManager
         throw err;
       }
     }
-    // An intentional no-progress pass may remain dirty. Only newly accepted
-    // watch facts can admit another pass; joined callers cannot spin on dirty.
     this.syncingMemoryWatchGeneration = this.memoryWatchGeneration;
-    const run = () =>
-      this.publishedDatabase.withPublicationGeneration(async () => {
+    const run = async () => {
+      this.setSyncBackground(options?.background);
+      let outcome: MemorySyncOutcome;
+      await this.publishedDatabase.withPublicationGeneration(async () => {
         const hadBootstrapFailure = this.embeddingBootstrapFailure !== undefined;
         let forceFtsOnly =
           this.embeddingBootstrapFailure !== undefined &&
@@ -459,17 +441,34 @@ export class MemoryIndexManager
             forceFtsOnly = true;
           }
         }
+
         const runGeneration = async (keywordOnly: boolean) => {
           // Reset must not overtake embeddings awaiting their final incremental writes.
           // All sync generations own the existing maintenance lease through cleanup.
           const dbPath = resolveUserPath(this.settings.store.databasePath);
           const lock = await waitForMemoryReindexLock(dbPath, { waitForActive: true });
           try {
+            // A preceding generation may have replaced the index while this sync waited.
+            try {
+              await this.publishedDatabase.refreshFacts();
+            } catch (error) {
+              if (params?.force && !hasTargetedSessionSyncParams(params)) {
+                this.markFailedFullReindexRetry({
+                  memory: this.sources.has("memory"),
+                  sessions: this.sources.has("sessions"),
+                });
+                this.recordFullReindexFailure(this.provider !== null);
+              }
+              throw error;
+            }
             await this.publishedDatabase.closePublicationWorker();
             this.beginSyncProviderGeneration({ forceFtsOnly: keywordOnly });
             try {
-              await this.runSync(params).then(
-                () => this.publishedDatabase.closePublicationWorker(),
+              return await this.runSync(params).then(
+                async (syncOutcome) => {
+                  await this.publishedDatabase.closePublicationWorker();
+                  return syncOutcome;
+                },
                 async (error: unknown) => {
                   const [cleanup] = await Promise.allSettled([
                     this.publishedDatabase.closePublicationWorker(),
@@ -492,12 +491,10 @@ export class MemoryIndexManager
           }
         };
         try {
-          await runGeneration(forceFtsOnly);
+          outcome = await runGeneration(forceFtsOnly);
         } catch (err) {
           const canDegrade =
-            this.providerRequirement.mode === "optional" &&
-            (options?.allowEmbeddingBootstrapFallback || hadBootstrapFailure) &&
-            isMemoryEmbeddingOperationError(err);
+            this.providerRequirement.mode === "optional" && isMemoryEmbeddingOperationError(err);
           if (!canDegrade) {
             throw err;
           }
@@ -506,9 +503,13 @@ export class MemoryIndexManager
             retainProvider: this.provider !== null,
             provider: failedProvider,
           });
+          if (!options?.allowEmbeddingBootstrapFallback && !hadBootstrapFailure) {
+            throw err;
+          }
           forceFtsOnly = true;
-          await runGeneration(true);
+          outcome = await runGeneration(true);
         }
+
         if (
           hadBootstrapFailure &&
           !forceFtsOnly &&
@@ -519,87 +520,167 @@ export class MemoryIndexManager
           this.clearEmbeddingBootstrapFailureAfterRecovery();
         }
       });
-    this.syncing = this.syncOutcomes.track(run, true).finally(() => {
+      return outcome;
+    };
+    this.syncing = this.syncOutcomes.track(run).finally(() => {
+      this.setSyncBackground(false);
       this.syncing = null;
     });
     return this.syncing;
   }
 
+  /** @deprecated Use statusAsync. Final compatibility day: 2026-12-31. Removal in the first January 2027 stable release. */
   status(): MemoryProviderStatus {
+    warnPluginSdkDeprecation({
+      family: "memory-status",
+      method: "MemorySearchManager.status",
+      replacement: "MemorySearchManager.statusAsync",
+    });
     if (this.closing || this.closed) {
       throw new Error("Memory index manager is closed");
     }
-    return this.withPublishedDatabase(() => this.publishedStatus());
+    if (this.database.admission?.engine === "postgres") {
+      return this.publishedStatus();
+    }
+    return this.withPublishedDatabase(() =>
+      this.publishedStatus(
+        collectMemoryStatusSnapshot(
+          this.database.hasIndex ? this.db : undefined,
+          resolveUserPath(this.settings.store.databasePath),
+          this.statusQuery(),
+        ),
+      ),
+    );
   }
 
-  private publishedStatus(): MemoryProviderStatus {
-    if (this.embeddingBootstrapFailure) {
+  statusAsync(options?: { includeCounts?: boolean }): Promise<MemoryProviderStatus> {
+    return this.withManagerOperation(async () => {
+      if (options?.includeCounts === false) {
+        return this.publishedStatus();
+      }
+      const { agentId, path: databasePath } = this.publishedDatabase.writeOptions ?? {};
+      if (!agentId || !databasePath) {
+        throw new Error("Memory status requires its captured database target");
+      }
+      const snapshot = await runMemoryStatus({ agentId, databasePath }, this.statusQuery());
+      return this.publishedStatus(await this.withStatusRefusalIdentity(snapshot));
+    });
+  }
+
+  private statusQuery() {
+    return {
+      sources: Array.from(this.sources),
+      cacheEnabled: this.cache.enabled,
+      includeStorage: this.sourceInspections.size > 0,
+    };
+  }
+
+  private publishedStatus(
+    snapshot?: ReturnType<typeof collectMemoryStatusSnapshot>,
+  ): MemoryProviderStatus {
+    const aggregateState = snapshot?.aggregate;
+    // A current recorded refusal means search runs keyword-only, as after a bootstrap failure.
+    const refusal = this.projectStatusEmbeddingRefusal(snapshot?.embeddingRefusal);
+    const keywordOnly = Boolean(this.embeddingBootstrapFailure || (refusal && !this.provider));
+    if (keywordOnly) {
       this.refreshKeywordFallbackIndexIdentity();
     } else {
       this.refreshIndexIdentityDirty({
         providerKeyKnown: this.providerInitialized,
       });
     }
-    const status = collectPublishedMemoryStatus(
-      {
-        activeBackgroundSearchSyncs: () => this.activeBackgroundSearchSyncs,
-        automaticRebuildNotice: () => this.automaticRebuildNotice,
-        batch: () => this.batch,
-        batchFailure: () => this.batchFailure,
-        batchFailureLimit: () => this.batchFailureLimit,
-        cache: () => this.cache,
-        database: () => this.database,
-        db: () => this.db,
-        dirty: () => this.dirty,
-        embeddingBootstrapFailure: () => this.embeddingBootstrapFailure,
-        fallbackFrom: () => this.fallbackFrom,
-        fallbackReason: () => this.fallbackReason,
-        fts: () => this.fts,
-        indexIdentityDirty: () => this.indexIdentityDirty,
-        indexIdentityState: () => this.indexIdentityState,
-        memoryWatcherHealth: () => this.memoryWatcherHealth,
-        provider: () => this.provider,
-        providerInitialized: () => this.providerInitialized,
-        providerLifecycle: () => this.providerLifecycle,
-        providerUnavailableReason: () => this.providerUnavailableReason,
-        sessionsDirty: () => this.sessionsDirty,
-        settings: () => this.settings,
-        sourceInspections: () => this.sourceInspections,
-        sources: () => this.sources,
-        syncOutcomes: () => this.syncOutcomes,
-        syncing: () => this.syncing,
-        vector: () => this.vector,
-        workspaceDir: () => this.workspaceDir,
+    // Status projects the effective keyword-only search mode while degraded.
+    // Sync generations still snapshot this.provider so recovery can rebuild vectors.
+    const providerInfo = resolveStatusProviderInfo({
+      provider: keywordOnly ? null : this.provider,
+      providerInitialized: keywordOnly ? true : this.providerInitialized,
+      requestedProvider: this.settings.provider,
+      resolveConfiguredModel: () =>
+        this.resolveConfiguredIndexIdentity()?.provider.model || this.settings.model,
+    });
+    // A shadow reindex can retire the provider without changing the published store's probe.
+    const activeSemanticProbe = this.provider ? this.vector.semanticAvailable : undefined;
+    const semanticAvailable = providerInfo.searchMode === "fts-only" ? false : activeSemanticProbe;
+    return {
+      backend: "builtin",
+      files: aggregateState?.files,
+      chunks: aggregateState?.chunks,
+      dirty:
+        this.dirty ||
+        this.sessionsDirty ||
+        this.indexIdentityDirty ||
+        this.sessionBackgroundIndexing ||
+        this.syncing !== null ||
+        this.activeBackgroundCleanup.size > 0,
+      lastSyncError: this.syncOutcomes.lastError,
+      workspaceDir: this.workspaceDir,
+      dbPath: this.settings.store.databasePath,
+      storage: snapshot?.storage,
+      provider: providerInfo.provider,
+      model: providerInfo.model,
+      requestedProvider: this.settings.provider,
+      sources: Array.from(this.sources),
+      extraPaths: this.settings.extraPaths,
+      sourceCounts: aggregateState?.sourceCounts.map((entry) =>
+        Object.assign(entry, this.sourceInspections.get(entry.source) ?? {}),
+      ),
+      cache: this.cache.enabled
+        ? {
+            enabled: true,
+            entries: snapshot?.cacheEntries,
+            maxEntries: this.cache.maxEntries,
+          }
+        : { enabled: false, maxEntries: this.cache.maxEntries },
+      fts: {
+        enabled: this.fts.enabled,
+        available: this.fts.available,
+        error: this.fts.loadError,
       },
-      {
-        buildSourceFilter: () => this.buildSourceFilter(),
-        hasSemanticChunks: () => this.hasSemanticChunks(),
-        resolveConfiguredIndexIdentity: () => this.resolveConfiguredIndexIdentity(),
+      fallback: this.fallbackReason
+        ? { from: this.fallbackFrom ?? "local", reason: this.fallbackReason }
+        : undefined,
+      vector: {
+        enabled: this.vector.enabled,
+        index: this.database.facts.vectorState,
+        storeAvailable: this.vector.available ?? undefined,
+        semanticAvailable,
+        available: semanticAvailable,
+        extensionPath: this.vector.extensionPath,
+        loadError: this.vector.loadError,
+        dims: this.vector.dims,
       },
-    );
-    if (status.batch) {
-      status.batch.submissionQuarantine = this.readBatchSubmissionQuarantineStatus();
-    }
-    return status;
+      batch: {
+        ...this.batch,
+        failures: this.batchFailure.count,
+        limit: this.batchFailureLimit,
+        lastError: this.batchFailure.lastError,
+        lastProvider: this.batchFailure.lastProvider,
+      },
+      custom: {
+        watcher: this.memoryWatcherHealth,
+        llamaCppRuntime: getLocalEmbeddingRuntimeFacts(this.provider),
+        searchMode: providerInfo.searchMode,
+        providerState: this.providerLifecycle,
+        providerUnavailableReason: this.providerUnavailableReason,
+        indexIdentity: this.indexIdentityState,
+        automaticRebuildNotice: this.automaticRebuildNotice,
+        embeddingRefusal: refusal,
+      },
+    };
   }
 
   async close(): Promise<void> {
-    const existingClose = this.closePromise;
-    if (existingClose) {
-      await existingClose;
-      return;
+    if (this.closePromise) {
+      return this.closePromise;
     }
-    const closeOperation = this.withPublishedDatabase(() =>
+    this.closePromise = this.withPublishedDatabase(() =>
       this.publishedDatabaseReleased ? this.retryFailedClose() : this.closeOnce(),
     );
-    this.closePromise = closeOperation;
     try {
-      await closeOperation;
+      await this.closePromise;
       this.managerRegistry.deleteIfCurrent(this.cacheKey, this);
     } catch (err) {
-      if (this.closePromise === closeOperation) {
-        this.closePromise = null;
-      }
+      this.closePromise = null;
       throw err;
     }
   }
@@ -608,6 +689,7 @@ export class MemoryIndexManager
     const errors: unknown[] = [];
     // A retained observer failure must not strand independently owned resources.
     await this.closeWatchResources().catch((error: unknown) => errors.push(error));
+    await this.discardReindex().catch((error: unknown) => errors.push(error));
     const retirementErrors = await this.drainPendingProviderRetirements();
     if (this.providersPendingRetirement.size > 0) {
       errors.push(toErrorObject(retirementErrors.at(-1), "Embedding provider retirement failed"));
@@ -630,9 +712,9 @@ export class MemoryIndexManager
   }
 
   private async closeOnce(): Promise<void> {
-    this.closing = true;
+    this.beginClosing();
+    searchMaintenance.abortMemorySearchMaintenance(this);
     this.sessionSyncQueue.clear();
-    this.abortEmbeddingBatches();
     await this.awaitManagerIdle();
     this.closed = true;
     const pendingProviderInit = this.providerInitPromise;
@@ -646,4 +728,19 @@ export class MemoryIndexManager
     await this.syncing?.catch(reportPendingWorkError);
     await this.retryFailedClose();
   }
+}
+
+// Provider layers depend on registry contracts; concrete assembly stays with this manager.
+const managerRegistryStore = createPluginRuntimeStore<MemoryManagerRegistry<MemoryIndexManager>>({
+  key: "memory-core:manager-registry",
+  errorMessage: "Memory manager registry is not initialized",
+});
+
+export function getMemoryIndexManagerRegistry(): MemoryManagerRegistry<MemoryIndexManager> {
+  let registry = managerRegistryStore.tryGetRuntime();
+  if (!registry) {
+    registry = new MemoryManagerRegistry(getMemoryManagerLifecycle());
+    managerRegistryStore.setRuntime(registry);
+  }
+  return registry;
 }

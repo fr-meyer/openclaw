@@ -1,10 +1,17 @@
 import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
+import { readAgentDatabaseReadAdmissionRefusal } from "../../state/agent-database-admission.js";
+import { isSameOpenClawAgentDatabasePath } from "../../state/openclaw-agent-db.paths.js";
+import { resolveOpenClawStateSqlitePath } from "../../state/openclaw-state-db.paths.js";
 import { cloneAuthProfileStore } from "./clone.js";
 import { reportCommittedInlineAuthFailure } from "./constants.js";
 import { observeCachedCanonicalAuthProfileCredentials } from "./credential-observation.js";
 import { assertAuthProfileMigrationStateAtDatabasePath } from "./legacy-source-diagnostic.js";
 import { resolveRuntimeStoreKey } from "./mutation-lineage.js";
+import {
+  getPreparedSharedAuthStoreOwnership,
+  getSharedAuthStoreOwnershipAtPath,
+} from "./path-resolve.js";
 import { buildPersistedAuthProfileSecretsStore, mergeAuthProfileStores } from "./persisted.js";
 import {
   captureRuntimeAuthProfileLegacyCandidates,
@@ -19,6 +26,7 @@ import {
   type RuntimeAuthSharedOwner,
 } from "./runtime-snapshot-owner.js";
 import type { FreshSharedAuthStoreHandoff } from "./shared-store-bootstrap.js";
+import { resolveAuthProfileDatabaseOwnerId } from "./sqlite.js";
 import type { AuthProfileStore, AuthProfileStoreOwner, RuntimeAuthProfileStore } from "./types.js";
 
 export type OwnedRuntimeSnapshot = {
@@ -33,7 +41,6 @@ export type SharedAuthProfileStoreMutation = {
   stateChanged: boolean;
   selectionChanged?: boolean;
   profileIds: Iterable<string>;
-  oauthRefreshClaimIds?: ReadonlyMap<string, string | undefined>;
 };
 
 /** Retain overlays while preparing snapshots for the acknowledged shared-owner handoff. */
@@ -159,14 +166,21 @@ export function createRuntimeAuthProfileSnapshotSelection(
       const workerProfiles = buildPersistedAuthProfileSecretsStore(store).profiles;
       const publishedProfiles = buildPersistedAuthProfileSecretsStore(published).profiles;
       let usageStats: AuthProfileStore["usageStats"];
-      for (const [profileId, credential] of Object.entries(workerProfiles)) {
-        if (!isDeepStrictEqual(credential, publishedProfiles[profileId])) {
+      const profileIds = new Set([
+        ...Object.keys(workerProfiles),
+        ...Object.keys(store.usageStats ?? {}).filter((id) => id.startsWith("inline-api-key:")),
+        ...Object.keys(published.usageStats ?? {}).filter((id) => id.startsWith("inline-api-key:")),
+      ]);
+      for (const profileId of profileIds) {
+        if (!isDeepStrictEqual(workerProfiles[profileId], publishedProfiles[profileId])) {
           continue;
         }
         // A cleared local profile must not inherit a different owner's same-id block.
         const usageOwner =
           published.profiles[profileId] === requested?.profiles[profileId] ? requested : inherited;
-        const usage = usageOwner?.usageStats?.[profileId];
+        const usage = profileId.startsWith("inline-api-key:")
+          ? published.usageStats?.[profileId]
+          : usageOwner?.usageStats?.[profileId];
         if (isDeepStrictEqual(store.usageStats?.[profileId], usage)) {
           continue;
         }
@@ -187,9 +201,127 @@ export function createRuntimeAuthProfileSnapshotSelection(
     };
   }
 
+  /** Reads a cloned runtime auth profile store snapshot for an agent dir. */
+  function getRuntimeAuthProfileStoreSnapshotCore(
+    agentDir?: string,
+  ): RuntimeAuthProfileStore | undefined {
+    if (!agentDir && !getPreparedSharedAuthStoreOwnership(process.env)) {
+      return undefined;
+    }
+    return getRuntimeAuthProfileStoreSnapshotAtDatabasePath(resolveRuntimeStoreKey(agentDir));
+  }
+
+  function getRuntimeAuthProfileStoreSnapshotAtDatabasePath(
+    databasePath: string,
+  ): RuntimeAuthProfileStore | undefined {
+    const store = snapshots.get(databasePath)?.store;
+    if (store) {
+      observeCachedCanonicalAuthProfileCredentials(store.profiles);
+    }
+    return store ? cloneAuthProfileStore(store) : undefined;
+  }
+
+  /**
+   * Reads the effective prepared auth store without falling back to persisted storage.
+   * Lifecycle consumers use this after auth publication so request paths never reopen SQLite.
+   */
+  function getPreparedRuntimeAuthProfileStoreSnapshotCore(
+    agentDir?: string,
+    inheritedAuthDir?: string,
+    env?: NodeJS.ProcessEnv,
+  ): RuntimeAuthProfileStore | undefined {
+    if (
+      (!agentDir || !inheritedAuthDir) &&
+      !getPreparedSharedAuthStoreOwnership(env ?? process.env)
+    ) {
+      return undefined;
+    }
+    return readPreparedSnapshot(
+      resolveRuntimeStoreKey(inheritedAuthDir, env),
+      resolveRuntimeStoreKey(agentDir, env),
+      agentDir ? resolveAuthProfileDatabaseOwnerId(agentDir) : undefined,
+      env,
+    );
+  }
+
+  function prepareRuntimeAuthProfileStoreSnapshotReader(
+    agentDir: string,
+    resolveInheritedAuthDir: () => string | undefined,
+    env: NodeJS.ProcessEnv,
+  ): () => RuntimeAuthProfileStore | undefined {
+    const stateKey = resolveOpenClawStateSqlitePath(env);
+    const ownershipKey = path.resolve(stateKey);
+    let requestedKey: string | undefined;
+    let agentId: string | undefined;
+    let inheritedKey: string | undefined;
+    return () => {
+      const ownership = getSharedAuthStoreOwnershipAtPath(ownershipKey);
+      if (!ownership) {
+        return undefined;
+      }
+      return readPreparedSnapshot(
+        ownership.location === "legacy-main"
+          ? (inheritedKey ??= resolveRuntimeStoreKey(resolveInheritedAuthDir(), env))
+          : stateKey,
+        (requestedKey ??= resolveRuntimeStoreKey(agentDir, env)),
+        (agentId ??= resolveAuthProfileDatabaseOwnerId(agentDir)),
+        env,
+      );
+    };
+  }
+
+  function readPreparedSnapshot(
+    inheritedKey: string,
+    requestedKey: string,
+    agentId: string | undefined,
+    env?: NodeJS.ProcessEnv,
+  ): RuntimeAuthProfileStore | undefined {
+    if (agentId !== undefined) {
+      const refusal = readAgentDatabaseReadAdmissionRefusal(agentId, { env });
+      if (
+        refusal?.paths.some((pathname) => isSameOpenClawAgentDatabasePath(pathname, requestedKey))
+      ) {
+        return undefined;
+      }
+    }
+    const inherited = getRuntimeAuthProfileStoreSnapshotAtDatabasePath(inheritedKey);
+    if (requestedKey === inheritedKey) {
+      return inherited;
+    }
+    const requested = getRuntimeAuthProfileStoreSnapshotAtDatabasePath(requestedKey);
+    // With no agent, the shared snapshot wins without merging the inherited store.
+    if (agentId !== undefined && inherited && requested) {
+      return mergeAuthProfileStores(inherited, requested, {
+        preserveBaseRuntimeExternalProfiles: true,
+      });
+    }
+    if (agentId !== undefined && !requested && inherited) {
+      // The shared snapshot owns its order; this agent has no local override to reset.
+      return { ...inherited, runtimeLocalOrderProviderIds: [] };
+    }
+    return requested ?? inherited;
+  }
+
+  /** Checks the owned profile keys without copying private credential data out of the owner. */
+  function hasRuntimeAuthProfileStoreSource(agentDir?: string, env?: NodeJS.ProcessEnv): boolean {
+    const store = snapshots.get(resolveRuntimeStoreKey(agentDir, env))?.store;
+    return Boolean(store && Object.keys(store.profiles).length > 0);
+  }
+
+  /** Returns true when requested or main runtime snapshots contain profiles. */
+  function hasAnyRuntimeAuthProfileStoreSource(agentDir?: string): boolean {
+    return (
+      hasRuntimeAuthProfileStoreSource(agentDir) ||
+      (Boolean(agentDir) && hasRuntimeAuthProfileStoreSource())
+    );
+  }
+
   return {
     /** Newer incremental views can still omit this write; discard matching owner views on failure. */
-    invalidateRuntimeAuthProfileStoreSnapshotsForOwner: (owner: AuthProfileStoreOwner) => {
+    invalidateRuntimeAuthProfileStoreSnapshotsForOwner: (
+      owner: AuthProfileStoreOwner,
+      isCurrent?: (databasePath: string) => boolean,
+    ) => {
       const targets = [
         {
           databasePath: owner.databasePath,
@@ -204,6 +336,9 @@ export function createRuntimeAuthProfileSnapshotSelection(
       ];
       for (const target of targets) {
         try {
+          if (isCurrent && !isCurrent(target.databasePath)) {
+            continue;
+          }
           const entry = snapshots.get(target.databasePath);
           if (!entry || runtimeAuthProfileSnapshotSharesOwner(entry.owner, owner)) {
             invalidate(target.databasePath, target.agentDir);
@@ -214,6 +349,12 @@ export function createRuntimeAuthProfileSnapshotSelection(
       }
     },
     createPreparedRuntimeAuthProfileUsageReader,
+    getRuntimeAuthProfileStoreSnapshotCore,
+    getRuntimeAuthProfileStoreSnapshotAtDatabasePath,
+    getPreparedRuntimeAuthProfileStoreSnapshotCore,
+    prepareRuntimeAuthProfileStoreSnapshotReader,
+    hasRuntimeAuthProfileStoreSource,
+    hasAnyRuntimeAuthProfileStoreSource,
     getOwnedRuntimeAuthProfileStoreSnapshotAtDatabasePath: (databasePath: string) => {
       const entry = snapshots.get(databasePath);
       if (entry) {

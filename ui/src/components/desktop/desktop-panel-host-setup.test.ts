@@ -2,14 +2,17 @@
 
 import type { EnvironmentSummary } from "@openclaw/gateway-protocol";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { waitForSolid } from "../../test-helpers/solid-settle.ts";
 import type { DesktopClient } from "./desktop-client.ts";
 import {
   createConnectionHandle,
   createGatewayClient,
   createPanel,
+  mountPanel,
+  updatePanel,
 } from "./desktop-panel.test-support.ts";
 
-const UNAVAILABLE = "The requested desktop is unavailable. Retry when the machine is ready.";
+const UNAVAILABLE = "This desktop is unavailable. Try again when the device is ready.";
 const ENABLE = "Enable desktop access in OpenClaw";
 const gatewayHost: EnvironmentSummary = {
   id: "gateway",
@@ -26,6 +29,8 @@ async function mount(
   environment: EnvironmentSummary,
   desktopSetup: { state: string } | Error,
   canPatch: boolean,
+  alternatives: EnvironmentSummary[] = [],
+  documentMode = false,
 ) {
   let current: EnvironmentSummary = environment;
   const runtimeConfig = {
@@ -37,40 +42,45 @@ async function mount(
       return true;
     }),
   };
-  const request = vi.fn(async (method: string, params?: { includeDesktopSetup?: boolean }) => {
-    if (method === "environments.status") {
-      return current;
-    }
-    if (method === "environments.list") {
-      if (desktopSetup instanceof Error) {
-        throw desktopSetup;
+  const request = vi.fn(
+    async (method: string, params?: { includeDesktopSetup?: boolean; environmentId?: string }) => {
+      if (method === "environments.status") {
+        return alternatives.find((entry) => entry.id === params?.environmentId) ?? current;
       }
-      return {
-        environments: [params?.includeDesktopSetup ? { ...current, desktopSetup } : current],
-      };
-    }
-    return observed;
-  });
+      if (method === "environments.list") {
+        if (desktopSetup instanceof Error) {
+          throw desktopSetup;
+        }
+        return {
+          environments: [
+            params?.includeDesktopSetup ? { ...current, desktopSetup } : current,
+            ...alternatives,
+          ],
+        };
+      }
+      return observed;
+    },
+  );
   const gateway = createGatewayClient(request);
   const connect = vi.fn(async (connection: Parameters<DesktopClient["connect"]>[0]) => {
     connection.onConnect?.();
     return createConnectionHandle();
   });
   const panel = createPanel();
-  Object.assign(panel, {
+  updatePanel(panel, {
     client: gateway.client,
     available: true,
-    embedded: true,
+    embedded: !documentMode,
     presented: true,
     sessionKey: "agent:main:local",
+    documentMode,
     requestedSource: environment.id,
     desktopClientFactory: () => ({ connect }),
     runtimeConfig,
   });
-  document.body.append(panel);
-  await panel.updateComplete;
+  await mountPanel(panel);
   const button = (name: string) =>
-    Array.from(panel.renderRoot.querySelectorAll("button")).find(
+    Array.from(panel.querySelectorAll("button")).find(
       (entry) => (entry.getAttribute("aria-label") ?? entry.textContent)?.trim() === name,
     );
   return {
@@ -89,31 +99,60 @@ const observeHost = (request: ReturnType<typeof vi.fn>) =>
   );
 
 describe("Desktop host setup guidance", () => {
+  it.each([true, false])(
+    "keeps usable alternatives beside host setup without config writes (can patch: %s)",
+    async (canPatch) => {
+      const alternative: EnvironmentSummary = {
+        id: "node:workstation",
+        type: "node",
+        status: "available",
+        desktop: true,
+      };
+      const { panel, request, connect, button, runtimeConfig } = await mount(
+        gatewayHost,
+        { state: "ready" },
+        canPatch,
+        [alternative],
+        true,
+      );
+      await waitForSolid(() => expect(panel.textContent).toContain("Screen Sharing is available"));
+      expect(button(ENABLE)?.disabled).toBe(!canPatch);
+      expect(button("Connect")).toBeDefined();
+      expect(connect).not.toHaveBeenCalled();
+      expect(runtimeConfig.patch).not.toHaveBeenCalled();
+
+      button("Connect")?.click();
+      await waitForSolid(() => expect(connect).toHaveBeenCalledOnce());
+      expect(request).toHaveBeenCalledWith("desktop.observe", {
+        source: { kind: "node", nodeId: "workstation" },
+        control: false,
+      });
+      expect(runtimeConfig.patch).not.toHaveBeenCalled();
+    },
+  );
+
   it("offers to enable Host Desktop and connects afterwards", async () => {
     const { panel, request, connect, button, runtimeConfig } = await mount(
       gatewayHost,
       { state: "ready" },
       true,
     );
-    await vi.waitFor(() =>
-      expect(panel.renderRoot.textContent).toContain("Screen Sharing is available"),
+    await waitForSolid(() => expect(panel.textContent).toContain("Screen Sharing is available"));
+    expect(panel.textContent).toContain(
+      "Desktop access is off on the computer running OpenClaw. This panel connects to that computer, not the device running your browser.",
     );
-    expect(panel.renderRoot.textContent).toContain(
-      "Desktop access is not enabled on the Gateway host.",
+    expect(panel.textContent).toContain(
+      "Enable it to view and control the screen of the machine running your Gateway.",
     );
-    expect(panel.renderRoot.textContent).toContain("shares the Gateway host's screen");
-    expect(panel.renderRoot.textContent).toContain(
-      "Enable desktop access to view and control the Gateway host in OpenClaw.",
-    );
-    expect(panel.renderRoot.textContent).toContain("macOS user account on the Gateway host");
-    expect(panel.renderRoot.textContent).toContain("Applies without restarting the Gateway.");
-    expect(panel.renderRoot.textContent).toContain("reachable from other devices on your network");
-    expect(panel.renderRoot.textContent).not.toContain(UNAVAILABLE);
+    expect(panel.textContent).toContain("macOS account on the Gateway host");
+    expect(panel.textContent).toContain("Applies without restarting the Gateway.");
+    expect(panel.textContent).toContain("accessible to other devices on your network");
+    expect(panel.textContent).not.toContain(UNAVAILABLE);
     expect(request).toHaveBeenCalledWith("environments.list", { includeDesktopSetup: true });
     expect(connect).not.toHaveBeenCalled();
 
     button(ENABLE)?.click();
-    await vi.waitFor(() => expect(connect).toHaveBeenCalledOnce());
+    await waitForSolid(() => expect(connect).toHaveBeenCalledOnce());
     expect(runtimeConfig.patch).toHaveBeenCalledOnce();
     expect(runtimeConfig.patch).toHaveBeenCalledWith(
       expect.objectContaining({ raw: { desktop: { host: { enabled: true } } } }),
@@ -127,41 +166,33 @@ describe("Desktop host setup guidance", () => {
       { state: "needs-server" },
       false,
     );
-    await vi.waitFor(() =>
-      expect(panel.renderRoot.textContent).toContain("Turn on Screen Sharing"),
+    await waitForSolid(() => expect(panel.textContent).toContain("Turn on Screen Sharing"));
+    expect(panel.textContent).toContain("On the Gateway Mac, open System Settings");
+    expect(panel.textContent).toContain(
+      "allow the macOS account you’ll sign in with to Observe and Control",
     );
-    expect(panel.renderRoot.textContent).toContain("On the Gateway host Mac, open System Settings");
-    expect(panel.renderRoot.textContent).toContain(
-      "allow the Gateway host account to Observe and Control",
-    );
-    expect(panel.renderRoot.textContent).not.toContain("On this Mac");
-    expect(panel.renderRoot.textContent).toContain("reachable from other devices on your network");
-    expect(panel.renderRoot.textContent).not.toContain(UNAVAILABLE);
+    expect(panel.textContent).not.toContain("On this Mac");
+    expect(panel.textContent).toContain("accessible to other devices on your network");
+    expect(panel.textContent).not.toContain(UNAVAILABLE);
     expect(button(ENABLE)).toBeUndefined();
     expect(connect).not.toHaveBeenCalled();
 
     enable();
     button("Check again")?.click();
-    await vi.waitFor(() => expect(connect).toHaveBeenCalledOnce());
+    await waitForSolid(() => expect(connect).toHaveBeenCalledOnce());
     expect(observeHost(request)).toHaveLength(1);
   });
 
   it("points to an administrator when this connection cannot patch config", async () => {
     const linuxHost = { ...gatewayHost, platform: "linux" };
     const { panel, button } = await mount(linuxHost, { state: "ready" }, false);
-    await vi.waitFor(() =>
-      expect(panel.renderRoot.textContent).toContain("A desktop is available"),
+    await waitForSolid(() => expect(panel.textContent).toContain("A desktop is available"));
+    expect(panel.textContent).toContain("The desktop server uses its own password.");
+    expect(panel.textContent).toContain(
+      "The desktop server may also be accessible to other devices on your network.",
     );
-    expect(panel.renderRoot.textContent).toContain(
-      "desktop server on the Gateway host uses its own password",
-    );
-    expect(panel.renderRoot.textContent).toContain(
-      "The desktop server may be reachable from other devices on your network.",
-    );
-    expect(panel.renderRoot.textContent).toContain(
-      "A Gateway administrator can enable desktop access.",
-    );
-    expect(panel.renderRoot.textContent).not.toContain(UNAVAILABLE);
+    expect(panel.textContent).toContain("A Gateway administrator must enable desktop access.");
+    expect(panel.textContent).not.toContain(UNAVAILABLE);
     expect(button(ENABLE)?.disabled).toBe(true);
     expect(button("Check again")).toBeDefined();
   });
@@ -173,9 +204,9 @@ describe("Desktop host setup guidance", () => {
       status: "available",
     };
     const { panel, request, button } = await mount(workstation, { state: "ready" }, true);
-    await vi.waitFor(() => expect(panel.renderRoot.textContent).toContain(UNAVAILABLE));
+    await waitForSolid(() => expect(panel.textContent).toContain(UNAVAILABLE));
     expect(button("Retry")).toBeDefined();
-    expect(panel.renderRoot.textContent).not.toContain("Screen Sharing");
+    expect(panel.textContent).not.toContain("Screen Sharing");
     expect(request.mock.calls.some(([, params]) => params && "includeDesktopSetup" in params)).toBe(
       false,
     );
@@ -189,20 +220,54 @@ describe("Desktop host setup guidance", () => {
     );
     runtimeConfig.patch.mockResolvedValueOnce(false);
     runtimeConfig.state.lastError = "Config write rejected.";
-    await vi.waitFor(() => expect(button(ENABLE)).toBeDefined());
+    await waitForSolid(() => expect(button(ENABLE)).toBeDefined());
     button(ENABLE)?.click();
-    await vi.waitFor(() =>
-      expect(panel.renderRoot.querySelector('[role="alert"]')?.textContent).toBe(
-        "Config write rejected.",
-      ),
+    await waitForSolid(() =>
+      expect(panel.querySelector('[role="alert"]')?.textContent).toBe("Config write rejected."),
     );
     expect(button(ENABLE)?.disabled).toBe(false);
     expect(connect).not.toHaveBeenCalled();
   });
 
-  it("keeps the generic notice when the setup check fails", async () => {
+  it("keeps the unavailable message and Retry in the same status", async () => {
     const { panel, button } = await mount(gatewayHost, new Error("setup check failed"), true);
-    await vi.waitFor(() => expect(panel.renderRoot.textContent).toContain(UNAVAILABLE));
-    expect(button("Retry")).toBeDefined();
+    await waitForSolid(() => expect(panel.textContent).toContain(UNAVAILABLE));
+    expect(button("Retry")?.closest('[role="status"]')?.textContent).toContain(UNAVAILABLE);
+    expect(panel.querySelectorAll(".desktop-note")).toHaveLength(0);
+  });
+
+  it("checks the session source before showing connection controls", async () => {
+    const { panel, request, connect, button, enable } = await mount(
+      gatewayHost,
+      new Error("setup check failed"),
+      true,
+    );
+    await waitForSolid(() => expect(panel.textContent).toContain(UNAVAILABLE));
+    const pending = Promise.withResolvers<typeof gatewayHost>();
+    request.mockImplementationOnce(async () => pending.promise);
+    const retry = button("Retry")!;
+    retry.focus();
+    retry.click();
+    await waitForSolid(() => expect(panel.textContent).toContain("Loading desktop sources"));
+    expect(panel.textContent).not.toContain(UNAVAILABLE);
+    expect(panel.textContent).not.toContain("Connecting to desktop");
+    expect(button("Retry")).toBeUndefined();
+    expect(button("Disconnect")).toBe(retry);
+    expect(document.activeElement).toBe(retry);
+    pending.reject(new Error("Synthetic inventory interruption"));
+    await waitForSolid(() =>
+      expect(button("Retry")?.closest('[role="status"]')?.textContent).toContain(
+        "Synthetic inventory interruption",
+      ),
+    );
+    expect(button("Retry")).toBe(retry);
+    expect(document.activeElement).toBe(retry);
+    expect(panel.textContent).not.toContain("Desktop disconnected");
+    expect(connect).not.toHaveBeenCalled();
+    enable();
+    button("Retry")?.click();
+    await waitForSolid(() => expect(connect).toHaveBeenCalledOnce());
+    expect(observeHost(request)[0]?.[1]).toMatchObject({ control: false });
+    expect(panel.querySelector('[role="alert"]')).toBeNull();
   });
 });

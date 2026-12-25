@@ -2,11 +2,15 @@ import { randomUUID } from "node:crypto";
 import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { resolveStateDir } from "../config/paths.js";
+import { requireNativeDatabaseFile } from "../infra/database-engine/physical-facts.js";
 import { formatErrorMessage } from "../infra/errors.js";
 import { writeTextAtomic } from "../infra/json-files.js";
 import { executeSqliteQuerySync, getNodeSqliteKysely } from "../infra/kysely-sync.js";
+import { isPostgresSqlConnection } from "../infra/sql-connection.js";
 import { isSqliteCorruptionError } from "../infra/sqlite-error-diagnostics.js";
 import { SQLITE_SIDECAR_SUFFIXES } from "../infra/sqlite-files.js";
+import { resolveSqliteInspectionSignal } from "../infra/sqlite-readonly-worker-context.js";
+import { invalidateSqliteSchemaFacts } from "../infra/sqlite-schema-facts.js";
 import { prepareSqliteReadOnlyLocation } from "../infra/sqlite-snapshot-source.js";
 import { normalizeAgentId } from "../routing/session-key.js";
 import { hasSqliteFileFamily } from "../state/agent-deletion-discovery.js";
@@ -15,6 +19,7 @@ import {
   recordAgentDeletionRecoveryHolds,
 } from "../state/agent-deletion-journal-recovery.js";
 import { readAgentDeletionRecoveryHolds } from "../state/agent-deletion-journal-recovery.kernel.js";
+import { invalidateAgentDeletionJournalStatus } from "../state/agent-deletion-journal-status.js";
 import {
   parseCleanupPaths,
   readAgentDeletionJournalInDatabase,
@@ -27,7 +32,7 @@ import { createOpenClawAgentDatabasePathMatcher } from "../state/openclaw-agent-
 import { createAgentSchemaInspectionWorker } from "../state/openclaw-agent-schema-inspection-worker.js";
 import { getOpenClawDatabaseMaintenanceScope } from "../state/openclaw-state-db-async-lifecycle.js";
 import type { OpenClawStateDatabase } from "../state/openclaw-state-db-contract.js";
-import { withExistingOpenClawStateDatabaseReadOnly } from "../state/openclaw-state-db-readonly.js";
+import { withExistingOpenClawStateDatabaseArtifactPreservingReadOnlyAsync } from "../state/openclaw-state-db-readonly.js";
 import { tableExists } from "../state/openclaw-state-db-schema-helpers.js";
 import type { DB } from "../state/openclaw-state-db.generated.js";
 import { runOpenClawStateWriteTransaction } from "../state/openclaw-state-db.js";
@@ -36,11 +41,21 @@ import { isReservedSystemAgentId } from "../system-agent/agent-id.js";
 
 type JournalDatabase = Pick<OpenClawStateDatabase, "db" | "path">;
 
-function readRecoverySource(database: JournalDatabase) {
+/** The journal rows quarantine preserves; read-only, shared with Doctor's pending check. */
+export function readAgentDeletionJournalRecoverySource(database: JournalDatabase) {
+  // Recovery must inspect the damaged catalog instead of the runtime's admitted shape.
+  const db = database.db;
+  const postgres = isPostgresSqlConnection(db);
+  if (!postgres) {
+    invalidateSqliteSchemaFacts(db);
+  }
   const held = tableExists(database.db, "migration_sources")
     ? readAgentDeletionRecoveryHolds(database)
     : [];
   if (!tableExists(database.db, "agent_deletion_journal")) {
+    if (postgres) {
+      requireNativeDatabaseFile("postgres", "repair");
+    }
     return { missing: true, rows: [], invalid: [], held };
   }
   const rows = executeSqliteQuerySync(
@@ -65,6 +80,9 @@ function readRecoverySource(database: JournalDatabase) {
       return true;
     }
   });
+  if (postgres && invalid.length > 0) {
+    requireNativeDatabaseFile("postgres", "repair");
+  }
   return { missing: false, rows, invalid, held };
 }
 
@@ -75,7 +93,12 @@ export async function quarantineAgentDeletionJournal(params: {
   env: NodeJS.ProcessEnv;
 }): Promise<{ held: HeldAgentDatabase[]; archives: string[]; warnings: string[] } | undefined> {
   const { env } = params;
-  const source = withExistingOpenClawStateDatabaseReadOnly(readRecoverySource, { env }) ?? {
+  const signal = resolveSqliteInspectionSignal();
+  signal?.throwIfAborted();
+  const source = (await withExistingOpenClawStateDatabaseArtifactPreservingReadOnlyAsync(
+    readAgentDeletionJournalRecoverySource,
+    { env },
+  )) ?? {
     missing: true,
     rows: [],
     invalid: [],
@@ -105,13 +128,15 @@ export async function quarantineAgentDeletionJournal(params: {
             inspectOwnership: true,
             inspectEmptyStore: true,
           };
-          let inspection = await reader.inspect(input);
+          let inspection = await reader.inspect(input, signal);
           if (!inspection) {
             const snapshot = await prepareSqliteReadOnlyLocation(target.path, {
               preserveSourceArtifacts: true,
+              requireCleanup: true,
+              signal,
             });
             try {
-              inspection = await reader.inspect(input, undefined, snapshot.location);
+              inspection = await reader.inspect(input, signal, snapshot.location);
             } finally {
               if (!(await snapshot.cleanupAsync())) {
                 inspection = null;
@@ -122,6 +147,7 @@ export async function quarantineAgentDeletionJournal(params: {
             continue;
           }
         } catch {
+          signal?.throwIfAborted();
           // Unreadable or incompatible stores retain the same explicit recovery hold.
         }
       }
@@ -168,7 +194,10 @@ export async function quarantineAgentDeletionJournal(params: {
     );
   }
   const maintenance = getOpenClawDatabaseMaintenanceScope();
-  const assertCurrent = () => maintenance?.assertAdmission();
+  const assertCurrent = () => {
+    signal?.throwIfAborted();
+    maintenance?.assertAdmission();
+  };
   const archives: string[] = [];
   const warnings: string[] = [];
   const agentIds = new Set(held.map((target) => normalizeAgentId(target.agentId)));
@@ -218,7 +247,7 @@ export async function quarantineAgentDeletionJournal(params: {
   const remaining = runOpenClawStateWriteTransaction(
     (database) => {
       assertCurrent();
-      if (!isDeepStrictEqual(readRecoverySource(database), source)) {
+      if (!isDeepStrictEqual(readAgentDeletionJournalRecoverySource(database), source)) {
         throw new Error(
           "Agent deletion journal changed before quarantine; stores were left untouched.",
         );
@@ -233,6 +262,7 @@ export async function quarantineAgentDeletionJournal(params: {
             database.db,
             query.deleteFrom("agent_deletion_journal").where("agent_id", "=", row.agent_id),
           );
+          invalidateAgentDeletionJournalStatus(database.db, row.agent_id);
           continue;
         }
         executeSqliteQuerySync(
@@ -258,6 +288,7 @@ export async function quarantineAgentDeletionJournal(params: {
             })
             .where("agent_id", "=", row.agent_id),
         );
+        invalidateAgentDeletionJournalStatus(database.db, row.agent_id);
       }
       return recordAgentDeletionRecoveryHolds(database, held, {
         excludeMissingJournal: held.filter((target) =>

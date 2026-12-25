@@ -1,7 +1,7 @@
 import { execFileSync, spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, expect, it } from "vitest";
 import { assertLegacyOperatorCronOwners } from "../../scripts/e2e/lib/upgrade-survivor/legacy-operator-state.mjs";
 import { useAutoCleanupTempDirTracker } from "../helpers/temp-dir.js";
 
@@ -69,8 +69,8 @@ export async function loadCronStore(storePath) {
     writeFileSync(
       path.join(binDir, "getent"),
       `#!/bin/sh\nprintf 'fixture:x:1000:1000:Fixture:%s:/bin/sh\\n' "$FIXTURE_ACCOUNT_HOME"\n`,
+      { mode: 0o755 },
     );
-    chmodSync(path.join(binDir, "getent"), 0o755);
     writeFileSync(
       probePath,
       `#!${process.execPath}
@@ -190,7 +190,7 @@ if (args[0] === "config") {
   assert.equal(fs.existsSync(boot), process.env.OPENCLAW_UPGRADE_SURVIVOR_UPDATE_RESTART_MODE === "auto-auth");
   const sessions = read(path.join(state, "agents", "main", "sessions", "sessions.json"));
   assert.deepEqual(Object.values(sessions).map((entry) => entry.sessionId),
-    ["upgrade-main-session", "upgrade-direct-session", "upgrade-group-session"]);
+    ["upgrade-main-session", "upgrade-direct-session", "upgrade-group-session", "upgrade-policy-child"]);
   for (const entry of Object.values(sessions)) assert.equal(read(entry.sessionFile).id, entry.sessionId);
   assert.equal(read(path.join(state, "agents", "main", "sessions", "legacy-session.json")).id, "legacy-session");
   assert.equal(fs.existsSync(path.join(process.env.OPENCLAW_TEST_WORKSPACE_DIR, "IDENTITY.md")), true);
@@ -203,7 +203,9 @@ if (args[0] === "config") {
     let jobs;
     try { jobs = db.prepare("SELECT job_json FROM cron_jobs ORDER BY rowid").all().map(row => JSON.parse(row.job_json)); }
     finally { db.close(); }
-    assert.deepEqual(jobs.map((job) => job.id), ["cron-pre-cap", "cron-ownerless-cap", "cron-owner-session", "cron-encoded-account", "cron-agent-mismatch"]);
+    assert.deepEqual(jobs.map((job) => job.id), ["cron-pre-cap", "cron-ownerless-cap", "cron-owner-session", "cron-encoded-account", "cron-agent-mismatch", "cron-paused-one-shot"]);
+    assert.equal(jobs[5].enabled, false);
+    assert.deepEqual(jobs[5].schedule, { kind: "at", at: "2026-07-02T10:00:00.000Z" });
     assert.equal(jobs.every((job) => job.scheduledToolPolicy === undefined), true);
     assert.equal(fs.existsSync(path.join(state, "cron", "jobs.json")), false);
     if (process.env.OPENCLAW_UPGRADE_SURVIVOR_BASELINE_VERSION === "2026.6.34") {
@@ -216,13 +218,13 @@ if (args[0] === "config") {
   fs.writeFileSync(path.join(process.env.FIXTURE_ROOT, "updated"), "complete");
 }
 `,
+      { mode: 0o755 },
     );
-    chmodSync(probePath, 0o755);
     writeFileSync(
       path.join(binDir, "systemctl"),
       `#!/bin/sh\nexec "${process.execPath}" "$FIXTURE_PROBE" fixture-systemctl "$@"\n`,
+      { mode: 0o755 },
     );
-    chmodSync(path.join(binDir, "systemctl"), 0o755);
     const source = readFileSync("scripts/e2e/lib/upgrade-survivor/run.sh", "utf8");
     const phaseStart = source.indexOf("phase storage-preflight");
     const updatePhase = "phase update-candidate update_candidate";
@@ -311,47 +313,88 @@ const baselineJobs = [
   { id: "job-ops", name: "survivor-ops-owner", agentId: "ops" },
 ];
 
-function migratedJobs() {
-  return baselineJobs.map((job) => ({ ...job, effectiveAgentId: job.agentId ?? "main" }));
+type Owner = { agentId?: string; effectiveAgentId?: string | null };
+function migratedJobs(main: Owner = {}, ops: Owner = {}) {
+  return baselineJobs.map((job, index) => ({
+    ...job,
+    effectiveAgentId: job.agentId ?? "main",
+    ...(index === 0 ? main : ops),
+  }));
 }
+const withMaintenance = [
+  ...migratedJobs(),
+  { id: "heartbeat", name: "heartbeat-main", agentId: "main", effectiveAgentId: "main" },
+];
+it.each<[string, ReturnType<typeof migratedJobs>]>([
+  ["maintenance", withMaintenance],
+  ["pinned historical owner", migratedJobs({ agentId: "main" })],
+])("accepts %s alongside retained cron jobs", (_, jobs) => {
+  expect(() => assertLegacyOperatorCronOwners({ jobs }, { jobs: baselineJobs })).not.toThrow();
+});
+const ownerError = "cron owner unresolved or changed: survivor-default-owner";
 
-// These checks protect the lane's independent acceptance contract: merely
-// retaining cron rows must not conceal a lost effective owner after Doctor.
-describe("legacy operator cron acceptance", () => {
-  it("allows candidate maintenance jobs but rejects duplicated operator jobs", () => {
-    const jobs = [
-      ...migratedJobs(),
-      { id: "heartbeat", name: "heartbeat-main", agentId: "main", effectiveAgentId: "main" },
-    ];
-    expect(() => assertLegacyOperatorCronOwners({ jobs }, { jobs: baselineJobs })).not.toThrow();
-    jobs.push({ ...jobs[0]!, id: "duplicate-default" });
-    expect(() => assertLegacyOperatorCronOwners({ jobs }, { jobs: baselineJobs })).toThrow(
-      "cron job count changed",
-    );
-  });
-
-  it.each([undefined, "ops"])("rejects default-owner projection %s", (effectiveAgentId) => {
-    const jobs = migratedJobs();
-    Object.assign(jobs[0]!, { effectiveAgentId });
-    expect(() => assertLegacyOperatorCronOwners({ jobs }, { jobs: baselineJobs })).toThrow(
-      "cron owner unresolved or changed: survivor-default-owner",
-    );
-  });
-
-  it("accepts Doctor pinning an ownerless job to its historical owner", () => {
-    const jobs = migratedJobs();
-    jobs[0]!.agentId = "main";
-    expect(() => assertLegacyOperatorCronOwners({ jobs }, { jobs: baselineJobs })).not.toThrow();
-  });
-
-  it("rejects a missing job and an explicit owner rewritten behind a correct projection", () => {
-    expect(() =>
-      assertLegacyOperatorCronOwners({ jobs: migratedJobs().slice(1) }, { jobs: baselineJobs }),
-    ).toThrow("cron job count changed");
-    const jobs = migratedJobs();
-    jobs[1]!.agentId = "main";
-    expect(() => assertLegacyOperatorCronOwners({ jobs }, { jobs: baselineJobs })).toThrow(
-      "cron explicit owner changed",
-    );
-  });
+type StoredCronJob = {
+  agent_id: string | null;
+  job_json: string;
+  grant_definition_revision: string;
+};
+const defaultCronJob: StoredCronJob = {
+  agent_id: null,
+  job_json: JSON.stringify(baselineJobs[0]),
+  grant_definition_revision: "baseline-definition",
+};
+const unresolvedBaseline = { jobs: baselineJobs, defaultCronOwner: null, defaultCronJob };
+it.each([null, "ops"])("preserves the stored owner with system agent %s", (systemAgentId) => {
+  const config = {
+    agents: {
+      defaults: systemAgentId === null ? {} : { systemAgent: { agentId: systemAgentId } },
+    },
+  };
+  expect(() =>
+    assertLegacyOperatorCronOwners(
+      { jobs: migratedJobs({ effectiveAgentId: systemAgentId }) },
+      unresolvedBaseline,
+      { config, defaultCronJob },
+    ),
+  ).not.toThrow();
+  expect(() =>
+    assertLegacyOperatorCronOwners({ jobs: migratedJobs() }, unresolvedBaseline, {
+      config,
+      defaultCronJob,
+    }),
+  ).toThrow(ownerError);
+});
+it.each<[string, StoredCronJob, string]>([
+  ["owner", { ...defaultCronJob, agent_id: "main" }, "stored cron owner changed"],
+  [
+    "definition",
+    { ...defaultCronJob, job_json: JSON.stringify({ ...baselineJobs[0], agentId: "main" }) },
+    "stored cron definition or revision changed",
+  ],
+  [
+    "revision",
+    { ...defaultCronJob, grant_definition_revision: "changed" },
+    "stored cron definition or revision changed",
+  ],
+])("rejects a changed stored cron %s", (_, observed, error) => {
+  expect(() =>
+    assertLegacyOperatorCronOwners(
+      { jobs: migratedJobs({ effectiveAgentId: null }) },
+      unresolvedBaseline,
+      { defaultCronJob: observed },
+    ),
+  ).toThrow(error);
+});
+it.each<[string, ReturnType<typeof migratedJobs>, string]>([
+  [
+    "duplicate",
+    [...withMaintenance, { ...withMaintenance[0]!, id: "duplicate-default" }],
+    "cron job count changed",
+  ],
+  ["missing", migratedJobs().slice(1), "cron job count changed"],
+  ["unresolved", migratedJobs({ effectiveAgentId: undefined }), ownerError],
+  ["changed default", migratedJobs({ effectiveAgentId: "ops" }), ownerError],
+  ["rewritten explicit", migratedJobs({}, { agentId: "main" }), "cron explicit owner changed"],
+])("rejects %s cron ownership", (_, jobs, error) => {
+  expect(() => assertLegacyOperatorCronOwners({ jobs }, { jobs: baselineJobs })).toThrow(error);
 });

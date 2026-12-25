@@ -35,13 +35,12 @@ function isTelegramProgressPriorityLine(line: ChannelProgressDraftCompositorLine
 // Each row has one content decision; both Telegram transports use that row.
 type ProgressText = { html: string; rich: RichText };
 
-function styleProgressText(text: ProgressText, style: "bold" | "italic" | "code"): ProgressText {
-  // Code entities keep prepared notes inert, including bare URLs.
-  const tag = { bold: "b", italic: "i", code: "code" }[style];
+function styleProgressText(text: ProgressText, style: "bold" | "italic"): ProgressText {
+  const tag = { bold: "b", italic: "i" }[style];
   return { html: `<${tag}>${text.html}</${tag}>`, rich: { type: style, text: text.rich } };
 }
 
-function literalProgressText(text: string, style?: "bold" | "italic" | "code"): ProgressText {
+function literalProgressText(text: string, style?: "bold" | "italic"): ProgressText {
   const literal = { html: escapeTelegramHtml(text), rich: text };
   return style ? styleProgressText(literal, style) : literal;
 }
@@ -66,21 +65,50 @@ function progressLineText(
   maxLineChars: number,
 ): ProgressText {
   const compact = (text: string) => compactChannelProgressDraftLine(text, maxLineChars);
-  if (typeof line === "string" || (!line.icon && (!line.label || line.label === "Commentary"))) {
+  if (
+    typeof line === "string" ||
+    (!line.icon && (!line.label || (line.kind === "item" && !line.toolName)))
+  ) {
     // Reasoning/commentary retain authored Markdown; checklist labels stay literal.
     const text = compact(typeof line === "string" ? line : line.text);
     return markdownProgressText(text);
   }
+  const tool = Boolean(line.toolName);
   const label = [line.icon, line.label].filter(Boolean).join(" ");
-  const parts = [literalProgressText(label, "bold")];
-  const detail = line.detail && line.detail !== line.label ? line.detail : undefined;
-  if (detail) {
-    parts.push(literalProgressText(compact(detail)));
-  } else if (!line.toolName && line.text.trim() && line.text.trim() !== label) {
-    parts.push(literalProgressText(compact(line.text)));
+  const detail =
+    line.detail && line.detail !== line.label
+      ? line.detail
+      : !line.toolName && line.text.trim() !== label
+        ? line.text
+        : undefined;
+  const status =
+    line.status && line.status !== "completed" && line.status !== line.detail
+      ? line.status
+      : undefined;
+  const fixedChars = Array.from(label).length + (status ? Array.from(status).length + 1 : 0);
+  if (fixedChars >= maxLineChars) {
+    return literalProgressText(compact([label, detail, status].filter(Boolean).join(" ")));
   }
-  if (line.status && line.status !== "completed" && line.status !== line.detail) {
-    parts.push(literalProgressText(line.status, "italic"));
+  const heading = tool
+    ? joinProgressText(
+        [
+          ...(line.icon ? [literalProgressText(line.icon)] : []),
+          literalProgressText(line.label, "bold"),
+        ],
+        " ",
+      )
+    : literalProgressText(label, "bold");
+  const parts = [heading];
+  const detailPrefix = tool ? "· " : "";
+  const detailSpacing = Array.from(detailPrefix).length + 1;
+  if (detail && fixedChars + detailSpacing < maxLineChars) {
+    const detailBudget = maxLineChars - fixedChars - detailSpacing;
+    parts.push(
+      literalProgressText(detailPrefix + compactChannelProgressDraftLine(detail, detailBudget)),
+    );
+  }
+  if (status) {
+    parts.push(literalProgressText(status, "italic"));
   }
   return joinProgressText(parts, " ");
 }
@@ -129,8 +157,8 @@ export function renderTelegramProgressDraftPreview(
   if (snapshot.statusHeadline) {
     const text = compact(snapshot.statusHeadline);
     const plain = snapshot.statusHeadlineFormat === "plain";
-    const status = plain ? literalProgressText(text, "code") : markdownProgressText(text);
-    addParagraph(label || plain ? status : styleProgressText(status, "bold"));
+    const status = plain ? literalProgressText(text) : markdownProgressText(text);
+    addParagraph(label ? status : styleProgressText(status, "bold"));
   }
   if (visibleLines.length) {
     addParagraph(

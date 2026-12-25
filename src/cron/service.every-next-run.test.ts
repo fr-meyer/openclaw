@@ -5,9 +5,9 @@ import { createMockCronStateForJobs } from "./service.test-harness.js";
 import {
   computeJobNextRunAtMs,
   hasScheduledNextRunAtMs,
-  recomputeNextRunsForMaintenance,
   resolveJobErrorBackoffUntilMs,
 } from "./service/jobs-scheduling.js";
+import { recomputeNextRunsForMaintenance } from "./service/jobs-scheduling.test-support.js";
 import type { CronJob } from "./types.js";
 
 const EVERY_30_MIN_MS = 30 * 60_000;
@@ -29,7 +29,6 @@ function createEveryJob(state: CronJob["state"]): CronJob {
   };
 }
 
-// regression: #22895
 describe("Cron issue #22895 interval scheduling", () => {
   it("does not return an invalid Date when last-run cadence exceeds the timestamp range", () => {
     const job = createEveryJob({ lastRunAtMs: MAX_DATE_TIMESTAMP_MS });

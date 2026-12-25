@@ -1,39 +1,12 @@
 import * as embeddingSdk from "openclaw/plugin-sdk/memory-core-host-engine-embeddings";
 import { withServer } from "openclaw/plugin-sdk/test-env";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { createStreamingResponse } from "../test-support/streaming-error-response.js";
 import { runGeminiEmbeddingBatches } from "./embedding-batch.js";
-import {
-  batchRequest,
-  batchStageForUrl,
-  captureRejection,
-  createSubmissionLifecycle,
-  defaultBatchResponse,
-  fetchInputUrl,
-  jsonResponse,
-  makeGeminiClient,
-  makeOversizedResponse,
-  runBatch,
-  singleRequest,
-  stubBatchFetch,
-  type BatchStage,
-} from "./embedding-batch.test-support.js";
+import type { GeminiEmbeddingClient } from "./embedding-provider.js";
 import { geminiMemoryEmbeddingProviderAdapter } from "./memory-embedding-adapter.js";
 
-const loggerMocks = vi.hoisted(() => ({
-  info: vi.fn(),
-  warn: vi.fn(),
-}));
-
-vi.mock("openclaw/plugin-sdk/logging-core", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("openclaw/plugin-sdk/logging-core")>();
-  return {
-    ...actual,
-    createSubsystemLogger: () => loggerMocks,
-  };
-});
-
-// Pass-through so onResponse receives real Response objects (required by
-// readProviderJsonResponse which needs a real .body ReadableStream).
+// Bounded reads need real Response bodies, not mocked stream objects.
 vi.mock("openclaw/plugin-sdk/memory-core-host-engine-embeddings", async (importOriginal) => {
   const actual =
     await importOriginal<typeof import("openclaw/plugin-sdk/memory-core-host-engine-embeddings")>();
@@ -45,67 +18,157 @@ vi.mock("openclaw/plugin-sdk/memory-core-host-engine-embeddings", async (importO
       init?: RequestInit;
       onResponse: (response: Response) => Promise<T>;
     }): Promise<T> => {
-      const response = await fetch(params.url, params.init);
-      return await params.onResponse(response);
+      return await params.onResponse(await fetch(params.url, params.init));
     },
   };
 });
 
 afterEach(() => {
-  loggerMocks.info.mockClear();
-  loggerMocks.warn.mockClear();
   vi.useRealTimers();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
 
+function fetchInputUrl(input: RequestInfo | URL): string {
+  return typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+}
+
+function makeGeminiClient(
+  baseUrl = "https://generativelanguage.googleapis.com/v1beta",
+): GeminiEmbeddingClient {
+  return {
+    baseUrl,
+    model: "gemini-embedding-001",
+    modelPath: "models/gemini-embedding-001",
+    headers: { "x-goog-api-client": "test-client" },
+    apiKeys: ["test-key"],
+    ssrfPolicy: undefined,
+  };
+}
+
+type GeminiBatchRequest = Parameters<typeof runGeminiEmbeddingBatches>[0]["requests"][number];
+
+function batchRequest(customId: string, text: string): GeminiBatchRequest {
+  return {
+    custom_id: customId,
+    request: {
+      model: "models/gemini-embedding-001",
+      content: { parts: [{ text }] },
+      taskType: "RETRIEVAL_DOCUMENT",
+    },
+  };
+}
+
+function jsonl(...lines: unknown[]): Response {
+  return new Response(lines.map((line) => JSON.stringify(line)).join("\n"));
+}
+
+type BatchStage = "upload" | "create" | "status" | "download";
+function batchStageForUrl(url: string): BatchStage {
+  if (url.includes("/upload/")) {
+    return "upload";
+  }
+  if (url.includes(":asyncBatchEmbedContent")) {
+    return "create";
+  }
+  if (url.includes("/batches/")) {
+    return "status";
+  }
+  if (url.includes(":download")) {
+    return "download";
+  }
+  throw new Error(`unexpected Gemini batch URL: ${url}`);
+}
+
+function operation(state: string, extra: Record<string, unknown> = {}) {
+  return { name: "batches/b-0", done: true, metadata: { state }, ...extra };
+}
+
+function defaultBatchResponse(stage: BatchStage): Response {
+  switch (stage) {
+    case "upload":
+      return Response.json({ file: { name: "files/f-ok" } });
+    case "create":
+      return Response.json(operation("BATCH_STATE_PENDING", { done: false }));
+    case "status":
+      return Response.json(operation("BATCH_STATE_SUCCEEDED", outputFile));
+    case "download":
+      return jsonl({ key: "r0", response: { embedding: { values: [1, 0, 0] } } });
+  }
+  throw new Error("Unexpected batch stage");
+}
+
+const outputFile = { response: { responsesFile: "files/out-0" } };
+const batchOptions = {
+  agentId: "main",
+  wait: true,
+  concurrency: 1,
+  pollIntervalMs: 1,
+  timeoutMs: 5_000,
+};
+
+function stubStage(stage?: BatchStage, response?: Response | Record<string, unknown>) {
+  const override = response instanceof Response ? response : response && Response.json(response);
+  const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+    const candidate = batchStageForUrl(fetchInputUrl(input));
+    return candidate === stage && override ? override : defaultBatchResponse(candidate);
+  });
+  vi.stubGlobal("fetch", fetchMock);
+  return fetchMock;
+}
+
+function runBatch(
+  requests = [batchRequest("r0", "hello")],
+  gemini = makeGeminiClient(),
+  overrides: Partial<Parameters<typeof runGeminiEmbeddingBatches>[0]> = {},
+): Promise<Map<string, number[]>> {
+  return runGeminiEmbeddingBatches({
+    ...batchOptions,
+    gemini,
+    requests,
+    ...overrides,
+  });
+}
+
+function captureRejection(promise: Promise<unknown>): Promise<unknown> {
+  return promise.catch((error: unknown) => error);
+}
+
 describe("Google embedding-batch bounded JSON reads", () => {
   it.each([
     { label: "missing", valuesJson: undefined, reason: "empty" },
     { label: "empty", valuesJson: "[]", reason: "empty" },
-    { label: "string", valuesJson: '"bad"', reason: "invalid" },
     { label: "mixed coordinates", valuesJson: "[1,null]", reason: "invalid" },
     { label: "positive overflow", valuesJson: "[1,1e400]", reason: "invalid" },
   ])("rejects downloaded $label vectors before normalization", async ({ valuesJson, reason }) => {
-    stubBatchFetch((stage) =>
-      stage === "download"
-        ? new Response(
-            `{"key":"r0","response":{"embedding":{${valuesJson === undefined ? "" : `"values":${valuesJson}`}}}}\n` +
-              '{"key":"r0","response":{"embedding":{"values":[1,0]}}}',
-          )
-        : undefined,
+    stubStage(
+      "download",
+      new Response(
+        `{"key":"r0","response":{"embedding":{${valuesJson === undefined ? "" : `"values":${valuesJson}`}}}}\n` +
+          '{"key":"r0","response":{"embedding":{"values":[1,0]}}}',
+      ),
     );
-
     await expect(runBatch()).rejects.toThrow(`r0: ${reason} embedding`);
   });
 
   it("keeps the first accepted id ahead of duplicate malformed coordinates", async () => {
     // Leave another submitted id pending so the duplicate is actually parsed.
-    const requests = [
-      batchRequest("r0", "one"),
-      batchRequest("r1", "two"),
-      batchRequest("r2", "three"),
-    ];
-    stubBatchFetch((stage) =>
-      stage === "download"
-        ? new Response(
-            [
-              { key: "r0", response: { embedding: { values: [3, 4] } } },
-              { key: "r0", response: { embedding: { values: [null] } } },
-              { request_id: "r1", embedding: { values: [0, 1] } },
-            ]
-              .map((line) => JSON.stringify(line))
-              .join("\n"),
-          )
-        : undefined,
+    const requests = ["r0", "r1", "r2"].map((id) => batchRequest(id, id));
+    stubStage(
+      "download",
+      jsonl(
+        { key: "r0", response: { embedding: { values: [3, 4] } } },
+        { key: "r0", response: { embedding: { values: [null] } } },
+        { request_id: "r1", embedding: { values: [0, 1] } },
+      ),
     );
     await expect(runBatch(requests)).rejects.toThrow("missing 1 embedding responses");
   });
 
   it("rejects async batch embeddings that do not match the requested dimensions", async () => {
-    stubBatchFetch();
+    stubStage();
     await expect(
-      runBatch(singleRequest(), {
+      runBatch(undefined, {
         ...makeGeminiClient(),
         model: "gemini-embedding-2",
         modelPath: "models/gemini-embedding-2",
@@ -117,24 +180,17 @@ describe("Google embedding-batch bounded JSON reads", () => {
   it("stops before polling status after the batch timeout expires", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(0);
-    const fetchMock = stubBatchFetch();
-
-    const result = runGeminiEmbeddingBatches({
-      gemini: makeGeminiClient(),
-      agentId: "main",
-      requests: singleRequest(),
-      wait: true,
-      concurrency: 1,
+    const fetchMock = stubStage();
+    const result = runBatch(undefined, undefined, {
       pollIntervalMs: 2_000,
       timeoutMs: 1_000,
       debug: (message) => {
         if (message.includes("batches/b-0 pending")) {
-          vi.setSystemTime(1_000);
+          vi.advanceTimersByTime(1_000);
         }
       },
     });
     const rejection = captureRejection(result);
-
     await expect(rejection).resolves.toMatchObject({
       message: "gemini batch batches/b-0 timed out after 1000ms",
     });
@@ -143,267 +199,28 @@ describe("Google embedding-batch bounded JSON reads", () => {
     ).toHaveLength(0);
   });
 
-  it("releases a submission reservation when the deadline expires before create starts", async () => {
-    vi.useFakeTimers();
-    vi.setSystemTime(0);
-    const fetchMock = stubBatchFetch((stage) =>
-      stage === "create"
-        ? jsonResponse({
-            name: "batches/b-0",
-            done: true,
-            metadata: { state: "BATCH_STATE_SUCCEEDED" },
-            response: { responsesFile: "files/out-0" },
-          })
-        : undefined,
-    );
-    const started = vi.fn(async () => {
-      vi.setSystemTime(1_000);
-    });
-    const accepted = vi.fn(async () => {});
-    const rejected = vi.fn(async () => {});
-
-    const result = runGeminiEmbeddingBatches({
-      gemini: makeGeminiClient(),
-      agentId: "main",
-      requests: singleRequest(),
-      wait: true,
-      concurrency: 1,
-      pollIntervalMs: 1,
-      timeoutMs: 1_000,
-      submissionLifecycle: { started, accepted, rejected },
-    });
-
-    await expect(result).rejects.toThrow();
-    expect(started).toHaveBeenCalledOnce();
-    expect(accepted).not.toHaveBeenCalled();
-    expect(rejected).toHaveBeenCalledWith(
-      expect.objectContaining({ submissionId: expect.any(String) }),
-    );
-    expect(
-      fetchMock.mock.calls.filter(([input]) =>
-        fetchInputUrl(input).includes(":asyncBatchEmbedContent"),
-      ),
-    ).toHaveLength(0);
-  });
-
-  it("does not retry or release ownership after an ambiguous batch-create failure", async () => {
-    const lifecycle = createSubmissionLifecycle();
-    const fetchMock = stubBatchFetch((stage) =>
-      stage === "create"
-        ? jsonResponse({ error: { message: "temporary upstream failure" } }, 503)
-        : undefined,
-    );
-
-    await expect(
-      runBatch([batchRequest("r0", "a"), batchRequest("r1", "b")], makeGeminiClient(), lifecycle),
-    ).rejects.toThrow("gemini.batch-create");
-
-    const stages = fetchMock.mock.calls.map(([input]) => batchStageForUrl(fetchInputUrl(input)));
-    expect(stages.filter((stage) => stage === "upload")).toHaveLength(1);
-    expect(stages.filter((stage) => stage === "create")).toHaveLength(1);
-    expect(lifecycle.started).toHaveBeenCalledOnce();
-    expect(lifecycle.accepted).not.toHaveBeenCalled();
-    expect(lifecycle.rejected).not.toHaveBeenCalled();
-  });
-
-  it("releases ownership after a definitive batch-create rejection", async () => {
-    const lifecycle = createSubmissionLifecycle();
-    const fetchMock = stubBatchFetch((stage) =>
-      stage === "create" ? jsonResponse({ error: { message: "invalid request" } }, 400) : undefined,
-    );
-
-    await expect(runBatch(singleRequest(), makeGeminiClient(), lifecycle)).rejects.toThrow(
-      "gemini.batch-create",
-    );
-
-    expect(
-      fetchMock.mock.calls.filter(([input]) =>
-        fetchInputUrl(input).includes(":asyncBatchEmbedContent"),
-      ),
-    ).toHaveLength(1);
-    expect(lifecycle.started).toHaveBeenCalledOnce();
-    expect(lifecycle.accepted).not.toHaveBeenCalled();
-    expect(lifecycle.rejected).toHaveBeenCalledWith({
-      submissionId: lifecycle.started.mock.calls[0]?.[0].submissionId,
-    });
-  });
-
-  it("persists ownership before create and records the acknowledged provider job", async () => {
-    const lifecycle = createSubmissionLifecycle();
-    stubBatchFetch((stage) => {
-      if (stage === "create") {
-        expect(lifecycle.started).toHaveBeenCalledOnce();
-        expect(lifecycle.accepted).not.toHaveBeenCalled();
-      }
-      return undefined;
-    });
-
-    await expect(runBatch(singleRequest(), makeGeminiClient(), lifecycle)).resolves.toEqual(
-      new Map([["r0", [1, 0, 0]]]),
-    );
-    const submissionId = lifecycle.started.mock.calls[0]?.[0].submissionId;
-    expect(lifecycle.started).toHaveBeenCalledWith({
-      submissionId,
-      requestFingerprint: expect.stringMatching(/^[a-f0-9]{64}$/),
-      manifest: [{ customId: "r0", chunkHash: "r0" }],
-    });
-    expect(lifecycle.accepted).toHaveBeenCalledWith({
-      submissionId,
-      batchName: "batches/b-0",
-    });
-    expect(lifecycle.rejected).not.toHaveBeenCalled();
-  });
-
-  it("resumes an exact acknowledged batch without uploading or creating another job", async () => {
-    const lifecycle = createSubmissionLifecycle();
-    lifecycle.resumeAccepted.mockResolvedValue({
-      submissionId: "submission-existing",
-      batchName: "batches/b-0",
-    });
-    const fetchMock = stubBatchFetch();
-
-    await expect(runBatch(singleRequest(), makeGeminiClient(), lifecycle)).resolves.toEqual(
-      new Map([["r0", [1, 0, 0]]]),
-    );
-
-    expect(lifecycle.resumeAccepted).toHaveBeenCalledWith({
-      requestFingerprint: expect.stringMatching(/^[a-f0-9]{64}$/),
-    });
-    expect(lifecycle.started).not.toHaveBeenCalled();
-    expect(lifecycle.accepted).not.toHaveBeenCalled();
-    expect(lifecycle.rejected).not.toHaveBeenCalled();
-    const stages = fetchMock.mock.calls.map(([input]) => batchStageForUrl(fetchInputUrl(input)));
-    expect(stages).toEqual(["status", "download"]);
-  });
-
-  it("publishes restart-safe output across source drift and submits only new chunk hashes", async () => {
-    const lifecycle = createSubmissionLifecycle();
-    const listAccepted = vi.fn(async () => [
-      {
-        submissionId: "submission-existing",
-        batchName: "batches/b-old",
-        requestFingerprint: "fingerprint-old",
-        manifest: [
-          { customId: "r0", chunkHash: "r0" },
-          { customId: "r1", chunkHash: "r1" },
-        ],
-      },
-    ]);
-    const publishRecovered = vi.fn(async () => [
-      { chunkHash: "r0", embedding: [1, 0] },
-      { chunkHash: "r1", embedding: [0, 1] },
-    ]);
-    const recoveryLifecycle = { ...lifecycle, listAccepted, publishRecovered };
-    let uploaded: Blob | undefined;
-    const fetchMock = stubBatchFetch((stage, url, init) => {
-      if (stage === "status" && url.includes("b-old")) {
-        return jsonResponse({
-          name: "batches/b-old",
-          done: true,
-          metadata: { state: "BATCH_STATE_SUCCEEDED" },
-          response: { responsesFile: "files/out-old" },
-        });
-      }
-      if (stage === "download" && url.includes("out-old")) {
-        return new Response(
-          [
-            JSON.stringify({ key: "r0", response: { embedding: { values: [1, 0] } } }),
-            JSON.stringify({ key: "r1", response: { embedding: { values: [0, 1] } } }),
-          ].join("\n"),
-        );
-      }
-      if (stage === "upload") {
-        uploaded = init?.body instanceof Blob ? init.body : undefined;
-      }
-      if (stage === "download") {
-        return new Response(
-          JSON.stringify({ key: "r2", response: { embedding: { values: [0.5, 0.5] } } }),
-        );
-      }
-      return undefined;
-    });
-
-    await expect(
-      runBatch(
-        [batchRequest("r0", "old current"), batchRequest("r2", "new current")],
-        makeGeminiClient(),
-        recoveryLifecycle,
-      ),
-    ).resolves.toEqual(
-      new Map([
-        ["r0", [1, 0]],
-        ["r2", [0.7071067811865475, 0.7071067811865475]],
-      ]),
-    );
-
-    expect(listAccepted).toHaveBeenCalledOnce();
-    expect(publishRecovered).toHaveBeenCalledWith({
-      submissionId: "submission-existing",
-      entries: [
-        { customId: "r0", embedding: [1, 0] },
-        { customId: "r1", embedding: [0, 1] },
-      ],
-    });
-    const uploadedText = await uploaded?.text();
-    expect(uploadedText).toContain('"key":"r2"');
-    expect(uploadedText).not.toContain('"key":"r0"');
-    expect(
-      fetchMock.mock.calls.filter(([input]) =>
-        fetchInputUrl(input).includes(":asyncBatchEmbedContent"),
-      ),
-    ).toHaveLength(1);
-  });
-
-  it("rejects disabled waiting before any remote side effect", async () => {
-    const fetchMock = stubBatchFetch();
-
-    await expect(
-      runGeminiEmbeddingBatches({
-        gemini: makeGeminiClient(),
-        agentId: "main",
-        requests: singleRequest(),
-        wait: false,
-        concurrency: 1,
-        pollIntervalMs: 1,
-        timeoutMs: 5_000,
-      }),
-    ).rejects.toThrow("remote.batch.wait=true");
-    expect(fetchMock).not.toHaveBeenCalled();
-  });
-
-  it.each([{ stage: "status", label: "gemini.batch-status" }] as const)(
-    "bounds oversized successful $stage JSON",
-    async ({ stage, label }) => {
-      const streamed = makeOversizedResponse();
-      stubBatchFetch((candidate) => (candidate === stage ? streamed.response : undefined));
-
-      const error = await captureRejection(runBatch());
-
-      expect(error).toBeInstanceOf(Error);
-      expect((error as Error).message).toContain(label);
-      expect(streamed.wasCanceled()).toBe(true);
-      expect(streamed.getReadCount()).toBeLessThan(20);
+  it.each([
+    { stage: "status", status: 200, label: "gemini.batch-status", fields: {} },
+    {
+      stage: "download",
+      status: 503,
+      label: "gemini.batch-file-content",
+      fields: { name: "ProviderHttpError", status: 503, statusCode: 503 },
     },
-  );
-
-  it("bounds oversized download errors", async () => {
-    const streamed = makeOversizedResponse(503);
-    stubBatchFetch((stage) => (stage === "download" ? streamed.response : undefined));
-
+  ] as const)("bounds oversized $stage responses", async ({ stage, status, label, fields }) => {
+    const streamed = createStreamingResponse({
+      status,
+      chunkCount: 20,
+      chunkSize: 1024 * 1024,
+      byte: 0,
+      headers: { "Content-Type": "application/json" },
+    });
+    stubStage(stage, streamed.response);
     const error = await captureRejection(runBatch());
-
-    expect(error).toMatchObject({ name: "ProviderHttpError", status: 503, statusCode: 503 });
-    expect((error as Error).message).toContain("gemini.batch-file-content");
+    expect(error).toBeInstanceOf(Error);
+    expect(error).toMatchObject({ ...fields, message: expect.stringContaining(label) });
     expect(streamed.wasCanceled()).toBe(true);
     expect(streamed.getReadCount()).toBeLessThan(20);
-    expect(loggerMocks.warn).toHaveBeenCalledWith(
-      "memory embeddings: gemini batch output reconciliation failed",
-      expect.objectContaining({
-        failureKind: "http",
-        providerStatus: 503,
-        unreconciledResponses: 1,
-      }),
-    );
   });
 
   it("marks create 404 as unavailable while preserving the structured cause", async () => {
@@ -411,433 +228,189 @@ describe("Google embedding-batch bounded JSON reads", () => {
       { error: { code: 404, message: "Input file was not found", status: "NOT_FOUND" } },
       { status: 404 },
     );
-    stubBatchFetch((stage) => (stage === "create" ? response : undefined));
-
+    stubStage("create", response);
     const error = await captureRejection(runBatch());
-
     expect(error).toMatchObject({
       name: "EmbeddingBatchUnavailableError",
       code: "embedding_batch_unavailable",
+      message: expect.stringContaining("asyncBatchEmbedContent not available"),
+      cause: {
+        name: "ProviderHttpError",
+        status: 404,
+        code: "NOT_FOUND",
+        message: expect.stringContaining("Input file was not found"),
+      },
     });
-    expect((error as Error).message).toContain("asyncBatchEmbedContent not available");
-    expect((error as Error).cause).toMatchObject({
-      name: "ProviderHttpError",
-      status: 404,
-      code: "NOT_FOUND",
-    });
-    expect(((error as Error).cause as Error).message).toContain("Input file was not found");
     expect((error as Error).message).not.toContain("switch providers");
     expect(response.bodyUsed).toBe(true);
   });
 
-  it.each([
-    {
-      baseUrl: "https://generativelanguage.googleapis.com/v1alpha/?tenant=remote",
-      version: "v1alpha",
-      query: "tenant=remote&",
-    },
-  ])("uses canonical Google file routes for $baseUrl", async ({ baseUrl, version, query }) => {
-    const fetchMock = stubBatchFetch();
-
-    const result = await runBatch(singleRequest(), makeGeminiClient(baseUrl));
-
+  it("uses canonical Google file routes with a version and configured query", async () => {
+    const origin = "https://generativelanguage.googleapis.com";
+    const fetchMock = stubStage();
+    const result = await runBatch(undefined, makeGeminiClient(`${origin}/v1alpha/?tenant=remote`));
     expect(result.get("r0")).toEqual([1, 0, 0]);
     expect(fetchMock.mock.calls.map(([input]) => fetchInputUrl(input))).toEqual([
-      `https://generativelanguage.googleapis.com/upload/${version}/files?${query}uploadType=multipart`,
-      `https://generativelanguage.googleapis.com/${version}/models/gemini-embedding-001:asyncBatchEmbedContent${query ? `?${query.slice(0, -1)}` : ""}`,
-      `https://generativelanguage.googleapis.com/${version}/batches/b-0${query ? `?${query.slice(0, -1)}` : ""}`,
-      `https://generativelanguage.googleapis.com/download/${version}/files/out-0:download?${query}alt=media`,
+      `${origin}/upload/v1alpha/files?tenant=remote&uploadType=multipart`,
+      `${origin}/v1alpha/models/gemini-embedding-001:asyncBatchEmbedContent?tenant=remote`,
+      `${origin}/v1alpha/batches/b-0?tenant=remote`,
+      `${origin}/download/v1alpha/files/out-0:download?tenant=remote&alt=media`,
     ]);
-    for (const [, init] of fetchMock.mock.calls) {
-      expect(new Headers(init?.headers).get("x-goog-api-key")).toBe("test-key");
-    }
-    const createCall = fetchMock.mock.calls.find(([input]) =>
-      fetchInputUrl(input).includes(":asyncBatchEmbedContent"),
-    );
-    expect(JSON.parse(String(createCall?.[1]?.body))).toMatchObject({
-      batch: { inputConfig: { file_name: "files/f-ok" } },
-    });
   });
 
-  it("reports malformed output without logging response content", async () => {
-    const responseMarker = "secret-response-body-4451";
-    stubBatchFetch((stage) =>
-      stage === "download" ? new Response(`not-json ${responseMarker}`) : undefined,
-    );
-
-    await expect(runBatch()).rejects.toThrow("malformed JSONL record");
-    expect(loggerMocks.warn).toHaveBeenCalledWith(
-      "memory embeddings: gemini batch output reconciliation failed",
-      expect.objectContaining({
-        failureKind: "transport-or-parse",
-        unreconciledResponses: 1,
-      }),
-    );
-    expect(JSON.stringify(loggerMocks.warn.mock.calls)).not.toContain(responseMarker);
-  });
-
-  it("reports provider lifecycle statistics and output reconciliation", async () => {
-    const requests = [batchRequest("r0", "hello"), batchRequest("r1", "world")];
-    stubBatchFetch((stage) => {
-      if (stage === "create") {
-        return jsonResponse({
-          name: "batches/b-telemetry",
-          done: false,
-          metadata: {
-            state: "BATCH_STATE_PENDING",
-            createTime: "2026-08-09T01:00:00Z",
-            updateTime: "2026-08-09T01:00:01Z",
-            batchStats: { requestCount: "2", pendingRequestCount: "2" },
-          },
-        });
-      }
-      if (stage === "status") {
-        return jsonResponse({
-          name: "batches/b-telemetry",
-          done: true,
-          state: "BATCH_STATE_SUCCEEDED",
-          createTime: "2026-08-09T01:00:00Z",
-          endTime: "2026-08-09T01:00:05Z",
-          batchStats: {
-            requestCount: "2",
-            successfulRequestCount: "2",
-            failedRequestCount: "0",
-            pendingRequestCount: "0",
-          },
-          metadata: {
-            state: "BATCH_STATE_RUNNING",
-            batchStats: { successfulRequestCount: "999" },
-          },
-          output: { responsesFile: "files/out-telemetry" },
-        });
-      }
-      if (stage === "download") {
-        return new Response(
-          [
-            JSON.stringify({ key: "r0", response: { embedding: { values: [1, 0] } } }),
-            JSON.stringify({ key: "r1", response: { embedding: { values: [0, 1] } } }),
-          ].join("\n"),
-        );
-      }
-      return undefined;
-    });
-
-    await expect(runBatch(requests)).resolves.toEqual(
-      new Map([
-        ["r0", [1, 0]],
-        ["r1", [0, 1]],
-      ]),
-    );
-
-    expect(loggerMocks.info).toHaveBeenCalledWith(
-      "memory embeddings: gemini batch created",
-      expect.objectContaining({
-        batchName: "batches/b-telemetry",
-        state: "pending",
-        submittedRequests: 2,
-        providerCreateTime: "2026-08-09T01:00:00.000Z",
-        providerUpdateTime: "2026-08-09T01:00:01.000Z",
-        providerRequestCount: 2,
-        providerPendingRequests: 2,
-      }),
-    );
-    const createdLog = loggerMocks.info.mock.calls.find(
-      ([message]) => message === "memory embeddings: gemini batch created",
-    )?.[1];
-    expect(createdLog).not.toHaveProperty("providerElapsedMs");
-    expect(loggerMocks.info).toHaveBeenCalledWith(
-      "memory embeddings: gemini batch completed",
-      expect.objectContaining({
-        state: "succeeded",
-        providerSuccessfulRequests: 2,
-        providerFailedRequests: 0,
-        providerPendingRequests: 0,
-        providerEndTime: "2026-08-09T01:00:05.000Z",
-        providerElapsedMs: 5_000,
-      }),
-    );
-    expect(loggerMocks.info).toHaveBeenCalledWith(
-      "memory embeddings: gemini batch output reconciled",
-      expect.objectContaining({
-        returnedEmbeddings: 2,
-        missingResponses: 0,
-        outputErrors: 0,
-      }),
-    );
-  });
-
-  it("reconciles later responses after a provider output error", async () => {
-    const requests = [batchRequest("r0", "hello"), batchRequest("r1", "world")];
-    stubBatchFetch((stage) =>
-      stage === "download"
-        ? new Response(
-            [
-              JSON.stringify({
-                key: "r0",
-                response: { error: { message: "provider rejected record" } },
-              }),
-              JSON.stringify({ key: "r1", response: { embedding: { values: [0, 1] } } }),
-            ].join("\n"),
-          )
-        : undefined,
-    );
-
-    await expect(runBatch(requests)).rejects.toThrow("provider rejected record");
-    expect(loggerMocks.warn).toHaveBeenCalledWith(
-      "memory embeddings: gemini batch output reconciliation failed",
-      expect.objectContaining({
-        submittedRequests: 2,
-        returnedEmbeddings: 1,
-        missingResponses: 0,
-        outputErrors: 1,
-      }),
-    );
-  });
-
-  it("never logs request text, authentication, or embedding vectors", async () => {
-    const secretText = "secret-request-text-7f51";
-    const secretApiKey = "secret-api-key-9a32";
-    const secretVectorValue = 987654.321;
-    const gemini = { ...makeGeminiClient(), apiKeys: [secretApiKey] };
-    stubBatchFetch((stage) =>
-      stage === "download"
-        ? new Response(
-            JSON.stringify({
-              key: "r0",
-              response: { embedding: { values: [secretVectorValue, 1] } },
-            }),
-          )
-        : undefined,
-    );
-
-    await runBatch([batchRequest("r0", secretText)], gemini);
-
-    const serializedLogs = JSON.stringify({
-      info: loggerMocks.info.mock.calls,
-      warn: loggerMocks.warn.mock.calls,
-    });
-    expect(serializedLogs).not.toContain(secretText);
-    expect(serializedLogs).not.toContain(secretApiKey);
-    expect(serializedLogs).not.toContain(String(secretVectorValue));
-  });
-
-  it("uses a consistent local observed duration when provider timestamps are absent", async () => {
-    vi.useFakeTimers();
-    vi.setSystemTime(0);
-    stubBatchFetch((stage) => {
-      if (stage === "create") {
-        vi.setSystemTime(2_500);
-        return jsonResponse({
-          name: "batches/b-local-clock",
-          done: true,
-          state: "BATCH_STATE_SUCCEEDED",
-          output: { responsesFile: "files/out-local-clock" },
-        });
-      }
-      return undefined;
-    });
-
-    await runBatch();
-
-    expect(loggerMocks.info).toHaveBeenCalledWith(
-      "memory embeddings: gemini batch completed",
-      expect.objectContaining({ observedElapsedMs: 2_500 }),
-    );
-    const completedLog = loggerMocks.info.mock.calls.find(
-      ([message]) => message === "memory embeddings: gemini batch completed",
-    )?.[1];
-    expect(completedLog).not.toHaveProperty("providerElapsedMs");
-  });
-
-  it.each<{
-    basePath: string;
-    prefix: string;
-    query: string;
-  }>([
-    { basePath: "/gateway/v1beta/", prefix: "/gateway", query: "?tenant=/openai/team/&route=a/" },
-    { basePath: "/gateway/v1beta/openai", prefix: "/gateway", query: "" },
-  ])(
-    "runs the public adapter over HTTP for $basePath with query $query",
-    async ({ basePath, prefix, query }) => {
+  it.each([
+    [
+      "/gateway/v1beta/",
+      "?tenant=/openai/team/&route=a/",
+      "gemini-embedding-001",
+      undefined,
+      "hello",
+      "hello",
+    ],
+    ["/gateway/v1beta/openai", "", "gemini-embedding-001", undefined, "hello", "hello"],
+    [
+      "/gateway/v1beta/",
+      "",
+      "gemini-embedding-2",
+      undefined,
+      "remember this",
+      "title: none | text: remember this",
+    ],
+    ["/gateway/v1beta/", "", "gemini-embedding-2", true, "remember this", "remember this"],
+    [
+      "/gateway/v1beta/",
+      "",
+      "gemini-embedding-2",
+      true,
+      "passage: remember this",
+      "passage: remember this",
+    ],
+  ] as const)(
+    "runs the public adapter over HTTP for %s with query %s (%s, document format %s, input %s)",
+    async (basePath, query, model, documentFormatApplied, text, expectedText) => {
       let createBody: unknown;
       let uploadBody = "";
       const observedUrls: string[] = [];
-      const authHeaders: Array<string | undefined> = [];
-      const tenantHeaders: Array<string | undefined> = [];
+      const headers: unknown[] = [];
+      const stableEmbedding2 = model === "gemini-embedding-2";
+      const vector = stableEmbedding2 ? [1, ...Array<number>(127).fill(0)] : [1, 0, 0];
       const realSdk = await vi.importActual<typeof embeddingSdk>(
         "openclaw/plugin-sdk/memory-core-host-engine-embeddings",
       );
-      const remoteHttp = vi
-        .spyOn(embeddingSdk, "withRemoteHttpResponse")
-        .mockImplementation(realSdk.withRemoteHttpResponse);
-      try {
-        await withServer(
-          (request, response) => {
-            void (async () => {
-              const url = new URL(request.url ?? "/", "http://127.0.0.1");
-              observedUrls.push(`${request.method} ${url.pathname}${url.search}`);
-              const apiKey = request.headers["x-goog-api-key"];
-              authHeaders.push(Array.isArray(apiKey) ? apiKey.join(", ") : apiKey);
-              const tenant = request.headers["x-proof-tenant"];
-              tenantHeaders.push(Array.isArray(tenant) ? tenant.join(", ") : tenant);
-              for (const [name, value] of new URLSearchParams(query)) {
-                if (url.searchParams.get(name) !== value) {
-                  throw new Error("configured query changed");
-                }
-              }
-              let body = "";
-              request.setEncoding("utf8");
-              for await (const chunk of request) {
-                body += chunk;
-              }
-              const routes = {
-                [`${prefix}/upload/v1beta/files`]: "upload",
-                [`${prefix}/v1beta/models/gemini-embedding-001:asyncBatchEmbedContent`]: "create",
-                [`${prefix}/v1beta/batches/b-0`]: "status",
-                [`${prefix}/v1beta/files/out-0:download`]: "download",
-              } satisfies Record<string, BatchStage>;
-              if (url.pathname === `${prefix}/v1beta/models/gemini-embedding-001:embedContent`) {
-                response.setHeader("content-type", "application/json");
-                response.end(JSON.stringify({ embedding: { values: [1, 0, 0] } }));
-                return;
-              }
-              const stage = routes[url.pathname];
-              if (!stage) {
-                throw new Error(`unexpected fixture route: ${url.pathname}`);
-              }
-              if (stage === "upload") {
-                if (url.searchParams.get("uploadType") !== "multipart") {
-                  throw new Error("missing uploadType");
-                }
-                uploadBody = body;
-              }
-              if (stage === "create") {
-                createBody = JSON.parse(body);
-              }
-              if (stage === "download") {
-                if (url.searchParams.get("alt") !== "media") {
-                  throw new Error("missing alt=media");
-                }
-                response.setHeader("content-type", "application/jsonl");
-                const line = '{"key":"0","response":{"embedding":{"values":[1,0,0]}}}';
-                response.write(line.slice(0, 17));
-                response.end(line.slice(17));
-              } else {
-                response.setHeader("content-type", "application/json");
-                response.end(await defaultBatchResponse(stage).text());
-              }
-            })().catch((error: unknown) => {
-              response.writeHead(500).end(String(error));
-            });
-          },
-          async (baseUrl) => {
-            const adapter = await geminiMemoryEmbeddingProviderAdapter.create({
-              config: {},
-              provider: "gemini",
-              model: "gemini-embedding-001",
-              fallback: "none",
-              remote: {
-                baseUrl: `${baseUrl}${basePath}${query}`,
-                apiKey: "test-key",
-                headers: { "X-Proof-Tenant": "remote" },
-              },
-            });
-            if (!adapter.provider) {
-              throw new Error("Expected a Gemini embedding provider");
+      vi.spyOn(embeddingSdk, "withRemoteHttpResponse").mockImplementation(
+        realSdk.withRemoteHttpResponse,
+      );
+      await withServer(
+        (request, response) => {
+          void (async () => {
+            const url = new URL(request.url ?? "/", "http://127.0.0.1");
+            observedUrls.push(`${request.method} ${url.pathname}${url.search}`);
+            headers.push([request.headers["x-goog-api-key"], request.headers["x-proof-tenant"]]);
+            for (const [name, value] of new URLSearchParams(query)) {
+              expect(url.searchParams.get(name)).toBe(value);
             }
-            await expect(adapter.provider.embed("hello", { inputType: "query" })).resolves.toEqual([
-              1, 0, 0,
-            ]);
-            const result = adapter.runtime?.batchEmbed?.({
-              agentId: "main",
-              chunks: [{ text: "hello" }],
-              wait: true,
-              concurrency: 1,
-              pollIntervalMs: 1,
-              timeoutMs: 5_000,
-              debug: () => {},
-            });
-
-            await expect(result).resolves.toEqual([[1, 0, 0]]);
-            const uploadedRequest = uploadBody.split("\r\n\r\n")[2]?.split("\r\n")[0];
-            expect(JSON.parse(uploadedRequest ?? "null")).toEqual({
-              key: "0",
-              request: {
-                content: { parts: [{ text: "hello" }] },
-                taskType: "RETRIEVAL_DOCUMENT",
-                model: "models/gemini-embedding-001",
-              },
-            });
-            expect(createBody).toMatchObject({
-              batch: { inputConfig: { file_name: "files/f-ok" } },
-            });
-            expect(authHeaders).toEqual(Array(5).fill("test-key"));
-            expect(tenantHeaders).toEqual(Array(5).fill("remote"));
-            expect(observedUrls.map((value) => value.split("?")[0])).toEqual([
-              `POST ${prefix}/v1beta/models/gemini-embedding-001:embedContent`,
-              `POST ${prefix}/upload/v1beta/files`,
-              `POST ${prefix}/v1beta/models/gemini-embedding-001:asyncBatchEmbedContent`,
-              `GET ${prefix}/v1beta/batches/b-0`,
-              `GET ${prefix}/v1beta/files/out-0:download`,
-            ]);
-          },
-        );
-      } finally {
-        remoteHttp.mockRestore();
-      }
+            let body = "";
+            request.setEncoding("utf8");
+            for await (const chunk of request) {
+              body += chunk;
+            }
+            if (url.pathname === `/gateway/v1beta/models/${model}:embedContent`) {
+              response.setHeader("content-type", "application/json");
+              response.end(JSON.stringify({ embedding: { values: vector } }));
+              return;
+            }
+            const stage = batchStageForUrl(url.pathname);
+            if (stage === "upload") {
+              expect(url.searchParams.get("uploadType")).toBe("multipart");
+              uploadBody = body;
+            }
+            if (stage === "create") {
+              createBody = JSON.parse(body);
+            }
+            if (stage === "download") {
+              expect(url.searchParams.get("alt")).toBe("media");
+              response.setHeader("content-type", "application/jsonl");
+              const line = JSON.stringify({
+                key: "0",
+                response: { embedding: { values: vector } },
+              });
+              response.write(line.slice(0, 17));
+              response.end(line.slice(17));
+            } else {
+              response.setHeader("content-type", "application/json");
+              response.end(await defaultBatchResponse(stage).text());
+            }
+          })().catch((error: unknown) => {
+            response.writeHead(500).end(String(error));
+          });
+        },
+        async (baseUrl) => {
+          const adapter = await geminiMemoryEmbeddingProviderAdapter.create({
+            config: {},
+            provider: "gemini",
+            model,
+            ...(stableEmbedding2 ? { dimensions: 128 } : {}),
+            fallback: "none",
+            remote: {
+              baseUrl: `${baseUrl}${basePath}${query}`,
+              apiKey: "test-key",
+              headers: { "X-Proof-Tenant": "remote" },
+            },
+          });
+          if (!adapter.provider) {
+            throw new Error("Expected a Gemini embedding provider");
+          }
+          await expect(adapter.provider.embed("hello", { inputType: "query" })).resolves.toEqual(
+            vector,
+          );
+          const result = adapter.runtime?.batchEmbed?.({
+            ...batchOptions,
+            chunks: [{ text }],
+            documentFormatApplied,
+            debug: () => {},
+          });
+          await expect(result).resolves.toEqual([vector]);
+          const uploadedRequest = uploadBody.split("\r\n\r\n")[2]?.split("\r\n")[0];
+          expect(JSON.parse(uploadedRequest ?? "null")).toEqual({
+            key: "0",
+            request: {
+              model: `models/${model}`,
+              content: { parts: [{ text: expectedText }] },
+              ...(stableEmbedding2
+                ? { outputDimensionality: 128 }
+                : { taskType: "RETRIEVAL_DOCUMENT" }),
+            },
+          });
+          expect(createBody).toMatchObject({
+            batch: { inputConfig: { file_name: "files/f-ok" } },
+          });
+          expect(headers).toEqual(Array.from({ length: 5 }, () => ["test-key", "remote"]));
+          expect(observedUrls.map((value) => value.split("?")[0])).toEqual([
+            `POST /gateway/v1beta/models/${model}:embedContent`,
+            "POST /gateway/upload/v1beta/files",
+            `POST /gateway/v1beta/models/${model}:asyncBatchEmbedContent`,
+            "GET /gateway/v1beta/batches/b-0",
+            "GET /gateway/v1beta/files/out-0:download",
+          ]);
+        },
+      );
     },
   );
 
   it("honors terminal LRO fields when metadata is stale", async () => {
-    stubBatchFetch((stage) =>
-      stage === "create"
-        ? Response.json({
-            name: "batches/b-0",
-            done: true,
-            metadata: { state: "BATCH_STATE_RUNNING" },
-            response: { responsesFile: "files/out-0" },
-          })
-        : undefined,
-    );
-
+    stubStage("create", operation("BATCH_STATE_RUNNING", outputFile));
     await expect(runBatch()).resolves.toEqual(new Map([["r0", [1, 0, 0]]]));
-  });
-
-  it("keeps a terminal Operation error ahead of stale success metadata", async () => {
-    const providerErrorMarker = "secret-request-text-7f51";
-    stubBatchFetch((stage) =>
-      stage === "create"
-        ? Response.json({
-            name: "batches/b-0",
-            done: true,
-            metadata: { state: "BATCH_STATE_SUCCEEDED" },
-            response: { responsesFile: "files/out-0" },
-            error: { code: 13, message: `provider job failed: ${providerErrorMarker}` },
-          })
-        : undefined,
-    );
-
-    await expect(runBatch()).rejects.toThrow("gemini batch batches/b-0 failed");
-    expect(loggerMocks.warn).toHaveBeenCalledWith(
-      "memory embeddings: gemini batch terminal failure",
-      expect.objectContaining({ state: "failed", providerErrorCode: 13 }),
-    );
-    expect(JSON.stringify(loggerMocks.warn.mock.calls)).not.toContain(providerErrorMarker);
   });
 
   it("keeps shipped compatible-endpoint output aliases", async () => {
     const requests = [batchRequest("r0", "hello"), batchRequest("r1", "world")];
-    stubBatchFetch((stage) =>
-      stage === "download"
-        ? new Response(
-            [
-              JSON.stringify({ custom_id: "r0", embedding: { values: [1, 0] } }),
-              JSON.stringify({ request_id: "r1", embedding: { values: [0, 1] } }),
-            ].join("\n"),
-          )
-        : undefined,
+    stubStage(
+      "download",
+      jsonl(
+        { custom_id: "r0", embedding: { values: [1, 0] } },
+        { request_id: "r1", embedding: { values: [0, 1] } },
+      ),
     );
-
     await expect(runBatch(requests)).resolves.toEqual(
       new Map([
         ["r0", [1, 0]],
@@ -847,134 +420,39 @@ describe("Google embedding-batch bounded JSON reads", () => {
   });
 
   it("falls back from an empty top-level output error", async () => {
-    stubBatchFetch((stage) =>
-      stage === "download"
-        ? new Response(
-            JSON.stringify({
-              key: "r0",
-              error: { message: "" },
-              response: { error: { message: "nested output error" } },
-            }),
-          )
-        : undefined,
+    stubStage(
+      "download",
+      jsonl({
+        key: "r0",
+        error: { message: "" },
+        response: { error: { message: "nested output error" } },
+      }),
     );
-
     await expect(runBatch()).rejects.toThrow("nested output error");
   });
 
   it.each([
-    { state: "BATCH_STATE_FAILED", normalized: "failed" },
-    { state: "JOB_STATE_CANCELLED", normalized: "cancelled" },
-    { state: "BATCH_STATE_EXPIRED", normalized: "expired" },
-  ])("surfaces $state Operation failures", async ({ state, normalized }) => {
-    stubBatchFetch((stage) =>
-      stage === "create"
-        ? Response.json({
-            name: "batches/b-0",
-            done: true,
-            createTime: "2026-08-09T01:00:00Z",
-            endTime: "2026-08-09T01:00:03Z",
-            batchStats: {
-              requestCount: "1",
-              successfulRequestCount: "0",
-              failedRequestCount: "1",
-              pendingRequestCount: "0",
-            },
-            metadata: { state },
-          })
-        : undefined,
-    );
-
-    await expect(runBatch()).rejects.toThrow(`gemini batch batches/b-0 ${normalized}`);
-    expect(loggerMocks.warn).toHaveBeenCalledWith(
-      "memory embeddings: gemini batch terminal failure",
-      expect.objectContaining({
-        state: normalized,
-        providerRequestCount: 1,
-        providerFailedRequests: 1,
-        providerPendingRequests: 0,
-        providerElapsedMs: 3_000,
-      }),
-    );
-  });
-
-  it("prefers canonical output over stale legacy aliases", async () => {
-    const fetchMock = stubBatchFetch((stage) =>
-      stage === "create"
-        ? Response.json({
-            name: "batches/b-0",
-            done: true,
-            state: "BATCH_STATE_SUCCEEDED",
-            output: { responsesFile: "files/top-level-output" },
-            metadata: {
-              state: "BATCH_STATE_SUCCEEDED",
-              output: { responsesFile: "files/metadata-output" },
-            },
-            response: { responsesFile: "files/response-output" },
-          })
-        : undefined,
-    );
-
-    await expect(runBatch()).resolves.toEqual(new Map([["r0", [1, 0, 0]]]));
-    expect(fetchMock.mock.calls.map(([input]) => fetchInputUrl(input))).toContain(
-      "https://generativelanguage.googleapis.com/download/v1beta/files/top-level-output:download?alt=media",
-    );
-    expect(loggerMocks.info).toHaveBeenCalledWith(
-      "memory embeddings: gemini batch completed",
-      expect.objectContaining({ state: "succeeded" }),
-    );
-    expect(loggerMocks.warn).not.toHaveBeenCalledWith(
-      "memory embeddings: gemini batch output metadata unusable",
-      expect.anything(),
-    );
-  });
-
-  it("rejects conflicting legacy output aliases without a canonical output", async () => {
-    const fetchMock = stubBatchFetch((stage) =>
-      stage === "create"
-        ? jsonResponse({
-            name: "batches/b-0",
-            done: true,
-            state: "BATCH_STATE_SUCCEEDED",
-            metadata: {
-              state: "BATCH_STATE_SUCCEEDED",
-              output: { responsesFile: "files/metadata-output" },
-            },
-            response: { responsesFile: "files/response-output" },
-          })
-        : undefined,
-    );
-
-    await expect(runBatch()).rejects.toThrow(
-      "gemini batch operation returned conflicting output files",
-    );
-    expect(
-      fetchMock.mock.calls.map(([input]) => batchStageForUrl(fetchInputUrl(input))),
-    ).not.toContain("download");
-  });
-
-  it("reports terminal success when the provider omits output metadata", async () => {
-    stubBatchFetch((stage) =>
-      stage === "create"
-        ? jsonResponse({
-            name: "batches/b-no-output",
-            done: true,
-            state: "BATCH_STATE_SUCCEEDED",
-            createTime: "2026-08-09T01:00:00Z",
-            endTime: "2026-08-09T01:00:02Z",
-            batchStats: { requestCount: "1", successfulRequestCount: "1" },
-          })
-        : undefined,
-    );
-
-    await expect(runBatch()).rejects.toThrow("completed without output file");
-    expect(loggerMocks.info).toHaveBeenCalledWith(
-      "memory embeddings: gemini batch completed",
-      expect.objectContaining({ providerSuccessfulRequests: 1, providerElapsedMs: 2_000 }),
-    );
-    expect(loggerMocks.warn).toHaveBeenCalledWith(
-      "memory embeddings: gemini batch output metadata unusable",
-      expect.objectContaining({ failureKind: "missing-output-file" }),
-    );
+    { state: "BATCH_STATE_FAILED", message: "gemini batch batches/b-0 failed" },
+    { state: "JOB_STATE_CANCELLED", message: "gemini batch batches/b-0 cancelled" },
+    { state: "BATCH_STATE_EXPIRED", message: "gemini batch batches/b-0 expired" },
+    {
+      state: "BATCH_STATE_SUCCEEDED",
+      message: "gemini batch batches/b-0 failed",
+      extra: { ...outputFile, error: { code: 13, message: "provider job failed" } },
+    },
+    {
+      state: "BATCH_STATE_SUCCEEDED",
+      message: "conflicting output files",
+      extra: {
+        metadata: {
+          state: "BATCH_STATE_SUCCEEDED",
+          output: { responsesFile: "files/metadata-output" },
+        },
+        response: { responsesFile: "files/response-output" },
+      },
+    },
+  ])("rejects Operation $state: $message", async ({ state, message, extra }) => {
+    stubStage("create", operation(state, extra));
+    await expect(runBatch()).rejects.toThrow(message);
   });
 });

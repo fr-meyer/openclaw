@@ -9,7 +9,6 @@ import {
 
 export const RELEASE_PLAN_SCHEMA = "openclaw.release-plan.v1";
 const RELEASE_PLAN_LOCK_SCHEMA = "openclaw.release-plan-lock.v1";
-export const RELEASE_PLAN_CANONICALIZATION = "ascii-sorted-compact-json-trailing-newline-v1";
 const RELEASE_PLAN_MAX_BYTES = 32 * 1024;
 
 const SHA_PATTERN = /^[a-f0-9]{40}$/u;
@@ -250,7 +249,7 @@ export function validateReleasePlan(value) {
     "release plan validation",
   );
   const intent = asciiString(value.validation.intent, "release plan validation intent");
-  releaseValidationIntentForPurpose(purpose, intent);
+  releaseValidationIntentForPurpose(purpose, intent, { retained: true });
   const profile = asciiString(value.validation.profile, "release plan validation profile");
   if (typeof value.validation.soak !== "boolean") {
     fail("release plan validation soak must be boolean");
@@ -258,6 +257,7 @@ export function validateReleasePlan(value) {
   const validationPolicy = resolveReleaseValidationIntent(intent, {
     profile,
     soak: value.validation.soak,
+    retained: true,
   });
   if (!isRecord(value.inventory)) {
     fail("release plan inventory must be an object");

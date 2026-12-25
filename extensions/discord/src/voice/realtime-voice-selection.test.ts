@@ -260,7 +260,7 @@ defineDiscordVoiceTests(
         original.bridgeParams.onTranscript?.("assistant", "Budget comes first.", true);
         agentCommandMock.mockImplementationOnce(async () => {
           const input = lastAgentCommandArgs();
-          expect(input.senderIsOwner).toBe(false);
+          expect(input).toMatchObject({ runContext: { senderId: "u-guest" } });
           expect(bindRun).toHaveBeenCalledOnce();
           const binding = bindRun.mock.calls[0]![0];
           expect(input.runId).toBe(binding.runId);
@@ -282,7 +282,6 @@ defineDiscordVoiceTests(
         const replacement = lastRealtimeBridge();
         expect(replacement.session).not.toBe(original.session);
         expect(replacement.bridgeParams.instructions).toContain("Budget comes first.");
-        expect(replacement.bridgeParams.instructions).toContain("quoted conversation history");
         expect(original.session.close).toHaveBeenCalledExactlyOnceWith({ disposition: "detach" });
         expect(selectionOwner().read()).toMatchObject({ voice: "cedar" });
         expect(
@@ -299,9 +298,14 @@ defineDiscordVoiceTests(
 
     it("does not hand cancelled native consult speech to the replacement", async () => {
       useNativeVoices();
-      const [{ DiscordRealtimeSpeakerSession }, { DiscordRealtimePlayer }] = await Promise.all([
+      const [
+        { DiscordRealtimeSpeakerSession },
+        { DiscordRealtimePlayer },
+        { prepareDiscordRealtimeProvider },
+      ] = await Promise.all([
         import("./realtime-speaker-session.js"),
         import("./realtime-player.js"),
+        import("./realtime-speaker-config.js"),
       ]);
       const { entry, manager } = await createJoinedAgentProxyFixture();
       const player = new DiscordRealtimePlayer(entry.audio);
@@ -309,7 +313,7 @@ defineDiscordVoiceTests(
       const cancellation = new AbortController();
       const context = { senderIsOwner: true, speakerLabel: "Owner" };
       const runAgentTurn = vi.fn(() => answer.promise);
-      const createSpeaker = (sessionId: string, voiceOverride: string) =>
+      const createSpeaker = async (sessionId: string, voiceOverride: string) =>
         new DiscordRealtimeSpeakerSession({
           accountId: "default",
           cfg: {},
@@ -318,13 +322,20 @@ defineDiscordVoiceTests(
           mode: "agent-proxy",
           player,
           sessionId,
-          voiceOverride,
+          preparedProvider: await prepareDiscordRealtimeProvider({
+            accountId: "default",
+            agentId: entry.route.agentId,
+            cfg: {},
+            realtimeConfig: { provider: "openai" },
+            isAgentProxy: true,
+            voiceOverride,
+          }),
           runAgentTurn,
           resolveSpeakerContext: async () => context,
           onTerminalError: vi.fn(),
         });
-      const original = createSpeaker("cancelled-consult-source", "marin");
-      const replacement = createSpeaker("cancelled-consult-replacement", "cedar");
+      const original = await createSpeaker("cancelled-consult-source", "marin");
+      const replacement = await createSpeaker("cancelled-consult-replacement", "cedar");
       try {
         await original.connect();
         const sourceBridge = lastRealtimeBridge();

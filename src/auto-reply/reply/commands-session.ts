@@ -10,6 +10,7 @@ import {
   normalizeOptionalString,
 } from "@openclaw/normalization-core/string-coerce";
 import { formatFastModeCurrentStatus, resolveFastModeState } from "../../agents/fast-mode.js";
+import { NO_MODEL_CONFIGURED_MESSAGE } from "../../agents/model-selection-config.js";
 import {
   setChannelConversationBindingIdleTimeoutBySessionKeyAsync,
   setChannelConversationBindingMaxAgeBySessionKeyAsync,
@@ -29,8 +30,8 @@ import {
 } from "../../infra/restart-sentinel.js";
 import { scheduleGatewayRestart, triggerOpenClawRestart } from "../../infra/restart.js";
 import { formatFastModeConfirmation } from "../../shared/fast-mode.js";
+import { normalizeCommandBody } from "../commands-registry.js";
 import { parseActivationCommand } from "../group-activation.js";
-import { parseSendPolicyCommand } from "../send-policy.js";
 import {
   isSessionDefaultDirectiveValue,
   normalizeFastMode,
@@ -45,13 +46,15 @@ import {
   rejectNonOwnerCommand,
   rejectUnauthorizedCommand,
 } from "./command-gates.js";
-import { handleAbortTrigger, handleStopCommand } from "./commands-session-abort.js";
+import { handleStopCommand } from "./commands-session-abort.js";
 import {
   persistCommandSession,
   sessionEntryPersistenceConflictReply,
 } from "./commands-session-store.js";
+import { parseSendPolicyCommandBody } from "./commands-slash-parse.js";
 import type { CommandHandler, HandleCommandsParams } from "./commands-types.js";
 import { resolveConversationBindingContextFromAcpCommand } from "./conversation-binding-input.js";
+import { stripInboundMetadata } from "./strip-inbound-meta.js";
 
 const SESSION_COMMAND_PREFIX = "/session";
 const SESSION_DURATION_OFF_VALUES = new Set(["off", "disable", "disabled", "none", "0"]);
@@ -61,12 +64,14 @@ const SESSION_ACTION_UNBIND = "unbind";
 const SESSION_COMMAND_USAGE =
   "Usage: /session idle <duration|off> | /session max-age <duration|off> | /session unbind (example: /session idle 24h)";
 
-function buildRestartCommandSentinel(params: HandleCommandsParams): RestartSentinelPayload | null {
+async function buildRestartCommandSentinel(
+  params: HandleCommandsParams,
+): Promise<RestartSentinelPayload | null> {
   const sessionKey = normalizeOptionalString(params.sessionKey);
   if (!sessionKey) {
     return null;
   }
-  const { deliveryContext, threadId } = extractDeliveryInfo(sessionKey);
+  const { deliveryContext, threadId } = await extractDeliveryInfo(sessionKey);
   return {
     kind: "restart",
     status: "ok",
@@ -169,7 +174,13 @@ export const handleSendPolicyCommand: CommandHandler = defineAuthorizedTextComma
   {
     label: "/send",
     match: (body) => {
-      const command = parseSendPolicyCommand(body);
+      const trimmed = body.trim();
+      if (!trimmed) {
+        return null;
+      }
+      const command = parseSendPolicyCommandBody(
+        normalizeCommandBody(stripInboundMetadata(trimmed)),
+      );
       return command.hasCommand ? command : null;
     },
     ownerOnly: true,
@@ -197,7 +208,6 @@ export const handleUsageCommand: CommandHandler = defineAuthorizedTextCommand(
   {
     label: "/usage",
     match: (body) => matchCommandPrefix(body, "/usage"),
-    silentUnauthorized: true,
   },
   async (params, rawArgs) => {
     const requested = rawArgs ? normalizeUsageDisplay(rawArgs) : undefined;
@@ -242,10 +252,13 @@ export const handleUsageCommand: CommandHandler = defineAuthorizedTextCommand(
 );
 
 export const handleFastCommand: CommandHandler = defineAuthorizedTextCommand(
-  { label: "/fast", match: (body) => matchCommandPrefix(body, "/fast"), silentUnauthorized: true },
+  { label: "/fast", match: (body) => matchCommandPrefix(body, "/fast") },
   async (params, rawArgs) => {
     const rawMode = normalizeLowercaseStringOrEmpty(rawArgs);
     if (!rawMode || rawMode === "status") {
+      if (!params.model) {
+        return sessionCommandReply(NO_MODEL_CONFIGURED_MESSAGE);
+      }
       const targetSessionEntry = params.sessionStore?.[params.sessionKey] ?? params.sessionEntry;
       const state = resolveFastModeState({
         cfg: params.cfg,
@@ -282,153 +295,149 @@ export const handleFastCommand: CommandHandler = defineAuthorizedTextCommand(
   },
 );
 
-export const handleSessionCommand: CommandHandler = async (params, allowTextCommands) => {
-  if (!allowTextCommands) {
-    return null;
-  }
-  const normalized = params.command.commandBodyNormalized;
-  if (!/^\/session(?:\s|$)/.test(normalized)) {
-    return null;
-  }
-  if (!params.command.isAuthorizedSender) {
-    logVerbose(
-      `Ignoring /session from unauthorized sender: ${params.command.senderId || "<unknown>"}`,
-    );
-    return { shouldContinue: false };
-  }
-
-  const rest = normalized.slice(SESSION_COMMAND_PREFIX.length).trim();
-  const tokens = rest.split(/\s+/).filter(Boolean);
-  const action = normalizeOptionalLowercaseString(tokens[0]);
-  if (
-    (action !== SESSION_ACTION_IDLE &&
-      action !== SESSION_ACTION_MAX_AGE &&
-      action !== SESSION_ACTION_UNBIND) ||
-    (action === SESSION_ACTION_UNBIND && tokens.length > 1)
-  ) {
-    return sessionCommandReply(SESSION_COMMAND_USAGE);
-  }
-
-  const bindingContext = resolveConversationBindingContextFromAcpCommand(params);
-  if (!bindingContext) {
-    return sessionCommandReply("⚠️ /session commands must be run inside a bindable conversation.");
-  }
-  // Detaching only needs the binding service; not every binding adapter offers
-  // lifecycle updates (for example, generic current-conversation bindings).
-  if (action !== SESSION_ACTION_UNBIND) {
-    const conversationBindings = getChannelPlugin(bindingContext.channel)?.conversationBindings;
-    const supportsLifecycleUpdate =
-      action === SESSION_ACTION_IDLE
-        ? typeof conversationBindings?.setIdleTimeoutBySessionKeyAsync === "function" ||
-          typeof conversationBindings?.setIdleTimeoutBySessionKey === "function"
-        : typeof conversationBindings?.setMaxAgeBySessionKeyAsync === "function" ||
-          typeof conversationBindings?.setMaxAgeBySessionKey === "function";
-    if (!conversationBindings?.supportsCurrentConversationBinding || !supportsLifecycleUpdate) {
-      return sessionCommandReply(
-        "⚠️ /session idle and /session max-age are currently available only on channels that support conversation binding lifecycle updates.",
-      );
+export const handleSessionCommand: CommandHandler = defineAuthorizedTextCommand(
+  {
+    label: SESSION_COMMAND_PREFIX,
+    match: (body) =>
+      /^\/session(?:\s|$)/.test(body) ? body.slice(SESSION_COMMAND_PREFIX.length).trim() : null,
+  },
+  async (params, rest) => {
+    const tokens = rest.split(/\s+/).filter(Boolean);
+    const action = normalizeOptionalLowercaseString(tokens[0]);
+    if (
+      (action !== SESSION_ACTION_IDLE &&
+        action !== SESSION_ACTION_MAX_AGE &&
+        action !== SESSION_ACTION_UNBIND) ||
+      (action === SESSION_ACTION_UNBIND && tokens.length > 1)
+    ) {
+      return sessionCommandReply(SESSION_COMMAND_USAGE);
     }
-  }
 
-  const sessionBindingService = getSessionBindingService();
-
-  const activeBinding = await sessionBindingService.resolveByConversationAsync(bindingContext);
-  params.opts?.abortSignal?.throwIfAborted();
-  if (!activeBinding) {
-    return sessionCommandReply("ℹ️ This conversation is not currently bound.");
-  }
-
-  const durationArgRaw = tokens.slice(1).join("");
-  if (action === SESSION_ACTION_UNBIND || durationArgRaw) {
-    const senderId = normalizeOptionalString(params.command.senderId) ?? "";
-    const boundBy = normalizeOptionalString(activeBinding.metadata?.boundBy) ?? "";
-    if (boundBy && boundBy !== "system" && senderId && senderId !== boundBy) {
-      return sessionCommandReply(
-        action === SESSION_ACTION_UNBIND
-          ? `⚠️ Only ${boundBy} can unbind this conversation.`
-          : `⚠️ Only ${boundBy} can update session lifecycle settings for this conversation.`,
-      );
+    const bindingContext = resolveConversationBindingContextFromAcpCommand(params);
+    if (!bindingContext) {
+      return sessionCommandReply("OpenClaw can’t use /session in this chat.");
     }
-    if (action === SESSION_ACTION_UNBIND) {
-      await sessionBindingService.unbind({
-        bindingId: activeBinding.bindingId,
-        scope: activeBinding.conversation,
-        reason: "manual",
-      });
-      return sessionCommandReply("✅ Conversation unbound.");
+    // Detaching only needs the binding service; not every binding adapter offers
+    // lifecycle updates (for example, generic current-conversation bindings).
+    if (action !== SESSION_ACTION_UNBIND) {
+      const conversationBindings = getChannelPlugin(bindingContext.channel)?.conversationBindings;
+      const supportsLifecycleUpdate =
+        action === SESSION_ACTION_IDLE
+          ? typeof conversationBindings?.setIdleTimeoutBySessionKeyAsync === "function" ||
+            typeof conversationBindings?.setIdleTimeoutBySessionKey === "function"
+          : typeof conversationBindings?.setMaxAgeBySessionKeyAsync === "function" ||
+            typeof conversationBindings?.setMaxAgeBySessionKey === "function";
+      if (!conversationBindings?.supportsCurrentConversationBinding || !supportsLifecycleUpdate) {
+        return sessionCommandReply(`This channel doesn’t support /session ${action}.`);
+      }
     }
-  }
 
-  const isIdle = action === SESSION_ACTION_IDLE;
-  const settingLabel = isIdle ? "Idle timeout" : "Max age";
-  const expiryDescription = isIdle ? "next auto-unbind" : "hard auto-unbind";
+    const sessionBindingService = getSessionBindingService();
 
-  if (!durationArgRaw) {
-    const durationMs = resolveNonNegativeIntegerOption(
-      isIdle ? activeBinding.metadata?.idleTimeoutMs : activeBinding.metadata?.maxAgeMs,
-      isIdle ? 24 * 60 * 60 * 1000 : 0,
-    );
-    const expiresAt = resolveExpiresAtMsFromDurationMs(durationMs, {
-      nowMs: isIdle ? resolveSessionBindingLastActivityAt(activeBinding) : activeBinding.boundAt,
-    });
-    if (expiresAt !== undefined && expiresAt > Date.now()) {
-      return sessionCommandReply(
-        `ℹ️ ${settingLabel} active (${formatThreadBindingDurationLabel(durationMs)}, ${expiryDescription} at ${formatSessionExpiry(expiresAt)}).`,
-      );
+    const activeBinding = await sessionBindingService.resolveByConversationAsync(bindingContext);
+    params.opts?.abortSignal?.throwIfAborted();
+    if (!activeBinding) {
+      return sessionCommandReply("This chat isn’t linked to a session.");
     }
-    return sessionCommandReply(`ℹ️ ${settingLabel} is currently disabled for this bound session.`);
-  }
 
-  let durationMs: number;
-  try {
-    durationMs = parseSessionDurationMs(durationArgRaw);
-  } catch {
-    return sessionCommandReply(SESSION_COMMAND_USAGE);
-  }
-
-  const updatedBindings =
-    action === SESSION_ACTION_IDLE
-      ? await setChannelConversationBindingIdleTimeoutBySessionKeyAsync({
-          channelId: bindingContext.channel,
-          targetSessionKey: activeBinding.targetSessionKey,
-          accountId: bindingContext.accountId,
-          idleTimeoutMs: durationMs,
-        })
-      : await setChannelConversationBindingMaxAgeBySessionKeyAsync({
-          channelId: bindingContext.channel,
-          targetSessionKey: activeBinding.targetSessionKey,
-          accountId: bindingContext.accountId,
-          maxAgeMs: durationMs,
+    const durationArgRaw = tokens.slice(1).join("");
+    if (action === SESSION_ACTION_UNBIND || durationArgRaw) {
+      const senderId = normalizeOptionalString(params.command.senderId) ?? "";
+      const boundBy = normalizeOptionalString(activeBinding.metadata?.boundBy) ?? "";
+      if (boundBy && boundBy !== "system" && senderId && senderId !== boundBy) {
+        return sessionCommandReply(
+          action === SESSION_ACTION_UNBIND
+            ? `Only ${boundBy} can unlink this chat from its session.`
+            : `Only ${boundBy} can change when this chat unlinks from its session.`,
+        );
+      }
+      if (action === SESSION_ACTION_UNBIND) {
+        const removed = await sessionBindingService.unbind({
+          bindingId: activeBinding.bindingId,
+          scope: activeBinding.conversation,
+          reason: "manual",
         });
-  if (updatedBindings.length === 0) {
+        return sessionCommandReply(
+          removed.length > 0
+            ? "✅ Conversation unbound."
+            : "OpenClaw couldn’t confirm that this chat is unlinked from its session.",
+        );
+      }
+    }
+
+    const isIdle = action === SESSION_ACTION_IDLE;
+    const settingLabel = isIdle ? "Idle timeout" : "Max age";
+    const expiryDescription = isIdle ? "next auto-unbind" : "hard auto-unbind";
+
+    if (!durationArgRaw) {
+      const durationMs = resolveNonNegativeIntegerOption(
+        isIdle ? activeBinding.metadata?.idleTimeoutMs : activeBinding.metadata?.maxAgeMs,
+        isIdle ? 24 * 60 * 60 * 1000 : 0,
+      );
+      const expiresAt = resolveExpiresAtMsFromDurationMs(durationMs, {
+        nowMs: isIdle ? resolveSessionBindingLastActivityAt(activeBinding) : activeBinding.boundAt,
+      });
+      if (expiresAt !== undefined && expiresAt > Date.now()) {
+        return sessionCommandReply(
+          `ℹ️ ${settingLabel} active (${formatThreadBindingDurationLabel(durationMs)}, ${expiryDescription} at ${formatSessionExpiry(expiresAt)}).`,
+        );
+      }
+      return sessionCommandReply(
+        `ℹ️ ${settingLabel} is currently disabled for this bound session.`,
+      );
+    }
+
+    let durationMs: number;
+    try {
+      durationMs = parseSessionDurationMs(durationArgRaw);
+    } catch {
+      return sessionCommandReply(SESSION_COMMAND_USAGE);
+    }
+
+    const updatedBindings =
+      action === SESSION_ACTION_IDLE
+        ? await setChannelConversationBindingIdleTimeoutBySessionKeyAsync({
+            channelId: bindingContext.channel,
+            targetSessionKey: activeBinding.targetSessionKey,
+            accountId: bindingContext.accountId,
+            idleTimeoutMs: durationMs,
+          })
+        : await setChannelConversationBindingMaxAgeBySessionKeyAsync({
+            channelId: bindingContext.channel,
+            targetSessionKey: activeBinding.targetSessionKey,
+            accountId: bindingContext.accountId,
+            maxAgeMs: durationMs,
+          });
+    if (updatedBindings.length === 0) {
+      return sessionCommandReply(
+        `⚠️ Failed to update ${settingLabel.toLowerCase()} for the current binding.`,
+      );
+    }
+
+    if (durationMs <= 0) {
+      return sessionCommandReply(
+        `✅ ${settingLabel} disabled for ${updatedBindings.length} binding${updatedBindings.length === 1 ? "" : "s"}.`,
+      );
+    }
+
+    const expiries = updatedBindings.flatMap((binding) => {
+      const expiresAt = resolveExpiresAtMsFromDurationMs(
+        (isIdle ? binding.idleTimeoutMs : binding.maxAgeMs) ?? 0,
+        { nowMs: isIdle ? Math.max(binding.lastActivityAt, binding.boundAt) : binding.boundAt },
+      );
+      return expiresAt === undefined ? [] : [expiresAt];
+    });
+    const expiryLabel = formatSessionExpiry(Math.min(...expiries));
+
     return sessionCommandReply(
-      `⚠️ Failed to update ${settingLabel.toLowerCase()} for the current binding.`,
+      `✅ ${settingLabel} set to ${formatThreadBindingDurationLabel(durationMs)} for ${updatedBindings.length} binding${updatedBindings.length === 1 ? "" : "s"} (${expiryDescription} at ${expiryLabel}).`,
     );
-  }
-
-  if (durationMs <= 0) {
-    return sessionCommandReply(
-      `✅ ${settingLabel} disabled for ${updatedBindings.length} binding${updatedBindings.length === 1 ? "" : "s"}.`,
-    );
-  }
-
-  const expiries = updatedBindings.flatMap((binding) => {
-    const expiresAt = resolveExpiresAtMsFromDurationMs(
-      (isIdle ? binding.idleTimeoutMs : binding.maxAgeMs) ?? 0,
-      { nowMs: isIdle ? Math.max(binding.lastActivityAt, binding.boundAt) : binding.boundAt },
-    );
-    return expiresAt === undefined ? [] : [expiresAt];
-  });
-  const expiryLabel = formatSessionExpiry(Math.min(...expiries));
-
-  return sessionCommandReply(
-    `✅ ${settingLabel} set to ${formatThreadBindingDurationLabel(durationMs)} for ${updatedBindings.length} binding${updatedBindings.length === 1 ? "" : "s"} (${expiryDescription} at ${expiryLabel}).`,
-  );
-};
+  },
+);
 export const handleRestartCommand: CommandHandler = defineGatewayControlCommand(
   "/restart",
   async (params) => {
-    const sentinelPayload = buildRestartCommandSentinel(params);
+    const sentinelPayload = await buildRestartCommandSentinel(params);
     let sentinelRevision: number | undefined;
     const prepareSentinel = async () => {
       if (sentinelPayload) {
@@ -444,10 +453,9 @@ export const handleRestartCommand: CommandHandler = defineGatewayControlCommand(
       scheduleGatewayRestart({
         reason: "/restart",
         // The routed restart acknowledgement and scheduler must own the same
-        // pending session key to avoid cross-session overwrite (#86742).
+        // pending session key to avoid cross-session overwrite.
         sessionKey: sentinelPayload?.sessionKey,
         emitHooks: {
-          assertCurrent: params.command.assertOwnerCurrent,
           beforeEmit: prepareSentinel,
           afterEmitRejected: clearSentinel,
         },
@@ -481,4 +489,4 @@ export const handleRestartCommand: CommandHandler = defineGatewayControlCommand(
   },
 );
 
-export { handleAbortTrigger, handleStopCommand };
+export { handleStopCommand };

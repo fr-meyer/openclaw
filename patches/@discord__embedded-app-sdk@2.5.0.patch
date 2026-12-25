@@ -31237,7 +31237,7 @@ index 7d6c8d2a2f70e776fc532375d552a07dd0ceda39..9a50677bf29186db313889535392fd62
  
  export { fallbackToDefault, zodCoerceUnhandledValue };
 diff --git a/package.json b/package.json
-index 347a7c428afda8aafe5df51643a5d14350ba56ff..48cce7be2ca2e00372d68dc01167921b1218f315 100644
+index 347a7c428afda8aafe5df51643a5d14350ba56ff..9735b89fdae19c942ec913bac0cb099966432140 100644
 --- a/package.json
 +++ b/package.json
 @@ -48,7 +48,7 @@
@@ -31245,7 +31245,7 @@ index 347a7c428afda8aafe5df51643a5d14350ba56ff..48cce7be2ca2e00372d68dc01167921b
      "lodash.transform": "^4.6.0",
      "uuid": "^11.0.0",
 -    "zod": "^3.9.8"
-+    "zod": "4.6.6"
++    "zod": "4.6.7"
    },
    "devDependencies": {
      "@babel/eslint-parser": "^7.15.7",

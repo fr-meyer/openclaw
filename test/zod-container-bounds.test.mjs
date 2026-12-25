@@ -10,7 +10,7 @@ const packageRequire = createRequire(
   resolve(process.env.ZOD_TEST_PROJECT ?? process.cwd(), "package.json"),
 );
 const packagePath = packageRequire.resolve("zod/package.json");
-assert.equal(packageRequire("zod/package.json").version, "4.6.6");
+assert.equal(packageRequire("zod/package.json").version, "4.6.7");
 for (const format of ["esm", "cjs"]) {
   for (const family of ["v4", "v3"]) {
     const z =

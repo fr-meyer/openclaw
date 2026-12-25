@@ -3,38 +3,29 @@ import {
   errorShape,
   type ArtifactsListParams,
 } from "../../../packages/gateway-protocol/src/index.js";
-import { withSessionStoreReaderInWorker } from "../../config/sessions/session-entry-read-runtime.js";
-import { projectionLane } from "../../config/sessions/session-transcript-worker-resources.js";
 import type { OpenClawConfig } from "../../config/types.openclaw.js";
+import type { ArtifactLookup } from "../artifacts-content.js";
 import { resolveSessionForRun } from "../server-session-key.js";
 import { resolveRequestedSessionAgentId } from "../session-request-agent.js";
 import type { SessionRowProjection } from "../session-row-projection.js";
 import { hasSessionReadAccessChanged } from "../session-sharing-policy.js";
-import { SessionMutationFactsUnavailableError } from "../session-sharing-preparation.js";
 import {
-  prepareSessionSharingRead,
-  type SessionSharingReadProjection,
-} from "../session-sharing-target-read.js";
+  prepareSessionMutationFacts,
+  SessionMutationFactsUnavailableError,
+} from "../session-sharing-preparation.js";
 import {
   authorizeIncognitoSessionTarget,
   createSessionListEntryFilter,
 } from "../session-sharing.js";
 import { resolveSessionStoreIdentity } from "../session-store-key.js";
-import type { ArtifactLookup } from "./artifacts-content.js";
 import type { GatewayClient, RespondFn } from "./types.js";
 
 export type ArtifactQuery = ArtifactsListParams;
 
-type ResolvedArtifactSession = {
-  sessionKey: string;
-  agentId: string;
-};
-
 type ArtifactSessionProjection = Pick<
   SessionRowProjection,
   "ensureMaterialized" | "findBySessionId" | "sharingRevision"
-> &
-  SessionSharingReadProjection;
+>;
 
 export type ArtifactSessionAccess = {
   getRuntimeConfig: () => OpenClawConfig;
@@ -67,7 +58,7 @@ function resolveQuerySession(
   query: ArtifactQuery,
   cfg: OpenClawConfig,
   projection?: ArtifactSessionProjection,
-): ResolvedArtifactSession | undefined {
+) {
   const selected =
     !query.sessionKey && query.runId
       ? resolveSessionForRun(query.runId, {
@@ -97,20 +88,20 @@ function resolveQuerySession(
 }
 
 export class ArtifactSessionResolutionError extends Error {
-  constructor(readonly shape: ReturnType<typeof errorShape>) {
+  constructor(
+    readonly shape: ReturnType<typeof errorShape> = errorShape(
+      ErrorCodes.UNAVAILABLE,
+      "session changed while reading artifact; reload the conversation",
+      { retryable: true },
+    ),
+  ) {
     super(shape.message);
   }
 }
 
 function throwArtifactSessionReadError(error: unknown): never {
   if (error instanceof SessionMutationFactsUnavailableError) {
-    throw new ArtifactSessionResolutionError(
-      errorShape(
-        ErrorCodes.UNAVAILABLE,
-        "session changed while reading artifact; reload the conversation",
-        { retryable: true },
-      ),
-    );
+    throw new ArtifactSessionResolutionError();
   }
   throw error;
 }
@@ -145,42 +136,17 @@ export async function prepareArtifactSessionResolution(
       if (!resolved) {
         return undefined;
       }
-      const facts = await prepareSessionSharingRead({
+      const facts = await prepareSessionMutationFacts({
         cfg,
         sessionKey: resolved.sessionKey,
         agentId: resolved.agentId,
         preserveQualifiedAddress: !query.sessionKey,
-        projection,
+        allowMissing: true,
+        sessionAccessOnly: true,
       });
       access.retain(facts.release);
-      const { target: initialTarget } = facts.readCurrent(cfg);
-      const original = initialTarget && structuredClone(initialTarget.entry);
-      const source = initialTarget?.readSource;
-      // Resident facts select the physical store; its admitted reader still refreshes foreign writes.
-      const fresh =
-        source && initialTarget
-          ? await withSessionStoreReaderInWorker(
-              { agentId: source.agentId, storePath: source.path },
-              ({ reader, database, continuation }) =>
-                reader.readEntryResult({
-                  scope: {
-                    agentId: resolved.agentId,
-                    databaseAgentId: database.agentId,
-                    storePath: database.path,
-                    sessionKey: initialTarget.storeKey,
-                    projection: "list",
-                  },
-                  continuation,
-                }),
-              { backing: true, dataOnly: true, lane: projectionLane },
-            ).catch((error: unknown) => {
-              throw new SessionMutationFactsUnavailableError({ cause: error });
-            })
-          : undefined;
-      if (fresh && !fresh.ok) {
-        throw new SessionMutationFactsUnavailableError({ cause: fresh.error });
-      }
-      const freshEntry = fresh?.value;
+      const initialTarget = facts.readCurrent(cfg).target;
+      const original = initialTarget?.readSource && structuredClone(initialTarget.entry);
       const readCurrent = () => {
         try {
           const currentConfig = access.getRuntimeConfig();
@@ -191,18 +157,12 @@ export async function prepareArtifactSessionResolution(
           ) {
             throw new SessionMutationFactsUnavailableError();
           }
-          let current = facts.readCurrent(currentConfig);
-          if (fresh) {
-            if (
-              !current.target ||
-              !freshEntry ||
-              freshEntry.sessionId !== original?.sessionId ||
-              freshEntry.lifecycleRevision !== original?.lifecycleRevision ||
-              hasSessionReadAccessChanged(original, current.target.entry)
-            ) {
-              throw new SessionMutationFactsUnavailableError();
-            }
-            current = { ...current, target: { ...current.target, entry: freshEntry } };
+          const current = facts.readCurrent(currentConfig);
+          if (
+            original &&
+            (!current.target || hasSessionReadAccessChanged(original, current.target.entry))
+          ) {
+            throw new SessionMutationFactsUnavailableError();
           }
           const { target } = current;
           const error = authorizeIncognitoSessionTarget({
@@ -212,10 +172,11 @@ export async function prepareArtifactSessionResolution(
           });
           const visibilityDenied = Boolean(
             target &&
-            createSessionListEntryFilter({ client, cfg: currentConfig })?.(
-              target.storeKey,
-              target.entry,
-            ) === false,
+            createSessionListEntryFilter({
+              client,
+              cfg: currentConfig,
+              membership: current.membership,
+            })?.(target.storeKey, target.entry) === false,
           );
           if (!error && !visibilityDenied) {
             return current;

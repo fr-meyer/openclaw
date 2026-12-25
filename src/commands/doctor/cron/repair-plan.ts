@@ -1,4 +1,5 @@
 // Cron doctor repair planning helpers for previewing and merging legacy rows.
+import { decodeStoredCronJobConfig } from "../../../cron/store/job-config-codec.js";
 import { countLabel as pluralize } from "../../doctor-state-integrity-format.js";
 import {
   IMAGE_INSPECTION_TOOL_NAME_MIGRATION,
@@ -35,7 +36,7 @@ export function formatUnresolvedPromptAdvisory(
       : [
           `${pluralize(names.length, "isolated automation")} ${singular ? "drives" : "drive"} shell/process tools from the agent prompt and ${singular ? "keeps" : "keep"} running as-is${formatJobNameList(names)}.`,
           "- This is a supported shape, not a legacy store row, so the doctor fix path cannot convert it and the finding is informational only.",
-          '- For a deterministic run, recreate it as a command automation (`openclaw automations add ... --command "<shell>"`).',
+          '- For a run without a model, recreate it as a command automation (`openclaw automations add ... --command "<shell>"`).',
         ]
   ).join("\n");
 }
@@ -81,12 +82,12 @@ export function formatLegacyGatewayExecAdvisory(names: string[]): string | null 
 export function formatLegacyIssuePreview(issues: CronLegacyIssueCounts): string[] {
   const descriptions: Record<string, string> = {
     jobId: "still uses legacy `jobId`",
-    missingId: "is missing a canonical string `id`",
+    missingId: "is missing a string `id`",
     nonStringId: "stores `id` as a non-string value",
     legacyScheduleString: "stores schedule as a bare string",
     legacyScheduleCron: "still uses `schedule.cron`",
     legacyScheduleKind:
-      "stores a non-canonical schedule `kind` or stream `mode` that will be normalized",
+      "stores a outdated schedule `kind` or stream `mode` that will be normalized",
     legacyPayloadKind: "needs payload kind normalization",
     legacyPayloadCodexModel: "still uses legacy `openai-codex/*` cron model refs",
     legacyTaskSuggestionToolName: `still grants legacy tool \`${TASK_SUGGESTION_TOOL_NAME_MIGRATION.legacyName}\`; doctor will rename it to \`${TASK_SUGGESTION_TOOL_NAME_MIGRATION.canonicalName}\``,
@@ -100,6 +101,8 @@ export function formatLegacyIssuePreview(issues: CronLegacyIssueCounts): string[
       "can recover scheduled account authority from persisted owner identity",
     reconciledOwnerAccount:
       "can reconcile its owner account from persisted creator identity without changing tool permissions",
+    backfilledHumanOwner: "can save its recorded creator profile as its automation owner",
+    pausedUnprovenHumanOwner: "will be paused because its recorded creator profile has no ID",
     invalidSchedule: "has an invalid persisted schedule and will be removed",
     invalidPayload: "has an invalid persisted payload and will be removed",
   };
@@ -114,7 +117,7 @@ export function mergeRuntimeEntryIntoConfigJob(params: {
   runtimeEntry?: { updatedAtMs?: number; state?: Record<string, unknown> };
 }): Record<string, unknown> {
   return {
-    ...params.job,
+    ...decodeStoredCronJobConfig(params.job),
     ...(params.runtimeEntry?.updatedAtMs !== undefined
       ? { updatedAtMs: params.runtimeEntry.updatedAtMs }
       : {}),
