@@ -288,10 +288,6 @@ ARG OPENCLAW_NODE_BOOKWORM_SLIM_DIGEST
 LABEL org.opencontainers.image.base.name="docker.io/library/node:24-bookworm-slim" \
   org.opencontainers.image.base.digest="${OPENCLAW_NODE_BOOKWORM_SLIM_DIGEST}"
 
-# ── Stage 3: Runtime ────────────────────────────────────────────
-FROM base-runtime
-ARG OPENCLAW_BUNDLED_PLUGIN_DIR
-
 # OCI base-image metadata for downstream image consumers.
 # If you change these annotations, also update:
 # - docs/install/docker.md ("Base image metadata" section)
@@ -314,13 +310,33 @@ WORKDIR /app
 # spawns `ssh` directly, and bookworm-slim does not provide it.
 # Apply current Debian point-release security fixes even when the pinned base
 # digest predates them, without waiting for a base-digest refresh.
+# Optional Chromium and Xvfb belong in the existing Debian acquisition step.
+# Keep the installer on tmpfs at its final path for Playwright cache links.
+# Its public tarball must match the playwright-core integrity in pnpm-lock.yaml.
+ARG OPENCLAW_INSTALL_BROWSER=""
+ENV PLAYWRIGHT_BROWSERS_PATH=/home/node/.cache/ms-playwright
 RUN --network=default --mount=type=cache,id=openclaw-bookworm-apt-cache,target=/var/cache/apt,sharing=locked \
     --mount=type=cache,id=openclaw-bookworm-apt-lists,target=/var/lib/apt,sharing=locked \
+    --mount=type=tmpfs,target=/app/node_modules \
     apt-get update && \
     DEBIAN_FRONTEND=noninteractive apt-get dist-upgrade -y && \
     DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
       ca-certificates curl git hostname libgomp1 lsof openssh-client openssl procps python3 tini && \
-    update-ca-certificates
+    update-ca-certificates && \
+    if [ -n "$OPENCLAW_INSTALL_BROWSER" ]; then \
+      archive=/app/node_modules/playwright-core.tgz && \
+      integrity='sha512-rYCsBF/M5HjUch52bbtVONEFjv6Xu8sm8h72dNlR5bzIE1fvC/bxgspzkjSfU+MweEMmPM8KJebG6nnyxo5mCg==' && \
+      curl --fail --location --proto '=https' --tlsv1.2 --connect-timeout 10 --max-time 120 --retry 3 \
+        https://registry.npmjs.org/playwright-core/-/playwright-core-1.63.0.tgz --output "$archive" && \
+      test "sha512-$(openssl dgst -sha512 -binary "$archive" | openssl base64 -A)" = "$integrity" && \
+      mkdir -p /app/node_modules/playwright-core && \
+      tar -xzf "$archive" --strip-components=1 --no-same-owner -C /app/node_modules/playwright-core && \
+      DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends xvfb && \
+      install -d -m 0755 -o node -g node "$(dirname "$PLAYWRIGHT_BROWSERS_PATH")" && \
+      mkdir -p "$PLAYWRIGHT_BROWSERS_PATH" && \
+      node /app/node_modules/playwright-core/cli.js install --with-deps chromium && \
+      chown -R node:node "$PLAYWRIGHT_BROWSERS_PATH"; \
+    fi
 
 # Keep npm as an operator-facing capability while replacing the base image's
 # bundled CLI dependency tree with the current release. The published package
@@ -332,6 +348,10 @@ RUN --network=default npm install --global npm@latest --ignore-scripts && \
     npm update --prefix "$npm_dir" --omit=dev --ignore-scripts --no-audit --no-fund && \
     mv /tmp/npm-package.json "$npm_dir/package.json" && \
     npm cache clean --force
+
+# ── Stage 3: Runtime ────────────────────────────────────────────
+FROM base-runtime
+ARG OPENCLAW_BUNDLED_PLUGIN_DIR
 
 RUN --network=none chown node:node /app
 
@@ -410,23 +430,6 @@ RUN --network=none --mount=type=cache,id=openclaw-bookworm-apt-cache,target=/var
       python3 -m pip install --no-cache-dir --break-system-packages $OPENCLAW_IMAGE_PIP_PACKAGES; \
     fi
 
-# Optionally install Chromium and Xvfb for browser automation.
-# Build with: docker build --build-arg OPENCLAW_INSTALL_BROWSER=1 ...
-# Adds ~300MB but eliminates the 60-90s Playwright install on every container start.
-# Must run after node_modules COPY so playwright-core is available.
-ARG OPENCLAW_INSTALL_BROWSER=""
-ENV PLAYWRIGHT_BROWSERS_PATH=/home/node/.cache/ms-playwright
-RUN --network=none --mount=type=cache,id=openclaw-bookworm-apt-cache,target=/var/cache/apt,sharing=locked \
-    --mount=type=cache,id=openclaw-bookworm-apt-lists,target=/var/lib/apt,sharing=locked \
-    if [ -n "$OPENCLAW_INSTALL_BROWSER" ]; then \
-      apt-get update && \
-      DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends xvfb && \
-      install -d -m 0755 -o node -g node "$(dirname "$PLAYWRIGHT_BROWSERS_PATH")" && \
-      mkdir -p "$PLAYWRIGHT_BROWSERS_PATH" && \
-      node /app/node_modules/playwright-core/cli.js install --with-deps chromium && \
-      chown -R node:node "$PLAYWRIGHT_BROWSERS_PATH"; \
-    fi
-
 # Optionally install Docker CLI for sandbox container management.
 # Build with: docker build --build-arg OPENCLAW_INSTALL_DOCKER_CLI=1 ...
 # Adds ~50MB. Only the CLI is installed — no Docker daemon.
@@ -492,6 +495,14 @@ ENV NODE_ENV=production
 # The node:24-bookworm image includes a 'node' user (uid 1000)
 # This reduces the attack surface by preventing container escape via root privileges
 USER node
+
+# Resolve the installed browser with the actual packaged client, offline as node.
+RUN --network=none if [ -n "$OPENCLAW_INSTALL_BROWSER" ]; then \
+      test "$(node -p "require('playwright-core/package.json').version")" = '1.63.0' && \
+      command -v Xvfb && \
+      browser="$(node -p "require('playwright-core').chromium.executablePath()")" && \
+      "$browser" --version; \
+    fi
 
 # Verify the shipped toolchain needs no privileged writes or first-run downloads.
 RUN --network=none COREPACK_ENABLE_NETWORK=0 PNPM_CONFIG_OFFLINE=true pnpm --version
