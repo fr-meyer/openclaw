@@ -153,6 +153,40 @@ async function snapshot(dbPath,loadVec) {
   } finally {db.close();}
 }
 
+function classifyIndexExit({stderr,stdout}) {
+  const lines=(stderr+'\n'+stdout).replace(/\x1b\[[0-?]*[ -/]*[@-~]/g,'').split('\n');
+  const p=/^\s*([mM])emory index failed \(main\):\s*(.*)$/;
+  const m=lines.map(l=>p.exec(l)).find(Boolean);
+  const owner=!m?'unattributed':m[1]==='m'?'manager-acquisition':'index-handler';
+  const classes=[
+    [/unknown (?:command|option|argument)|unexpected argument|too many arguments/i,'cli-arguments'],
+    [/invalid config|configuration is invalid|unrecognized key/i,'config-schema'],
+    [/managed LiteLLM batches require provider/i,'managed-config'],
+    [/managed LiteLLM batches require the configured proxy/i,'managed-endpoint'],
+    [/managed LiteLLM (?:indexing requires the configured OpenAI|batch target or dimensions)/i,'managed-identity'],
+    [/managed LiteLLM indexing requires the OpenAI batchEmbed/i,'batch-capability'],
+    [/managed LiteLLM (?:indexing requires enabled|document batch unavailable)/i,'batch-unavailable'],
+    [/managed LiteLLM indexing forbids synchronous/i,'inline-blocked'],
+    [/unknown memory embedding provider|Memory sync unavailable: embedding provider/i,'provider-registration'],
+    [/embedding credentials are not configured|no api key found|secret_surface_unavailable/i,'provider-config'],
+    [/MODULE_NOT_FOUND|ERR_PACKAGE_PATH_NOT_EXPORTED|cannot find (?:module|package)/i,'packaged-module'],
+    [/EROFS|read-only file system/i,'read-only-filesystem'],
+    [/EACCES|EPERM|permission denied|operation not permitted/i,'permission'],
+    [/ENOENT|no such file or directory/i,'missing-file'],
+    [/SQLITE_BUSY|SQLITE_LOCKED|reindex lock/i,'index-lock'],
+    [/sqlite[-_]vec|vec0|vector extension/i,'vector-extension'],
+    [/sqlite|unable to open database|no such (?:table|column)/i,'database'],
+    [/memory manager has no lifecycle owner|plugin lifecycle owner|failed to load plugin/i,'plugin-load'],
+    [/invalid memory indexing worker result/i,'worker-result'],
+    [/blocked by|blocked hostname|ssrf/i,'transport-policy'],
+    [/ECONNREFUSED|ECONNRESET|ETIMEDOUT|fetch failed/i,'transport'],
+    [/batch file upload failed/i,'batch-upload'],
+    [/timed out|timeout/i,'timeout'],
+  ];
+  const classify=(line)=>classes.find(([pattern])=>pattern.test(line))?.[1];
+  return {owner,category:(m?classify(m[2]):lines.map(classify).find(Boolean))??'unclassified'};
+}
+
 async function run() {
   assert.equal(process.argv[2],'--sealed');
   assert.equal(process.env.QUALIFY_SOURCE,src);
@@ -207,6 +241,7 @@ async function run() {
       {env,cwd:workspace,maxBuffer:1048576,timeout:150000,killSignal:'SIGKILL'},
       (error,stdout,stderr)=>resolve({code:error?error.code:0,signal:error?.signal,stdout,stderr})));
     const entry={phase:stage,exit:r.code,requests:fixture.calls.slice()};
+    if (mode==='index' && r.code!==0) entry.diagnostic=classifyIndexExit(r);
     journal.push(entry);
     console.error(JSON.stringify(entry));
     assert.ok(!netFailure && !r.signal);

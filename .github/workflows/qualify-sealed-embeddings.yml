@@ -13,7 +13,7 @@ jobs:
     if: >-
       github.repository == 'fr-meyer/openclaw' &&
       github.repository_id == '1309456040' && github.event.repository.private == false &&
-      github.event.before == '7da63bab5c626af8748907572b0b74fdd9cebb37' &&
+      github.event.before == 'c0afb725eb541190bbeb2972b934192bcf374003' &&
       github.event.after == github.sha && github.workflow_sha == github.sha &&
       github.run_attempt == 1 && !github.event.forced && !github.event.created && !github.event.deleted
     runs-on: ubuntu-24.04
@@ -49,6 +49,7 @@ jobs:
           import base64, hashlib, http.client, json, os, pathlib, re, urllib.parse, zipfile
 
           source = "7da63bab5c626af8748907572b0b74fdd9cebb37"
+          parent = "c0afb725eb541190bbeb2972b934192bcf374003"
           head = os.environ["GITHUB_SHA"]
           repo = "fr-meyer/openclaw"
           run = 51743994699
@@ -56,8 +57,8 @@ jobs:
           base = f"docker-release-{source}-1"
           workflow = ".github/workflows/qualify-sealed-embeddings.yml"
           scripts = {
-              ".github/embedding-qa/qualify.py": "4970a766752558ce44b04434a065cc41c24b4c3e9fd01c561d6bd232b5221a6c",
-              ".github/embedding-qa/probe.cjs": "34e42a5765e4f647bf1ba4b1609f71cc9fd5cb6a0b45974e3af79b441c8282fa",
+              ".github/embedding-qa/qualify.py": "f5a2b470bce4bb64f265bf292138d7c3a66001070887383d843fd664e8f17d75",
+              ".github/embedding-qa/probe.cjs": "468c482077b359b3b5df62fa642b4fb4f88d49d3271b32207198b07c9b0dc488",
           }
           headers = {"User-Agent": "sealed-embedding-check", "Authorization": "Bearer " + os.environ.pop("GH_TOKEN")}
 
@@ -77,9 +78,9 @@ jobs:
 
           require(re.fullmatch("[a-f0-9]{40}", head), "head SHA")
           commit = api(f"commits/{head}")
-          require(commit["sha"] == head and [p["sha"] for p in commit["parents"]] == [source], "parent")
+          require(commit["sha"] == head and [p["sha"] for p in commit["parents"]] == [parent], "parent")
           files = {f["filename"]: f for f in commit["files"]}
-          require(set(files) == {workflow, *scripts} and all(f["status"] == "added" for f in files.values()), "paths")
+          require(set(files) == {workflow, *scripts} and all(f["status"] == "modified" for f in files.values()), "paths")
           for name, digest in scripts.items():
               blob = api("git/blobs/" + files[name]["sha"])
               require(blob["encoding"] == "base64", "blob encoding")
