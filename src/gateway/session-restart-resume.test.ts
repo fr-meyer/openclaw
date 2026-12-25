@@ -33,6 +33,7 @@ import { claimAgentRunContext, releaseAgentRunContext } from "../infra/agent-run
 import { withSessionTurn } from "../sessions/session-controller.admission.js";
 import { createDeferredCore } from "../shared/deferred.js";
 import {
+  listAgentDatabaseAdmissionRefusals,
   readAgentDatabaseAdmissionRefusal,
   recordAgentDatabaseAdmissions,
 } from "../state/agent-database-admission.js";
@@ -117,7 +118,8 @@ it("requests original recorded custody only at the actual marked restart admissi
 it.for(["prepared", "managed", "crash", "slow-crash", "failed"] as const)(
   "retains restart work across readable but write-pending preparation (%s)",
   (mode, test) =>
-    withOpenClawTestState({ scenario: "minimal" }, async ({ stateDir }) => {
+    withOpenClawTestState({ scenario: "minimal", label: mode }, async ({ env, stateDir }) => {
+      const previousAdmissions = listAgentDatabaseAdmissionRefusals({ env });
       const cfg = { agents: { entries: { main: {} } } };
       setRuntimeConfigSnapshot(cfg);
       const crash = mode === "crash" || mode === "slow-crash" || mode === "failed";
@@ -329,6 +331,8 @@ it.for(["prepared", "managed", "crash", "slow-crash", "failed"] as const)(
       } finally {
         resume.mockRestore();
         discover.mockRestore();
+        // Startup refusals outlive the database handle and the temporary directory.
+        recordAgentDatabaseAdmissions(previousAdmissions, { env, source: "startup" });
       }
     }),
 );
@@ -336,7 +340,8 @@ it.for(["prepared", "managed", "crash", "slow-crash", "failed"] as const)(
 it.each(["crash", "markers", "failed-preparation", "clean-or-unknown"] as const)(
   "bounds orphan recovery to the predecessor and settles abandoned runs (%s)",
   (mode) =>
-    withOpenClawTestState({ scenario: "minimal" }, async ({ stateDir }) => {
+    withOpenClawTestState({ scenario: "minimal", label: mode }, async ({ env, stateDir }) => {
+      const previousAdmissions = listAgentDatabaseAdmissionRefusals({ env });
       const cfg = { agents: { entries: { main: {}, other: {} } } };
       setRuntimeConfigSnapshot(cfg);
       const sessionTarget = (name: string) => {
@@ -499,6 +504,7 @@ it.each(["crash", "markers", "failed-preparation", "clean-or-unknown"] as const)
       } finally {
         resume.mockRestore();
         releaseAgentRunContext("live", claim);
+        recordAgentDatabaseAdmissions(previousAdmissions, { env, source: "startup" });
       }
     }),
 );
