@@ -1,0 +1,97 @@
+name: Managed embedding validation
+on:
+  push:
+    branches: ["validation/openai-embedding-256"]
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    if: >-
+      github.repository == 'fr-meyer/openclaw' &&
+      github.event.before == '666c6108941a059b157d7d43c055f60858c51755' &&
+      github.run_attempt == 1 && !github.event.forced
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    env:
+      PNPM_CONFIG_FROZEN_LOCKFILE: "true"
+    steps:
+      - name: Require a standard GitHub-hosted runner
+        env:
+          HOST_KIND: ${{ runner.environment }}
+        run: test "$HOST_KIND" = github-hosted
+
+      - name: Check out the reviewed source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: e48267812f6227ead0efaba09a47b70011d686ba
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Verify source, parent, tree and dependency inputs
+        run: |
+          test "$(git rev-parse HEAD)" = e48267812f6227ead0efaba09a47b70011d686ba
+          test "$(git show -s --format=%P HEAD)" = 666c6108941a059b157d7d43c055f60858c51755
+          test "$(git rev-parse 'HEAD^{tree}')" = 40df94a4653669617ffdde411474f30cf3018ef0
+          test "$(git rev-parse HEAD:pnpm-lock.yaml)" = 4989b951e1ed1a2f27e3ad0a0cf5dc590354427b
+          test -z "$(git status --porcelain)"
+
+      - name: Set up Node
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+        with:
+          node-version: "24.21.0"
+          package-manager-cache: false
+
+      - name: Verify pnpm and install the frozen dependency graph
+        id: install
+        run: |
+          test "$(node -p 'process.versions.node')" = 24.21.0
+          manager="$(node -p 'require("./package.json").packageManager')"
+          test "$manager" = 'pnpm@12.9.0+sha512.8f64efa0b792986ca98ae568791bcd7722807e274c4f0c1d9853c62116495c584119db98762a2a5343b1684d361b9ae26fdd16d551666d7635346d3fae830ddd'
+          corepack enable pnpm
+          corepack prepare "$manager" --activate
+          test "$(pnpm --version)" = 12.9.0
+          pnpm install --frozen-lockfile
+          git diff --exit-code HEAD -- package.json pnpm-workspace.yaml pnpm-lock.yaml
+
+      - name: Run every OpenAI embedding batch test
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: pnpm test extensions/openai/embedding-batch.test.ts --reporter=verbose
+
+      - name: Run every memory reindex recovery test
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: pnpm test extensions/memory-core/src/memory/manager.reindex-recovery.test.ts --reporter=verbose
+
+      # Run the three parts of tsgo:prod separately to expose all failures.
+      - name: Check production core types
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: pnpm tsgo:core
+
+      - name: Check production UI types
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: pnpm tsgo:ui
+
+      - name: Check production extension types
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: pnpm tsgo:extensions
+
+      - name: Check extension test types
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: pnpm tsgo:extensions:test
+
+      - name: Check config docs and report drift
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: |
+          git diff --exit-code HEAD -- pnpm-lock.yaml docs/.generated
+          if pnpm config:docs:check; then
+            exit 0
+          else
+            status=$?
+          fi
+          pnpm config:docs:gen
+          git diff HEAD -- docs/.generated/config-baseline.counts.json docs/.generated/config-baseline.sha256
+          exit "$status"
