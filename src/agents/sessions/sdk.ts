@@ -27,6 +27,7 @@ import { SessionMetadataCommittedError } from "./session-manager-metadata-error.
 import { sessionManagerAppendInitialMetadata } from "./session-manager-metadata.js";
 import { sessionManagerReadTranscriptBranch } from "./session-manager-view-types.js";
 import { createSessionStreamFn } from "./session-stream.js";
+import { projectSessionToolOutput } from "./session-tool-result-preparation.js";
 
 export interface CreateAgentSessionOptions extends Omit<
   AgentSessionConfig,
@@ -152,7 +153,10 @@ export async function createAgentSession(
     },
     // Resolve dynamically so attempt-local image policy changes affect the next request.
     convertToLlm: (messages) =>
-      convertToLlmWithBlockImages(messages, settingsManager.getBlockImages()),
+      convertToLlmWithBlockImages(
+        messages.map((message) => projectSessionToolOutput(sessionManager, message)),
+        settingsManager.getBlockImages(),
+      ),
     streamFn: createSessionStreamFn(modelRegistry, settingsManager, options.thinkingExplicit),
     onPayload: markModelPayloadObserver(
       async (payload: unknown) => {

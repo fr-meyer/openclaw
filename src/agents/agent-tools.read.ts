@@ -2,6 +2,7 @@ import path from "node:path";
 import { asPositiveFiniteNumber } from "@openclaw/normalization-core/number-coercion";
 import type { Static, TSchema } from "typebox";
 import { Value } from "typebox/value";
+import { redactToolPayloadTextWithConfig } from "../logging/redact.js";
 import { sniffMimeFromBase64 } from "../media/sniff-mime-from-base64.js";
 import { clampNumber } from "../utils.js";
 import {
@@ -39,6 +40,7 @@ import {
 } from "./path-policy.js";
 import type { AgentTool, AgentToolResult } from "./runtime/index.js";
 import type { SandboxFsBridge } from "./sandbox/fs-bridge.js";
+import { mapToolOutputText } from "./sessions/session-tool-result-preparation.js";
 import {
   createEditTool,
   createReadTool,
@@ -705,7 +707,13 @@ export function createOpenClawReadTool(
         `read:${filePath}`,
         options?.imageSanitization,
       );
-      return normalizeReadResultDetails({ ...sanitizedResult, details: normalizedResult.details });
+      const output = normalizeReadResultDetails({
+        ...sanitizedResult,
+        details: normalizedResult.details,
+      });
+      return /(?:^|[\\/])\.env(?:\.[^\\/]*)?$/i.test(filePath)
+        ? mapToolOutputText(output, redactToolPayloadTextWithConfig)
+        : output;
     },
   };
 }

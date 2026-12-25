@@ -413,7 +413,9 @@ export function guardSessionManager(
     withCompactionPersistenceAsync: options?.withCompactionPersistenceAsync,
     captureMessageContext: () => context,
   });
+  let currentConfig = options?.config;
   setSessionToolResultPreparer(guardedSessionManager, {
+    logging: () => currentConfig?.logging,
     bound: (result, spill) => boundToolResult(result, options?.contextWindowTokens, spill),
   });
   guardedSessionManager.hasPendingToolResults = guard.hasPendingToolResults;
@@ -423,6 +425,7 @@ export function guardSessionManager(
   guardedSessionManager.setNextUserMessagePersistence = context.setNextUserMessagePersistence;
   guardedSessionManager.clearTranscriptRunCallbacks = context.release;
   guardedSessionManager.setTranscriptRunContext = (nextOptions) => {
+    currentConfig = nextOptions?.config;
     context = createTranscriptRunContext(sessionManager, nextOptions, true);
     guardedSessionManager.setNextUserMessagePersistence = context.setNextUserMessagePersistence;
     guardedSessionManager.clearTranscriptRunCallbacks = context.release;

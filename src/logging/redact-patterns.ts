@@ -476,6 +476,20 @@ export const VENDOR_TOKEN_REDACT_PATTERNS: readonly string[] = [
   TELEGRAM_TOKEN_REDACT_PATTERN,
 ];
 
+// Source files and command output can contain ordinary assignments to identifiers.
+// Use recognizable credentials here without applying log-field heuristics to source code.
+export const TOOL_OUTPUT_REDACT_PATTERNS: readonly RedactPattern[] = [
+  ...PAIRING_REDACT_PATTERNS,
+  ...VENDOR_TOKEN_REDACT_PATTERNS,
+  ...HTTP_AUTH_HEADER_REDACT_PATTERNS,
+  AUTHORIZATION_BEARER_REDACT_PATTERN,
+  AUTHORIZATION_BASIC_REDACT_PATTERN,
+  AUTHORIZATION_BOT_REDACT_PATTERN,
+  STANDALONE_BEARER_REDACT_PATTERN,
+  PEM_REDACT_PATTERN_SOURCE,
+  AWS_SECRET_ACCESS_KEY_MATCHER,
+];
+
 export const DEFAULT_REDACT_PATTERNS: readonly RedactPattern[] = [
   ...PAIRING_REDACT_PATTERNS,
   ...DEFAULT_REDACT_FIELD_PATTERNS,

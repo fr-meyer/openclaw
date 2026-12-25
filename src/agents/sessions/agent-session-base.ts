@@ -49,7 +49,10 @@ import {
 } from "./queued-user-message-retirement.js";
 import type { ResourceLoader } from "./resource-loader.js";
 import type { SessionManager } from "./session-manager.js";
-import { createSessionToolResultPreparer } from "./session-tool-result-preparation.js";
+import {
+  createSessionToolResultPreparer,
+  projectSessionToolOutput,
+} from "./session-tool-result-preparation.js";
 import type { SettingsManager } from "./settings-manager.js";
 import { reportSteeringMessagePersistenceFailure } from "./steering-message-identity.js";
 import type { BuildSystemPromptOptions } from "./system-prompt-metadata.js";
@@ -351,9 +354,27 @@ export abstract class AgentSessionBase {
     if (event.type === "agent_end") {
       await this.emitTerminal({
         ...event,
+        messages: event.messages.map((message) =>
+          projectSessionToolOutput(this.sessionManager, message),
+        ),
         willRetry: this.willRetryAfterAgentEnd(event),
         ...(this.lastAssistantEntryId ? { assistantEntryId: this.lastAssistantEntryId } : {}),
       });
+    } else if (event.type === "turn_end" && event.toolResults.length) {
+      this.emit({
+        ...event,
+        toolResults: event.toolResults.map((message) =>
+          projectSessionToolOutput(this.sessionManager, message),
+        ),
+      });
+    } else if (
+      (event.type === "message_start" || event.type === "message_end") &&
+      event.message.role === "toolResult"
+    ) {
+      // Session-specific patterns apply to the listener view. Keep the canonical source
+      // for the policy in effect at model conversion, which callbacks can change.
+      const message = projectSessionToolOutput(this.sessionManager, event.message);
+      this.emit(message === event.message ? event : { ...event, message });
     } else if (!publishAfterPersistence) {
       this.emit(event);
     }

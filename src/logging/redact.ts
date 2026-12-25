@@ -53,6 +53,7 @@ import {
   PAYMENT_CREDENTIAL_ENV_KEYS,
   PAYMENT_CREDENTIAL_JSON_KEYS,
   PAYMENT_CREDENTIAL_QUERY_KEYS,
+  TOOL_OUTPUT_REDACT_PATTERNS,
   VENDOR_TOKEN_REDACT_PATTERNS,
 } from "./redact-patterns.js";
 import { PEM_REDACT_MATCHER, PEM_REDACT_PATTERN_SOURCE } from "./redact-pem.js";
@@ -673,6 +674,22 @@ function redactSensitiveTextWithOptions(
   }
   const resolved = resolveRedactOptions(resolvedOptions);
   return redactText(exactRedacted, resolved.patterns);
+}
+
+let toolOutputPatterns: ResolvedRedactPattern[] | undefined;
+
+/** Mask known credentials in tool text without interpreting source identifiers as secrets. */
+export function redactToolOutputText(text: string, logging?: LoggingConfig): string {
+  const safe = redactAppSpecificPasswords(redactRegisteredSecretValues(text, maskToken));
+  const extra = logging?.redactPatterns;
+  if (extra?.length) {
+    return redactText(safe, resolvePatterns([...extra, ...TOOL_OUTPUT_REDACT_PATTERNS]));
+  }
+  if (!couldMatchDefaultRedactPatterns(safe)) {
+    return safe;
+  }
+  toolOutputPatterns ??= resolvePatterns(TOOL_OUTPUT_REDACT_PATTERNS);
+  return redactText(safe, toolOutputPatterns);
 }
 
 export function redactToolDetail(detail: string): string {
