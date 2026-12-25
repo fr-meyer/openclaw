@@ -356,22 +356,28 @@ function scopedOverrideChildrenForVersion(
 function expandScopedOverrideValue(
   overrides: OverrideMap,
   dependencyName: string,
-  version: string,
+  spec: string,
   seen = new Set<string>(),
 ): unknown {
+  // Select children by the replacement version, but keep the full npm alias as the self pin.
+  const version = exactVersionFromOverrideSpec(spec) ?? spec;
   const childSelector = `${dependencyName}@${version}`;
   if (seen.has(childSelector)) {
-    return version;
+    return spec;
   }
   const childOverrides = scopedOverrideChildrenForVersion(overrides, dependencyName, version);
   if (!childOverrides) {
-    return version;
+    return spec;
+  }
+  if (version !== spec && Object.hasOwn(childOverrides, ".")) {
+    // A matching self pin must agree with the alias before it can be merged.
+    mergeOverrideEntry(childOverrides, ".", spec);
   }
   const childSeen = new Set(seen);
   childSeen.add(childSelector);
   return Object.fromEntries(
     [
-      [".", version],
+      [".", spec],
       ...Object.entries(childOverrides).map<[string, unknown]>(([nestedName, nestedVersion]) => [
         nestedName,
         typeof nestedVersion === "string"
@@ -420,7 +426,7 @@ function expandScopedOverrideChildren(overrides: OverrideMap): OverrideMap {
         ) {
           return [parentSelector, nestedOverrides];
         }
-        return [parentSelector, expandScopedOverrideValue(overrides, parentName, exactVersion)];
+        return [parentSelector, expandScopedOverrideValue(overrides, parentName, nestedOverrides)];
       })
       .toSorted(([left], [right]) => left.localeCompare(right)),
   );

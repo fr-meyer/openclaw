@@ -5,6 +5,7 @@ import { buildContextEngineRuntimeSettings } from "../../../context-engine/runti
 import type { ContextEngine } from "../../../context-engine/types.js";
 import { getAgentRunLifecycleGeneration } from "../../../infra/agent-run-registry.js";
 import * as providerFailover from "../../../plugins/provider-failover.js";
+import { createUserTurnTranscriptRecorder } from "../../../sessions/user-turn-transcript.js";
 import { prepareSystemAgentRunAdmission } from "../../admitted-run-context.js";
 import { clearBoundaryMaintenance, isEngineCompactionDeclined } from "../../context-pressure.js";
 import { buildAssistantFailoverSignal } from "../../embedded-agent-helpers/assistant-message-failures.js";
@@ -13,6 +14,8 @@ import { SessionManager } from "../../sessions/session-manager.js";
 import { buildEmbeddedRunnerAssistant } from "../../test-helpers/embedded-agent-runner-e2e-fixtures.js";
 import { makeAttemptResult } from "../run.overflow-compaction.fixture.js";
 import { createUsageAccumulator } from "../usage-accumulator.js";
+import { createBaseInput, createSession } from "./attempt-prompt-submit.test-support.js";
+import { submitEmbeddedAttemptPrompt } from "./attempt-prompt-submit.js";
 import { readCompactionAccountingRecorder } from "./compaction-accounting-bridge.js";
 import { createEmbeddedRunCompactionRuntime } from "./compaction-runtime.js";
 import { createEmbeddedRunContextRecoveryState } from "./context-recovery-state.js";
@@ -118,6 +121,88 @@ async function withRecovery(
     admission.close();
   }
 }
+
+it.each(["current", "wrong-store", "unkeyed", "other-control"])(
+  "checks the original turn after an internal continuation overflows (%s)",
+  async (scenario) => {
+    await withRecovery(
+      SessionManager.inMemory("/tmp/workspace"),
+      "run-continuation-overflow",
+      async (input, state) => {
+        const message = {
+          role: "user" as const,
+          content: "transcript prompt",
+          timestamp: 1,
+          ...(scenario === "unkeyed" ? {} : { idempotencyKey: "turn:original" }),
+        };
+        const recorder = createUserTurnTranscriptRecorder({ message, target: () => undefined });
+        input.runParams.userTurnTranscriptRecorder = recorder;
+        recorder.markRuntimePersisted(message, {
+          ...input.runParams.sessionTarget,
+          ...(scenario === "wrong-store" ? { storePath: "/tmp/unrelated.sqlite" } : {}),
+          generation: "first",
+          entryId: "original",
+          rawSeq: 1,
+          effectiveParentId: null,
+          activeMessagePosition: 0,
+        });
+        state.continueFromCurrentTranscript({
+          unsettledTail: true,
+          includeToolFailureInstruction: true,
+        });
+        if (scenario === "other-control") {
+          state.activateInternalPrompt("unrelated internal prompt");
+        }
+        expect(state.activePrompt.internal).toBe(true);
+        const outcome = await recoverEmbeddedRunOverflow({
+          ...input,
+          attemptCompactionCount: 1,
+          attempt: makeAttemptResult({
+            replayMetadata: { replaySafe: false, hadPotentialSideEffects: true },
+          }),
+          prepareOverflowRetry: state.prepareOverflowRetry,
+          markOwnedTranscriptRetry: state.markOwnedTranscriptRetry,
+        });
+        if (scenario !== "current") {
+          expect(outcome).toMatchObject({ action: "surface", kind: "context_overflow" });
+          expect(state.activePrompt.internal).toBe(true);
+          expect(state.activePrompt.replayCurrentTranscript).toBeUndefined();
+          return;
+        }
+        expect(outcome).toEqual({ action: "retry" });
+        expect(state.activePrompt.override).toBeUndefined();
+        expect(state.activePrompt.replayCurrentTranscript).toEqual({
+          requireCurrentRequest: true,
+          includeToolFailureInstruction: true,
+        });
+        const { activeSession } = createSession();
+        activeSession.messages.splice(0, activeSession.messages.length, message);
+        const promptActiveSession = vi.fn(async () => {});
+        const base = createBaseInput();
+        const submission = {
+          ...base,
+          activeSession,
+          promptActiveSession,
+          attempt: {
+            ...base.attempt,
+            userTurnTranscriptRecorder: recorder,
+            suppressNextUserMessagePersistence: state.suppressNextUserMessagePersistence,
+            skipPreparedUserTurnMessage: state.activePrompt.internal,
+            replayCurrentTranscript: state.activePrompt.replayCurrentTranscript,
+          },
+        };
+        await submitEmbeddedAttemptPrompt(submission);
+        expect(promptActiveSession).toHaveBeenCalledExactlyOnceWith(
+          message.content,
+          expect.objectContaining({ persistedUserIdempotencyKey: "turn:original" }),
+        );
+        activeSession.agent.reset();
+        await expect(submitEmbeddedAttemptPrompt(submission)).rejects.toThrow(/context overflow/i);
+        expect(promptActiveSession).toHaveBeenCalledOnce();
+      },
+    );
+  },
+);
 
 it("rejects a changed active transcript without losing a known compaction", async () => {
   const adoptCompactionTranscript = vi.fn(async () => undefined);

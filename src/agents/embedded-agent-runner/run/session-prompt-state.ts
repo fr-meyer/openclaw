@@ -73,6 +73,7 @@ export async function createEmbeddedRunSessionPromptState(input: {
   let settleOwnedTranscriptProjection = false;
   let suppressNextUserMessagePersistence = params.suppressNextUserMessagePersistence ?? false;
   let basePromptOverride: string | undefined;
+  let continuingTranscript = false;
   let continuation: EmbeddedRunAttemptParams["continuation"];
   const releaseContinuation = () => {
     if (continuation) {
@@ -137,6 +138,7 @@ export async function createEmbeddedRunSessionPromptState(input: {
   };
   // Internal control prompts are model-only context, never operator-authored transcript turns.
   const activateInternalPrompt = (prompt: string) => {
+    continuingTranscript = false;
     basePromptOverride = prompt;
     Object.assign(activePrompt, {
       persisted: true,
@@ -196,10 +198,9 @@ export async function createEmbeddedRunSessionPromptState(input: {
   };
   // Only a persisted operator turn with an idempotency key is replayed in place;
   // anything else would append a second copy of the original request.
-  const canReplayCurrentUserTurn = () => {
+  const hasPersistedUserTurn = () => {
     const recorder = params.userTurnTranscriptRecorder;
     return (
-      !activePrompt.internal &&
       activePrompt.persisted &&
       recorder?.hasPersisted() === true &&
       Boolean((recorder.getPersistedMessage?.() ?? recorder.message)?.idempotencyKey)
@@ -216,7 +217,7 @@ export async function createEmbeddedRunSessionPromptState(input: {
     if (options?.includeToolFailureInstruction) {
       activePrompt.includeToolFailureInstruction = true;
     }
-    if (!options?.unsettledTail && canReplayCurrentUserTurn()) {
+    if (!options?.unsettledTail && !activePrompt.internal && hasPersistedUserTurn()) {
       activePrompt.replayCurrentTranscript = activePrompt.includeToolFailureInstruction
         ? "with_tool_failure_instruction"
         : true;
@@ -227,6 +228,7 @@ export async function createEmbeddedRunSessionPromptState(input: {
         ? `${TRANSCRIPT_CONTINUATION_PROMPT} ${TOOL_FAILURE_INSTRUCTION}`
         : TRANSCRIPT_CONTINUATION_PROMPT,
     );
+    continuingTranscript = true;
   };
   const waitForCurrentUserMessagePersistence = async () => {
     if (params.userTurnTranscriptRecorder?.hasRuntimePersistencePending() === true) {
@@ -408,7 +410,8 @@ export async function createEmbeddedRunSessionPromptState(input: {
       }
       const admission = recorder?.getAdmissionReceipt();
       if (
-        !canReplayCurrentUserTurn() ||
+        (activePrompt.internal && !continuingTranscript) ||
+        !hasPersistedUserTurn() ||
         !admission?.entryId ||
         admission.agentId !== sessionAgentId ||
         admission.sessionKey !== resolvedSessionKey ||
@@ -417,6 +420,11 @@ export async function createEmbeddedRunSessionPromptState(input: {
         return;
       }
       return () => {
+        if (continuingTranscript) {
+          continuingTranscript = false;
+          activePrompt.internal = false;
+          basePromptOverride = undefined;
+        }
         activePrompt.replayCurrentTranscript = {
           requireCurrentRequest: true,
           ...(activePrompt.includeToolFailureInstruction

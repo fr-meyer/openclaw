@@ -392,6 +392,33 @@ console.log(JSON.stringify({ first, firstReads, nextReads: reads - firstReads, e
     });
   });
 
+  it("keeps npm aliases when expanding qualified pins and their nested children", () => {
+    const root = tempDirs.make("openclaw-npm-qualified-alias-");
+    const overrides = {
+      "adapter@^1.0.0": "npm:real-adapter@2.0.0",
+      "adapter@2.0.0": { child: "3.0.0" },
+      "host@1.0.0": { helper: "npm:@scope/real-helper@4.0.0" },
+      "helper@4.0.0": { ".": "4.0.0", leaf: "5.0.0" },
+    };
+    writeFileSync(path.join(root, "pnpm-workspace.yaml"), JSON.stringify({ overrides }));
+    writeFileSync(path.join(root, "pnpm-lock.yaml"), "{}\n");
+    const script = `import { readNpmLockOverrides } from ${JSON.stringify(new URL("../../scripts/generate-npm-package-lock.mts", import.meta.url).href)};
+      console.log(JSON.stringify(readNpmLockOverrides({}, ${JSON.stringify(root)})));`;
+    const result = spawnSync(
+      process.execPath,
+      ["--import", import.meta.resolve("tsx"), "--input-type=module", "-e", script],
+      { encoding: "utf8", env: { ...process.env, OPENCLAW_NPM_PACKAGE_LOCK_REPO_ROOT: root } },
+    );
+
+    expect(result.status, result.stderr).toBe(0);
+    expect(JSON.parse(result.stdout)).toEqual({
+      "adapter@^1.0.0": { ".": "npm:real-adapter@2.0.0", child: "3.0.0" },
+      "adapter@2.0.0": { child: "3.0.0" },
+      "host@1.0.0": { helper: { ".": "npm:@scope/real-helper@4.0.0", leaf: "5.0.0" } },
+      "helper@4.0.0": { ".": "4.0.0", leaf: "5.0.0" },
+    });
+  });
+
   it("uses scoped forks unless peer contexts conflict under one parent", () => {
     const plan = resolvePnpmLockOverridePlan({
       packages: {
