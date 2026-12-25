@@ -82,6 +82,7 @@ jobs:
         name: Checkout selected ref
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           ref: ${{ inputs.ref }}
           fetch-depth: 1
       - &checkout_harness
@@ -135,6 +136,7 @@ jobs:
           retention-days: 7
 
   test:
+    cache-mode: read
     name: Repo E2E (${{ matrix.name }})${{ inputs.test_runtime == 'bun' && ' (Bun advisory)' || '' }}
     needs: build
     runs-on: *linux_runner_xlarge

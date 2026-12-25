@@ -43,7 +43,8 @@ jobs:
     name: Scan changed paths (precise)
     if: ${{ !github.event.pull_request.draft }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    # A multi-release diff can approach the size of the whole repository.
+    timeout-minutes: ${{ github.event.pull_request.changed_files >= 10000 && 90 || 30 }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

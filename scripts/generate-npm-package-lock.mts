@@ -719,6 +719,16 @@ function readNpmLockOverrides(
   localPackageArtifacts: NpmLocalPackageArtifact[] = [],
   lockfile = readPnpmLock(),
 ) {
+  return resolveNpmLockPolicies(packageJson, packageDir, localPackageArtifacts, lockfile)
+    .installOverrides;
+}
+
+function resolveNpmLockPolicies(
+  packageJson: UnknownRecord,
+  packageDir: string,
+  localPackageArtifacts: NpmLocalPackageArtifact[] = [],
+  lockfile = readPnpmLock(),
+) {
   // npm can merge sibling override contexts at their common ancestor. Unrelated
   // workspace versions must not turn an exact runtime pin into nested-only rules.
   const runtimeLockfile = runtimePnpmLock(lockfile, packageJson, packageDir, localPackageArtifacts);
@@ -772,8 +782,12 @@ function readNpmLockOverrides(
     }),
   );
   const plannedOverrides = mergeOverrides(versionOverrides, plan.scopedVersionOverrides, {}) ?? {};
+  // Use the same resolved workspace parent for npm placement and for validation.
+  // Snapshot before merging lock-only placement hints, which may mutate nested
+  // objects and must never grant an exception to a workspace rule.
+  const enforcedOverrides = expandScopedOverrideChildren(structuredClone(workspaceOverrides));
   const mergedOverrides = mergeOverrides(undefined, workspaceOverrides, plannedOverrides) ?? {};
-  return expandScopedOverrideChildren(mergedOverrides);
+  return { installOverrides: expandScopedOverrideChildren(mergedOverrides), enforcedOverrides };
 }
 
 export function packageRuntimeDependencyField(packageJson: UnknownRecord, name: string) {
@@ -1776,11 +1790,11 @@ function installNpmPackageLock(
   tempDir: string,
   npmInstallArgs: string[],
   env: NodeJS.ProcessEnv,
+  enforcedOverrides: OverrideMap,
   approvedNpmArchive?: Buffer,
   artifactContext?: LocalArtifactPolicyContext,
 ) {
   const npmLockPath = path.join(tempDir, "package-lock.json");
-  const enforcedOverrides = expandScopedOverrideChildren(readWorkspaceOverrides());
   const overrideRules = validationOverrideRulesFromOverrides(enforcedOverrides);
   const disabledSources = new Set<string>();
   const disabledPaths = new Set<string>();
@@ -1943,7 +1957,7 @@ export function generateNpmPackageLock(packageDir: string, options: NpmLockOptio
       packageDir,
       useApprovedNpmArchive ? [...suppliedArtifacts, APPROVED_NPM_ARCHIVE] : suppliedArtifacts,
     );
-    const installOverrides = readNpmLockOverrides(
+    const { installOverrides, enforcedOverrides } = resolveNpmLockPolicies(
       packageJson,
       packageDir,
       localPackageArtifacts,
@@ -1983,7 +1997,14 @@ export function generateNpmPackageLock(packageDir: string, options: NpmLockOptio
             effectiveOverrides: normalizeOverrides(normalizedPackageJson.overrides),
           }
         : undefined;
-    installNpmPackageLock(tempDir, npmInstallArgs, env, approvedNpmArchive, artifactContext);
+    installNpmPackageLock(
+      tempDir,
+      npmInstallArgs,
+      env,
+      enforcedOverrides,
+      approvedNpmArchive,
+      artifactContext,
+    );
     const generated = normalizeNpmVersionDrift(
       applyPackageExtensionPeerMetadata(
         parseJsonObject(readFileSync(path.join(tempDir, "package-lock.json"), "utf8")),

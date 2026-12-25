@@ -249,7 +249,9 @@ it.each(["value", "apiKey", "account"])(
       isError: false,
       ...(client
         ? { toolName: "lookup", details: { status: "pending" } }
-        : result(values[index]!, { value: values[index] })),
+        : // The fc- suffix looks like a credential in free text. Both masks collide,
+          // so the structured toolCallId and value must still distinguish the two calls.
+          result("call_lookup|fc-jzt…okJk", { value: values[index] })),
     }));
     const resultHistory = client ? session.state.messages : stored;
     expect(resultHistory.filter((message) => message.role === "toolResult")).toMatchObject(results);

@@ -2267,6 +2267,10 @@ process.on('SIGTERM', () => server.close(() => process.exit(0)));
       ],
       { stdio: ["ignore", "pipe", "inherit"] },
     );
+    // Register before startup so an early listen failure cannot strand cleanup.
+    const registryClosed = new Promise<void>((resolve) => {
+      registry.once("close", () => resolve());
+    });
     try {
       const port = await new Promise<number>((resolve, reject) => {
         registry.once("error", reject);
@@ -2318,11 +2322,10 @@ console.log(generateNpmPackageLock(${JSON.stringify(root)}));
         integrity,
       });
     } finally {
-      const exited = new Promise((resolve) => {
-        registry.once("exit", resolve);
-      });
-      registry.kill();
-      await exited;
+      if (registry.exitCode === null && registry.signalCode === null) {
+        registry.kill();
+      }
+      await registryClosed;
     }
   });
 

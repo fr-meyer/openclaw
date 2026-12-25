@@ -456,7 +456,7 @@ describe("provider source fidelity", () => {
     ["anthropic-messages", "anthropic", "claude-sonnet-4-6", ".env"],
     ["openai-responses", "openai", "gpt-4.1", "fixture.txt"],
   ] as const)(
-    "preserves file bytes for %s (%s/%s) after read returns %s",
+    "preserves non-secret bytes for %s (%s/%s) after read returns %s",
     async (api, provider, id, filename) => {
       const cwd = providerDirs.make("openclaw-tool-source-fidelity-");
       const fakeSecret = "fixture-registered-secret-0123456789";
@@ -470,7 +470,11 @@ describe("provider source fidelity", () => {
       const readControlText = textContent(
         await readTool.execute("direct-read-control", { path: filename }),
       );
-      expect(readControlText).toBe(fileContent);
+      // The read tool masks .env files immediately. Ordinary source stays intact until
+      // result preparation removes credentials before persistence and model delivery.
+      const assignment = filename === ".env" ? "API_TOKEN = ***" : sourceAssignment;
+      const expected = `${benignMarker}\nVALUE=fixtur…6789\nsk-fix…ture\n${assignment}\n`;
+      expect(readControlText).toBe(filename === ".env" ? expected : fileContent);
 
       const model: Model = {
         ...testModel,
@@ -534,20 +538,22 @@ describe("provider source fidelity", () => {
         const liveToolResult = currentResult();
         const liveToolText = textContent(liveToolResult) ?? "";
         expect(liveToolResult).toMatchObject({ isError: false });
-        for (const marker of [benignMarker, fakeSecret, vendorSecret]) {
-          expect(JSON.stringify(providerPayload)).toContain(marker);
+        const payload = JSON.stringify(providerPayload);
+        for (const marker of [benignMarker, "fixtur…6789", "sk-fix…ture", assignment]) {
+          expect(payload).toContain(marker);
         }
         for (const secret of [fakeSecret, vendorSecret]) {
-          expect(stored).toContain(secret);
+          expect(payload).not.toContain(secret);
+          expect(stored).not.toContain(secret);
         }
-        expect(liveToolText).toBe(readControlText);
+        expect(liveToolText).toBe(expected);
         const transcript = await SessionManager.openAsync(scope, cwd);
         const storedResult = transcript
           .getBranch()
           .findLast((entry) => entry.type === "message" && entry.message.role === "toolResult");
         expect(storedResult?.type === "message" && storedResult.message).toMatchObject({
           role: "toolResult",
-          content: [{ type: "text", text: readControlText }],
+          content: [{ type: "text", text: expected }],
         });
         await session.prompt("Continue using the previous read result.");
         expect(textContent(currentResult())).toBe(liveToolText);

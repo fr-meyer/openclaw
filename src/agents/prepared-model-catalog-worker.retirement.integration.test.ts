@@ -210,6 +210,9 @@ it.each([
     });
     const unrelatedPluginFile = writeUnrelatedFixturePlugin(root, kind);
     const config: OpenClawConfig = {
+      // An unscoped refresh starts with configured model refs and authenticated providers.
+      // Select the owner without seeding the model that discovery must return.
+      ...(!scoped ? { agents: { defaults: { model: `${provider}/selected` } } } : {}),
       models: { providers: { [provider]: { api: "openai-completions", baseUrl, models: [] } } },
       plugins: {
         allow: [provider, UNRELATED_PLUGIN_ID],

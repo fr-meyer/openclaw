@@ -4,6 +4,7 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { globSync as nativeGlobSync } from "tinyglobby";
 import { withEnvAsync } from "../src/test-utils/env.js";
+import { dependencyNodeOwner, dependencyNodeSuites } from "./helpers/dependency-node-suites.js";
 import { fullSuiteVitestShards } from "./vitest/vitest.test-shards.mjs";
 
 type VitestConfig = {
@@ -96,6 +97,13 @@ export async function auditFullSuiteTestFileOwnership(): Promise<{
   for (const configPath of new Set(fullSuiteVitestShards.flatMap((shard) => shard.projects))) {
     for (const repoPath of await listVitestConfigTestFiles(configPath)) {
       matches.set(repoPath, [...(matches.get(repoPath) ?? []), configPath]);
+      // Register the children only when their actual native dispatcher belongs
+      // to this project. A second owner or an unlisted suite still fails the audit.
+      if (repoPath === dependencyNodeOwner) {
+        for (const suite of dependencyNodeSuites) {
+          matches.set(suite, [...(matches.get(suite) ?? []), configPath]);
+        }
+      }
     }
   }
   return {

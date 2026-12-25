@@ -5,6 +5,7 @@ import { createDeferred } from "../../../test/helpers/promise.js";
 import { makeTextToolResult } from "../../../test/helpers/text-tool-result.js";
 import { createAgentLifecycleTerminalBackstop } from "../../auto-reply/reply/agent-lifecycle-terminal.js";
 import { DEGENERATE_OUTPUT_ERROR_CODE } from "../../llm/types.js";
+import { createUserTurnTranscriptRecorder } from "../../sessions/user-turn-transcript.js";
 import { makeAssistantMessageFixture } from "../test-helpers/assistant-message-fixtures.js";
 import { makeCompactionSuccess, makeOverflowError } from "./run.overflow-compaction.fixture.js";
 import {
@@ -275,12 +276,13 @@ describe("direct embedded retry lifecycle", () => {
   );
 
   it.each(
-    [false, true].flatMap((compact) =>
-      ["reasoning", "empty", "whitespace", "zero-width"].map((output) => ({ compact, output })),
+    (["none", "request", "internal"] as const).flatMap((overflow) =>
+      ["reasoning", "empty", "whitespace", "zero-width"].map((output) => ({ overflow, output })),
     ),
   )(
-    "records private $output failure without a chat notice (compaction=$compact)",
-    async ({ compact, output }) => {
+    "keeps $output content private and enforces request ownership on retry (overflow=$overflow)",
+    async ({ overflow, output }) => {
+      const compact = overflow === "request";
       useOpenAIPlatformAuthFixture();
       const { buildEmbeddedRunPayloads } =
         await vi.importActual<typeof import("./run/payloads.js")>("./run/payloads.js");
@@ -298,6 +300,9 @@ describe("direct embedded retry lifecycle", () => {
         attempts += 1;
         await params.onAgentEvent?.({ stream: "lifecycle", data: { phase: "start" } });
         if (compact && attempts === 2) {
+          expect(params.replayCurrentTranscript).toMatchObject({ requireCurrentRequest: true });
+        }
+        if ((compact && attempts === 1) || (overflow === "internal" && attempts === 2)) {
           return session.makeAttemptResult({
             assistantTexts: [],
             promptError: makeOverflowError(),
@@ -323,14 +328,43 @@ describe("direct embedded retry lifecycle", () => {
           currentAttemptAssistant: assistant,
         });
       });
+      // The mocked attempt never appends its input. A retry after compaction must
+      // be able to prove that the original request belongs to this session.
+      const { sessionTarget, sessionId, runId, prompt } = session.runParams;
+      const recorder = createUserTurnTranscriptRecorder({
+        message: { role: "user", content: prompt, timestamp: 1, idempotencyKey: `${runId}:user` },
+        target: { ...sessionTarget, sessionEntry: { sessionId, updatedAt: 1 } },
+        updateMode: "none",
+      });
+      if (overflow !== "none") {
+        await recorder.persistApproved();
+        expect(recorder.getAdmissionReceipt()?.entryId).toBeTruthy();
+      }
       const result = await run({
         ...session.runParams,
+        ...(overflow !== "none"
+          ? { userTurnTranscriptRecorder: recorder, suppressNextUserMessagePersistence: true }
+          : {}),
         provider: "openai",
         model: "gpt-5.6-sol",
         agentHarnessRuntimeOverride: "openclaw",
         terminalReplyExpectation: "result-required",
         onAgentEvent,
       });
+      if (overflow === "internal") {
+        // A private answer-repair instruction does not own the original user turn.
+        // Fail closed instead of repeating the request or exposing the private output.
+        expect(result.payloads).toEqual([
+          {
+            isError: true,
+            text: "Context overflow: could not verify the active request for retry.",
+          },
+        ]);
+        expect(result.meta.error?.kind).toBe("context_overflow");
+        expect(mockedCompactDirect).not.toHaveBeenCalled();
+        expect(mockedRunEmbeddedAttempt).toHaveBeenCalledTimes(2);
+        return;
+      }
       const notice = "No answer was returned. Ask again if you still need one.";
       expect(result.payloads).toBeUndefined();
       expect(result.meta).toMatchObject({

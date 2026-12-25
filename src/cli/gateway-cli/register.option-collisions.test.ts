@@ -296,6 +296,7 @@ describe("gateway register option collisions", () => {
         "fixture-boot",
         "--expect-url",
         "ws://localhost",
+        "--json",
       );
 
       expect(callGatewayCli).not.toHaveBeenCalled();

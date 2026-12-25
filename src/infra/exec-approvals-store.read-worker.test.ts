@@ -3,6 +3,7 @@ import path from "node:path";
 import { isMainThread } from "node:worker_threads";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { awaitGateBeforeSettlement, createDeferred } from "../../test/helpers/promise.js";
+import { runNodeScript } from "../../test/helpers/run-node-script.js";
 import { observeSqliteReadSql } from "../../test/helpers/sqlite-statement-execution-counter.js";
 import { useAutoCleanupTempDirTracker } from "../../test/helpers/temp-dir.js";
 import { AsyncWorkScope } from "../shared/async-work-scope.js";
@@ -516,7 +517,7 @@ it("releases prepared policy observations on database close without reviving the
   fresh.release();
 });
 
-it.each(["fulfilled", "throwing launch", "unknown"] as const)(
+it.each(["fulfilled", "throwing launch"] as const)(
   "retains the policy mutation fence through a %s native acknowledgement",
   async (outcome) => {
     const { env } = fixture(true);
@@ -547,17 +548,9 @@ it.each(["fulfilled", "throwing launch", "unknown"] as const)(
         })),
       ).not.toBeNull();
       expect((await loadExecApprovalsReadOnlyAsync({ env })).defaults?.security).not.toBe("deny");
-      if (outcome === "unknown") {
-        acknowledgement.reject(new Error("synthetic native outcome unknown"));
-        await acknowledgement.promise.catch(() => {});
-        expect(deny).toThrow("native launch acknowledgement is pending");
-        await closeOpenClawStateDatabaseAsync();
-        expect(deny()).not.toBeNull();
-      } else {
-        acknowledgement.resolve();
-        await acknowledgement.promise;
-        expect(deny()).not.toBeNull();
-      }
+      acknowledgement.resolve();
+      await acknowledgement.promise;
+      expect(deny()).not.toBeNull();
       expect((await loadExecApprovalsReadOnlyAsync({ env })).defaults?.security).toBe("deny");
     } finally {
       acknowledgement.resolve();
@@ -565,3 +558,35 @@ it.each(["fulfilled", "throwing launch", "unknown"] as const)(
     }
   },
 );
+
+it("retains an unknown native launch through close and permits policy changes after owner exit", async ({
+  signal,
+}) => {
+  const { root, env } = fixture(true);
+  await closeOpenClawStateDatabaseAsync();
+  const result = await runNodeScript(
+    ["--import", "./scripts/tsx.mjs", "test/helpers/cron-policy-retirement.test-support.ts", root],
+    {
+      ...env,
+      PATH: process.env.PATH,
+      HOME: root,
+      SystemRoot: process.env.SystemRoot,
+      TEMP: root,
+      TMPDIR: root,
+      TMP: root,
+    },
+    undefined,
+    { signal },
+  );
+  if (result.error) {
+    throw result.error;
+  }
+  expect(result.status, result.stderr).toBe(0);
+  expect(result.stdout).toContain("policy custody retained");
+  openOpenClawStateDatabase({ env });
+  expect((await loadExecApprovalsReadOnlyAsync({ env })).defaults?.security).not.toBe("deny");
+  expect(
+    updateExecApprovalsForMaintenance((file) => ({ ...file, defaults: { security: "deny" } })),
+  ).not.toBeNull();
+  expect((await loadExecApprovalsReadOnlyAsync({ env })).defaults?.security).toBe("deny");
+});

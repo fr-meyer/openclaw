@@ -1736,11 +1736,12 @@ describe("release validation no-push transport", () => {
       if: "inputs.shared_image_policy == 'no-push-artifact'",
       with: { "if-no-files-found": "error" },
     });
+    expect(liveProducer).toMatchObject({ "cache-mode": "none" });
     expect(step(liveProducer, "Setup Docker builder")).toEqual({
       name: "Setup Docker builder",
       if: "inputs.shared_image_policy == 'no-push-artifact'",
       uses: "docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069",
-      with: { version: "v0.23.0" },
+      with: { version: "v0.23.0", "cache-binary": false },
     });
     expect(step(liveProducer, "Build shared live-test image")).toMatchObject({
       if: "inputs.shared_image_policy == 'no-push-artifact'",
