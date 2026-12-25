@@ -14,8 +14,8 @@ import { SessionManager } from "../../sessions/session-manager.js";
 import { buildEmbeddedRunnerAssistant } from "../../test-helpers/embedded-agent-runner-e2e-fixtures.js";
 import { makeAttemptResult } from "../run.overflow-compaction.fixture.js";
 import { createUsageAccumulator } from "../usage-accumulator.js";
-import { createBaseInput, createSession } from "./attempt-prompt-submit.test-support.js";
 import { submitEmbeddedAttemptPrompt } from "./attempt-prompt-submit.js";
+import { createBaseInput, createSession } from "./attempt-prompt-submit.test-support.js";
 import { readCompactionAccountingRecorder } from "./compaction-accounting-bridge.js";
 import { createEmbeddedRunCompactionRuntime } from "./compaction-runtime.js";
 import { createEmbeddedRunContextRecoveryState } from "./context-recovery-state.js";
@@ -366,7 +366,7 @@ describe("provider overflow admission", () => {
     {
       name: "a local model input overflow",
       errorMessage:
-        "400 \" Trying to keep the first 15857 tokens when context the overflows. However, the model is loaded with context length of only 4096 tokens, which is not enough. Try to load the model with a larger context length, or provide a shorter input. Error Data: n/a, Additional Data: n/a\"",
+        '400 " Trying to keep the first 15857 tokens when context the overflows. However, the model is loaded with context length of only 4096 tokens, which is not enough. Try to load the model with a larger context length, or provide a shorter input. Error Data: n/a, Additional Data: n/a"',
       action: "retry",
     },
     {
@@ -414,41 +414,45 @@ describe("provider overflow admission", () => {
         throw new Error("Overflow recovery fixture reached the provider registry");
       });
     try {
-      await withRecovery(SessionManager.inMemory("/tmp/workspace"), "run-overflow", async (input) => {
-        const compact = vi.fn(async () => ({
-          ok: true,
-          compacted: true,
-          result: { summary: "done", tokensBefore: 20_000, tokensAfter: 2_000 },
-        }));
-        input.contextEngine.compact = compact;
-        const markOwnedTranscriptRetry = vi.fn();
-        const prepareCompactedTranscriptRetry = vi.fn(async () => {});
-        const message = buildEmbeddedRunnerAssistant({
-          stopReason: "error",
-          ...assistantFields,
-          ...(diagnostics ? { diagnostics: [...diagnostics] } : {}),
-        });
-        const classification = classifyFailoverSignal(buildAssistantFailoverSignal(message), {
-          providerPlugin: null,
-        });
+      await withRecovery(
+        SessionManager.inMemory("/tmp/workspace"),
+        "run-overflow",
+        async (input) => {
+          const compact = vi.fn(async () => ({
+            ok: true,
+            compacted: true,
+            result: { summary: "done", tokensBefore: 20_000, tokensAfter: 2_000 },
+          }));
+          input.contextEngine.compact = compact;
+          const markOwnedTranscriptRetry = vi.fn();
+          const prepareCompactedTranscriptRetry = vi.fn(async () => {});
+          const message = buildEmbeddedRunnerAssistant({
+            stopReason: "error",
+            ...assistantFields,
+            ...(diagnostics ? { diagnostics: [...diagnostics] } : {}),
+          });
+          const classification = classifyFailoverSignal(buildAssistantFailoverSignal(message), {
+            providerPlugin: null,
+          });
 
-        await expect(
-          recoverEmbeddedRunOverflow({
-            ...input,
-            promptError: promptError ? new Error(promptError) : null,
-            assistantOverflowCandidate: { message, classification },
-            assistantErrorText: message.errorMessage,
-            attempt: makeAttemptResult({ replayMetadata: replaySafe }),
-            markOwnedTranscriptRetry,
-            prepareCompactedTranscriptRetry,
-          }),
-        ).resolves.toEqual({ action });
+          await expect(
+            recoverEmbeddedRunOverflow({
+              ...input,
+              promptError: promptError ? new Error(promptError) : null,
+              assistantOverflowCandidate: { message, classification },
+              assistantErrorText: message.errorMessage,
+              attempt: makeAttemptResult({ replayMetadata: replaySafe }),
+              markOwnedTranscriptRetry,
+              prepareCompactedTranscriptRetry,
+            }),
+          ).resolves.toEqual({ action });
 
-        const effects = action === "retry" ? 1 : 0;
-        expect(compact).toHaveBeenCalledTimes(effects);
-        expect(markOwnedTranscriptRetry).toHaveBeenCalledTimes(effects);
-        expect(prepareCompactedTranscriptRetry).toHaveBeenCalledTimes(effects);
-      });
+          const effects = action === "retry" ? 1 : 0;
+          expect(compact).toHaveBeenCalledTimes(effects);
+          expect(markOwnedTranscriptRetry).toHaveBeenCalledTimes(effects);
+          expect(prepareCompactedTranscriptRetry).toHaveBeenCalledTimes(effects);
+        },
+      );
       expect(providerLookup).not.toHaveBeenCalled();
     } finally {
       providerLookup.mockRestore();
@@ -560,7 +564,11 @@ it.each([false, true])(
 
 it("surfaces overflow after empty compaction without clearing the prior estimate", async () => {
   const manager = SessionManager.inMemory("/tmp/workspace");
-  await manager.appendMessageAsync({ role: "user", content: "Active fixture request", timestamp: 1 });
+  await manager.appendMessageAsync({
+    role: "user",
+    content: "Active fixture request",
+    timestamp: 1,
+  });
   const before = structuredClone(manager.getPersistedEntries());
   await withRecovery(manager, "run-empty-compaction", async (input) => {
     input.state.lastCompactionTokensAfter = 80_000;

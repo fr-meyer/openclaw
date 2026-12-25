@@ -186,7 +186,16 @@ function readDiff(args: ReturnType<typeof parseArgs>, cwd = process.cwd()): stri
   // Select paths before reading patches so unrelated generated output cannot
   // exhaust the diff buffer. Both rename/copy endpoints preserve added-line scope.
   const fields = readGitDiff("--name-status", "-z", "--").split("\0");
+  // Release integrations can exceed the child-process output limit even after
+  // filtering paths. Keep each rename pair in a single bounded patch request.
+  const patches: string[] = [];
   const paths = new Set<string>();
+  const flush = () => {
+    if (paths.size > 0) {
+      patches.push(readGitDiff("--unified=0", "--", ...paths));
+      paths.clear();
+    }
+  };
   for (let index = 0; index < fields.length;) {
     const status = fields[index++];
     const from = fields[index++];
@@ -197,9 +206,13 @@ function readDiff(args: ReturnType<typeof parseArgs>, cwd = process.cwd()): stri
     if (to && shouldInspectFile(to)) {
       paths.add(from);
       paths.add(to);
+      if (paths.size >= 256) {
+        flush();
+      }
     }
   }
-  return paths.size > 0 ? readGitDiff("--unified=0", "--", ...paths) : "";
+  flush();
+  return patches.join("");
 }
 
 function readSourceForDiff(

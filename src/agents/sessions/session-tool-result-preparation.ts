@@ -58,15 +58,20 @@ export function mapToolOutputText<T extends BoundableToolResult>(
   // Read and exec can also retain copies of the displayed text in their UI metadata.
   let details = result.details;
   if (isRecord(result.details)) {
+    let projected = result.details;
     for (const key of ["content", "aggregated", "tail"]) {
       const value = result.details[key];
       if (typeof value === "string") {
         const text = redact(value);
         if (text !== value) {
-          details = { ...(details as Record<string, unknown>), [key]: text };
+          if (projected === result.details) {
+            projected = { ...result.details };
+          }
+          projected[key] = text;
         }
       }
     }
+    details = projected;
   }
   return content === result.content && details === result.details
     ? result

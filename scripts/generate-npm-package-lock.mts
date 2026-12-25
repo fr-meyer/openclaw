@@ -963,10 +963,7 @@ function readStagedApprovedNpmArchive(tempDir: string): Buffer {
   return bytes;
 }
 
-function bindApprovedNpmArchiveLock(
-  lockfile: unknown,
-  approvedNpmArchive: Buffer | undefined,
-) {
+function bindApprovedNpmArchiveLock(lockfile: unknown, approvedNpmArchive: Buffer | undefined) {
   if (!approvedNpmArchive) {
     return;
   }
@@ -2080,10 +2077,12 @@ function verifiedNpmBundlePackages(
       ["node_modules/ip-address", "ip-address", "10.7.5"],
       ["node_modules/tar", "tar", "7.5.22"],
       ["node_modules/brace-expansion", "brace-expansion", "5.0.12"],
-    ]) {
+    ] as const) {
       const manifest = manifests.get(relative);
       if (!manifest || manifest.name !== name || manifest.version !== version) {
-        throw new Error(`approved npm bundle differs from its pinned package metadata: ${relative}`);
+        throw new Error(
+          `approved npm bundle differs from its pinned package metadata: ${relative}`,
+        );
       }
     }
   }

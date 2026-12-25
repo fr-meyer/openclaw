@@ -372,6 +372,7 @@ describe("chat submission handoff", () => {
     const settlements: Promise<PromiseSettledResult<unknown>[]>[] = [
       Promise.allSettled([loadChatHistory(host, { startup: true, deferBranches: true })]),
     ];
+    let completed: PromiseSettledResult<unknown>[];
     try {
       settlements.push(Promise.allSettled([handleSendChat(host)]));
       await waitForFast(() => expect(host.chatQueue).toHaveLength(1));
@@ -389,15 +390,14 @@ describe("chat submission handoff", () => {
       expect(sends()).toEqual([]);
     } finally {
       history.resolve(accepted);
-      const failures = (await Promise.all(settlements))
-        .flat()
-        .filter((result) => result.status === "rejected");
-      if (failures.length) {
-        throw new AggregateError(
-          failures.map((result) => result.reason),
-          "Chat handoff work failed",
-        );
-      }
+      completed = (await Promise.all(settlements)).flat();
+    }
+    const failures = completed.filter((result) => result.status === "rejected");
+    if (failures.length) {
+      throw new AggregateError(
+        failures.map((result) => result.reason),
+        "Chat handoff work failed",
+      );
     }
 
     expect(sends()).toHaveLength(1);

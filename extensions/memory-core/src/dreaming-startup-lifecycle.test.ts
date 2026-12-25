@@ -335,7 +335,11 @@ describe("dreaming startup lifecycle", () => {
       schedule: { kind: "cron" as const, expr: "0 2 * * *", tz: "UTC" },
       sessionTarget: "isolated",
       wakeMode: "now",
-      payload: { kind: "agentTurn", message: MEMORY_DREAMING_SYSTEM_EVENT_TEXT, lightContext: true },
+      payload: {
+        kind: "agentTurn",
+        message: MEMORY_DREAMING_SYSTEM_EVENT_TEXT,
+        lightContext: true,
+      },
       delivery: { mode: "none" },
     };
     const older = {
@@ -371,7 +375,8 @@ describe("dreaming startup lifecycle", () => {
       });
     }
     const before = structuredClone(jobs);
-    const [operatorBefore, , , ambiguousBefore] = before;
+    const operatorBefore = before[0];
+    const ambiguousBefore = before[3];
     const plugin = await createStartedPlugin({
       frequency: "0 3 * * *",
       timezone: "America/Los_Angeles",

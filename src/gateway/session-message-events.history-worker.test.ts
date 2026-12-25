@@ -12,7 +12,9 @@ import { setupGatewaySessionsTestHarness } from "./test/server-sessions.test-hel
 
 const { createSessionStoreDir, openClient } = setupGatewaySessionsTestHarness();
 
-test("invalidates selected-session history when display preparation rejects", async ({ signal }) => {
+test("invalidates selected-session history when display preparation rejects", async ({
+  signal,
+}) => {
   const { storePath } = await createSessionStoreDir();
   const target = {
     agentId: "main",

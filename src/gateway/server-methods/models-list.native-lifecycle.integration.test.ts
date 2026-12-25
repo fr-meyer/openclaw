@@ -426,15 +426,17 @@ it.for([false, true])(
               ),
             ).resolves.toEqual({ refreshed: true });
             await withinTest(replacementRequested.promise, signal);
-            const pending = await withinTest(list(), signal);
-            expect(pending.models).not.toContainEqual(model("provider-account"));
-            expect(pending.models).not.toContainEqual(model(replacementModelId));
+            const pendingList = await withinTest(list(), signal);
+            expect(pendingList.models).not.toContainEqual(model("provider-account"));
+            expect(pendingList.models).not.toContainEqual(model(replacementModelId));
           } finally {
             replacementReleased.resolve();
           }
           const replaced = await withinTest(
             published((result) =>
-              result.models.some((row) => row.provider === provider && row.id === replacementModelId),
+              result.models.some(
+                (row) => row.provider === provider && row.id === replacementModelId,
+              ),
             ),
             signal,
           );

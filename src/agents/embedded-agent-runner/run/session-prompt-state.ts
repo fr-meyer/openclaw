@@ -417,7 +417,7 @@ export async function createEmbeddedRunSessionPromptState(input: {
         admission.sessionKey !== resolvedSessionKey ||
         !sameSessionTranscriptStorePath(admission.storePath, activeSessionTarget?.storePath)
       ) {
-        return;
+        return undefined;
       }
       return () => {
         if (continuingTranscript) {

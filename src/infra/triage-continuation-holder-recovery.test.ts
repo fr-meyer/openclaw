@@ -3,7 +3,10 @@ import { createGatewayRestartRecovery } from "../cli/gateway-cli/run-loop-startu
 import { triageGatewayStartupFailure } from "../cli/gateway-cli/startup-triage.js";
 import { runUpdateFailureTriage } from "./update-triage.js";
 
-vi.mock("./update-triage.js", () => ({ runUpdateFailureTriage: vi.fn() }));
+vi.mock("./update-triage.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./update-triage.js")>()),
+  runUpdateFailureTriage: vi.fn(),
+}));
 
 it("collects startup diagnostics without retrying Gateway startup", async () => {
   const diagnose = vi.mocked(runUpdateFailureTriage);

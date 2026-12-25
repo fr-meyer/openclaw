@@ -29,7 +29,7 @@ export function writeFeaturePluginScaffold(params: {
           validate: "openclaw plugins validate --json",
           pack: "openclaw plugins pack --json",
         },
-        files: ["dist", "openclaw.plugin.json", "README.md"],
+        files: ["dist", "openclaw.plugin.json", "README.md", "assets/icon.png"],
         peerDependencies: { openclaw: `>=${VERSION}` },
         dependencies: { typebox: "^1.3.17" },
         devDependencies: { openclaw: "latest", esbuild: "0.28.2", typescript: "7.0.2" },
@@ -179,6 +179,11 @@ export default defineControlUiPlugin({
     "README.md": `# ${params.name}
 
 This OpenClaw feature plugin includes a typed draft-analysis operation, a model tool, a native page, and a composer replacement. The browser entry owns its DOM and uses the host's standard draft and send operations.
+
+## Plugin artwork
+
+Before publishing, add a PNG at \`assets/icon.png\`. Use a square 512×512 image up to 512 KiB.
+Run \`npm pack --dry-run --ignore-scripts\` to check that the package includes the icon.
 
 ## Build and install
 

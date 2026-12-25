@@ -37,6 +37,9 @@ export async function prepareConfigFileWrite(
       throw conflict;
     }
   };
+  // Keep the primary failure as the cause while retaining both errors in order.
+  const backupError = (message: string, first: unknown, second: unknown, cause: unknown) =>
+    new AggregateError([first, second], message, { cause });
   let backupRotationWarningIssued = false;
   const warnBackupRotationFailure = () => {
     if (backupRotationWarningIssued) {
@@ -80,10 +83,11 @@ export async function prepareConfigFileWrite(
       await backup?.[Symbol.asyncDispose]();
     } catch (cleanupError) {
       rethrowRequiredBackupConflict(error, cleanupError);
-      throw new AggregateError(
-        [error, cleanupError],
+      throw backupError(
         "Config backup preparation and cleanup failed",
-        { cause: requireBackup ? error : cleanupError },
+        error,
+        cleanupError,
+        requireBackup ? error : cleanupError,
       );
     }
     backup = undefined;
@@ -212,10 +216,11 @@ export async function prepareConfigFileWrite(
                   throw authorityError;
                 }
                 rethrowRequiredBackupConflict(authorityError, error);
-                throw new AggregateError(
-                  [error, authorityError],
+                throw backupError(
                   "Config backup mutation and authority check failed",
-                  { cause: error },
+                  error,
+                  authorityError,
+                  error,
                 );
               }
               if (requireBackup || error instanceof ConfigMutationConflictError) {

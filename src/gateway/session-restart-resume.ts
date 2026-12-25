@@ -453,7 +453,15 @@ export async function resumeMarkedSessions(
 
 async function resumeRestartStore(
   { context, signal, log }: RestartResumeParams,
-  { target, entries, orphaned, outOfScope, windows, sessions, recoveryIncomplete }: PreparedRestartStore,
+  {
+    target,
+    entries,
+    orphaned,
+    outOfScope,
+    windows,
+    sessions,
+    recoveryIncomplete,
+  }: PreparedRestartStore,
   deferred: Map<string, () => Promise<void>>,
   background: { turn: Promise<void>; drained: Deferred },
   predecessors: ReadonlyMap<string, PreparedRestartSession>,

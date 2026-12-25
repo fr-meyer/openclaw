@@ -106,7 +106,8 @@ describe("reviewed legacy Zod closure", () => {
       JSON.parse(read("extensions/discord/package.json")).dependencies["@discord/embedded-app-sdk"],
     ).toBe("2.5.0");
     expect(workspace.overrides["@discord/embedded-app-sdk@2.5.0>zod"]).toBe(ZOD_VERSION);
-    expect(workspace.overrides["zod-to-json-schema@3.25.2>zod"]).toBe("^3.25.28 || ^4");
+    expect(workspace.overrides["zod-to-json-schema@3.25.2>zod"]).toBeUndefined();
+    expect(lock.overrides["zod-to-json-schema@3.25.2>zod"]).toBeUndefined();
     expect(workspace.overrides["zod-to-json-schema"]).toBeUndefined();
     for (const [specifier, filename] of Object.entries(PATCHED_OWNERS)) {
       expect(workspace.patchedDependencies[specifier]).toBe(filename);

@@ -143,7 +143,11 @@ it.for(["by-id", "count"] as const)(
     let next: Promise<unknown> | undefined;
     try {
       await withinTest(
-        awaitGateBeforeSettlement(entered.promise, first, "Expected the transcript reader to start"),
+        awaitGateBeforeSettlement(
+          entered.promise,
+          first,
+          "Expected the transcript reader to start",
+        ),
         signal,
       );
       next = handler(update({ message, messageSeq: 2 })).catch((error: unknown) => error);

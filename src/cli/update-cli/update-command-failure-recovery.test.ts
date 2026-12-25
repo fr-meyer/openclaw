@@ -13,7 +13,9 @@ const doubles = vi.hoisted(() => ({
     summary: "fixture Gateway remains stopped",
   })),
 }));
-vi.mock("../../infra/gateway-lock.js", () => ({
+vi.mock("../../infra/gateway-lock.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../infra/gateway-lock.js")>()),
+
   readActiveGatewayLockPort: async () => 18789,
 }));
 vi.mock("../../infra/package-json.js", async (importOriginal) => ({
@@ -28,10 +30,14 @@ vi.mock("../../process/exec-spawn.js", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../../process/exec-spawn.js")>()),
   withCommandProcessScope: (run: () => Promise<unknown>) => run(),
 }));
-vi.mock("./update-command-service-recovery.js", () => ({
+vi.mock("./update-command-service-recovery.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./update-command-service-recovery.js")>()),
+
   maybeRestartServiceAfterFailedMutableUpdate: doubles.restart,
 }));
-vi.mock("./update-command-verification.js", () => ({
+vi.mock("./update-command-verification.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./update-command-verification.js")>()),
+
   readFailedUpdateGatewayState: async () => ({ serviceRunning: false }),
   verifyUpdatedGateway: doubles.verify,
 }));

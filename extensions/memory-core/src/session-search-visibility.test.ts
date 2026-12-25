@@ -88,9 +88,10 @@ describe("filterMemorySearchHitsBySessionVisibility", () => {
   it.each([new Error("synthetic guard cancellation"), "synthetic guard cancellation"])(
     "preserves the exact cancellation reason while a visibility guard is pending (%s)",
     async (reason) => {
-      const waiting = Promise.withResolvers<
-        Awaited<ReturnType<typeof sessionVisibility.createSessionVisibilityGuard>>
-      >();
+      const waiting =
+        Promise.withResolvers<
+          Awaited<ReturnType<typeof sessionVisibility.createSessionVisibilityGuard>>
+        >();
       const guard = vi
         .spyOn(sessionVisibility, "createSessionVisibilityGuard")
         .mockReturnValueOnce(waiting.promise);
@@ -107,7 +108,9 @@ describe("filterMemorySearchHitsBySessionVisibility", () => {
         expect(
           await Promise.race([
             result,
-            new Promise((resolve) => setImmediate(() => resolve({ kind: "pending" }))),
+            new Promise((resolve) => {
+              setImmediate(() => resolve({ kind: "pending" }));
+            }),
           ]),
         ).toEqual({ kind: "rejected", error: reason });
         expect(engineSessions.loadMemorySearchSessionStore).not.toHaveBeenCalled();
@@ -498,9 +501,10 @@ describe("reset-generation session search visibility", () => {
   it.each(["pending", "settled"] as const)(
     "withholds a reset cutoff result after cancellation (%s)",
     async (stage) => {
-      const waiting = Promise.withResolvers<
-        Awaited<ReturnType<typeof engineSessions.readSessionResetRecallCutoff>>
-      >();
+      const waiting =
+        Promise.withResolvers<
+          Awaited<ReturnType<typeof engineSessions.readSessionResetRecallCutoff>>
+        >();
       const entered = Promise.withResolvers<void>();
       const cutoff = vi.mocked(engineSessions.readSessionResetRecallCutoff);
       cutoff.mockImplementationOnce(() => {
@@ -509,9 +513,12 @@ describe("reset-generation session search visibility", () => {
       });
       const caller = new AbortController();
       const reason = { kind: "synthetic cutoff cancellation" };
-      const result = resetFilter([searchHit("sessions/main/current.jsonl", "sessions", "fixture")], {
-        signal: caller.signal,
-      }).then(
+      const result = resetFilter(
+        [searchHit("sessions/main/current.jsonl", "sessions", "fixture")],
+        {
+          signal: caller.signal,
+        },
+      ).then(
         () => ({ kind: "fulfilled" as const }),
         (error: unknown) => ({ kind: "rejected" as const, error }),
       );
@@ -520,7 +527,9 @@ describe("reset-generation session search visibility", () => {
           await Promise.race([
             entered.promise.then(() => "entered"),
             result.then(() => "settled"),
-            new Promise((resolve) => setImmediate(() => resolve("pending"))),
+            new Promise((resolve) => {
+              setImmediate(() => resolve("pending"));
+            }),
           ]),
         ).toBe("entered");
         if (stage === "settled") {
@@ -534,7 +543,9 @@ describe("reset-generation session search visibility", () => {
         expect(
           await Promise.race([
             result,
-            new Promise((resolve) => setImmediate(() => resolve({ kind: "pending" }))),
+            new Promise((resolve) => {
+              setImmediate(() => resolve({ kind: "pending" }));
+            }),
           ]),
         ).toEqual({ kind: "rejected", error: reason });
       } finally {

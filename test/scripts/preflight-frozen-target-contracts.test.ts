@@ -354,7 +354,7 @@ describe("frozen admission upgrade Docker aliases", () => {
         { version: "2026.6.35", recipe: "config-recipe.mjs", train: "extended-stable" },
         { version: "2026.7.33", recipe: "config-recipe.mts", train: "extended-stable" },
         { version: "2026.9.9", recipe: "", train: "stable" },
-      ].map((value) => ({ ...value, lane })),
+      ].map((value) => Object.assign({}, value, { lane })),
     ),
   )("admits $lane with committed $version contracts", ({ lane, version, recipe, train }) => {
     const pluginAssertions = "scripts/e2e/lib/plugins/assertions.mjs";
@@ -467,46 +467,42 @@ describe("frozen admission upgrade Docker aliases", () => {
     "update-first-hop-compat",
     "release-user-journey",
     "release-upgrade-user-journey",
-  ])(
-    "keeps unselected upgrade contracts inert for %s",
-    (lane) => {
-      const files: Record<string, string> = {
-        "package.json": '{"type":"module","version":"invalid"}',
-        "src/infra/clawhub-install-trust.ts":
-          "throw new Error('unselected upgrade code executed');",
-        "scripts/print-cli-backend-live-metadata.ts":
-          "throw new Error('unselected CLI code executed');",
-      };
-      if (lane === "update-first-hop-compat") {
-        files["scripts/runtime-postbuild.mts"] =
-          `throw new Error("selected postbuild executed");\n${readFileSync("scripts/runtime-postbuild.mts", "utf8")}`;
-      }
-      const f = fixture(files);
-      for (const path of [
-        "src/infra/clawhub-install-trust.ts",
-        "scripts/print-cli-backend-live-metadata.ts",
-      ]) {
-        removeBlob(f.selected, path);
-      }
-      const requestedLanes = expandUpdateFirstHopCompatLanes([lane]);
-      const result = f.run({ docker: { lanes: requestedLanes } });
-      expect(result.status, result.stderr).toBe(0);
-      const record = JSON.parse(result.stdout);
-      const omitted =
-        lane === "update-first-hop-compat" ? [UPDATE_FIRST_HOP_MISSING_LOAD_PATH_LANE] : [];
-      expect(record.docker).toEqual({
-        lanes: requestedLanes
-          .filter((requested) => !omitted.includes(requested))
-          .toSorted((left, right) => (left < right ? -1 : left > right ? 1 : 0)),
-        omitted,
-        status: "ADMITTED",
-      });
-      expect(record.selection.consumers).toEqual(lane === "plugins-offline" ? ["plugins"] : []);
-      expect(record.contracts.map((contract: { consumer: string }) => contract.consumer)).toEqual(
-        record.selection.consumers,
-      );
-    },
-  );
+  ])("keeps unselected upgrade contracts inert for %s", (lane) => {
+    const files: Record<string, string> = {
+      "package.json": '{"type":"module","version":"invalid"}',
+      "src/infra/clawhub-install-trust.ts": "throw new Error('unselected upgrade code executed');",
+      "scripts/print-cli-backend-live-metadata.ts":
+        "throw new Error('unselected CLI code executed');",
+    };
+    if (lane === "update-first-hop-compat") {
+      files["scripts/runtime-postbuild.mts"] =
+        `throw new Error("selected postbuild executed");\n${readFileSync("scripts/runtime-postbuild.mts", "utf8")}`;
+    }
+    const f = fixture(files);
+    for (const path of [
+      "src/infra/clawhub-install-trust.ts",
+      "scripts/print-cli-backend-live-metadata.ts",
+    ]) {
+      removeBlob(f.selected, path);
+    }
+    const requestedLanes = expandUpdateFirstHopCompatLanes([lane]);
+    const result = f.run({ docker: { lanes: requestedLanes } });
+    expect(result.status, result.stderr).toBe(0);
+    const record = JSON.parse(result.stdout);
+    const omitted =
+      lane === "update-first-hop-compat" ? [UPDATE_FIRST_HOP_MISSING_LOAD_PATH_LANE] : [];
+    expect(record.docker).toEqual({
+      lanes: requestedLanes
+        .filter((requested) => !omitted.includes(requested))
+        .toSorted((left, right) => (left < right ? -1 : left > right ? 1 : 0)),
+      omitted,
+      status: "ADMITTED",
+    });
+    expect(record.selection.consumers).toEqual(lane === "plugins-offline" ? ["plugins"] : []);
+    expect(record.contracts.map((contract: { consumer: string }) => contract.consumer)).toEqual(
+      record.selection.consumers,
+    );
+  });
 });
 
 describe("frozen admission skill library contract", () => {

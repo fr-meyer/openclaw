@@ -732,6 +732,19 @@ describe("plugin authoring commands", () => {
     expect(log).toHaveBeenCalledWith(`Created ${projectDir}`);
   });
 
+  it.each(["tool", "provider", "feature"])(
+    "includes author-supplied artwork in the %s package",
+    async (type) => {
+      const projectDir = path.join(tempDirs.make("openclaw-init-"), "demo");
+      await runPluginsInitCommand("demo", { directory: projectDir, type });
+      expect(readJson(projectDir, "package.json").files).toContain("assets/icon.png");
+      const readme = readText(projectDir, "README.md");
+      expect(readme).toContain("assets/icon.png");
+      expect(readme).toContain("512 KiB");
+      expect(readme).toContain("npm pack --dry-run");
+    },
+  );
+
   it("scaffolds a provider plugin project with ClawHub validation and release metadata", async () => {
     const projectDir = path.join(tempDirs.make("openclaw-provider-init-"), "plugin-init-test");
 

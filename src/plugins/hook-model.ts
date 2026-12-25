@@ -102,7 +102,7 @@ export function createModelRequestReceiptRunner(
         },
       };
     } catch {
-      refuseRequiredModelRequest();
+      return refuseRequiredModelRequest();
     }
   };
 }

@@ -700,133 +700,133 @@ it.each([
   ["candidate marker", "elapsed clock"],
   ["bound admission marker", "elapsed clock"],
   ["select disposal", "elapsed clock"],
-] as const)(
-  "bounds optional project recall during %s on %s",
-  async (stage, stopReason) => {
-    const legacy = stage === "legacy";
-    resetRuntime(!legacy);
-    vi.useFakeTimers();
-    const elapsedClock = stopReason === "elapsed clock";
-    const clock = elapsedClock ? vi.spyOn(performance, "now").mockReturnValue(0) : undefined;
-    const diagnosticBoundary =
-      stage === "candidate marker" || stage === "bound admission marker" || stage === "select disposal";
-    const diagnostics = diagnosticBoundary
-      ? vi.spyOn(diagnosticsTimeline, "observeDiagnosticsTimelinePhases")
-      : undefined;
-    diagnostics?.mockImplementation((scope) => ({
-      mark(phase) {
-        if (
-          (stage === "candidate marker" && phase === "project-memory.candidates") ||
-          (stage === "bound admission marker" && phase === "memory.provider-call.execute")
-        ) {
-          clock?.mockReturnValue(1_000);
-        }
-      },
-      [Symbol.dispose]() {
-        if (stage === "select disposal" && scope === "project-memory.select") {
-          clock?.mockReturnValue(1_000);
-        }
-      },
-    }));
-    const pending = Promise.withResolvers<void>();
-    const entered = vi.fn();
-    const delayed = async () => {
-      entered();
-      await pending.promise;
-    };
-    const provider: MemoryProviderHandle = {
-      capabilities: {
-        sources: ["memory"],
-        pagination: false,
-        candidates: ["project"],
-        projectFilter: false,
-      },
-      search: vi.fn(),
-      get: vi.fn(),
-      health: vi.fn(),
-      candidates: runtimeMocks.listCurated,
-      close: vi.fn(async () => {
-        if (stage === "close") {
+] as const)("bounds optional project recall during %s on %s", async (stage, stopReason) => {
+  const legacy = stage === "legacy";
+  resetRuntime(!legacy);
+  vi.useFakeTimers();
+  const elapsedClock = stopReason === "elapsed clock";
+  const clock = elapsedClock ? vi.spyOn(performance, "now").mockReturnValue(0) : undefined;
+  const diagnosticBoundary =
+    stage === "candidate marker" ||
+    stage === "bound admission marker" ||
+    stage === "select disposal";
+  const diagnostics = diagnosticBoundary
+    ? vi.spyOn(diagnosticsTimeline, "observeDiagnosticsTimelinePhases")
+    : undefined;
+  diagnostics?.mockImplementation((scope) => ({
+    mark(phase) {
+      if (
+        (stage === "candidate marker" && phase === "project-memory.candidates") ||
+        (stage === "bound admission marker" && phase === "memory.provider-call.execute")
+      ) {
+        clock?.mockReturnValue(1_000);
+      }
+    },
+    [Symbol.dispose]() {
+      if (stage === "select disposal" && scope === "project-memory.select") {
+        clock?.mockReturnValue(1_000);
+      }
+    },
+  }));
+  const pending = Promise.withResolvers<void>();
+  const entered = vi.fn();
+  const delayed = async () => {
+    entered();
+    await pending.promise;
+  };
+  const closeProvider = vi.fn(async () => {
+    if (stage === "close") {
+      await delayed();
+    }
+  });
+  const provider: MemoryProviderHandle = {
+    capabilities: {
+      sources: ["memory"],
+      pagination: false,
+      candidates: ["project"],
+      projectFilter: false,
+    },
+    search: vi.fn(),
+    get: vi.fn(),
+    health: vi.fn(),
+    candidates: runtimeMocks.listCurated,
+    close: closeProvider,
+  };
+  const manager = { close: vi.fn(), listCuratedProjectCandidates: runtimeMocks.listCurated };
+  runtimeMocks.getManager.mockResolvedValue({ manager });
+  runtimeMocks.listCurated.mockImplementation(async () => {
+    if (legacy || stage === "native") {
+      await delayed();
+    }
+    return legacy ? entries : { hits: nativeEntries };
+  });
+  runtimeMocks.getProvider.mockResolvedValue({ provider });
+  if (stage === "open" || elapsedClock) {
+    runtimeMocks.getProvider.mockImplementation(
+      async ({ context }: { context: MemoryCallerContext }) => {
+        if (stage === "open") {
           await delayed();
         }
-      }),
-    };
-    const manager = { close: vi.fn(), listCuratedProjectCandidates: runtimeMocks.listCurated };
-    runtimeMocks.getManager.mockResolvedValue({ manager });
-    runtimeMocks.listCurated.mockImplementation(async () => {
-      if (legacy || stage === "native") {
-        await delayed();
-      }
-      return legacy ? entries : { hits: nativeEntries };
-    });
-    runtimeMocks.getProvider.mockResolvedValue({ provider });
-    if (stage === "open" || elapsedClock) {
-      runtimeMocks.getProvider.mockImplementation(
-        async ({ context }: { context: MemoryCallerContext }) => {
-          if (stage === "open") {
-            await delayed();
-          }
-          return await settleMemoryProviderOpen({ provider }, "records", context, context, provider);
-        },
-      );
-    }
-    const caller = new AbortController();
-    const reason = new Error("Synthetic caller cancellation");
-    const outcomes: unknown[] = [];
-    const stop = onTrustedInternalDiagnosticEvent((event) => outcomes.push(event), {
-      include: ["diagnostic.phase.completed"],
-    });
-    const preparation = bootstrap({ context: recallCaller(caller) });
-    try {
+        return await settleMemoryProviderOpen({ provider }, "records", context, context, provider);
+      },
+    );
+  }
+  const caller = new AbortController();
+  const reason = new Error("Synthetic caller cancellation");
+  const outcomes: unknown[] = [];
+  const stop = onTrustedInternalDiagnosticEvent((event) => outcomes.push(event), {
+    include: ["diagnostic.phase.completed"],
+  });
+  const preparation = bootstrap({ context: recallCaller(caller) });
+  try {
+    await vi.advanceTimersByTimeAsync(0);
+    expect(entered).toHaveBeenCalledTimes(diagnosticBoundary ? 0 : 1);
+    const callerCancelled = stopReason === "caller cancellation";
+    if (callerCancelled) {
+      caller.abort(reason);
+    } else if (!elapsedClock) {
+      await vi.advanceTimersByTimeAsync(1_000);
+    } else if (!diagnosticBoundary) {
+      clock?.mockReturnValue(1_000);
+      pending.resolve();
       await vi.advanceTimersByTimeAsync(0);
-      expect(entered).toHaveBeenCalledTimes(diagnosticBoundary ? 0 : 1);
-      const callerCancelled = stopReason === "caller cancellation";
+    }
+    await expect(preparation).resolves.toEqual([]);
+    expect(outcomes).toEqual(
+      callerCancelled
+        ? []
+        : [
+            expect.objectContaining({
+              type: "diagnostic.phase.completed",
+              name: "project-memory.recall",
+              details: { outcome: "skipped", reason: "budget_exceeded", budgetMs: 1_000 },
+            }),
+          ],
+    );
+    expect(caller.signal.aborted).toBe(callerCancelled);
+    expect(logMocks.warn).toHaveBeenCalledTimes(callerCancelled ? 0 : 1);
+    if (!legacy) {
+      const context: MemoryCallerContext = runtimeMocks.getProvider.mock.calls[0]![0].context;
+      expect(context.signal?.aborted).toBe(!elapsedClock);
+      expect(() => context.assertCurrent()).toThrow();
       if (callerCancelled) {
-        caller.abort(reason);
-      } else if (!elapsedClock) {
-        await vi.advanceTimersByTimeAsync(1_000);
-      } else if (!diagnosticBoundary) {
-        clock?.mockReturnValue(1_000);
-        pending.resolve();
-        await vi.advanceTimersByTimeAsync(0);
+        expect(context.signal?.reason).toBe(reason);
       }
-      await expect(preparation).resolves.toEqual([]);
-      expect(outcomes).toEqual(
-        callerCancelled
-          ? []
-          : [
-              expect.objectContaining({
-                type: "diagnostic.phase.completed",
-                name: "project-memory.recall",
-                details: { outcome: "skipped", reason: "budget_exceeded", budgetMs: 1_000 },
-              }),
-            ],
-      );
-      expect(caller.signal.aborted).toBe(callerCancelled);
-      expect(logMocks.warn).toHaveBeenCalledTimes(callerCancelled ? 0 : 1);
-      if (!legacy) {
-        const context: MemoryCallerContext = runtimeMocks.getProvider.mock.calls[0]![0].context;
-        expect(context.signal?.aborted).toBe(!elapsedClock);
-        expect(() => context.assertCurrent()).toThrow();
-        if (callerCancelled) {
-          expect(context.signal?.reason).toBe(reason);
-        }
-      }
-      pending.resolve();
-      await vi.advanceTimersByTimeAsync(0);
-      const deniedBeforeRead =
-        stage === "open" || stage === "candidate marker" || stage === "bound admission marker";
-      expect(runtimeMocks.listCurated).toHaveBeenCalledTimes(deniedBeforeRead ? 0 : 1);
-      expect(provider.close).toHaveBeenCalledTimes(legacy ? 0 : 1);
-      expect(manager.close).not.toHaveBeenCalled();
-      expect(vi.getTimerCount()).toBe(0);
-    } finally {
-      stop();
-      pending.resolve();
-      await preparation;
-      diagnostics?.mockRestore();
-      clock?.mockRestore();
-      vi.useRealTimers();
     }
-  },
-);
+    pending.resolve();
+    await vi.advanceTimersByTimeAsync(0);
+    const deniedBeforeRead =
+      stage === "open" || stage === "candidate marker" || stage === "bound admission marker";
+    expect(runtimeMocks.listCurated).toHaveBeenCalledTimes(deniedBeforeRead ? 0 : 1);
+    expect(closeProvider).toHaveBeenCalledTimes(legacy ? 0 : 1);
+    expect(manager.close).not.toHaveBeenCalled();
+    expect(vi.getTimerCount()).toBe(0);
+  } finally {
+    stop();
+    pending.resolve();
+    await preparation;
+    diagnostics?.mockRestore();
+    clock?.mockRestore();
+    vi.useRealTimers();
+  }
+});

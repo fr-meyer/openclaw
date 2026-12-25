@@ -297,7 +297,9 @@ export function registerGatewayCli(program: Command) {
           const abortable = isReadOnlyGatewayCliCall(method, params);
           const verifiedBootId: string | undefined = opts.verifiedRead;
           if (verifiedBootId !== undefined && (!abortable || rpcOpts.admin)) {
-            throw new Error("--verified-read requires a supported read-only method without --admin.");
+            throw new Error(
+              "--verified-read requires a supported read-only method without --admin.",
+            );
           }
           const reply = abortable
             ? await callGatewayReadOnlyCliUnlessAborted(method, rpcOpts, params, verifiedBootId)

@@ -11,6 +11,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   createDeferred,
   raceWithTimeoutResult,
+  withinTest,
   withTestTimeout,
 } from "../../test/helpers/promise.js";
 import {
@@ -603,9 +604,6 @@ describe("buildMcpToolSchema", () => {
 describe("MCP HTTP response lifetime", () => {
   const execute = vi.fn<MockGatewayTool["execute"]>();
   const toolCall = mcpToolCallMessage("wait_probe");
-  const waitForResponse = <T>(promise: Promise<T>) =>
-    withTestTimeout(promise, 500, "timed out waiting for MCP response");
-
   beforeEach(() => {
     execute.mockReset();
     mockScopedTools([makeMockTool({ name: "wait_probe", execute })]);
@@ -648,9 +646,10 @@ describe("MCP HTTP response lifetime", () => {
     expect(execute).toHaveBeenCalledTimes(2);
   });
 
-  it.each(["success", "serialization-error", "notification"])(
+  it.for(["success", "serialization-error", "notification"])(
     "keeps pending calls alive without writing notification bodies: %s",
-    async (outcome) => {
+    async (outcome, { signal }) => {
+      const waitForResponse = <T>(work: Promise<T>) => withinTest(work, signal);
       const entered = createDeferred();
       const release = createDeferred();
       execute.mockImplementation(async () => {
@@ -733,7 +732,10 @@ describe("MCP HTTP response lifetime", () => {
     },
   );
 
-  it("keeps a GET notification stream alive and releases it during shutdown", async () => {
+  it("keeps a GET notification stream alive and releases it during shutdown", async ({
+    signal,
+  }) => {
+    const waitForResponse = <T>(work: Promise<T>) => withinTest(work, signal);
     const send = await startClient();
     const response = await send("GET");
     expect(response.headers.get("content-type")).toBe("text/event-stream");

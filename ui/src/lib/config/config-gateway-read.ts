@@ -143,6 +143,7 @@ async function readConfig(
     state.lastError = null;
     state.chatError = null;
   }
+  const previousError = state.lastError;
   try {
     const res = await client.request<ConfigSnapshot>("config.get", {});
     if (!isCurrent()) {
@@ -181,7 +182,10 @@ async function readConfig(
       ) {
         state.configAutoSaveStatus = "idle";
       }
-      state.lastError = null;
+      // A concurrent schema read can fail while the snapshot is in flight.
+      if (state.lastError === previousError) {
+        state.lastError = null;
+      }
     }
     return ok(undefined);
   } catch (error) {

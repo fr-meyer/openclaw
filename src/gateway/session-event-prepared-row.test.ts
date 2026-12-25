@@ -276,7 +276,9 @@ it.each(["rename", "subagent-status"] as const)(
     const projection = createSessionRowProjectionFixture({
       cfg,
       storePath: "/synthetic/lifecycle-publication.sqlite",
-      store: { [sessionKey]: { sessionId: "lifecycle-session", updatedAt: 1, label: "Collector A" } },
+      store: {
+        [sessionKey]: { sessionId: "lifecycle-session", updatedAt: 1, label: "Collector A" },
+      },
     });
     const entered = createDeferredCore();
     const release = createDeferredCore();

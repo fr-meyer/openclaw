@@ -1,7 +1,7 @@
 import path from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { recordUpdateRunStep, recordUpdateRunVerification } from "../../infra/update-run-ledger.js";
 import { projectUpdateRunHistory } from "../../infra/update-run-history-projection.js";
+import { recordUpdateRunStep, recordUpdateRunVerification } from "../../infra/update-run-ledger.js";
 import { renderUpdateRunSummary } from "../../infra/update-run-notice.js";
 import { createUpdateRunRecordFixture } from "../../infra/update-run-record.test-support.js";
 import { recordUpdateRunVerificationRecord } from "../../infra/update-run-verification.js";
@@ -15,7 +15,9 @@ vi.mock("../../infra/update-run-ledger.js", async (importOriginal) => ({
   recordUpdateRunStep: vi.fn(),
   recordUpdateRunVerification: vi.fn(),
 }));
-vi.mock("../../runtime.js", () => ({
+vi.mock("../../runtime.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../runtime.js")>()),
+
   defaultRuntime: { error: vi.fn(), log: vi.fn() },
 }));
 vi.mock("./update-command-readiness.js", async (importOriginal) => ({
@@ -90,16 +92,18 @@ it.each([
     expect(record.verification.runningBuildId).toBeUndefined();
     expect(record.verification.versionMatch).toBe(versionMatch);
     expect(record.verification.settled).toBe(false);
-    const step = vi.mocked(recordUpdateRunStep).mock.calls.find(
-      ([, row]) => row.step === "gateway verification",
-    )?.[1];
+    const step = vi
+      .mocked(recordUpdateRunStep)
+      .mock.calls.find(([, row]) => row.step === "gateway verification")?.[1];
     expect(step?.failureFacts?.some(({ code }) => code === "version-mismatch")).toBe(
       versionMatch === false,
     );
     expect(step?.failureFacts).toContainEqual(
       expect.objectContaining({
         check: "settled",
-        message: expect.stringContaining("Gateway readiness was not verified; service status: running"),
+        message: expect.stringContaining(
+          "Gateway readiness was not verified; service status: running",
+        ),
       }),
     );
     expect(defaultRuntime.error).toHaveBeenCalledWith(

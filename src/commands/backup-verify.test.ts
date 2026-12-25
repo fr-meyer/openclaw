@@ -230,30 +230,30 @@ describe("backupVerifyCommand", () => {
       message: "SQLite database coverage unknown: this legacy archive has no database inventory.",
     },
     { inventoried: true, message: "SQLite database inventory verified." },
-  ])("reports SQLite inventory coverage when inventoried=$inventoried", async ({
-    inventoried,
-    message,
-  }) => {
-    const manifest = createBackupManifest(STATE_ROOT);
-    if (inventoried) {
-      manifest.sqliteSnapshots = [];
-    }
-    const archive = await createArchiveFixture({
-      manifest,
-      payloads: [{ archivePath: `${STATE_ROOT}/note.txt`, contents: "ordinary backup note\n" }],
-    });
+  ])(
+    "reports SQLite inventory coverage when inventoried=$inventoried",
+    async ({ inventoried, message }) => {
+      const manifest = createBackupManifest(STATE_ROOT);
+      if (inventoried) {
+        manifest.sqliteSnapshots = [];
+      }
+      const archive = await createArchiveFixture({
+        manifest,
+        payloads: [{ archivePath: `${STATE_ROOT}/note.txt`, contents: "ordinary backup note\n" }],
+      });
 
-    const text = createTestRuntime();
-    await backupVerifyCommand(text, { archive });
-    expect(vi.mocked(text.log).mock.lastCall?.[0]).toContain(message);
+      const text = createTestRuntime();
+      await backupVerifyCommand(text, { archive });
+      expect(vi.mocked(text.log).mock.lastCall?.[0]).toContain(message);
 
-    const json = createTestRuntime();
-    await backupVerifyCommand(json, { archive, json: true });
-    expect(JSON.parse(String(vi.mocked(json.log).mock.lastCall?.[0]))).toMatchObject({
-      ok: true,
-      sqliteInventoryVerified: inventoried,
-    });
-  });
+      const json = createTestRuntime();
+      await backupVerifyCommand(json, { archive, json: true });
+      expect(JSON.parse(String(vi.mocked(json.log).mock.lastCall?.[0]))).toMatchObject({
+        ok: true,
+        sqliteInventoryVerified: inventoried,
+      });
+    },
+  );
 
   it.skipIf(process.platform === "win32")(
     "escapes terminal controls in verification output while preserving JSON metadata",

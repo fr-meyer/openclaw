@@ -66,13 +66,19 @@ const policyRef: Pick<ModelRegistration, "pluginId" | "registrationId" | "hookNa
 };
 
 function fixture(handler: ModelRegistration["handler"]) {
-  const registration: ModelRegistration = { ...policyRef, handler, conversationAccessAllowed: true };
+  const registration: ModelRegistration = {
+    ...policyRef,
+    handler,
+    conversationAccessAllowed: true,
+  };
   const registry = createMockPluginRegistry([]);
   registry.typedHooks.push(registration);
   const errors: string[] = [];
   const { runner, runBeforeModelRequestWithReceipt } = createHookRunnerWithModelRequestReceipt(
     registry,
-    { logger: { error: (message) => errors.push(message) } },
+    {
+      logger: { warn: (message) => errors.push(message), error: (message) => errors.push(message) },
+    },
   );
   let current = true;
   const encode = (payload: unknown) => {
@@ -83,15 +89,19 @@ function fixture(handler: ModelRegistration["handler"]) {
   };
   const fixtureEvent = { ...event, payload: original };
   const run = (request = fixtureEvent) =>
-    runBeforeModelRequestWithReceipt(request, {}, {
-      registration,
-      assertCurrent() {
-        if (!current) {
-          throw new Error(marker);
-        }
+    runBeforeModelRequestWithReceipt(
+      request,
+      {},
+      {
+        registration,
+        assertCurrent() {
+          if (!current) {
+            throw new Error(marker);
+          }
+        },
+        encodeForReceipt: encode,
       },
-      encodeForReceipt: encode,
-    });
+    );
   return {
     registration,
     registry,
@@ -152,7 +162,7 @@ describe("host-owned before_model_request receipt", () => {
     host.registry.typedHooks.push({
       ...host.registration,
       registrationId: "fixture-other",
-      handler: (request) => {
+      handler: (request: Parameters<ModelRegistration["handler"]>[0]) => {
         (request.payload as typeof original).input = marker;
       },
     });

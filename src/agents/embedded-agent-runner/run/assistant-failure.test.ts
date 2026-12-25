@@ -32,7 +32,10 @@ import { createApiKeyCredential } from "../../auth-profiles/credential-fixtures.
 import { classifyAssistantFailoverReason } from "../../embedded-agent-helpers/assistant-message-failures.js";
 import { FailoverError } from "../../failover-error.js";
 import { resolveReplyFailoverFacts } from "../../failover/request-error-facts.js";
-import { AUTH_INVALID_TOKEN_USER_TEXT, formatBillingErrorMessage } from "../../failover/user-copy.js";
+import {
+  AUTH_INVALID_TOKEN_USER_TEXT,
+  formatBillingErrorMessage,
+} from "../../failover/user-copy.js";
 import { runWithModelFallback } from "../../model-fallback-runner.js";
 import { resolveAgentRunErrorLifecycleFields } from "../../run-termination.js";
 import {
@@ -937,7 +940,7 @@ describe("assistant failure fallback guards", () => {
       // Observe the source even if the guard regresses and stops watching it.
       void failure.catch(() => {});
       const releaseMark = vi.fn();
-      const target = { warn() {} };
+      const target = { warn: () => {} };
       const originalWarn = target.warn;
       const warn = vi.spyOn(target, "warn");
       const guarded = (async () => {
@@ -1166,7 +1169,10 @@ describe("assistant failure fallback guards", () => {
             400,
           ],
         ] as const) {
-          const input = makeAssistantFailureInput({ errorMessage: message }, { fallbackConfigured });
+          const input = makeAssistantFailureInput(
+            { errorMessage: message },
+            { fallbackConfigured },
+          );
           const error = await failureFor(input);
           expect(error).toMatchObject({
             reason,
@@ -1299,7 +1305,9 @@ describe("assistant failure fallback guards", () => {
         expect(settled).toBe(true);
         expect(input.failover.maybeMarkAuthProfileFailure).toHaveBeenCalledOnce();
         expect(warn).toHaveBeenCalledWith(expect.stringContaining("after 4 rotations"));
-        expect(input.traceAttempts).toMatchObject([{ reason: "overloaded", status, result: "error" }]);
+        expect(input.traceAttempts).toMatchObject([
+          { reason: "overloaded", status, result: "error" },
+        ]);
       } finally {
         releaseMark.resolve();
         warn.mockRestore();

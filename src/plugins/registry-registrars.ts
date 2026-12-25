@@ -637,10 +637,17 @@ export function createPluginRegistrars(state: PluginRegistryState) {
       return undefined;
     }
     let accepted: PluginHookRegistration<"before_model_request"> | undefined;
-    registerTypedHook(record, "before_model_request", handler, undefined, policy, (registration) => {
-      markRequiredPolicyModelRequestRegistration(registration);
-      accepted = registration;
-    });
+    registerTypedHook(
+      record,
+      "before_model_request",
+      handler,
+      undefined,
+      policy,
+      (registration) => {
+        markRequiredPolicyModelRequestRegistration(registration);
+        accepted = registration;
+      },
+    );
     return accepted;
   };
 

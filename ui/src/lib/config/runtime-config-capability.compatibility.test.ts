@@ -892,13 +892,19 @@ describe("runtime config load subscriptions", () => {
         throw new Error("observer failed");
       }
     });
+    vi.useFakeTimers({ toFake: ["Date"] });
     try {
       await expect(runtimeConfig.ensureLoaded()).rejects.toThrow("observer failed");
       unsubscribe();
+      // An immediate ensure respects the transient read backoff, even after a listener threw.
+      await runtimeConfig.ensureLoaded();
+      expect(request).toHaveBeenCalledTimes(1);
+      vi.advanceTimersByTime(5_000);
       await runtimeConfig.ensureLoaded();
       expect(request).toHaveBeenCalledTimes(2);
       expect(runtimeConfig.state.configSnapshot?.hash).toBe("ready");
     } finally {
+      vi.useRealTimers();
       unsubscribe();
       runtimeConfig.dispose();
     }

@@ -19,7 +19,9 @@ vi.mock("../../commands/configure.shared.js", async (importOriginal) => ({
   confirm: mocks.confirm,
   select: mocks.select,
 }));
-vi.mock("../../flows/doctor-health-contributions.js", () => ({
+vi.mock("../../flows/doctor-health-contributions.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../flows/doctor-health-contributions.js")>()),
+
   resolveDoctorContributionHealthChecks: async () => {
     if (mocks.metadataUnavailable) {
       throw new Error("Fixture metadata unavailable after capture");
@@ -27,20 +29,30 @@ vi.mock("../../flows/doctor-health-contributions.js", () => ({
     return [{ id: doctorCheck }];
   },
 }));
-vi.mock("../../infra/update-failure-report.js", async () => {
-  const { prepareUpdateFailureReport } = await import("../../infra/update-failure-report-prepare.js");
-  return { prepareUpdateFailureReport, submitUpdateFailureReport: mocks.submit };
-});
-vi.mock("../../infra/update-run-ledger.js", () => ({ getUpdateRun: mocks.getRun }));
-vi.mock("../../infra/update-triage.js", () => ({
+vi.mock("../../infra/update-failure-report.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../infra/update-failure-report.js")>()),
+  submitUpdateFailureReport: mocks.submit,
+}));
+vi.mock("../../infra/update-run-ledger.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../infra/update-run-ledger.js")>()),
+  getUpdateRun: mocks.getRun,
+}));
+vi.mock("../../infra/update-triage.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../infra/update-triage.js")>()),
+
   prepareUpdateFailureTriage: async () => mocks.diagnose,
 }));
-vi.mock("../one-shot-exit.js", () => ({
+vi.mock("../one-shot-exit.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../one-shot-exit.js")>()),
+
   exitCliAfterOutput: (_runtime: unknown, code: number) => {
     throw new ExitError(code);
   },
 }));
-vi.mock("../terminal-interactivity.js", () => ({ isTerminalInteractive: () => true }));
+vi.mock("../terminal-interactivity.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../terminal-interactivity.js")>()),
+  isTerminalInteractive: () => true,
+}));
 
 afterEach(() => {
   mocks.metadataUnavailable = false;

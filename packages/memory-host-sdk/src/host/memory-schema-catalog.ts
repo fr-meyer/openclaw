@@ -24,7 +24,7 @@ export function legacyMemoryCacheSchemaSource(schemaSql: string): SqliteSchemaSo
     if (!term) {
       throw new Error("Legacy memory schema is missing a canonical cache index term.");
     }
-    return { ...term, seqno };
+    return Object.assign({}, term, { seqno });
   });
   const index = {
     name: LEGACY_MEMORY_CACHE_MODEL_HASH_INDEX,
@@ -37,7 +37,7 @@ export function legacyMemoryCacheSchemaSource(schemaSql: string): SqliteSchemaSo
   return {
     ...catalog,
     tables: catalog.tables.map((table) =>
-      table === cache ? { ...table, indexes: [...table.indexes, index] } : table,
+      table === cache ? Object.assign({}, table, { indexes: [...table.indexes, index] }) : table,
     ),
   };
 }

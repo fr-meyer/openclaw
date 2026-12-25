@@ -55,13 +55,13 @@ function nodeInvokeCalls() {
 }
 
 it("describes node-owned camera defaults in help", async () => {
-  const { registerNodesCli } = await import("./nodes-cli.js");
+  const { registerNodesCli: registerCameraCommands } = await import("./nodes-cli.js");
   const program = await createNodesProgram((root) =>
-    registerNodesCli(root, ["node", "openclaw", "nodes", "camera"]),
+    registerCameraCommands(root, ["node", "openclaw", "nodes", "camera"]),
   );
   const nodes = program.commands.find((command) => command.name() === "nodes");
-  const camera = nodes?.commands.find((command) => command.name() === "camera");
-  const snap = camera?.commands.find((command) => command.name() === "snap");
+  const cameraCommand = nodes?.commands.find((command) => command.name() === "camera");
+  const snap = cameraCommand?.commands.find((command) => command.name() === "snap");
   if (!snap) {
     throw new Error("expected camera snap command");
   }

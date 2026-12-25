@@ -22,7 +22,7 @@ vi.mock("node:fs", async (original) => {
   const fs = await original<typeof import("node:fs")>();
   return {
     ...fs,
-    default: { ...fs.default, readFileSync: mocks.readMembership },
+    default: { ...fs, readFileSync: mocks.readMembership },
     realpathSync: mocks.realpath,
   };
 });
@@ -80,7 +80,8 @@ afterEach(() => {
   vi.resetAllMocks();
 });
 
-function createFixture(reply: unknown = receipt, membership = "0::" + group) {
+function createFixture(reply: unknown = receipt, initialMembership = "0::" + group) {
+  let membership = initialMembership;
   const scope = createManagedHandoffScopeReader({});
   const scopeReceipt = {
     Id: lifetime.scope,

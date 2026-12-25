@@ -5,11 +5,11 @@ import {
   fetchWithSsrFGuardAndRequiredBody,
   type GuardedFetchOptions,
 } from "../../infra/net/fetch-guard.js";
+import { withGuardedFetchBeforeRequest } from "../../infra/net/fetch-request-authority.js";
 import {
   initializeGlobalHookRunner,
   resetGlobalHookRunner,
 } from "../../plugins/hook-runner-global.js";
-import { withGuardedFetchBeforeRequest } from "../../infra/net/fetch-request-authority.js";
 import type { PluginHookAgentContext, PluginHookRegistration } from "../../plugins/hook-types.js";
 import { createHookRunnerWithModelRequestReceipt } from "../../plugins/hooks.js";
 import { createMockPluginRegistry } from "../../plugins/hooks.test-helpers.js";
@@ -26,7 +26,8 @@ type CapturedFixture = {
 
 const captureRequest = vi.hoisted(() => vi.fn<(event: CapturedFixture) => void>());
 
-vi.mock("../../proxy-capture/runtime.js", () => ({
+vi.mock("../../proxy-capture/runtime.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../proxy-capture/runtime.js")>()),
   prepareHttpCaptureForTransport: () => captureRequest,
   resolveDebugProxyFetchTransport: (fetch: typeof globalThis.fetch) => fetch,
 }));
@@ -159,7 +160,8 @@ function requiredSendFixture(indent?: number) {
   const registry = createMockPluginRegistry([]);
   registry.typedHooks.push(registration);
   const { runBeforeModelRequestWithReceipt } = createHookRunnerWithModelRequestReceipt(registry);
-  const encode = (payload: unknown) => new TextEncoder().encode(JSON.stringify(payload, null, indent));
+  const encode = (payload: unknown) =>
+    new TextEncoder().encode(JSON.stringify(payload, null, indent));
   const gate = createRequiredModelRequestSendGate({ sessionKey: "fixture" }, "turn", {
     runWithReceipt: runBeforeModelRequestWithReceipt,
     binding: {
@@ -262,10 +264,7 @@ it("keeps the signed protected-field check on the required branch", async () => 
   expect(fixture.sent).toEqual([]);
 });
 
-function guardedSenderFixture(
-  statuses: number[],
-  capture: GuardedFetchOptions["capture"] = false,
-) {
+function guardedSenderFixture(statuses: number[], capture: GuardedFetchOptions["capture"] = false) {
   const wire: { method: string; text?: string }[] = [];
   let index = 0;
   const options: GuardedFetchOptions = {
@@ -286,11 +285,17 @@ function guardedSenderFixture(
       });
     },
   };
-  const startSend = async (bytes: Uint8Array<ArrayBuffer>, verify: (actual: Uint8Array) => void) => {
-    const result = await fetchWithSsrFGuardAndRequiredBody({
-      ...options,
-      init: { method: "POST", body: new Blob([bytes]) },
-    }, verify);
+  const startSend = async (
+    bytes: Uint8Array<ArrayBuffer>,
+    verify: (actual: Uint8Array) => void,
+  ) => {
+    const result = await fetchWithSsrFGuardAndRequiredBody(
+      {
+        ...options,
+        init: { method: "POST", body: new Blob([bytes]) },
+      },
+      verify,
+    );
     await result.release();
   };
   return { wire, options, startSend };
@@ -350,15 +355,16 @@ it("refuses the raw send when the required verifier revokes request authority", 
         throw new Error("fixture request authority revoked");
       }
     },
-    () => host.gate({
-      ...host.request,
-      startSend: (bytes, verify) =>
-        guarded.startSend(bytes, (outbound) => {
-          verify(outbound);
-          verifications++;
-          current = false;
-        }),
-    }),
+    () =>
+      host.gate({
+        ...host.request,
+        startSend: (bytes, verify) =>
+          guarded.startSend(bytes, (outbound) => {
+            verify(outbound);
+            verifications++;
+            current = false;
+          }),
+      }),
   );
 
   await expect(request).rejects.toThrow("fixture request authority revoked");
@@ -372,14 +378,17 @@ it("sends the verified snapshot even if the original and inspection copy are cha
   const verifiedText = JSON.stringify({ ...rawOutput, input: "[masked]" });
   const original = new TextEncoder().encode(verifiedText);
 
-  const response = await fetchWithSsrFGuardAndRequiredBody({
-    ...guarded.options,
-    init: { method: "POST", body: original },
-  }, (inspection) => {
-    expect(new TextDecoder().decode(inspection)).toBe(verifiedText);
-    original.fill(0);
-    inspection.fill(1);
-  });
+  const response = await fetchWithSsrFGuardAndRequiredBody(
+    {
+      ...guarded.options,
+      init: { method: "POST", body: original },
+    },
+    (inspection) => {
+      expect(new TextDecoder().decode(inspection)).toBe(verifiedText);
+      original.fill(0);
+      inspection.fill(1);
+    },
+  );
   await response.release();
 
   expect(guarded.wire).toEqual([{ method: "POST", text: verifiedText }]);
@@ -398,10 +407,7 @@ it("refuses an earlier receipt for changed retry bytes and then sends with a fre
   });
   const retry = { ...rawOutput, note: "retry with different bytes" };
   await expect(
-    guarded.startSend(
-      host.request.encode({ ...retry, input: "[masked]" }),
-      earlierCheck!,
-    ),
+    guarded.startSend(host.request.encode({ ...retry, input: "[masked]" }), earlierCheck!),
   ).rejects.toThrow(requiredRefusal);
   expect(guarded.wire).toHaveLength(1);
 
@@ -481,28 +487,36 @@ it("omits the request body from capture when a verified sender rejects", async (
   let attempts = 0;
 
   await expect(
-    fetchWithSsrFGuardAndRequiredBody({
-      ...guarded.options,
-      init: { method: "POST", body: dummy },
-      async fetchImpl() {
-        attempts++;
-        throw new Error("dummy sender rejected");
+    fetchWithSsrFGuardAndRequiredBody(
+      {
+        ...guarded.options,
+        init: { method: "POST", body: dummy },
+        async fetchImpl() {
+          attempts++;
+          throw new Error("dummy sender rejected");
+        },
       },
-    }, (actual) => {
-      expect(new TextDecoder().decode(actual)).toBe(expected);
-    }),
+      (actual) => {
+        expect(new TextDecoder().decode(actual)).toBe(expected);
+      },
+    ),
   ).rejects.toThrow("dummy sender rejected");
 
   expect(attempts).toBe(1);
   expectCaptureMetadataWithoutBody([undefined]);
-  expect(captureRequest.mock.calls[0]?.[0].error).toMatchObject({ message: "dummy sender rejected" });
+  expect(captureRequest.mock.calls[0]?.[0].error).toMatchObject({
+    message: "dummy sender rejected",
+  });
 });
 
 it("retains ordinary request-body capture for strings and prepared Blobs", async () => {
   enableCaptureFixture();
   const ordinary = guardedSenderFixture([204, 204], captureMeta);
   for (const body of [savedOutput, new Blob([savedOutput])]) {
-    const result = await fetchWithSsrFGuard({ ...ordinary.options, init: { method: "POST", body } });
+    const result = await fetchWithSsrFGuard({
+      ...ordinary.options,
+      init: { method: "POST", body },
+    });
     await result.release();
   }
   const captures = captureRequest.mock.calls.map(([event]) => event);

@@ -363,7 +363,7 @@ export async function runPluginsInitCommand(
         test: "vitest run --config ./vitest.config.ts",
         validate: "npm run build && clawhub package validate . --out .clawhub-validation",
       },
-      files: ["dist", "openclaw.plugin.json", "README.md"],
+      files: ["dist", "openclaw.plugin.json", "README.md", "assets/icon.png"],
       peerDependencies: {
         openclaw: `>=${VERSION}`,
       },
@@ -547,6 +547,11 @@ describe(${idLiteral}, () => {
 
 OpenClaw provider plugin for ${name}.
 
+## Plugin artwork
+
+Before publishing, add a PNG at \`assets/icon.png\`. Use a square 512×512 image up to 512 KiB.
+Run \`npm pack --dry-run --ignore-scripts\` to check that the package includes the icon.
+
 ## Commands
 
 \`\`\`bash
@@ -644,7 +649,7 @@ jobs:
         "plugin:validate": "npm run build && openclaw plugins validate --entry ./dist/index.js",
         test: "vitest run --config ./vitest.config.ts",
       },
-      files: ["dist", "openclaw.plugin.json", "README.md"],
+      files: ["dist", "openclaw.plugin.json", "README.md", "assets/icon.png"],
       peerDependencies: {
         openclaw: TOOL_PLUGIN_API_RANGE,
       },
@@ -692,6 +697,11 @@ describe(${idLiteral}, () => {
     const readmeSource = `# ${name}
 
 Simple OpenClaw tool plugin.
+
+## Plugin artwork
+
+Before publishing, add a PNG at \`assets/icon.png\`. Use a square 512×512 image up to 512 KiB.
+Run \`npm pack --dry-run --ignore-scripts\` to check that the package includes the icon.
 
 ## Build
 

@@ -5,10 +5,13 @@ import {
   type StreamFn,
 } from "@openclaw/llm-core";
 import { describe, expect, it, vi } from "vitest";
-import { createMessageEntry } from "../../../../packages/agent-core/src/harness/compaction/compaction.test-support.js";
 import { prepareCompaction } from "../../../../packages/agent-core/src/harness/compaction/compaction.js";
+import { createMessageEntry } from "../../../../packages/agent-core/src/harness/compaction/compaction.test-support.js";
 import { createFileOps } from "../../../../packages/agent-core/src/harness/compaction/file-operations.js";
-import { assistant, user } from "../../../../packages/agent-core/src/harness/compaction/shard-fixtures.test-support.js";
+import {
+  assistant,
+  user,
+} from "../../../../packages/agent-core/src/harness/compaction/shard-fixtures.test-support.js";
 import { buildSessionContext } from "../../../../packages/agent-core/src/harness/session/session.js";
 import type { AgentMessage } from "../../../../packages/agent-core/src/types.js";
 import { estimateMessageTokenPressure } from "../context-token-pressure.js";

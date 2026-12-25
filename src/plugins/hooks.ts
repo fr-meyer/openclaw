@@ -35,7 +35,6 @@ import {
 import { createModelHookBindings, createModelRequestReceiptRunner } from "./hook-model.js";
 import { createPluginSystemContextLimiter, mergeAgentTurnPrepare } from "./hook-prompt-context.js";
 import { getHooksForName, getHooksForNameAndPlugin } from "./hook-registration-select.js";
-import { isRequiredPolicyModelRequestRegistration } from "./required-policy-model-request-registration.js";
 import type { GlobalHookRunnerRegistry } from "./hook-registry.types.js";
 import { acceptPluginReplyPayload, toPluginReplyPayload } from "./hook-reply-payload.js";
 import { projectHookRequesterDevice } from "./hook-requester-device.js";
@@ -85,6 +84,7 @@ import {
   PROJECT_MEMORY_BUDGET_MS,
   ProjectMemoryBudget,
 } from "./project-memory-budget.js";
+import { isRequiredPolicyModelRequestRegistration } from "./required-policy-model-request-registration.js";
 import {
   type PluginSubagentRequesterContext,
   withPluginSubagentRequesterContext,

@@ -106,7 +106,7 @@ describe("runtime config schema access", () => {
   });
 
   it("retains the previous schema when its mandatory refresh fails after replacement", async () => {
-    const configRefresh = deferred<void>();
+    const configRefresh = deferred();
     const requestA = vi.fn(async (method: string) =>
       method === "config.get"
         ? makeSnapshot({ config: { endpoint: "initial" }, hash: "hash-initial" })

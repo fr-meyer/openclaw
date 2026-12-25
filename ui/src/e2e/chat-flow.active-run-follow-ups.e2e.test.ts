@@ -229,9 +229,9 @@ suite.define(() => {
       const configPatchesBefore = (await gateway.getRequests("config.patch")).length;
       await page.locator("[data-settings-follow-up-mode]").selectOption("queue");
       await waitForRequests(gateway, "config.patch", configPatchesBefore + 1);
-      const shortcut = page.locator("[data-settings-send-shortcut]");
-      await shortcut.selectOption("enter");
-      expect(await shortcut.inputValue()).toBe("enter");
+      const shortcut = page.locator('[data-test-id="send-shortcut-enter"]');
+      await shortcut.click();
+      await expect.poll(() => shortcut.locator("input").isChecked()).toBe(true);
       await page.goto(`${suite.server.baseUrl}chat`);
 
       const composer = page.locator(".agent-chat__composer-combobox textarea");
@@ -834,7 +834,7 @@ suite.define(() => {
     try {
       await page.goto(`${suite.server.baseUrl}settings/appearance`);
       await page.locator("[data-settings-follow-up-mode]").selectOption("steer");
-      await page.locator("[data-settings-send-shortcut]").selectOption("enter");
+      await page.locator('[data-test-id="send-shortcut-enter"]').click();
       await page.goto(`${suite.server.baseUrl}chat`);
 
       const composer = page.locator(".agent-chat__composer-combobox textarea");
@@ -886,15 +886,23 @@ suite.define(() => {
   it("sends a queued follow-up after an exact terminal session publication", async () => {
     const context = await suite.newBrowserContext(createControlUiE2eContextOptions());
     const page = await context.newPage();
+    const sessionInfo = {
+      key: "agent:main:main",
+      sessionId: "session:agent:main:main",
+      kind: "direct",
+      label: "Main",
+      updatedAt: Date.now(),
+      hasActiveRun: false,
+      status: "done",
+    };
     const gateway = await installMockGateway(page, {
-      sessionInfo: { hasActiveRun: false, status: "done" },
+      sessionKey: sessionInfo.key,
+      sessionInfo,
       methodResponses: {
         "sessions.list": {
           cases: [
-            {
-              match: { spawnedBy: "agent:main:main" },
-              response: chatSessionListResponse([]),
-            },
+            { match: { spawnedBy: sessionInfo.key }, response: chatSessionListResponse([]) },
+            { response: chatSessionListResponse([sessionInfo]) },
           ],
         },
       },

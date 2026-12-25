@@ -146,10 +146,7 @@ export function createRequiredModelRequestSendGate(
     context: Context;
     signal?: AbortSignal;
     encode: (payload: unknown) => Uint8Array | Promise<Uint8Array>;
-    startSend: (
-      bytes: Uint8Array<ArrayBuffer>,
-      assertFinalBody: (actual: Uint8Array) => void,
-    ) => T;
+    startSend: (bytes: Uint8Array<ArrayBuffer>, assertFinalBody: (actual: Uint8Array) => void) => T;
   }): Promise<Awaited<T>> => {
     request.signal?.throwIfAborted();
     const admitted = readProtectedFields(request.payload);
