@@ -1,0 +1,146 @@
+name: Sealed AMD64 embedding check
+on:
+  push:
+    branches: ["validation/openai-embedding-256"]
+    paths: [".github/workflows/qualify-sealed-embeddings.yml"]
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  qualify:
+    if: >-
+      github.repository == 'fr-meyer/openclaw' &&
+      github.repository_id == '1309456040' && github.event.repository.private == false &&
+      github.event.before == '7da63bab5c626af8748907572b0b74fdd9cebb37' &&
+      github.event.after == github.sha && github.workflow_sha == github.sha &&
+      github.run_attempt == 1 && !github.event.forced && !github.event.created && !github.event.deleted
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Require hosted Linux AMD64, preinstalled tools and scratch space
+        env:
+          HOST_KIND: ${{ runner.environment }}
+        run: |
+          set -euo pipefail
+          test "$HOST_KIND" = github-hosted
+          test "$RUNNER_OS/$RUNNER_ARCH" = Linux/X64
+          test "$(uname -m)" = x86_64
+          python3 -I -B -c 'import sys; sys.exit(sys.version_info < (3,11))'
+          command -v jq
+          skopeo --version | grep -Fx 'skopeo version 1.13.3'
+          root=$(docker --host unix:///var/run/docker.sock info --format '{{.DockerRootDir}}')
+          for dir in "$RUNNER_TEMP" "$root" /var/lib; do
+            test "$(df -B1 --output=avail "$dir" | tail -1)" -ge 10737418240
+          done
+          mkdir -m 700 "$RUNNER_TEMP/sealed-qa"
+
+      - name: Bind the single commit and download the two sealed ZIPs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/sealed-qa"
+          python3 -I -B - <<'PY'
+          import base64, hashlib, http.client, json, os, pathlib, re, urllib.parse, zipfile
+
+          source = "7da63bab5c626af8748907572b0b74fdd9cebb37"
+          head = os.environ["GITHUB_SHA"]
+          repo = "fr-meyer/openclaw"
+          run = 51743994699
+          branch = "validation/openai-embedding-256"
+          base = f"docker-release-{source}-1"
+          workflow = ".github/workflows/qualify-sealed-embeddings.yml"
+          scripts = {
+              ".github/embedding-qa/qualify.py": "4970a766752558ce44b04434a065cc41c24b4c3e9fd01c561d6bd232b5221a6c",
+              ".github/embedding-qa/probe.cjs": "34e42a5765e4f647bf1ba4b1609f71cc9fd5cb6a0b45974e3af79b441c8282fa",
+          }
+          headers = {"User-Agent": "sealed-embedding-check", "Authorization": "Bearer " + os.environ.pop("GH_TOKEN")}
+
+          def require(ok, reason):
+              if not ok:
+                  raise SystemExit(reason)
+
+          def api(path, redirect=False):
+              conn = http.client.HTTPSConnection("api.github.com", timeout=60)
+              try:
+                  conn.request("GET", f"/repos/{repo}/{path}", headers=headers)
+                  r = conn.getresponse()
+                  require(r.status == (302 if redirect else 200), f"GitHub API status {r.status}")
+                  return r.getheader("Location") if redirect else json.load(r)
+              finally:
+                  conn.close()
+
+          require(re.fullmatch("[a-f0-9]{40}", head), "head SHA")
+          commit = api(f"commits/{head}")
+          require(commit["sha"] == head and [p["sha"] for p in commit["parents"]] == [source], "parent")
+          files = {f["filename"]: f for f in commit["files"]}
+          require(set(files) == {workflow, *scripts} and all(f["status"] == "added" for f in files.values()), "paths")
+          for name, digest in scripts.items():
+              blob = api("git/blobs/" + files[name]["sha"])
+              require(blob["encoding"] == "base64", "blob encoding")
+              data = base64.b64decode(blob["content"])
+              require(hashlib.sha256(data).hexdigest() == digest, "script checksum")
+              with open(pathlib.Path(name).name, "xb") as out:
+                  out.write(data)
+
+          producer = api(f"actions/runs/{run}")
+          require((producer["id"], producer["run_attempt"], producer["conclusion"], producer["head_sha"],
+                   producer["head_branch"], producer["path"], producer["event"]) ==
+                  (run, 1, "success", source, branch, ".github/workflows/docker-release-prepare.yml",
+                   "workflow_dispatch"), "producer")
+          items = api(f"actions/runs/{run}/artifacts?per_page=100")["artifacts"]
+
+          def download(key, name, filename, size, sha):
+              item, = [a for a in items if a["id"] == key]
+              require(not item["expired"] and (item["name"], item["size_in_bytes"], item["digest"]) ==
+                      (name, size, "sha256:" + sha), "artifact metadata")
+              url = urllib.parse.urlsplit(api(f"actions/artifacts/{key}/zip", redirect=True))
+              require(url.scheme == "https" and url.hostname and url.port in (None, 443)
+                      and url.username is None and url.password is None and not url.fragment, "storage URL")
+              # A separate HTTPS request carries no GitHub credentials and follows no further redirects.
+              conn = http.client.HTTPSConnection(url.hostname, timeout=120)
+              try:
+                  conn.request("GET", urllib.parse.urlunsplit(("", "", url.path, url.query, "")))
+                  r = conn.getresponse()
+                  require(r.status == 200, f"storage status {r.status}")
+                  h, count = hashlib.sha256(), 0
+                  with open(filename, "xb") as out:
+                      while block := r.read(1024 * 1024):
+                          count += len(block)
+                          require(count <= size, "oversized archive")
+                          h.update(block)
+                          out.write(block)
+                  require(count == size and h.hexdigest() == sha, "archive checksum")
+              finally:
+                  conn.close()
+
+          download(17832682556, base, "seal.zip", 1723,
+                   "05758a3d6bc9278bc982938ea416816477477077fbfb73f1527d64be39f22d0c")
+          with zipfile.ZipFile("seal.zip") as z:
+              require(z.namelist() == ["manifest.json"] and hashlib.sha256(z.read("manifest.json")).hexdigest() ==
+                      "924cd1efe0cf238b2a04743fba9375539ab296fd2b6342de8d6c3753265451e0", "seal manifest")
+          download(17833052674, base + "-amd64", "amd64.zip", 1911468335,
+                   "b5959b8c184718506b0d5ec908ea8843b8f8b7373ba160fd7adfebf75bd72533")
+          PY
+
+      - name: Verify every default OCI descriptor and run the exact offline harness
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/sealed-qa"
+          env -i PATH=/usr/local/bin:/usr/bin:/bin HOME="$PWD" TMPDIR="$PWD" \
+            python3 -I -B qualify.py seal.zip amd64.zip --run > result.json
+          jq -e '
+            select(.result == "PASS_SEALED_FIXTURE" and .runtime.result == .result
+              and .runtime.productionRecovery == false and .runtime.documents == 2
+              and .runtime.matches == ["memory/a.md", "memory/b.md"]
+              and .index == "sha256:cb287a636fcdfcf36d704dcaf00303ec457e1d3607beb44b5373f2a89f91c7d4"
+              and .image == "sha256:5a625f252814f34b4c0b27e43f267ad4014857d9c44b36803bdceba49486e049"
+              and .config == "sha256:d120df53a157f6a6aa902d117be5861e8e94e2b66fe564c49fe6cbde3054fdbd")
+            | {result, source, image, config, checks: (.runtime | {model, dims, documents, nativeKnnQueries,
+                rejectedReindexes, retainedIndex, documentSyncRequests, externalProviderCalls, productionRecovery})}
+          ' result.json
