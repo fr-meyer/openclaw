@@ -56,6 +56,7 @@ function retainedTaskState(db: EngineConnection) {
   return {
     tasks: db.prepare("SELECT rowid, * FROM task_runs ORDER BY rowid").all(),
     deliveries: db.prepare("SELECT * FROM task_delivery_state ORDER BY task_id").all(),
+    flows: db.prepare("SELECT * FROM flow_runs ORDER BY flow_id").all(),
     localSchema: db
       .prepare("SELECT name, sql FROM sqlite_schema WHERE name = ?")
       .all("idx_task_runs_local_label"),
@@ -118,6 +119,16 @@ function legacyTaskDatabase(previousVersion: 22 | 23, refusePublication = false)
   db.exec(`INSERT INTO task_delivery_state
     (task_id, requester_origin_json, last_notified_event_at)
     VALUES ('task-c', '{"channel":"synthetic"}', 125)`);
+  // The removed task controller can leave a waiting flow and a linked non-Cron
+  // task. Schema upgrades and later Cron writes must leave that history alone.
+  db.exec(`INSERT INTO flow_runs
+    (flow_id, owner_key, controller_id, revision, status, notify_policy, goal,
+     blocked_task_id, state_json, wait_json, created_at, updated_at)
+    VALUES ('flow-a', 'fixture-owner', 'legacy', 7, 'waiting', 'silent', 'synthetic goal',
+      'task-a', '{ "step": 1 }', '{"task":"task-a"}', 90, 100);
+    UPDATE task_runs SET parent_flow_id = 'flow-a' WHERE task_id = 'task-a';
+    INSERT INTO task_delivery_state (task_id, requester_origin_json, last_notified_event_at)
+    VALUES ('task-a', '{"channel":"offline"}', 115)`);
   if (refusePublication) {
     db.exec(`CREATE TRIGGER refuse_schema_publication BEFORE UPDATE ON schema_meta
       BEGIN SELECT RAISE(ABORT, 'fixture publication refusal'); END;`);
@@ -186,6 +197,14 @@ it.each([
     const schemaVersion = db.prepare("PRAGMA schema_version").get();
     await closeOpenClawStateDatabaseAsync();
     const reopened = openOpenClawStateDatabase(options).db;
+    const after = retainedTaskState(reopened);
+    expect(after.flows).toEqual(retained.flows);
+    expect(after.tasks.filter((row) => row.task_id === "task-a")).toEqual(
+      retained.tasks.filter((row) => row.task_id === "task-a"),
+    );
+    expect(after.deliveries.filter((row) => row.task_id === "task-a")).toEqual(
+      retained.deliveries.filter((row) => row.task_id === "task-a"),
+    );
     expect(reopened.prepare("PRAGMA schema_version").get()).toEqual(schemaVersion);
     expect(readCronRunRecordsInDatabase(reopened, input.jobId, input.runId)).toEqual(updated);
   },
