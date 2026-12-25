@@ -13,7 +13,7 @@ jobs:
     if: >-
       github.repository == 'fr-meyer/openclaw' &&
       github.repository_id == '1309456040' && github.event.repository.private == false &&
-      github.event.before == 'c0afb725eb541190bbeb2972b934192bcf374003' &&
+      github.event.before == '22b4327901b06a9bb410ff9f419666629bf49112' &&
       github.event.after == github.sha && github.workflow_sha == github.sha &&
       github.run_attempt == 1 && !github.event.forced && !github.event.created && !github.event.deleted
     runs-on: ubuntu-24.04
@@ -49,7 +49,7 @@ jobs:
           import base64, hashlib, http.client, json, os, pathlib, re, urllib.parse, zipfile
 
           source = "7da63bab5c626af8748907572b0b74fdd9cebb37"
-          parent = "c0afb725eb541190bbeb2972b934192bcf374003"
+          parent = "22b4327901b06a9bb410ff9f419666629bf49112"
           head = os.environ["GITHUB_SHA"]
           repo = "fr-meyer/openclaw"
           run = 51743994699
@@ -57,8 +57,8 @@ jobs:
           base = f"docker-release-{source}-1"
           workflow = ".github/workflows/qualify-sealed-embeddings.yml"
           scripts = {
-              ".github/embedding-qa/qualify.py": "f5a2b470bce4bb64f265bf292138d7c3a66001070887383d843fd664e8f17d75",
-              ".github/embedding-qa/probe.cjs": "468c482077b359b3b5df62fa642b4fb4f88d49d3271b32207198b07c9b0dc488",
+              ".github/embedding-qa/qualify.py": "44cf978a607345d7da23fea185fcdbbd520971c0688f12df61814bbd457fe1ea",
+              ".github/embedding-qa/probe.cjs": "697cbe4d112c84eb6fc59a5907b86db2b6559a8aa4ad877cb51aaa72b2c42d36",
           }
           headers = {"User-Agent": "sealed-embedding-check", "Authorization": "Bearer " + os.environ.pop("GH_TOKEN")}
 

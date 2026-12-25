@@ -224,7 +224,7 @@ async function run() {
   });
   server.listen(0,'127.0.0.1');await once(server,'listening');
   const baseUrl='http://127.0.0.1:'+server.address().port+'/v1';
-  const cfg={agents:{defaults:{workspace},list:[{id:'main',default:true}]},
+  const cfg={agents:{defaults:{workspace},entries:{main:{}}},
     plugins:{entries:{openai:{enabled:true},'memory-core':{enabled:true}}},
     memory:{search:{enabled:true,provider:'openai',model,outputDimensionality:dims,
       fallback:'none',sources:['memory'],rememberAcrossConversations:false,
