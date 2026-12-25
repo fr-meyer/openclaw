@@ -33,7 +33,11 @@ import { git } from "./git-fixture.test-support.js";
 import * as gitLock from "./git-lock.js";
 import { lockState } from "./git-lock.js";
 import * as registryRead from "./registry-read.js";
-import { claimWorktreeRemovalRow, releaseWorktreeRunLeaseRow } from "./registry.js";
+import {
+  claimWorktreeRemovalRow,
+  insertRegistryWorktree,
+  releaseWorktreeRunLeaseRow,
+} from "./registry.js";
 import { prepareWorktreeRunEndClose } from "./run-end-lifecycle.js";
 import { releaseWorktreeRunLeaseRowAsync } from "./run-lease-store.js";
 import * as runLeaseStore from "./run-lease-store.js";
@@ -475,6 +479,59 @@ describe("worktree run lease", () => {
         candidatePaths: [alias],
       }),
     ).rejects.toThrow("managed worktree was removed");
+  });
+
+  it.each([
+    ["tied", 0],
+    ["newer", 1],
+  ] as const)(
+    "rejects a %s live row for the selected owner and checkout",
+    async (_kind, offset) => {
+      const selected = await resolveWorktreeForPath({ candidatePaths: [created.path] });
+      if (!selected) {
+        throw new Error("Expected a selected managed worktree");
+      }
+      const record = selected.record;
+      await insertRegistryWorktree(env, {
+        ...record,
+        id: `competing-${offset}`,
+        createdAt: record.createdAt + offset,
+        lastActiveAt: record.lastActiveAt + offset,
+      });
+
+      const admission = acquire({ source: selected });
+      // Release an unexpected grant so that teardown can report the failed assertion.
+      const unexpected = await admission.catch(() => undefined);
+      await unexpected?.release();
+      await expect(admission).rejects.toThrow("no longer authoritative");
+      expect(live()).toBe(false);
+    },
+  );
+
+  it("keeps the selected checkout authoritative when newer rows use other paths or repos", async () => {
+    const selected = await resolveWorktreeForPath({ candidatePaths: [created.path] });
+    if (!selected) {
+      throw new Error("Expected a selected managed worktree");
+    }
+    const record = selected.record;
+    await insertRegistryWorktree(env, {
+      ...record,
+      id: "newer-other-path",
+      path: `${record.path}-other`,
+      createdAt: record.createdAt + 1,
+      lastActiveAt: record.lastActiveAt + 1,
+    });
+    await insertRegistryWorktree(env, {
+      ...record,
+      id: "newer-other-repo",
+      repoFingerprint: "another-repo",
+      createdAt: record.createdAt + 2,
+      lastActiveAt: record.lastActiveAt + 2,
+    });
+
+    const lease = await acquire({ source: selected });
+    await lease.release();
+    expect(live()).toBe(false);
   });
 
   it("prunes a dead owner lease so removal can proceed", async () => {

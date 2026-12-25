@@ -173,6 +173,10 @@ overrides:
   '@chevrotain/cst-dts-gen>lodash-es': 4.18.1
   '@chevrotain/gast>lodash-es': 4.18.1
   '@agentclientprotocol/codex-acp@2.3.0>@openai/codex': 0.177.4
+  '@discord/embedded-app-sdk@2.5.0>zod': 4.6.7
+  zod-to-json-schema@3.25.2>zod: ^3.25.28 || ^4
+  zod@>=4.0.0 <4.6.7: 4.6.7
+  make-fetch-happen@16.0.1>http-cache-semantics: 4.3.0
   '@codemirror/commands@6.11.1>@codemirror/view': 6.43.15
   '@codemirror/view@6.43.15>@codemirror/state': 6.7.6
   '@anthropic-ai/sdk': 0.137.0
@@ -215,7 +219,7 @@ packageExtensionsChecksum: sha256-0IIHieOIUT+o/+0r+0aLcYtVWCtpCxToLdTNWrJI0ZM=
 
 patchedDependencies:
   '@clawdbot/lobster@2026.10.1': 36da4e799df27fa8f53d56b362bd818ffb6faccfd8d83832390bd87588cae2c0
-  '@discord/embedded-app-sdk@2.5.0': 016b529034315344702f9c7ac79ce5538b0934cf55381229946597b54343fdfd
+  '@discord/embedded-app-sdk@2.5.0': a8ebbe86559f3aeab043645d9aae59269eef87d5cc869fd9f12d440dbbf6e52f
   '@homebridge/ciao@1.3.12': 1aa69b0c9796f4c7f3255bcc8cdae0c2409c3ad040ecac5e915160f0e58e49ae
   '@novnc/novnc@1.7.0': bfde0e1bda172da3525f9f5014d85ad28073325b74f09609084598a65d2f412d
   '@openclaw/crabline@0.2.0': 87093d75728e71110a39bd4729df86642a7974ebbbd2155fec2e074ce9a90f3d
@@ -230,6 +234,7 @@ patchedDependencies:
   proper-lockfile@4.1.2: ef83b3d51ecb27f8b06d2a3660d509c3da303d7e1d2074712b0ecc2f6256b7cf
   tinyglobby@0.2.17: 80f03d093d02b02b01bb368d96c6f8fc70b768c4c2a226f8bb1c1cd1a1cd63d7
   vitest@5.0.5: 1aca6d2c713739c6cbd32d4af2aed8655bb01cd558d5a1cc86cf8187eaa59609
+  zod@4.6.7: 9fe4b383c96309498941cafec0f003951e8c68447c668202dc6f122cc4029be2
 
 importers:
 
@@ -237,10 +242,10 @@ importers:
     dependencies:
       '@agentclientprotocol/sdk':
         specifier: 2.1.0
-        version: 2.1.0(@modelcontextprotocol/server@2.4.0)(zod@4.6.7)
+        version: 2.1.0(@modelcontextprotocol/server@2.4.0)(zod@4.6.7(patch_hash=9fe4b383c96309498941cafec0f003951e8c68447c668202dc6f122cc4029be2))
       '@anthropic-ai/sdk':
         specifier: 0.137.0
-        version: 0.137.0(zod@4.6.7)
+        version: 0.137.0(zod@4.6.7(patch_hash=9fe4b383c96309498941cafec0f003951e8c68447c668202dc6f122cc4029be2))
       '@babel/generator':
         specifier: 8.1.3
         version: 8.1.3
@@ -261,7 +266,7 @@ importers:
         version: 1.4.0
       '@google/genai':
         specifier: 2.32.0
-        version: 2.32.0(@modelcontextprotocol/sdk@1.32.2(supports-color@10.2.2)(zod@4.6.7))(supports-color@10.2.2)
+        version: 2.32.0(@modelcontextprotocol/sdk@1.32.2(supports-color@10.2.2)(zod@4.6.7(patch_hash=9fe4b383c96309498941cafec0f003951e8c68447c668202dc6f122cc4029be2)))(supports-color@10.2.2)
       '@grammyjs/transformer-throttler':
         specifier: 1.2.1
         version: 1.2.1(grammy@1.46.0(supports-color@10.2.2))
@@ -282,7 +287,7 @@ importers:
         version: 2.1.2(@modelcontextprotocol/server@2.4.0)
       '@modelcontextprotocol/sdk':
         specifier: 1.32.2
-        version: 1.32.2(supports-color@10.2.2)(zod@4.6.7)
+        version: 1.32.2(supports-color@10.2.2)(zod@4.6.7(patch_hash=9fe4b383c96309498941cafec0f003951e8c68447c668202dc6f122cc4029be2))
       '@modelcontextprotocol/server':
         specifier: 2.4.0
         version: 2.4.0
@@ -402,7 +407,7 @@ importers:
         version: file:vendor/npm/npm-12.2.3-local-ghsa-g3hv-75wg-m249.tgz
       openai:
         specifier: 7.65.0
-        version: 7.65.0(@aws-sdk/credential-provider-node@3.972.92)(@smithy/hash-node@4.5.2)(@smithy/signature-v4@5.7.4)(google-auth-library@10.9.1(supports-color@10.2.2))(undici@8.14.1)(ws@8.23.0)(zod@4.6.7)
+        version: 7.65.0(@aws-sdk/credential-provider-node@3.972.92)(@smithy/hash-node@4.5.2)(@smithy/signature-v4@5.7.4)(google-auth-library@10.9.1(supports-color@10.2.2))(undici@8.14.1)(ws@8.23.0)(zod@4.6.7(patch_hash=9fe4b383c96309498941cafec0f003951e8c68447c668202dc6f122cc4029be2))
       p-limit:
         specifier: 7.3.3
         version: 7.3.3
@@ -453,10 +458,10 @@ importers:
         version: 2.9.1
       zod:
         specifier: 4.6.7
-        version: 4.6.7
+        version: 4.6.7(patch_hash=9fe4b383c96309498941cafec0f003951e8c68447c668202dc6f122cc4029be2)
       zod-to-json-schema:
         specifier: 3.25.2
-        version: 3.25.2(zod@4.6.7)
+        version: 3.25.2(zod@4.6.7(patch_hash=9fe4b383c96309498941cafec0f003951e8c68447c668202dc6f122cc4029be2))
     devDependencies:
       '@babel/types':
         specifier: 8.1.3
@@ -668,7 +673,7 @@ importers:
     dependencies:
       zod:
         specifier: 4.6.7
-        version: 4.6.7
+        version: 4.6.7(patch_hash=9fe4b383c96309498941cafec0f003951e8c68447c668202dc6f122cc4029be2)
     devDependencies:
       '@openclaw/plugin-sdk':
         specifier: workspace:*
@@ -687,7 +692,7 @@ importers:
     dependencies:
       '@agentclientprotocol/claude-agent-acp':
         specifier: 0.99.1
-        version: 0.99.1(@anthropic-ai/sdk@0.137.0(zod@4.6.7))(@modelcontextprotocol/sdk@1.32.2(supports-color@10.2.2)(zod@4.6.7))(@modelcontextprotocol/server@2.4.0)
+        version: 0.99.1(@anthropic-ai/sdk@0.137.0(zod@4.6.7(patch_hash=9fe4b383c96309498941cafec0f003951e8c68447c668202dc6f122cc4029be2)))(@modelcontextprotocol/sdk@1.32.2(supports-color@10.2.2)(zod@4.6.7(patch_hash=9fe4b383c96309498941cafec0f003951e8c68447c668202dc6f122cc4029be2)))(@modelcontextprotocol/server@2.4.0)
       '@agentclientprotocol/codex-acp':
         specifier: 2.3.0
         version: 2.3.0
@@ -702,7 +707,7 @@ importers:
         version: 1.9.1
       zod:
         specifier: 4.6.7
-        version: 4.6.7
+        version: 4.6.7(patch_hash=9fe4b383c96309498941cafec0f003951e8c68447c668202dc6f122cc4029be2)
     devDependencies:
       '@openclaw/plugin-sdk':
         specifier: workspace:*
@@ -730,10 +735,10 @@ importers:
     dependencies:
       openai:
         specifier: 7.65.0
-        version: 7.65.0(@aws-sdk/credential-provider-node@3.972.92)(@smithy/hash-node@4.5.2)(@smithy/signature-v4@5.7.4)(google-auth-library@10.9.1(supports-color@10.2.2))(undici@8.14.1)(ws@8.23.0)(zod@4.6.7)
+        version: 7.65.0(@aws-sdk/credential-provider-node@3.972.92)(@smithy/hash-node@4.5.2)(@smithy/signature-v4@5.7.4)(google-auth-library@10.9.1(supports-color@10.2.2))(undici@8.14.1)(ws@8.23.0)(zod@4.6.7(patch_hash=9fe4b383c96309498941cafec0f003951e8c68447c668202dc6f122cc4029be2))
       zod:
         specifier: 4.6.7
-        version: 4.6.7
+        version: 4.6.7(patch_hash=9fe4b383c96309498941cafec0f003951e8c68447c668202dc6f122cc4029be2)
     devDependencies:
       '@openclaw/plugin-sdk':
         specifier: workspace:*
@@ -771,7 +776,7 @@ importers:
     dependencies:
       '@anthropic-ai/sdk':
         specifier: 0.137.0
-        version: 0.137.0(zod@4.6.7)
+        version: 0.137.0(zod@4.6.7(patch_hash=9fe4b383c96309498941cafec0f003951e8c68447c668202dc6f122cc4029be2))
       '@aws/bedrock-token-generator':
         specifier: 1.1.0
         version: 1.1.0
@@ -790,7 +795,7 @@ importers:
     dependencies:
       '@anthropic-ai/vertex-sdk':
         specifier: 0.22.0
-        version: 0.22.0(supports-color@10.2.2)(zod@4.6.7)
+        version: 0.22.0(supports-color@10.2.2)(zod@4.6.7(patch_hash=9fe4b383c96309498941cafec0f003951e8c68447c668202dc6f122cc4029be2))
       google-auth-library:
         specifier: 11.3.4
         version: 11.3.4(supports-color@10.2.2)
@@ -806,7 +811,7 @@ importers:
     dependencies:
       zod:
         specifier: 4.6.7
-        version: 4.6.7
+        version: 4.6.7(patch_hash=9fe4b383c96309498941cafec0f003951e8c68447c668202dc6f122cc4029be2)
     devDependencies:
       '@openclaw/plugin-sdk':
         specifier: workspace:*
@@ -893,11 +898,11 @@ importers:
         version: 22.0.0
       zod:
         specifier: 4.6.7
-        version: 4.6.7
+        version: 4.6.7(patch_hash=9fe4b383c96309498941cafec0f003951e8c68447c668202dc6f122cc4029be2)
     devDependencies:
       '@modelcontextprotocol/sdk':
         specifier: 1.32.2
-        version: 1.32.2(supports-color@10.2.2)(zod@4.6.7)
+        version: 1.32.2(supports-color@10.2.2)(zod@4.6.7(patch_hash=9fe4b383c96309498941cafec0f003951e8c68447c668202dc6f122cc4029be2))
       '@openclaw/plugin-sdk':
         specifier: workspace:*
         version: link:../../packages/plugin-sdk
@@ -915,7 +920,7 @@ importers:
         version: 2.26.1(nostr-wasm@0.1.0)(typescript@7.1.0-dev.20261028.1)
       zod:
         specifier: 4.6.7
-        version: 4.6.7
+        version: 4.6.7(patch_hash=9fe4b383c96309498941cafec0f003951e8c68447c668202dc6f122cc4029be2)
     devDependencies:
       '@openclaw/plugin-sdk':
         specifier: workspace:*
@@ -981,7 +986,7 @@ importers:
     dependencies:
       zod:
         specifier: 4.6.7
-        version: 4.6.7
+        version: 4.6.7(patch_hash=9fe4b383c96309498941cafec0f003951e8c68447c668202dc6f122cc4029be2)
     devDependencies:
       '@openclaw/plugin-sdk':
         specifier: workspace:*
@@ -1044,7 +1049,7 @@ importers:
         version: 8.23.0
       zod:
         specifier: 4.6.7
-        version: 4.6.7
+        version: 4.6.7(patch_hash=9fe4b383c96309498941cafec0f003951e8c68447c668202dc6f122cc4029be2)
     devDependencies:
       '@openclaw/plugin-sdk':
         specifier: workspace:*
@@ -1097,7 +1102,7 @@ importers:
         version: 0.4.1
       zod:
         specifier: 4.6.7
-        version: 4.6.7
+        version: 4.6.7(patch_hash=9fe4b383c96309498941cafec0f003951e8c68447c668202dc6f122cc4029be2)
     devDependencies:
       '@openclaw/plugin-sdk':
         specifier: workspace:*
@@ -1214,7 +1219,7 @@ importers:
         version: 1.4.5
       zod:
         specifier: 4.6.7
-        version: 4.6.7
+        version: 4.6.7(patch_hash=9fe4b383c96309498941cafec0f003951e8c68447c668202dc6f122cc4029be2)
     devDependencies:
       '@openclaw/plugin-sdk':
         specifier: workspace:*
@@ -1230,7 +1235,7 @@ importers:
     dependencies:
       '@discord/embedded-app-sdk':
         specifier: 2.5.0
-        version: 2.5.0(patch_hash=016b529034315344702f9c7ac79ce5538b0934cf55381229946597b54343fdfd)
+        version: 2.5.0(patch_hash=a8ebbe86559f3aeab043645d9aae59269eef87d5cc869fd9f12d440dbbf6e52f)
       '@discordjs/voice':
         specifier: 0.19.2
         version: 0.19.2(@emnapi/core@1.11.3)(@emnapi/runtime@1.11.3)
@@ -1254,7 +1259,7 @@ importers:
         version: 8.23.0
       zod:
         specifier: 4.6.7
-        version: 4.6.7
+        version: 4.6.7(patch_hash=9fe4b383c96309498941cafec0f003951e8c68447c668202dc6f122cc4029be2)
     devDependencies:
       '@openclaw/plugin-sdk':
         specifier: workspace:*
@@ -1341,7 +1346,7 @@ importers:
         version: 1.4.5
       zod:
         specifier: 4.6.7
-        version: 4.6.7
+        version: 4.6.7(patch_hash=9fe4b383c96309498941cafec0f003951e8c68447c668202dc6f122cc4029be2)
     devDependencies:
       '@openclaw/plugin-sdk':
         specifier: workspace:*
@@ -1420,7 +1425,7 @@ importers:
     dependencies:
       '@google/genai':
         specifier: 2.32.0
-        version: 2.32.0(@modelcontextprotocol/sdk@1.32.2(supports-color@10.2.2)(zod@4.6.7))(supports-color@10.2.2)
+        version: 2.32.0(@modelcontextprotocol/sdk@1.32.2(supports-color@10.2.2)(zod@4.6.7(patch_hash=9fe4b383c96309498941cafec0f003951e8c68447c668202dc6f122cc4029be2)))(supports-color@10.2.2)
       dotenv:
         specifier: 18.0.10
         version: 18.0.10
@@ -1429,7 +1434,7 @@ importers:
         version: 11.3.4(supports-color@10.2.2)
       zod:
         specifier: 4.6.7
-        version: 4.6.7
+        version: 4.6.7(patch_hash=9fe4b383c96309498941cafec0f003951e8c68447c668202dc6f122cc4029be2)
     devDependencies:
       '@openclaw/plugin-sdk':
         specifier: workspace:*
@@ -1458,7 +1463,7 @@ importers:
         version: 11.3.4(supports-color@10.2.2)
       zod:
         specifier: 4.6.7
-        version: 4.6.7
+        version: 4.6.7(patch_hash=9fe4b383c96309498941cafec0f003951e8c68447c668202dc6f122cc4029be2)
     devDependencies:
       '@openclaw/plugin-sdk':
         specifier: workspace:*
@@ -1517,7 +1522,7 @@ importers:
         version: 1.4.5
       zod:
         specifier: 4.6.7
-        version: 4.6.7
+        version: 4.6.7(patch_hash=9fe4b383c96309498941cafec0f003951e8c68447c668202dc6f122cc4029be2)
     devDependencies:
       '@openclaw/plugin-sdk':
         specifier: workspace:*
@@ -1536,7 +1541,7 @@ importers:
     dependencies:
       zod:
         specifier: 4.6.7
-        version: 4.6.7
+        version: 4.6.7(patch_hash=9fe4b383c96309498941cafec0f003951e8c68447c668202dc6f122cc4029be2)
     devDependencies:
       '@openclaw/plugin-sdk':
         specifier: workspace:*
@@ -1604,7 +1609,7 @@ importers:
         version: 1.4.5
       zod:
         specifier: 4.6.7
-        version: 4.6.7
+        version: 4.6.7(patch_hash=9fe4b383c96309498941cafec0f003951e8c68447c668202dc6f122cc4029be2)
     devDependencies:
       '@openclaw/plugin-sdk':
         specifier: workspace:*
@@ -1617,7 +1622,7 @@ importers:
     dependencies:
       zod:
         specifier: 4.6.7
-        version: 4.6.7
+        version: 4.6.7(patch_hash=9fe4b383c96309498941cafec0f003951e8c68447c668202dc6f122cc4029be2)
     devDependencies:
       '@openclaw/plugin-sdk':
         specifier: workspace:*
@@ -1719,7 +1724,7 @@ importers:
         version: 1.4.5
       zod:
         specifier: 4.6.7
-        version: 4.6.7
+        version: 4.6.7(patch_hash=9fe4b383c96309498941cafec0f003951e8c68447c668202dc6f122cc4029be2)
     devDependencies:
       '@openclaw/plugin-sdk':
         specifier: workspace:*
@@ -1732,7 +1737,7 @@ importers:
     dependencies:
       zod:
         specifier: 4.6.7
-        version: 4.6.7
+        version: 4.6.7(patch_hash=9fe4b383c96309498941cafec0f003951e8c68447c668202dc6f122cc4029be2)
     devDependencies:
       '@openclaw/plugin-sdk':
         specifier: workspace:*
@@ -1797,7 +1802,7 @@ importers:
         version: 21.2.0
       openai:
         specifier: 7.65.0
-        version: 7.65.0(@aws-sdk/credential-provider-node@3.972.92)(@smithy/hash-node@4.5.2)(@smithy/signature-v4@5.7.4)(google-auth-library@10.9.1(supports-color@10.2.2))(undici@8.14.1)(ws@8.23.0)(zod@4.6.7)
+        version: 7.65.0(@aws-sdk/credential-provider-node@3.972.92)(@smithy/hash-node@4.5.2)(@smithy/signature-v4@5.7.4)(google-auth-library@10.9.1(supports-color@10.2.2))(undici@8.14.1)(ws@8.23.0)(zod@4.6.7(patch_hash=9fe4b383c96309498941cafec0f003951e8c68447c668202dc6f122cc4029be2))
       typebox:
         specifier: 1.4.5
         version: 1.4.5
@@ -1844,7 +1849,7 @@ importers:
         version: 2.9.1
       zod:
         specifier: 4.6.7
-        version: 4.6.7
+        version: 4.6.7(patch_hash=9fe4b383c96309498941cafec0f003951e8c68447c668202dc6f122cc4029be2)
     devDependencies:
       '@openclaw/memory-core':
         specifier: workspace:*
@@ -1944,7 +1949,7 @@ importers:
         version: 1.4.5
       zod:
         specifier: 4.6.7
-        version: 4.6.7
+        version: 4.6.7(patch_hash=9fe4b383c96309498941cafec0f003951e8c68447c668202dc6f122cc4029be2)
     devDependencies:
       '@microsoft/teams.common':
         specifier: 2.1.1
@@ -1976,7 +1981,7 @@ importers:
         version: 0.9.0
       zod:
         specifier: 4.6.7
-        version: 4.6.7
+        version: 4.6.7(patch_hash=9fe4b383c96309498941cafec0f003951e8c68447c668202dc6f122cc4029be2)
     devDependencies:
       '@openclaw/plugin-sdk':
         specifier: workspace:*
@@ -1995,7 +2000,7 @@ importers:
         version: 6.0.0
       zod:
         specifier: 4.6.7
-        version: 4.6.7
+        version: 4.6.7(patch_hash=9fe4b383c96309498941cafec0f003951e8c68447c668202dc6f122cc4029be2)
     devDependencies:
       '@openclaw/plugin-sdk':
         specifier: workspace:*
@@ -2017,7 +2022,7 @@ importers:
         version: 2.0.5
       zod:
         specifier: 4.6.7
-        version: 4.6.7
+        version: 4.6.7(patch_hash=9fe4b383c96309498941cafec0f003951e8c68447c668202dc6f122cc4029be2)
     devDependencies:
       '@openclaw/plugin-sdk':
         specifier: workspace:*
@@ -2124,7 +2129,7 @@ importers:
         version: 8.23.0
       zod:
         specifier: 4.6.7
-        version: 4.6.7
+        version: 4.6.7(patch_hash=9fe4b383c96309498941cafec0f003951e8c68447c668202dc6f122cc4029be2)
     devDependencies:
       '@openclaw/plugin-sdk':
         specifier: workspace:*
@@ -2158,7 +2163,7 @@ importers:
         version: 7.3.3
       zod:
         specifier: 4.6.7
-        version: 4.6.7
+        version: 4.6.7(patch_hash=9fe4b383c96309498941cafec0f003951e8c68447c668202dc6f122cc4029be2)
     devDependencies:
       '@openclaw/plugin-sdk':
         specifier: workspace:*
@@ -2211,7 +2216,7 @@ importers:
         version: 1.4.5
       zod:
         specifier: 4.6.7
-        version: 4.6.7
+        version: 4.6.7(patch_hash=9fe4b383c96309498941cafec0f003951e8c68447c668202dc6f122cc4029be2)
     devDependencies:
       '@openclaw/plugin-sdk':
         specifier: workspace:*
@@ -2251,11 +2256,11 @@ importers:
         version: 2.9.1
       zod:
         specifier: 4.6.7
-        version: 4.6.7
+        version: 4.6.7(patch_hash=9fe4b383c96309498941cafec0f003951e8c68447c668202dc6f122cc4029be2)
     devDependencies:
       '@modelcontextprotocol/sdk':
         specifier: 1.32.2
-        version: 1.32.2(supports-color@10.2.2)(zod@4.6.7)
+        version: 1.32.2(supports-color@10.2.2)(zod@4.6.7(patch_hash=9fe4b383c96309498941cafec0f003951e8c68447c668202dc6f122cc4029be2))
       '@openclaw/crabbox-provider':
         specifier: workspace:*
         version: link:../crabbox
@@ -2306,7 +2311,7 @@ importers:
     dependencies:
       zod:
         specifier: 4.6.7
-        version: 4.6.7
+        version: 4.6.7(patch_hash=9fe4b383c96309498941cafec0f003951e8c68447c668202dc6f122cc4029be2)
     devDependencies:
       '@openclaw/plugin-sdk':
         specifier: workspace:*
@@ -2328,7 +2333,7 @@ importers:
         version: 2.4.0
       zod:
         specifier: 4.6.7
-        version: 4.6.7
+        version: 4.6.7(patch_hash=9fe4b383c96309498941cafec0f003951e8c68447c668202dc6f122cc4029be2)
     devDependencies:
       '@openclaw/plugin-sdk':
         specifier: workspace:*
@@ -2383,7 +2388,7 @@ importers:
         version: 0.28.2
       zod:
         specifier: 4.6.7
-        version: 4.6.7
+        version: 4.6.7(patch_hash=9fe4b383c96309498941cafec0f003951e8c68447c668202dc6f122cc4029be2)
     devDependencies:
       '@openclaw/plugin-sdk':
         specifier: workspace:*
@@ -2424,7 +2429,7 @@ importers:
         version: 8.14.1
       zod:
         specifier: 4.6.7
-        version: 4.6.7
+        version: 4.6.7(patch_hash=9fe4b383c96309498941cafec0f003951e8c68447c668202dc6f122cc4029be2)
     devDependencies:
       '@openclaw/plugin-sdk':
         specifier: workspace:*
@@ -2446,7 +2451,7 @@ importers:
     dependencies:
       zod:
         specifier: 4.6.7
-        version: 4.6.7
+        version: 4.6.7(patch_hash=9fe4b383c96309498941cafec0f003951e8c68447c668202dc6f122cc4029be2)
     devDependencies:
       '@openclaw/plugin-sdk':
         specifier: workspace:*
@@ -2468,7 +2473,7 @@ importers:
     dependencies:
       zod:
         specifier: 4.6.7
-        version: 4.6.7
+        version: 4.6.7(patch_hash=9fe4b383c96309498941cafec0f003951e8c68447c668202dc6f122cc4029be2)
     devDependencies:
       '@openclaw/plugin-sdk':
         specifier: workspace:*
@@ -2494,7 +2499,7 @@ importers:
     dependencies:
       zod:
         specifier: 4.6.7
-        version: 4.6.7
+        version: 4.6.7(patch_hash=9fe4b383c96309498941cafec0f003951e8c68447c668202dc6f122cc4029be2)
     devDependencies:
       '@openclaw/plugin-sdk':
         specifier: workspace:*
@@ -2534,7 +2539,7 @@ importers:
         version: 8.14.1
       zod:
         specifier: 4.6.7
-        version: 4.6.7
+        version: 4.6.7(patch_hash=9fe4b383c96309498941cafec0f003951e8c68447c668202dc6f122cc4029be2)
     devDependencies:
       '@openclaw/plugin-sdk':
         specifier: workspace:*
@@ -2565,7 +2570,7 @@ importers:
         version: 3.0.0
       zod:
         specifier: 4.6.7
-        version: 4.6.7
+        version: 4.6.7(patch_hash=9fe4b383c96309498941cafec0f003951e8c68447c668202dc6f122cc4029be2)
     devDependencies:
       '@openclaw/plugin-sdk':
         specifier: workspace:*
@@ -2612,7 +2617,7 @@ importers:
         version: 8.2.0(@twurple/auth@8.2.0)
       zod:
         specifier: 4.6.7
-        version: 4.6.7
+        version: 4.6.7(patch_hash=9fe4b383c96309498941cafec0f003951e8c68447c668202dc6f122cc4029be2)
     devDependencies:
       '@openclaw/plugin-sdk':
         specifier: workspace:*
@@ -2653,7 +2658,7 @@ importers:
         version: 1.4.5
       zod:
         specifier: 4.6.7
-        version: 4.6.7
+        version: 4.6.7(patch_hash=9fe4b383c96309498941cafec0f003951e8c68447c668202dc6f122cc4029be2)
     devDependencies:
       '@openclaw/plugin-sdk':
         specifier: workspace:*
@@ -2672,7 +2677,7 @@ importers:
         version: 1.4.5
       zod:
         specifier: 4.6.7
-        version: 4.6.7
+        version: 4.6.7(patch_hash=9fe4b383c96309498941cafec0f003951e8c68447c668202dc6f122cc4029be2)
     devDependencies:
       '@openclaw/plugin-sdk':
         specifier: workspace:*
@@ -2762,7 +2767,7 @@ importers:
         version: 1.4.5
       zod:
         specifier: 4.6.7
-        version: 4.6.7
+        version: 4.6.7(patch_hash=9fe4b383c96309498941cafec0f003951e8c68447c668202dc6f122cc4029be2)
     devDependencies:
       '@openclaw/gateway-client':
         specifier: workspace:*
@@ -2799,7 +2804,7 @@ importers:
         version: 1.261.0
       zod:
         specifier: 4.6.7
-        version: 4.6.7
+        version: 4.6.7(patch_hash=9fe4b383c96309498941cafec0f003951e8c68447c668202dc6f122cc4029be2)
     devDependencies:
       '@openclaw/plugin-sdk':
         specifier: workspace:*
@@ -2843,7 +2848,7 @@ importers:
     dependencies:
       zod:
         specifier: 4.6.7
-        version: 4.6.7
+        version: 4.6.7(patch_hash=9fe4b383c96309498941cafec0f003951e8c68447c668202dc6f122cc4029be2)
     devDependencies:
       '@openclaw/plugin-sdk':
         specifier: workspace:*
@@ -2862,7 +2867,7 @@ importers:
         version: 2.2.0
       zod:
         specifier: 4.6.7
-        version: 4.6.7
+        version: 4.6.7(patch_hash=9fe4b383c96309498941cafec0f003951e8c68447c668202dc6f122cc4029be2)
     devDependencies:
       '@openclaw/plugin-sdk':
         specifier: workspace:*
@@ -2905,10 +2910,10 @@ importers:
     dependencies:
       '@anthropic-ai/sdk':
         specifier: 0.137.0
-        version: 0.137.0(zod@4.6.7)
+        version: 0.137.0(zod@4.6.7(patch_hash=9fe4b383c96309498941cafec0f003951e8c68447c668202dc6f122cc4029be2))
       '@google/genai':
         specifier: 2.32.0
-        version: 2.32.0(@modelcontextprotocol/sdk@1.32.2(supports-color@10.2.2)(zod@4.6.7))(supports-color@10.2.2)
+        version: 2.32.0(@modelcontextprotocol/sdk@1.32.2(supports-color@10.2.2)(zod@4.6.7(patch_hash=9fe4b383c96309498941cafec0f003951e8c68447c668202dc6f122cc4029be2)))(supports-color@10.2.2)
       '@opentelemetry/api':
         specifier: ^1.9.0
         version: 1.9.1
@@ -2926,7 +2931,7 @@ importers:
         version: 1.44.0
       openai:
         specifier: 7.65.0
-        version: 7.65.0(@aws-sdk/credential-provider-node@3.972.92)(@smithy/hash-node@4.5.2)(@smithy/signature-v4@5.7.4)(google-auth-library@10.9.1(supports-color@10.2.2))(undici@8.14.1)(ws@8.23.0)(zod@4.6.7)
+        version: 7.65.0(@aws-sdk/credential-provider-node@3.972.92)(@smithy/hash-node@4.5.2)(@smithy/signature-v4@5.7.4)(google-auth-library@10.9.1(supports-color@10.2.2))(undici@8.14.1)(ws@8.23.0)(zod@4.6.7(patch_hash=9fe4b383c96309498941cafec0f003951e8c68447c668202dc6f122cc4029be2))
       partial-json:
         specifier: 0.1.7
         version: 0.1.7
@@ -2938,14 +2943,14 @@ importers:
         version: 1.4.5
       zod:
         specifier: 4.6.7
-        version: 4.6.7
+        version: 4.6.7(patch_hash=9fe4b383c96309498941cafec0f003951e8c68447c668202dc6f122cc4029be2)
       zod-to-json-schema:
         specifier: 3.25.2
-        version: 3.25.2(zod@4.6.7)
+        version: 3.25.2(zod@4.6.7(patch_hash=9fe4b383c96309498941cafec0f003951e8c68447c668202dc6f122cc4029be2))
     devDependencies:
       '@mistralai/mistralai':
         specifier: 3.5.0
-        version: 3.5.0(@aws-sdk/client-s3@3.1161.0)(@azure/identity@4.14.1(supports-color@10.2.2))(@opentelemetry/api@1.9.1)(@opentelemetry/exporter-trace-otlp-http@0.223.0(@opentelemetry/api@1.9.1))(@opentelemetry/resources@2.12.0(@opentelemetry/api@1.9.1))(@opentelemetry/sdk-trace-base@2.12.0(@opentelemetry/api@1.9.1))(supports-color@10.2.2)
+        version: 3.5.0(@aws-sdk/client-s3@3.1161.0)(@azure/identity@4.14.1(supports-color@10.2.2))(@opentelemetry/api@1.9.1)(@opentelemetry/exporter-trace-otlp-http@0.220.0(@opentelemetry/api@1.9.1))(@opentelemetry/resources@2.12.0(@opentelemetry/api@1.9.1))(@opentelemetry/sdk-trace-base@2.12.0(@opentelemetry/api@1.9.1))(supports-color@10.2.2)
       '@openclaw/model-catalog-core':
         specifier: workspace:*
         version: link:../model-catalog-core
@@ -3083,7 +3088,7 @@ importers:
         version: link:../normalization-core
       zod:
         specifier: 4.6.7
-        version: 4.6.7
+        version: 4.6.7(patch_hash=9fe4b383c96309498941cafec0f003951e8c68447c668202dc6f122cc4029be2)
 
   packages/net-policy:
     dependencies:
@@ -3129,6 +3134,8 @@ importers:
       '@openclaw/session-url-contract':
         specifier: workspace:*
         version: link:../session-url-contract
+
+  packages/secret-command-launcher: {}
 
   packages/session-url-contract:
     dependencies:
@@ -3208,7 +3215,7 @@ importers:
         version: 2.4.0
       '@modelcontextprotocol/ext-apps':
         specifier: 2.1.0
-        version: 2.1.0(@modelcontextprotocol/client@2.4.0)(@modelcontextprotocol/core@2.4.0)(@modelcontextprotocol/server@2.4.0)(zod@4.6.7)
+        version: 2.1.0(@modelcontextprotocol/client@2.4.0)(@modelcontextprotocol/core@2.4.0)(@modelcontextprotocol/server@2.4.0)(zod@4.6.7(patch_hash=9fe4b383c96309498941cafec0f003951e8c68447c668202dc6f122cc4029be2))
       '@noble/ed25519':
         specifier: 3.2.0
         version: 3.2.0
@@ -3316,7 +3323,7 @@ importers:
         version: 2.0.5
       zod:
         specifier: 4.6.7
-        version: 4.6.7
+        version: 4.6.7(patch_hash=9fe4b383c96309498941cafec0f003951e8c68447c668202dc6f122cc4029be2)
     devDependencies:
       '@solidjs/compiler':
         specifier: 2.0.4
@@ -11175,9 +11182,6 @@ packages:
     peerDependencies:
       zod: ^3.25.28 || ^4
 
-  zod@3.25.76:
-    resolution: {integrity: sha512-gzUt/qt81nXsFGKIFcC3YnfEAx5NkunCfnDlvuBSSFS02bcXu4Lmea0AFIUwbLWxWPx3d9p8S5QoaujKcNQxcQ==}
-
   zod@4.6.7:
     resolution: {integrity: sha512-g8W2D2kU6a8untc053fX1uVBKzM7yqAxW/3zwk83+6RyF2+SKOuV+c0wBDhUwzV1PaGapmZH+rmcUzPf+3CGwg==}
 
@@ -11188,12 +11192,12 @@ snapshots:
 
   '@1password/save-button@1.3.0': {}
 
-  '@agentclientprotocol/claude-agent-acp@0.99.1(@anthropic-ai/sdk@0.137.0(zod@4.6.7))(@modelcontextprotocol/sdk@1.32.2(supports-color@10.2.2)(zod@4.6.7))(@modelcontextprotocol/server@2.4.0)':
+  '@agentclientprotocol/claude-agent-acp@0.99.1(@anthropic-ai/sdk@0.137.0(zod@4.6.7(patch_hash=9fe4b383c96309498941cafec0f003951e8c68447c668202dc6f122cc4029be2)))(@modelcontextprotocol/sdk@1.32.2(supports-color@10.2.2)(zod@4.6.7(patch_hash=9fe4b383c96309498941cafec0f003951e8c68447c668202dc6f122cc4029be2)))(@modelcontextprotocol/server@2.4.0)':
     dependencies:
-      '@agentclientprotocol/sdk': 2.1.0(@modelcontextprotocol/server@2.4.0)(zod@4.6.7)
-      '@anthropic-ai/claude-agent-sdk': 0.3.312(@anthropic-ai/sdk@0.137.0(zod@4.6.7))(@modelcontextprotocol/sdk@1.32.2(supports-color@10.2.2)(zod@4.6.7))(zod@4.6.7)
+      '@agentclientprotocol/sdk': 2.1.0(@modelcontextprotocol/server@2.4.0)(zod@4.6.7(patch_hash=9fe4b383c96309498941cafec0f003951e8c68447c668202dc6f122cc4029be2))
+      '@anthropic-ai/claude-agent-sdk': 0.3.312(@anthropic-ai/sdk@0.137.0(zod@4.6.7(patch_hash=9fe4b383c96309498941cafec0f003951e8c68447c668202dc6f122cc4029be2)))(@modelcontextprotocol/sdk@1.32.2(supports-color@10.2.2)(zod@4.6.7(patch_hash=9fe4b383c96309498941cafec0f003951e8c68447c668202dc6f122cc4029be2)))(zod@4.6.7(patch_hash=9fe4b383c96309498941cafec0f003951e8c68447c668202dc6f122cc4029be2))
       diff: 9.0.0
-      zod: 4.6.7
+      zod: 4.6.7(patch_hash=9fe4b383c96309498941cafec0f003951e8c68447c668202dc6f122cc4029be2)
     transitivePeerDependencies:
       - '@anthropic-ai/sdk'
       - '@modelcontextprotocol/sdk'
@@ -11201,25 +11205,25 @@ snapshots:
 
   '@agentclientprotocol/codex-acp@2.3.0':
     dependencies:
-      '@agentclientprotocol/sdk': 2.0.2(zod@4.6.7)
+      '@agentclientprotocol/sdk': 2.0.2(zod@4.6.7(patch_hash=9fe4b383c96309498941cafec0f003951e8c68447c668202dc6f122cc4029be2))
       '@openai/codex': 0.177.4
       cross-spawn: 7.1.2
       diff: 9.0.0
       open: 11.0.4
       vscode-jsonrpc: 9.0.3
-      zod: 4.6.7
+      zod: 4.6.7(patch_hash=9fe4b383c96309498941cafec0f003951e8c68447c668202dc6f122cc4029be2)
 
-  '@agentclientprotocol/sdk@1.9.0(zod@4.6.7)':
+  '@agentclientprotocol/sdk@1.9.0(zod@4.6.7(patch_hash=9fe4b383c96309498941cafec0f003951e8c68447c668202dc6f122cc4029be2))':
     dependencies:
-      zod: 4.6.7
+      zod: 4.6.7(patch_hash=9fe4b383c96309498941cafec0f003951e8c68447c668202dc6f122cc4029be2)
 
-  '@agentclientprotocol/sdk@2.0.2(zod@4.6.7)':
+  '@agentclientprotocol/sdk@2.0.2(zod@4.6.7(patch_hash=9fe4b383c96309498941cafec0f003951e8c68447c668202dc6f122cc4029be2))':
     dependencies:
-      zod: 4.6.7
+      zod: 4.6.7(patch_hash=9fe4b383c96309498941cafec0f003951e8c68447c668202dc6f122cc4029be2)
 
-  '@agentclientprotocol/sdk@2.1.0(@modelcontextprotocol/server@2.4.0)(zod@4.6.7)':
+  '@agentclientprotocol/sdk@2.1.0(@modelcontextprotocol/server@2.4.0)(zod@4.6.7(patch_hash=9fe4b383c96309498941cafec0f003951e8c68447c668202dc6f122cc4029be2))':
     dependencies:
-      zod: 4.6.7
+      zod: 4.6.7(patch_hash=9fe4b383c96309498941cafec0f003951e8c68447c668202dc6f122cc4029be2)
     optionalDependencies:
       '@modelcontextprotocol/server': 2.4.0
 
@@ -11252,11 +11256,11 @@ snapshots:
   '@anthropic-ai/claude-agent-sdk-win32-x64@0.3.312':
     optional: true
 
-  '@anthropic-ai/claude-agent-sdk@0.3.312(@anthropic-ai/sdk@0.137.0(zod@4.6.7))(@modelcontextprotocol/sdk@1.32.2(supports-color@10.2.2)(zod@4.6.7))(zod@4.6.7)':
+  '@anthropic-ai/claude-agent-sdk@0.3.312(@anthropic-ai/sdk@0.137.0(zod@4.6.7(patch_hash=9fe4b383c96309498941cafec0f003951e8c68447c668202dc6f122cc4029be2)))(@modelcontextprotocol/sdk@1.32.2(supports-color@10.2.2)(zod@4.6.7(patch_hash=9fe4b383c96309498941cafec0f003951e8c68447c668202dc6f122cc4029be2)))(zod@4.6.7(patch_hash=9fe4b383c96309498941cafec0f003951e8c68447c668202dc6f122cc4029be2))':
     dependencies:
-      '@anthropic-ai/sdk': 0.137.0(zod@4.6.7)
-      '@modelcontextprotocol/sdk': 1.32.2(supports-color@10.2.2)(zod@4.6.7)
-      zod: 4.6.7
+      '@anthropic-ai/sdk': 0.137.0(zod@4.6.7(patch_hash=9fe4b383c96309498941cafec0f003951e8c68447c668202dc6f122cc4029be2))
+      '@modelcontextprotocol/sdk': 1.32.2(supports-color@10.2.2)(zod@4.6.7(patch_hash=9fe4b383c96309498941cafec0f003951e8c68447c668202dc6f122cc4029be2))
+      zod: 4.6.7(patch_hash=9fe4b383c96309498941cafec0f003951e8c68447c668202dc6f122cc4029be2)
     optionalDependencies:
       '@anthropic-ai/claude-agent-sdk-darwin-arm64': 0.3.312
       '@anthropic-ai/claude-agent-sdk-darwin-x64': 0.3.312
@@ -11267,17 +11271,17 @@ snapshots:
       '@anthropic-ai/claude-agent-sdk-win32-arm64': 0.3.312
       '@anthropic-ai/claude-agent-sdk-win32-x64': 0.3.312
 
-  '@anthropic-ai/sdk@0.137.0(zod@4.6.7)':
+  '@anthropic-ai/sdk@0.137.0(zod@4.6.7(patch_hash=9fe4b383c96309498941cafec0f003951e8c68447c668202dc6f122cc4029be2))':
     dependencies:
       '@opentelemetry/api': 1.9.1
       json-schema-to-ts: 3.1.1
       standardwebhooks: 1.1.1
     optionalDependencies:
-      zod: 4.6.7
+      zod: 4.6.7(patch_hash=9fe4b383c96309498941cafec0f003951e8c68447c668202dc6f122cc4029be2)
 
-  '@anthropic-ai/vertex-sdk@0.22.0(supports-color@10.2.2)(zod@4.6.7)':
+  '@anthropic-ai/vertex-sdk@0.22.0(supports-color@10.2.2)(zod@4.6.7(patch_hash=9fe4b383c96309498941cafec0f003951e8c68447c668202dc6f122cc4029be2))':
     dependencies:
-      '@anthropic-ai/sdk': 0.137.0(zod@4.6.7)
+      '@anthropic-ai/sdk': 0.137.0(zod@4.6.7(patch_hash=9fe4b383c96309498941cafec0f003951e8c68447c668202dc6f122cc4029be2))
       '@opentelemetry/api': 1.9.1
       google-auth-library: 11.3.4(supports-color@10.2.2)
     transitivePeerDependencies:
@@ -12407,7 +12411,7 @@ snapshots:
     dependencies:
       tslib: 2.8.1
 
-  '@discord/embedded-app-sdk@2.5.0(patch_hash=016b529034315344702f9c7ac79ce5538b0934cf55381229946597b54343fdfd)':
+  '@discord/embedded-app-sdk@2.5.0(patch_hash=a8ebbe86559f3aeab043645d9aae59269eef87d5cc869fd9f12d440dbbf6e52f)':
     dependencies:
       '@types/lodash.transform': 4.6.9
       '@types/uuid': 10.0.0
@@ -12416,7 +12420,7 @@ snapshots:
       eventemitter3: 5.0.4
       lodash.transform: 4.6.0
       uuid: 14.0.3
-      zod: 3.25.76
+      zod: 4.6.7(patch_hash=9fe4b383c96309498941cafec0f003951e8c68447c668202dc6f122cc4029be2)
 
   '@discordjs/voice@0.19.2(@emnapi/core@1.11.3)(@emnapi/runtime@1.11.3)':
     dependencies:
@@ -12621,7 +12625,7 @@ snapshots:
       koffi: 3.3.6
       lossless-json: 4.3.3
       vscode-jsonrpc: 10.0.0
-      zod: 4.6.7
+      zod: 4.6.7(patch_hash=9fe4b383c96309498941cafec0f003951e8c68447c668202dc6f122cc4029be2)
     optionalDependencies:
       '@github/copilot-sdk-darwin-arm64': 1.0.34
       '@github/copilot-sdk-darwin-x64': 1.0.34
@@ -12632,14 +12636,14 @@ snapshots:
       '@github/copilot-sdk-win32-arm64': 1.0.34
       '@github/copilot-sdk-win32-x64': 1.0.34
 
-  '@google/genai@2.32.0(@modelcontextprotocol/sdk@1.32.2(supports-color@10.2.2)(zod@4.6.7))(supports-color@10.2.2)':
+  '@google/genai@2.32.0(@modelcontextprotocol/sdk@1.32.2(supports-color@10.2.2)(zod@4.6.7(patch_hash=9fe4b383c96309498941cafec0f003951e8c68447c668202dc6f122cc4029be2)))(supports-color@10.2.2)':
     dependencies:
       google-auth-library: 10.9.1(supports-color@10.2.2)
       p-retry: 4.6.2
       protobufjs: 8.8.1
       ws: 8.23.0
     optionalDependencies:
-      '@modelcontextprotocol/sdk': 1.32.2(supports-color@10.2.2)(zod@4.6.7)
+      '@modelcontextprotocol/sdk': 1.32.2(supports-color@10.2.2)(zod@4.6.7(patch_hash=9fe4b383c96309498941cafec0f003951e8c68447c668202dc6f122cc4029be2))
     transitivePeerDependencies:
       - bufferutil
       - supports-color
@@ -13146,36 +13150,16 @@ snapshots:
 
   '@mistralai/mistralai@3.5.0(@aws-sdk/client-s3@3.1161.0)(@azure/identity@4.14.1(supports-color@10.2.2))(@opentelemetry/api@1.9.1)(@opentelemetry/exporter-trace-otlp-http@0.220.0(@opentelemetry/api@1.9.1))(@opentelemetry/resources@2.12.0(@opentelemetry/api@1.9.1))(@opentelemetry/sdk-trace-base@2.12.0(@opentelemetry/api@1.9.1))(supports-color@10.2.2)':
     dependencies:
-      '@modelcontextprotocol/sdk': 1.32.2(supports-color@10.2.2)(zod@4.6.7)
+      '@modelcontextprotocol/sdk': 1.32.2(supports-color@10.2.2)(zod@4.6.7(patch_hash=9fe4b383c96309498941cafec0f003951e8c68447c668202dc6f122cc4029be2))
       '@opentelemetry/semantic-conventions': 1.44.0
       ws: 8.23.0
-      zod: 4.6.7
-      zod-to-json-schema: 3.25.2(zod@4.6.7)
+      zod: 4.6.7(patch_hash=9fe4b383c96309498941cafec0f003951e8c68447c668202dc6f122cc4029be2)
+      zod-to-json-schema: 3.25.2(zod@4.6.7(patch_hash=9fe4b383c96309498941cafec0f003951e8c68447c668202dc6f122cc4029be2))
     optionalDependencies:
       '@aws-sdk/client-s3': 3.1161.0
       '@azure/identity': 4.14.1(supports-color@10.2.2)
       '@opentelemetry/api': 1.9.1
       '@opentelemetry/exporter-trace-otlp-http': 0.220.0(@opentelemetry/api@1.9.1)
-      '@opentelemetry/resources': 2.12.0(@opentelemetry/api@1.9.1)
-      '@opentelemetry/sdk-trace-base': 2.12.0(@opentelemetry/api@1.9.1)
-    transitivePeerDependencies:
-      - '@cfworker/json-schema'
-      - bufferutil
-      - supports-color
-      - utf-8-validate
-
-  '@mistralai/mistralai@3.5.0(@aws-sdk/client-s3@3.1161.0)(@azure/identity@4.14.1(supports-color@10.2.2))(@opentelemetry/api@1.9.1)(@opentelemetry/exporter-trace-otlp-http@0.223.0(@opentelemetry/api@1.9.1))(@opentelemetry/resources@2.12.0(@opentelemetry/api@1.9.1))(@opentelemetry/sdk-trace-base@2.12.0(@opentelemetry/api@1.9.1))(supports-color@10.2.2)':
-    dependencies:
-      '@modelcontextprotocol/sdk': 1.32.2(supports-color@10.2.2)(zod@4.6.7)
-      '@opentelemetry/semantic-conventions': 1.44.0
-      ws: 8.23.0
-      zod: 4.6.7
-      zod-to-json-schema: 3.25.2(zod@4.6.7)
-    optionalDependencies:
-      '@aws-sdk/client-s3': 3.1161.0
-      '@azure/identity': 4.14.1(supports-color@10.2.2)
-      '@opentelemetry/api': 1.9.1
-      '@opentelemetry/exporter-trace-otlp-http': 0.223.0(@opentelemetry/api@1.9.1)
       '@opentelemetry/resources': 2.12.0(@opentelemetry/api@1.9.1)
       '@opentelemetry/sdk-trace-base': 2.12.0(@opentelemetry/api@1.9.1)
     transitivePeerDependencies:
@@ -13192,18 +13176,18 @@ snapshots:
       eventsource-parser: 3.1.1
       jose: 6.2.18
       pkce-challenge: 5.0.1
-      zod: 4.6.7
+      zod: 4.6.7(patch_hash=9fe4b383c96309498941cafec0f003951e8c68447c668202dc6f122cc4029be2)
 
   '@modelcontextprotocol/core@2.4.0':
     dependencies:
-      zod: 4.6.7
+      zod: 4.6.7(patch_hash=9fe4b383c96309498941cafec0f003951e8c68447c668202dc6f122cc4029be2)
 
-  '@modelcontextprotocol/ext-apps@2.1.0(@modelcontextprotocol/client@2.4.0)(@modelcontextprotocol/core@2.4.0)(@modelcontextprotocol/server@2.4.0)(zod@4.6.7)':
+  '@modelcontextprotocol/ext-apps@2.1.0(@modelcontextprotocol/client@2.4.0)(@modelcontextprotocol/core@2.4.0)(@modelcontextprotocol/server@2.4.0)(zod@4.6.7(patch_hash=9fe4b383c96309498941cafec0f003951e8c68447c668202dc6f122cc4029be2))':
     dependencies:
       '@modelcontextprotocol/client': 2.4.0
       '@modelcontextprotocol/core': 2.4.0
       '@standard-schema/spec': 1.1.0
-      zod: 4.6.7
+      zod: 4.6.7(patch_hash=9fe4b383c96309498941cafec0f003951e8c68447c668202dc6f122cc4029be2)
     optionalDependencies:
       '@modelcontextprotocol/server': 2.4.0
 
@@ -13213,7 +13197,7 @@ snapshots:
       '@modelcontextprotocol/server': 2.4.0
       hono: 4.13.13
 
-  '@modelcontextprotocol/sdk@1.32.2(supports-color@10.2.2)(zod@4.6.7)':
+  '@modelcontextprotocol/sdk@1.32.2(supports-color@10.2.2)(zod@4.6.7(patch_hash=9fe4b383c96309498941cafec0f003951e8c68447c668202dc6f122cc4029be2))':
     dependencies:
       '@hono/node-server': 2.1.11(hono@4.13.13)
       ajv: 8.20.0
@@ -13230,15 +13214,15 @@ snapshots:
       json-schema-typed: 8.0.2
       pkce-challenge: 5.0.1
       raw-body: 3.0.2
-      zod: 4.6.7
-      zod-to-json-schema: 3.25.2(zod@4.6.7)
+      zod: 4.6.7(patch_hash=9fe4b383c96309498941cafec0f003951e8c68447c668202dc6f122cc4029be2)
+      zod-to-json-schema: 3.25.2(zod@4.6.7(patch_hash=9fe4b383c96309498941cafec0f003951e8c68447c668202dc6f122cc4029be2))
     transitivePeerDependencies:
       - supports-color
 
   '@modelcontextprotocol/server@2.4.0':
     dependencies:
       '@modelcontextprotocol/core': 2.4.0
-      zod: 4.6.7
+      zod: 4.6.7(patch_hash=9fe4b383c96309498941cafec0f003951e8c68447c668202dc6f122cc4029be2)
 
   '@mozilla/readability@0.6.0': {}
 
@@ -13351,7 +13335,7 @@ snapshots:
       re2js: 2.8.6
       ws: 8.23.0
       yaml: 2.9.1
-      zod: 4.6.7
+      zod: 4.6.7(patch_hash=9fe4b383c96309498941cafec0f003951e8c68447c668202dc6f122cc4029be2)
     transitivePeerDependencies:
       - bufferutil
       - utf-8-validate
@@ -15310,12 +15294,12 @@ snapshots:
 
   acpx@0.21.1:
     dependencies:
-      '@agentclientprotocol/sdk': 1.9.0(zod@4.6.7)
+      '@agentclientprotocol/sdk': 1.9.0(zod@4.6.7(patch_hash=9fe4b383c96309498941cafec0f003951e8c68447c668202dc6f122cc4029be2))
       '@openclaw/fs-safe': 0.26.15
       commander: 15.1.0
       skillflag: 0.2.1
       tsx: 4.23.15
-      zod: 4.6.7
+      zod: 4.6.7(patch_hash=9fe4b383c96309498941cafec0f003951e8c68447c668202dc6f122cc4029be2)
     transitivePeerDependencies:
       - bare-abort-controller
       - bare-buffer
@@ -17958,7 +17942,7 @@ snapshots:
       - encoding
     optional: true
 
-  openai@7.65.0(@aws-sdk/credential-provider-node@3.972.92)(@smithy/hash-node@4.5.2)(@smithy/signature-v4@5.7.4)(google-auth-library@10.9.1(supports-color@10.2.2))(undici@8.14.1)(ws@8.23.0)(zod@4.6.7):
+  openai@7.65.0(@aws-sdk/credential-provider-node@3.972.92)(@smithy/hash-node@4.5.2)(@smithy/signature-v4@5.7.4)(google-auth-library@10.9.1(supports-color@10.2.2))(undici@8.14.1)(ws@8.23.0)(zod@4.6.7(patch_hash=9fe4b383c96309498941cafec0f003951e8c68447c668202dc6f122cc4029be2)):
     optionalDependencies:
       '@aws-sdk/credential-provider-node': 3.972.92
       '@smithy/hash-node': 4.5.2
@@ -17966,7 +17950,7 @@ snapshots:
       google-auth-library: 10.9.1(supports-color@10.2.2)
       undici: 8.14.1
       ws: 8.23.0
-      zod: 4.6.7
+      zod: 4.6.7(patch_hash=9fe4b383c96309498941cafec0f003951e8c68447c668202dc6f122cc4029be2)
 
   optionator@0.9.4:
     dependencies:
@@ -19470,12 +19454,10 @@ snapshots:
       - bufferutil
       - utf-8-validate
 
-  zod-to-json-schema@3.25.2(zod@4.6.7):
+  zod-to-json-schema@3.25.2(zod@4.6.7(patch_hash=9fe4b383c96309498941cafec0f003951e8c68447c668202dc6f122cc4029be2)):
     dependencies:
-      zod: 4.6.7
+      zod: 4.6.7(patch_hash=9fe4b383c96309498941cafec0f003951e8c68447c668202dc6f122cc4029be2)
 
-  zod@3.25.76: {}
-
-  zod@4.6.7: {}
+  zod@4.6.7(patch_hash=9fe4b383c96309498941cafec0f003951e8c68447c668202dc6f122cc4029be2): {}
 
   zwitch@2.0.4: {}

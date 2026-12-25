@@ -1,21 +1,87 @@
 # Temporary dependency patches
 
+## Zod consumer migration
+
+[GHSA-mrhx-c7xc-m3w5](https://github.com/advisories/GHSA-mrhx-c7xc-m3w5)
+is targeted without an audit exception (native qualification pending). Native Zod consumers use `4.6.7`.
+The exact-version Zod patch also applies the upstream early collection-bound
+behavior to the retained `zod/v3` compatibility parser in its ESM, CommonJS,
+and TypeScript sources. Oversized bounded arrays and sets reject before
+visiting children; valid, minimum-only and unbounded inputs retain their
+existing behavior. The v3 compatibility API remains available for MCP schemas.
+This does not impose a global size limit on unbounded schemas.
+
+### Archived A2UI migration
+
+OpenClaw 12.12 [retired A2UI widgets](../docs/gateway/doctor/config-migrations.md#retired-a2ui-widgets).
+The [10.7 integration history](https://github.com/fr-meyer/openclaw/tree/017ba8bcaffdd6aea37a597f6af2558420489f7d/patches) retains the two earlier patches. The current dependency graph excludes both A2UI packages.
+
+`@a2ui/lit@0.12.0` and `@a2ui/web_core@0.12.0` migrated together to
+native Zod v4, with generated declarations and source maps updated from their
+published TypeScript sources. The migration used version-qualified dependency
+overrides alongside the package patches to select the pinned dependency graph.
+It removed A2UI's superseded `zod-to-json-schema` dependency while preserving the
+converter's mixed peer range for MCP and Mistral. Canvas disabled Zod's JIT
+capability probe to respect its strict CSP. Public catalog generation and
+binder/reference traversal require their own compatibility regressions; a
+plain Zod-version override is insufficient.
+Function parameter schemas resolve their own local definitions, with the
+existing catalog-document fallback retained. The inherited recursive-component
+and theme reconstruction limits in `Catalog.fromSchema` remain unchanged;
+this patch does not add a general JSON Schema reconstruction engine.
+Recursive function regressions cover legacy capabilities, standalone argument
+schemas, and catalog-level references. Native union diagnostics retain the
+full parent path without mutating the original issues. The archived fixture used
+`A2UI_TEST_PROJECT` for the pinned installation and `A2UI_TEST_VALIDATOR_PROJECT`
+with Ajv 8.20.0 for JSON Schema validation.
+
+### Active consumer checks
+
+`@discord/embedded-app-sdk@2.5.0` replaces both embedded legacy parsers with
+the official native-v4 dependency. Its affected declarations are regenerated
+from upstream tag `v2.5.0`, commit
+`14264eccbf9e68d5d58c1aadbc7579e003e0dce6`. RPC command results,
+unsupported-scope fallback, omitted envelope data and `SDKError` identity remain
+covered by the regression. Raw validation errors use native-v4 `issues` and
+paths; the old Zod `errors` alias is intentionally absent. OpenClaw's Activity
+consumer uses the SDK's constructor, readiness and authorization methods, not
+that alias.
+
+After regeneration, use stock pnpm with the frozen lock and verify the actual
+installed target hashes. pnpm hashes normalized LF patch bytes; package
+integrities and patch hashes are both retained in the lock. Do not edit
+installed dependencies, mask their versions, remove the strict audit, or apply
+a blanket converter override. Docker already copies these patches before its
+frozen dependency installation.
+
+Focused checks after a frozen or isolated installation:
+
+```sh
+node --test test/zod-container-bounds.test.mjs
+node --test test/discord-native-zod-regression.test.mjs
+node --test test/mcp-nowistay-sdk-regression.test.mjs
+node scripts/run-vitest.mjs run test/scripts/zod-legacy-closure.test.ts test/scripts/check-package-patches.test.ts --maxWorkers=1
+node scripts/pre-commit/pnpm-audit-prod.mjs --audit-level=high
+```
+
+For an isolated installed fixture, `ZOD_TEST_PROJECT`, `DISCORD_SDK_TEST_PROJECT`,
+and `NOWISTAY_COMPAT_SDK_ROOT` explicitly select the installation of the tested
+pinned packages. These native Node tests run outside the TS-only Vitest discovery.
+Remove each temporary patch, its exact
+registration and guard allowance only when a supported upstream consumer
+release passes the corresponding runtime/type, catalog, browser and audit
+checks without it. A passing audit alone does not prove those contracts.
+
 Keep existing insertion anchors when extending these patches: pnpm 12 can apply a zero-context, zero-length insertion one line early. After regeneration and installation, verify installed files against the patch's target blob hashes before testing.
 
-`@discord/embedded-app-sdk@2.5.0` has an approved patch for its vendored Zod 3
-runtime in both ESM and CJS. The upstream release backport is `0c38cbb44b5e`.
-Configured array and set upper bounds reject before traversing elements; valid
-inputs, lower bounds, and the separate installed Zod dependency are unchanged.
-Remove the patch and exact-version guard once an upstream SDK passes
-`test/scripts/discord-sdk-zod.test.ts`, including the browser bundle, without it.
+The native Discord migration supersedes the earlier vendored Zod 3 backport.
+Keep the collection bounds, asynchronous parsing, scope and browser regressions in
+`test/scripts/discord-sdk-zod.test.ts` alongside the native parser tests.
 
-The patch SHA-256 is
-`016b529034315344702f9c7ac79ce5538b0934cf55381229946597b54343fdfd`.
-
-| Target | Patched SHA-256 |
+| Patch | SHA-256 |
 | --- | --- |
-| `output/lib/zod/lib/index.mjs` | `c520fe1f39ce21e24425fdfc49ab7905e23a2be049450eb549649ef87faabe75` |
-| `output/lib/zod/lib/index.cjs` | `a7ad12c2c2f0cf5b5435d7b4232f4c78adc19812ec9c4ddada333518e06cd92a` |
+| `zod@4.6.7` | `9fe4b383c96309498941cafec0f003951e8c68447c668202dc6f122cc4029be2` |
+| `@discord__embedded-app-sdk@2.5.0` | `a8ebbe86559f3aeab043645d9aae59269eef87d5cc869fd9f12d440dbbf6e52f` |
 
 `acorn@8.19.0` has an approved optional-member token-context patch. Keywords
 and contextual names (`of` and generator `yield`) after `?.` end a property

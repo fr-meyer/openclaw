@@ -94,3 +94,22 @@ it("emptyPluginConfigSchema accepts undefined and empty objects only", () => {
   expect(schema.safeParse?.({})).toEqual(success({}));
   expect(schema.safeParse?.({ nope: true })).toEqual(failure([], "config must be empty"));
 });
+
+it("rejects oversized bounded input before validating plugin elements", () => {
+  const validateElement = vi.fn();
+  const result = buildPluginConfigSchema(
+    z.object({ items: z.array(z.string().superRefine(validateElement)).max(1) }),
+  );
+
+  expect(result.safeParse?.({ items: ["first", "second"] })).toMatchObject({
+    success: false,
+    error: { issues: [{ path: ["items"] }] },
+  });
+  expect(validateElement).not.toHaveBeenCalled();
+
+  expect(result.safeParse?.({ items: ["first"] })).toEqual({
+    success: true,
+    data: { items: ["first"] },
+  });
+  expect(validateElement).toHaveBeenCalledTimes(1);
+});

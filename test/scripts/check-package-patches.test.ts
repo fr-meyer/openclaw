@@ -35,6 +35,7 @@ function makeRepo() {
 
 it("allows approved pnpm patches together", () => {
   const approvedPatches = [
+    ["@discord/embedded-app-sdk@2.5.0", "patches/@discord__embedded-app-sdk@2.5.0.patch"],
     ["acorn@8.19.0", "patches/acorn@8.19.0.patch"],
     ["@homebridge/ciao@1.3.12", "patches/@homebridge__ciao@1.3.12.patch"],
     ["proper-lockfile@4.1.2", "patches/proper-lockfile@4.1.2.patch"],
@@ -43,11 +44,14 @@ it("allows approved pnpm patches together", () => {
     ["@openclaw/crabline@0.2.0", "patches/@openclaw__crabline@0.2.0.patch"],
     ["playwright-core@1.64.1", "patches/playwright-core@1.64.1.patch"],
     ["minizlib@3.1.0", "patches/minizlib@3.1.0.patch"],
+    ["chrome-devtools-mcp@1.12.0", "patches/chrome-devtools-mcp@1.12.0.patch"],
+    ["@novnc/novnc@1.7.0", "patches/@novnc__novnc@1.7.0.patch"],
     ["baileys@7.0.0-rc14", "patches/baileys@7.0.0-rc14.patch"],
     ["vitest@5.0.5", "patches/vitest@5.0.5.patch"],
     ["tinyglobby@0.2.17", "patches/tinyglobby@0.2.17.patch"],
     ["matrix-js-sdk@44.0.0", "patches/matrix-js-sdk@44.0.0.patch"],
     ["ghostty-web@0.4.0", "patches/ghostty-web@0.4.0.patch"],
+    ["zod@4.6.7", "patches/zod@4.6.7.patch"],
   ] as const;
   const dir = makeRepo();
   const hash = "a9aea1790d2c65b1ae543c77faca4119bbfb91ee3b6ca6c38d1cad4f5702ada2";
@@ -63,6 +67,10 @@ it("allows approved pnpm patches together", () => {
 });
 
 it.each([
+  ["@a2ui/lit@0.12.0", "patches/@a2ui__lit@0.12.0.patch"],
+  ["@a2ui/web_core@0.12.0", "patches/@a2ui__web_core@0.12.0.patch"],
+  ["@a2ui/web_core@0.99.0", "patches/@a2ui__web_core@0.99.0.patch"],
+  ["@discord/embedded-app-sdk@2.5.0", "patches/@discord__embedded-app-sdk@2.5.0-other.patch"],
   ["left-pad@1.3.0", "patches/left-pad@1.3.0.patch"],
   ["tar@7.5.22", "patches/tar@7.5.22.patch"],
   ["apache-arrow@21.2.0", "patches/apache-arrow@21.2.0.patch"],
@@ -73,6 +81,8 @@ it.each([
   ["matrix-js-sdk@44.0.0", "patches/matrix-js-sdk@44.0.0-other.patch"],
   ["tinyglobby@0.2.16", "patches/tinyglobby@0.2.16.patch"],
   ["tinyglobby@0.2.17", "patches/tinyglobby@0.2.17-other.patch"],
+  ["zod@4.6.7", "patches/zod@4.6.7-other.patch"],
+  ["zod@4.6.6", "patches/zod@4.6.6.patch"],
 ])("rejects unapproved workspace patch %s -> %s", (specifier, patchPath) => {
   const dir = makeRepo();
   writePatches(dir, "pnpm-workspace.yaml", [[specifier, patchPath]]);

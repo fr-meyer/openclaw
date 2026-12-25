@@ -688,6 +688,17 @@ If a selected sidecar is missing, Doctor leaves its auth source pending instead 
 completing an empty credential import. Correct `OPENCLAW_OAUTH_DIR` or restore the
 missing file, then rerun `openclaw doctor --fix` to finish that import.
 
+### Compatibility migration removal reviews
+
+The Doctor compatibility inventory uses `removeAfter` as a review deadline, not
+as evidence that an input is outside the retention policy above. Remove a
+migration only after supported-upgrade proof. When a specific retirement
+prerequisite is unresolved, keep the existing repair in `removal-pending` with
+its concrete blocker, owning area, and next evidence/action recorded in the
+inventory. Preserve the original dates and history; an unknown last-writer
+publication date is not proof of safe removal. This queue does not restore
+retired runtime settings or bypass their intermediate-upgrade refusal.
+
 ## Cron ownership before roster migration
 
 Before retiring a legacy agent roster's default marker, Doctor pins ownerless
