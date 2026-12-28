@@ -18,6 +18,20 @@ describe("resolveMcpTransportConfig", () => {
     vi.mocked(logWarn).mockClear();
   });
 
+  it("does not resolve an unbound transport for a managed GitHub server", () => {
+    const server = { command: "server", githubIdentity: "managed" };
+    expect(resolveMcpTransportConfig("managed", server)).toBeNull();
+    expect(logWarn).toHaveBeenCalledOnce();
+    expect(
+      resolveMcpTransportConfig(
+        "managed",
+        { ...server, url: "https://example.com" },
+        { logWarnings: false },
+      ),
+    ).toBeNull();
+    expect(logWarn).toHaveBeenCalledOnce();
+  });
+
   it("drops dangerous env overrides from stdio config", () => {
     const blocked = {
       NODE_OPTIONS: "--require=./evil.js",

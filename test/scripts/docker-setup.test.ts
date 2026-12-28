@@ -124,6 +124,14 @@ async function createDockerSetupSandbox() {
   await mkdir(join(rootDir, "scripts", "docker"), { recursive: true });
   await mkdir(join(rootDir, "scripts", "lib"), { recursive: true });
   await copyFile(join(repoRoot, "scripts", "docker", "setup.sh"), scriptPath);
+  await copyFile(
+    join(repoRoot, "scripts", "docker", "protected-runtime.sh"),
+    join(rootDir, "scripts", "docker", "protected-runtime.sh"),
+  );
+  await copyFile(
+    join(repoRoot, "docker-compose.protected-runtime.yml"),
+    join(rootDir, "docker-compose.protected-runtime.yml"),
+  );
   for (const file of [
     "docker-build.sh",
     "build-metadata.sh",
@@ -769,6 +777,159 @@ describe("scripts/docker/setup.sh", () => {
     const result = runDockerSetup(sandbox, { [key]: value });
     expect(result.status).not.toBe(0);
     expect(result.stderr).toContain(diagnostic);
+  });
+
+  it("leaves protected runtime settings and overlay disabled by default", async () => {
+    const result = runDockerSetup(sandbox);
+
+    expect(result.status).toBe(0);
+    const envFile = await read(".env");
+    expect(envFile).not.toContain("OPENCLAW_PROTECTED_RUNTIME=");
+    expect(envFile).not.toContain("OPENCLAW_INSTALL_PROTECTED_TOOLS=");
+    expect(envFile).not.toContain("COMPOSE_FILE=");
+    expect(await readDockerLog(sandbox)).not.toContain("docker-compose.protected-runtime.yml");
+  });
+
+  it("preserves protected setup state and operator overrides until explicitly disabled", async () => {
+    const envPath = path(".env");
+    const configDir = path("durable-config");
+    const workspaceDir = path("durable-workspace");
+    const nativeMount = `${path("native")}:/opt/native:ro`;
+    await writeFile(path("site.yml"), "services: {}\n");
+    const selected = [
+      "docker-compose.yml",
+      "site.yml",
+      "docker-compose.extra.yml",
+      "docker-compose.protected-runtime.yml",
+    ];
+
+    const first = runDockerSetup(sandbox, {
+      OPENCLAW_PROTECTED_RUNTIME: "1",
+      OPENCLAW_PROTECTED_LOOP_DEVICE: "/dev/loop7",
+      OPENCLAW_CONFIG_DIR: configDir,
+      OPENCLAW_WORKSPACE_DIR: workspaceDir,
+      OPENCLAW_EXTRA_MOUNTS: nativeMount,
+      OPENCLAW_IMAGE_APT_PACKAGES: "curl",
+      OPENCLAW_GATEWAY_PORT: "19090",
+      OPENCLAW_SKIP_ONBOARDING: "1",
+      COMPOSE_FILE: "docker-compose.yml:site.yml",
+    });
+    expect(first.status).toBe(0);
+    const firstEnv = await readFile(envPath, "utf8");
+    expect(firstEnv).toContain(`COMPOSE_FILE=${selected.join(":")}\n`);
+    expect(firstEnv).toContain("OPENCLAW_PROTECTED_LOOP_DEVICE=/dev/loop7\n");
+    const inherited = {
+      OPENCLAW_CONFIG_DIR: undefined,
+      OPENCLAW_WORKSPACE_DIR: undefined,
+      OPENCLAW_AUTH_PROFILE_SECRET_DIR: undefined,
+    };
+
+    await resetDockerLog(sandbox);
+    const repeated = runDockerSetup(sandbox, {
+      ...inherited,
+      OPENCLAW_GATEWAY_PORT: "19191",
+    });
+    expect(repeated.status).toBe(0);
+    const repeatedEnv = await readFile(envPath, "utf8");
+    expect(repeatedEnv).toContain(`OPENCLAW_CONFIG_DIR=${configDir}\n`);
+    expect(repeatedEnv).toContain(`OPENCLAW_WORKSPACE_DIR=${workspaceDir}\n`);
+    expect(repeatedEnv).toContain(`OPENCLAW_EXTRA_MOUNTS=${nativeMount}\n`);
+    expect(repeatedEnv).toContain("OPENCLAW_IMAGE_APT_PACKAGES=curl\n");
+    expect(repeatedEnv).toContain("OPENCLAW_GATEWAY_PORT=19191\n");
+    expect(repeatedEnv).toContain(`COMPOSE_FILE=${selected.join(":")}\n`);
+    const repeatedLog = await readDockerLog(sandbox);
+    expect(repeatedLog).toContain(
+      selected.map((file) => `-f ${join(sandbox.rootDir, file)}`).join(" "),
+    );
+    expect(repeatedLog).not.toContain("docker.sock");
+    expect(repeatedLog).not.toContain("docker-compose.sandbox.yml");
+
+    await resetDockerLog(sandbox);
+    const disabled = runDockerSetup(sandbox, {
+      ...inherited,
+      OPENCLAW_PROTECTED_RUNTIME: "0",
+      OPENCLAW_EXTRA_MOUNTS: "",
+    });
+    expect(disabled.status).toBe(0);
+    const disabledEnv = await readFile(envPath, "utf8");
+    expect(disabledEnv).toContain("OPENCLAW_PROTECTED_RUNTIME=0\n");
+    expect(disabledEnv).toContain("OPENCLAW_PROTECTED_LOOP_DEVICE=\n");
+    expect(disabledEnv).toContain("OPENCLAW_EXTRA_MOUNTS=\n");
+    expect(disabledEnv).toContain("COMPOSE_FILE=docker-compose.yml:site.yml\n");
+    const disabledLog = await readDockerLog(sandbox);
+    expect(disabledLog).toContain(`-f ${path("site.yml")}`);
+    expect(disabledLog).not.toContain("docker-compose.protected-runtime.yml");
+    expect(disabledLog).not.toContain("docker-compose.extra.yml");
+
+    await resetDockerLog(sandbox);
+    expect(runDockerSetup(sandbox, inherited).status).toBe(0);
+    expect(await readDockerLog(sandbox)).not.toContain("docker-compose.protected-runtime.yml");
+    expect(await readFile(envPath, "utf8")).toContain("OPENCLAW_PROTECTED_LOOP_DEVICE=\n");
+  });
+
+  it.each(["/dev/sda", "/dev/loop-control", "/dev/loop*", "/dev/loop1:/dev/loop2"])(
+    "rejects unsafe protected device selectors before Docker calls (%s)",
+    async (device) => {
+      const result = runDockerSetup(sandbox, {
+        OPENCLAW_PROTECTED_RUNTIME: "1",
+        OPENCLAW_PROTECTED_LOOP_DEVICE: device,
+      });
+
+      expect(result.status).not.toBe(0);
+      expect(result.stderr).toContain("Select exactly one independently approved /dev/loopN");
+      expect(await readDockerLog(sandbox)).toBe("");
+      await expectMissingPath(path(".env"));
+    },
+  );
+
+  it.each(["True", "tRuE", "Yes", "On"])(
+    "refuses protected opt-ins with the existing mixed-case sandbox truth owner (%s)",
+    async (sandboxSetting) => {
+      for (const feature of ["OPENCLAW_PROTECTED_RUNTIME", "OPENCLAW_INSTALL_PROTECTED_TOOLS"]) {
+        const result = runDockerSetup(sandbox, {
+          [feature]: "1",
+          OPENCLAW_PROTECTED_LOOP_DEVICE:
+            feature === "OPENCLAW_PROTECTED_RUNTIME" ? "/dev/loop7" : undefined,
+          OPENCLAW_PROTECTED_TOOLS_ARCHIVE_SHA256: "0".repeat(64),
+          OPENCLAW_SANDBOX: sandboxSetting,
+        });
+
+        expect(result.status).not.toBe(0);
+        expect(result.stderr).toContain("does not enable the Docker-socket sandbox");
+        expect(await readDockerLog(sandbox)).toBe("");
+        await expectMissingPath(path(".env"));
+      }
+    },
+  );
+
+  it("rejects an inherited Docker socket sandbox before changing saved settings", async () => {
+    const saved = "OPENCLAW_SANDBOX=1\n";
+    await writeFile(path(".env"), saved);
+    const { result, log } = await runLoggedSetup({
+      OPENCLAW_PROTECTED_RUNTIME: "1",
+      OPENCLAW_PROTECTED_LOOP_DEVICE: "/dev/loop7",
+    });
+    expect(result.status).not.toBe(0);
+    expect(result.stderr).toContain("does not enable the Docker-socket sandbox");
+    expect(log).toBe("");
+    expect(await read(".env")).toBe(saved);
+  });
+
+  it("limits the protected Compose profile to one read-only selector without mount authority", async () => {
+    const profile = parse(
+      await readFile(join(repoRoot, "docker-compose.protected-runtime.yml"), "utf8"),
+    );
+    const selector =
+      "${OPENCLAW_PROTECTED_LOOP_DEVICE:?Select one independently approved loop device}";
+    expect(profile).toEqual({
+      services: {
+        "openclaw-gateway": {
+          privileged: false,
+          cap_drop: ["SYS_ADMIN"],
+          devices: [`${selector}:${selector}:r`],
+        },
+      },
+    });
   });
 
   it("keeps the Compose services aligned with container networking and durable state", async () => {

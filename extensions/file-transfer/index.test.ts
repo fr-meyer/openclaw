@@ -36,6 +36,17 @@ describe("file-transfer plugin entry", () => {
     pluginEntry.register(api as never);
   });
 
+  it("reloads the live file policy independently of workspace mappings", () => {
+    expect(pluginEntry.reload).toEqual({
+      noopPrefixes: [
+        "plugins.entries.file-transfer.config.policyVersion",
+        "plugins.entries.file-transfer.config.nodes",
+        "plugins.entries.file-transfer.config.literalGrants",
+        "plugins.entries.file-transfer.config.pendingReapprovals",
+      ],
+    });
+  });
+
   it("registers static command and tool descriptors without importing runtime handlers", () => {
     expect(pluginEntry.nodeHostCommands?.map((entry) => entry.command)).toEqual(fileCommands);
     expect(api.registerNodeHostCommand.mock.calls.map(([entry]) => entry.command)).toEqual(

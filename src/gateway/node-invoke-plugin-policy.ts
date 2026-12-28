@@ -123,6 +123,9 @@ export async function applyPluginNodeInvokePolicy(params: {
   const callerIdentity =
     params.agentRuntimeIdentity ?? params.client?.internal?.agentRuntimeIdentity;
   const token = callerIdentity?.executionIdentity;
+  const isCallerRuntimeAuthorityActive = () =>
+    !callerIdentity ||
+    params.context.validateAgentRuntimeApprovalAuthority?.(callerIdentity) === true;
   const decisionOccurrenceId = randomUUID();
   let receiptOrdinal = 0;
   const recordNodeDecision = (input: {
@@ -236,6 +239,7 @@ export async function applyPluginNodeInvokePolicy(params: {
   const dispatchNode = async (
     override: Parameters<OpenClawPluginNodeInvokePolicyContext["invokeNode"]>[0] = {},
     sessionAuthority?: { assertCurrent: () => void; signal: AbortSignal },
+    policyDispatchGuard?: () => boolean,
   ): Promise<OpenClawPluginNodeInvokeTransportResult> => {
     const deny = (
       reasonCode: string,
@@ -336,7 +340,7 @@ export async function applyPluginNodeInvokePolicy(params: {
         message: "node plugin policy changed before dispatch",
       });
     }
-    if (params.isApprovalAuthorityActive?.() === false) {
+    if (!isCallerRuntimeAuthorityActive() || params.isApprovalAuthorityActive?.() === false) {
       return deny("node_approval_authority_closed", {
         code: "APPROVAL_AUTHORITY_CLOSED",
         message: "approved runtime authority closed before node dispatch",
@@ -388,6 +392,12 @@ export async function applyPluginNodeInvokePolicy(params: {
       isDispatchAuthorized: () => {
         try {
           sessionAuthority?.assertCurrent();
+          if (policyDispatchGuard !== undefined) {
+            const decision: unknown = policyDispatchGuard();
+            if (decision !== true) {
+              return false;
+            }
+          }
         } catch {
           return false;
         }
@@ -395,6 +405,7 @@ export async function applyPluginNodeInvokePolicy(params: {
           isPluginCurrent() &&
           params.privateTransport?.isCurrent() !== false &&
           (params.nodeInvokeStream?.isRuntimeCurrent() ?? true) &&
+          isCallerRuntimeAuthorityActive() &&
           params.isApprovalAuthorityActive?.() !== false &&
           resolveCommandAuthorization().ok;
         if (!current) {
@@ -480,6 +491,7 @@ export async function applyPluginNodeInvokePolicy(params: {
     source: "human-approved" | "session-full",
     override: NonNullable<Parameters<OpenClawPluginNodeInvokePolicyContext["invokeNode"]>[0]>,
     createParams?: () => unknown,
+    policyDispatchGuard?: () => boolean,
   ) =>
     ownedInvocation && override.workspace
       ? ownedInvocation(
@@ -497,15 +509,17 @@ export async function applyPluginNodeInvokePolicy(params: {
             return await dispatchNode(
               createParams ? { ...override, params: createParams() } : override,
               { assertCurrent, signal },
+              policyDispatchGuard,
             );
           },
         )
       : undefined;
   const invokeNode: OpenClawPluginNodeInvokePolicyContext["invokeNode"] = async (override = {}) => {
+    const policyDispatchGuard = override.isDispatchAuthorized;
     if (!ownedInvocation || !override.workspace) {
-      return await dispatchNode(override);
+      return await dispatchNode(override, undefined, policyDispatchGuard);
     }
-    const result = await invokeOwned("human-approved", override);
+    const result = await invokeOwned("human-approved", override, undefined, policyDispatchGuard);
     if (!result) {
       throw new Error("Node launch lost its admitted owner");
     }
@@ -541,6 +555,27 @@ export async function applyPluginNodeInvokePolicy(params: {
           }
         : null,
       ...(risk ? { risk } : {}),
+      ...(callerIdentity && isCallerRuntimeAuthorityActive()
+        ? {
+            runtimeCaller: Object.freeze({
+              agentId: callerIdentity.agentId,
+              sessionKey: callerIdentity.sessionKey,
+              supportsDispatchAuthorization: true,
+              assertCurrent: () => {
+                params.signal?.throwIfAborted();
+                if (
+                  !isPluginCurrent() ||
+                  !isCallerRuntimeAuthorityActive() ||
+                  params.privateTransport?.isCurrent() === false ||
+                  params.nodeInvokeStream?.isRuntimeCurrent() === false ||
+                  params.isApprovalAuthorityActive?.() === false
+                ) {
+                  throw new ApprovalObserverClosedError();
+                }
+              },
+            }),
+          }
+        : {}),
       approvals: createPluginNodeInvokeApprovalRuntime({
         context: params.context,
         client: params.client,

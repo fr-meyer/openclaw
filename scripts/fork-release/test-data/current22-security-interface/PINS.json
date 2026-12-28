@@ -1,0 +1,9 @@
+{
+  "repository": "fr-meyer/openclaw",
+  "repositoryId": 1309456040,
+  "originalCandidate": "893271233a395d791f4d313b6076c7f3e8d1243e",
+  "current22Head": "79604c48deec347f80506e5b0c24d0486bd7b9b1",
+  "file": "native_tests.reviewed.mjs.txt",
+  "sha256": "4bc24b6faa387f5ed17e1f0adbd86fe3a9d5e011bfda0a4d225c54a45d79d325",
+  "state": "INERT_PROVENANCE_NOT_COMPLETED_SECURITY_INTEGRATION"
+}

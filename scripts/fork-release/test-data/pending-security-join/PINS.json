@@ -1,0 +1,11 @@
+{
+  "repository": "fr-meyer/openclaw",
+  "repositoryId": 1309456040,
+  "sourceHead": "79604c48deec347f80506e5b0c24d0486bd7b9b1",
+  "sourcePath": "test/body-parser-security.test.mjs",
+  "gitBlob": "8242d42dbd39579825a768019c7f496207f44aaa",
+  "sha256": "ab1d717d13ab75b409c8b5429969acd23424a9f0efb3053a5c21071f9d2ef7c1",
+  "requiredActivePath": "test/body-parser-security.test.mjs",
+  "state": "BLOCKED_EXACT_DEPENDENCY_CONTRACT_NOT_OPTIONAL",
+  "reason": "Actual test requires body-parser child qs6.16.1; accepted manifest/lock globally select qs6.16.0. No graph/version policy change authorized in this lane."
+}

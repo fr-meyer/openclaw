@@ -3,7 +3,7 @@ import { dirname } from "node:path";
 import * as config from "openclaw/plugin-sdk/runtime-config-snapshot";
 import { assert, beforeEach, expect, it, vi } from "vitest";
 import { createFileTransferNodeInvokePolicy } from "../shared/node-invoke-policy.js";
-import { createCtx } from "../shared/node-invoke-policy.test-support.js";
+import { createPublishedCtx } from "../shared/node-invoke-policy.test-support.js";
 import { handleFileStat } from "./file-stat.js";
 import { useFiles } from "./node-host.test-support.js";
 
@@ -55,7 +55,7 @@ it("refuses a replacement at the same path after authorization", async () => {
 it.each(["file", "directory"] as const)("%s metadata requires a matching grant", async (type) => {
   const target = type === "file" ? file : at();
   const stats = await fs.stat(target, { bigint: true });
-  const { ctx, invokeNode } = createCtx({
+  const { ctx, invokeNode } = createPublishedCtx({
     command: "file.stat",
     params: { path: target, followSymlinks: true, preflightOnly: true },
     pluginConfig: { nodes: { "node-1": { allowReadPaths: [target], ask: "off" } } },

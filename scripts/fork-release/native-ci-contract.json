@@ -1,0 +1,25 @@
+{
+  "schema": "openclaw.native-upstream-admission-source.v1",
+  "repository": "fr-meyer/openclaw",
+  "repositoryId": 1309456040,
+  "sourceHead": "745f2b438e2773790a78ec7b1c2544fa1c3859e7",
+  "notes": [
+    "Exact supported upstream admission source, not remote CI or review success.",
+    "ClawSweeper upstream does NOT promise a fork draft-dispatch suppression guard.",
+    "Pullfrog native App/review only for actual main base; no retired reviewer substitution."
+  ],
+  "workflows": {
+    ".github/workflows/ci.yml": {
+      "sha256": "99a07c352230bf56bcbf0c66f22b43bfba24bc2d00d803df4092eb6861a9b237",
+      "gitBlob": "9eddd0a488d5656c95c70177c6f8402052cc99da"
+    },
+    ".github/workflows/clawsweeper-dispatch.yml": {
+      "sha256": "960fcd25c22f9719e5f6aa445173166a0ea737af7b7c50e66822707127aaa489",
+      "gitBlob": "bb03d456d9246f62415bae2c758f7d13d9cc4ab1"
+    },
+    ".github/workflows/security-review.yml": {
+      "sha256": "1b8e3cc778d07c75b86a6b0fae2c37083ef4ac46d830db60a48762be142eb83c",
+      "gitBlob": "b25abbb3a3bc094e9e2a81e3de3508f98de4cf0f"
+    }
+  }
+}

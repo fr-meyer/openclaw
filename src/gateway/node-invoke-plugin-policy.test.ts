@@ -338,6 +338,52 @@ describe("applyPluginNodeInvokePolicy", () => {
     },
   );
 
+  it("binds the node policy to the admitted agent and its lifetime", async () => {
+    let active = true;
+    const { context, invoke } = createContext({
+      validateAgentRuntimeApprovalAuthority: () => active,
+    });
+    const handle = vi.fn<Parameters<typeof createDemoPolicy>[0]>((ctx) => ctx.invokeNode());
+    setDangerousDemoCommandRegistry([createDemoPolicy(handle)]);
+    await invokeDemoPolicy(context, createRuntimeClient("admitted", "agent:main:original"), {
+      sessionKey: "agent:other:request",
+    });
+    const caller = handle.mock.calls[0]?.[0].runtimeCaller;
+    expect(caller).toMatchObject({
+      agentId: "main",
+      sessionKey: "agent:main:original",
+      supportsDispatchAuthorization: true,
+    });
+    const authorized = invoke.mock.calls[0]?.[0].isDispatchAuthorized;
+    expect(authorized?.()).toBe(true);
+    active = false;
+    expect(authorized?.()).toBe(false);
+    expect(() => caller?.assertCurrent()).toThrow();
+    await invokeDemoPolicy(context, createOperatorClient(), { sessionKey: "agent:main:original" });
+    expect(handle.mock.calls[1]?.[0].runtimeCaller).toBeUndefined();
+  });
+
+  it("retains the original policy predicate through the final node dispatch check", async () => {
+    const { context, invoke } = createContext();
+    const predicate = vi.fn(() => false);
+    const input = { isDispatchAuthorized: predicate };
+    setDangerousDemoCommandRegistry([createDemoPolicy((ctx) => ctx.invokeNode(input))]);
+    await invokeDemoPolicy(context, null, {
+      isInvocationCurrent: () => {
+        input.isDispatchAuthorized = vi.fn(() => true);
+        return true;
+      },
+    });
+    const authorized = invoke.mock.calls[0]?.[0].isDispatchAuthorized;
+    expect(authorized?.()).toBe(false);
+    predicate.mockImplementationOnce(() => {
+      throw new Error("closed");
+    });
+    expect(authorized?.()).toBe(false);
+    predicate.mockReturnValue(true);
+    expect(authorized?.()).toBe(true);
+  });
+
   it("marks plugin-owned work dispatched only after the node transport accepts it", async () => {
     setDangerousDemoCommandRegistry([
       createDemoPolicy((ctx) => {

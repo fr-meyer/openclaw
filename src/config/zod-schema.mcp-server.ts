@@ -98,6 +98,13 @@ export const McpServerSchema = z
         message: 'Unrecognized key: "default_tools_approval_mode"',
       });
     }
+    if (Object.hasOwn(data, "githubIdentity")) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["githubIdentity"],
+        message: "This release cannot bind a managed GitHub identity to an MCP server.",
+      });
+    }
     if (Object.hasOwn(data, "disabled")) {
       const disabled = Reflect.get(data, "disabled") as unknown;
       const replacement =

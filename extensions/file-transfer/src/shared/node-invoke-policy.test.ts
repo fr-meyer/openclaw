@@ -20,7 +20,7 @@ import {
   archiveMetadata,
   mockDirFetchArchive,
   tarEntries,
-  createCtx,
+  createPublishedCtx as createCtx,
   expectRecordFields,
   expectResultFields,
   requireInvokeParams,
@@ -75,6 +75,29 @@ afterAll(() => {
 });
 
 describe("file-transfer node invoke policy", () => {
+  it.each(["removed", "plugin disabled", "plugins disabled"])(
+    "denies a retained node grant when the published entry is %s",
+    async (reason) => {
+      const { ctx, invokeNode } = createCtx({});
+      setRuntimeConfigSnapshot({
+        plugins: {
+          enabled: reason !== "plugins disabled",
+          entries:
+            reason === "removed"
+              ? {}
+              : {
+                  "file-transfer": {
+                    enabled: reason !== "plugin disabled",
+                    config: ctx.pluginConfig,
+                  },
+                },
+        },
+      });
+      expectResultFields(await policy.handle(ctx), { ok: false, code: "NO_POLICY" });
+      expect(invokeNode).not.toHaveBeenCalled();
+    },
+  );
+
   it("denies raw node.invoke before the node when plugin policy is missing", async () => {
     const { ctx, invokeNode } = createCtx({ pluginConfig: {} });
 

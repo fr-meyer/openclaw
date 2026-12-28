@@ -116,6 +116,14 @@ export default definePluginEntry({
   id: "file-transfer",
   name: "File Transfer",
   description: "Fetch, list, and write files on paired nodes via dedicated node commands.",
+  reload: {
+    noopPrefixes: [
+      "plugins.entries.file-transfer.config.policyVersion",
+      "plugins.entries.file-transfer.config.nodes",
+      "plugins.entries.file-transfer.config.literalGrants",
+      "plugins.entries.file-transfer.config.pendingReapprovals",
+    ],
+  },
   nodeHostCommands: fileTransferNodeHostCommands,
   register(api) {
     for (const kind of ["memory", "skills"] as const) {

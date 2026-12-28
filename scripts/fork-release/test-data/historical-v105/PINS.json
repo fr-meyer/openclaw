@@ -1,0 +1,57 @@
+{
+  "schema": "openclaw.inert-historical-source.v1",
+  "repository": "fr-meyer/openclaw",
+  "repositoryId": 1309456040,
+  "executable": false,
+  "qualification": "historical caller contract only, not current CI or retained-image qualification",
+  "files": [
+    {
+      "file": "fork-release-pipeline.yml.txt",
+      "sourceCommit": "f883e6c6c04517b039da145c98bdba00c5a0a415",
+      "sourcePath": ".github/workflows/fork-release-pipeline.yml",
+      "gitBlob": "71520d6890a4c6c4943f8c54685c25b2dde87629",
+      "sha256": "c03e21a17450054dc5d5447f19be5d35a58e14b331bd19395ffe33c8bae43739",
+      "bytes": 46487
+    },
+    {
+      "file": "retain-private-oci.action.yml.txt",
+      "sourceCommit": "f883e6c6c04517b039da145c98bdba00c5a0a415",
+      "sourcePath": ".github/actions/retain-private-oci/action.yml",
+      "gitBlob": "c8847a04584d42b9a43e8fbd5b75394604f806b4",
+      "sha256": "7cf0da3c74f1e7f34fb81ec1e5c09f83f541ed719b5e86a722bd6264338ff17b",
+      "bytes": 14204
+    },
+    {
+      "file": "clawsweeper-dispatch.yml.txt",
+      "sourceCommit": "f883e6c6c04517b039da145c98bdba00c5a0a415",
+      "sourcePath": ".github/workflows/clawsweeper-dispatch.yml",
+      "gitBlob": "2d0b95c47ee3d171726083a3f5de26c21a806eb8",
+      "sha256": "f2876df0d4d1136428704024fa21e31370295e2c6ab3e7e84c9aca0109025b6d",
+      "bytes": 21174
+    },
+    {
+      "file": "pr.reviewed.py.txt",
+      "sourceCommit": "893271233a395d791f4d313b6076c7f3e8d1243e",
+      "sourcePath": "scripts/fork-release/pr.py",
+      "gitBlob": "957922ad85edacb72cf360d945a00c92426c7582",
+      "sha256": "9564c60cb4ed360c71a2c6a08b3818b4306c68dc123f3a1db180ba24c3256080",
+      "bytes": 26351
+    },
+    {
+      "file": "README.original.md.txt",
+      "sourceCommit": "893271233a395d791f4d313b6076c7f3e8d1243e",
+      "sourcePath": "scripts/fork-release/README.md",
+      "gitBlob": "c4a56f8678684e235f2050865f9ee57b752786af",
+      "sha256": "ecf126cc234bb819a4707b5da8f7f3bcd2230e889805198899f4fd054d9accea",
+      "bytes": 82473
+    },
+    {
+      "file": "test_pr.reviewed.py.txt",
+      "sourceCommit": "893271233a395d791f4d313b6076c7f3e8d1243e",
+      "sourcePath": "scripts/fork-release/test_pr.py",
+      "gitBlob": "d979c060b26afcbe4d31d0d6e4f1cecc4b3dc8df",
+      "sha256": "cb0eb91760bf82aabb22bc0e5a4b57671ea1dc315b50afa1881b0f017d958786",
+      "bytes": 31111
+    }
+  ]
+}

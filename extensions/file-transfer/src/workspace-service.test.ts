@@ -130,9 +130,9 @@ afterEach(async () => {
 
 describe("workspace service", () => {
   beforeEach(async () => {
-    setRuntimeConfigSnapshot({});
     await setupWorkspace(true);
     f.nodePolicy.allowWritePaths.push(`${f.remote}/AGENTS.md`);
+    setRuntimeConfigSnapshot(f.api.config);
     await put(local("AGENTS.md"), "Gateway decoy");
     await put(remote("AGENTS.md"), "Harness instructions");
     registerNodeWorkspaces(f.api);

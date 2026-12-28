@@ -72,6 +72,15 @@ describe("config schema", () => {
     );
   });
 
+  it("rejects unsupported managed GitHub bindings on both MCP config surfaces", () => {
+    const managed = mcpConfig({ command: "server", githubIdentity: "managed" });
+    for (const config of [managed, { nodeHost: managed }]) {
+      const result = OpenClawSchema.safeParse(config);
+      expect(result.error?.issues[0]?.path.at(-1)).toBe("githubIdentity");
+    }
+    expect(accepts(mcpConfig({ command: "server" }))).toBe(true);
+  });
+
   it("rejects the reserved __proto__ MCP server name without tightening other names", () => {
     for (const raw of [
       '{"mcp":{"servers":{"__proto__":{"command":"server"}}}}',

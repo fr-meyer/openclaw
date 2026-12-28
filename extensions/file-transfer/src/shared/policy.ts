@@ -122,14 +122,17 @@ function readPendingReapprovals(config: FileTransferPolicyConfig): PendingReappr
   });
 }
 
-function readFileTransferConfig(
-  pluginConfig?: Record<string, unknown>,
-): FileTransferPolicyConfig | null {
-  return (
-    readFileTransferConfigFromPluginConfig(
-      resolvePluginConfigObject(getRuntimeConfig(), "file-transfer"),
-    ) ?? readFileTransferConfigFromPluginConfig(pluginConfig)
-  );
+function readFileTransferConfig(): FileTransferPolicyConfig | null {
+  const config = getRuntimeConfig();
+  const plugins = config?.plugins;
+  if (
+    !plugins ||
+    plugins.enabled === false ||
+    plugins.entries?.["file-transfer"]?.enabled === false
+  ) {
+    return null;
+  }
+  return readFileTransferConfigFromPluginConfig(resolvePluginConfigObject(config, "file-transfer"));
 }
 
 function hasLegacyPositiveRules(config: FileTransferPolicyConfig): boolean {
@@ -253,7 +256,7 @@ type FilePolicyInput = {
 function evaluateFilePolicyInternal(
   input: FilePolicyInput,
   constraintsOnly: boolean,
-  pluginPolicy = readFileTransferConfig(input.pluginConfig),
+  pluginPolicy = readFileTransferConfig(),
 ): FilePolicyDecision {
   if (containsParentRefSegment(input.path)) {
     return {
@@ -401,7 +404,7 @@ export function snapshotNodeFileReadPolicy(input: {
   nodeDisplayName?: string;
   pluginConfig?: Record<string, unknown>;
 }) {
-  const policy = readFileTransferConfig(input.pluginConfig);
+  const policy = readFileTransferConfig();
   const nodes = policy?.nodes;
   const resolved = nodes && resolveNodePolicy(nodes, input.nodeId, input.nodeDisplayName);
   if (!resolved) {

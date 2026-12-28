@@ -15,6 +15,10 @@
           - "extensions/geolocation/**"
           - "docs/plugins/geolocation.md"
           - "docs/plugins/reference/geolocation.md"
+"plugin: subagent-model-override-guard":
+  - changed-files:
+      - any-glob-to-any-file:
+          - "extensions/subagent-model-override-guard/**"
 "plugin: file-transfer":
   - changed-files:
       - any-glob-to-any-file:

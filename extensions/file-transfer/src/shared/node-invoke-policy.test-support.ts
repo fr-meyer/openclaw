@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import { gzipSync } from "node:zlib";
 import type { OpenClawPluginNodeInvokePolicyContext } from "openclaw/plugin-sdk/plugin-entry";
+import { setRuntimeConfigSnapshot } from "openclaw/plugin-sdk/runtime-config-snapshot";
 import { createRequireRecord } from "openclaw/plugin-sdk/test-fixtures";
 import { Header } from "tar/raw";
 import { expect, vi, type Mock } from "vitest";
@@ -71,6 +72,14 @@ export function createCtx({
     },
     invokeNode,
   };
+}
+
+export function createPublishedCtx(options: Parameters<typeof createCtx>[0]) {
+  const invocation = createCtx(options);
+  setRuntimeConfigSnapshot({
+    plugins: { entries: { "file-transfer": { config: invocation.ctx.pluginConfig } } },
+  });
+  return invocation;
 }
 
 export const requireRecord = createRequireRecord("object", "label-not-object");

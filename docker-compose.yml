@@ -1,7 +1,11 @@
 services:
   openclaw-gateway:
     image: ${OPENCLAW_IMAGE:-openclaw:local}
-    build: .
+    build:
+      context: .
+      args:
+        OPENCLAW_INSTALL_PROTECTED_TOOLS: ${OPENCLAW_INSTALL_PROTECTED_TOOLS:-0}
+        OPENCLAW_PROTECTED_TOOLS_ARCHIVE_SHA256: ${OPENCLAW_PROTECTED_TOOLS_ARCHIVE_SHA256:-}
     env_file:
       - path: .env
         required: false

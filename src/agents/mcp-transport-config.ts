@@ -89,6 +89,14 @@ export function resolveMcpTransportConfig(
   options?: { logWarnings?: boolean },
 ): ResolvedMcpTransportConfig | null {
   const record = asOptionalObjectRecord(rawServer);
+  if (record && Object.hasOwn(record, "githubIdentity")) {
+    if (options?.logWarnings !== false) {
+      logWarn(
+        `bundle-mcp: skipped server "${sanitizeForLog(serverName)}" because managed GitHub identity binding is unsupported.`,
+      );
+    }
+    return null;
+  }
   const common = () => ({
     connectionTimeoutMs: resolvePositiveTimerTimeoutMs(
       record?.connectionTimeoutMs,

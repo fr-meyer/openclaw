@@ -250,6 +250,12 @@ export type OpenClawPluginNodeInvokePolicyContext = {
     /** Stable, content-free family name; never include user or action arguments. */
     family: string;
   };
+  runtimeCaller?: Readonly<{
+    agentId: string;
+    sessionKey?: string;
+    assertCurrent: () => void;
+    supportsDispatchAuthorization?: true;
+  }>;
   approvals?: {
     request: (input: {
       title: string;
@@ -281,6 +287,7 @@ export type OpenClawPluginNodeInvokePolicyContext = {
     workspace?: OpenClawPluginNodeWorkspace;
     timeoutMs?: number;
     idempotencyKey?: string;
+    isDispatchAuthorized?: () => boolean;
   }) => Promise<OpenClawPluginNodeInvokeTransportResult>;
 };
 
