@@ -1164,6 +1164,60 @@ it("shows native tool calls live and records each call and result before the rep
 
 describe("runAcpHarnessAttempt Antigravity account verification", () => {
   it.each([
+    { state: "no loopback", facts: undefined, replaySafe: true },
+    { state: "zero calls", facts: { toolCallCount: 0 }, replaySafe: true },
+    { state: "a counted call", facts: { toolCallCount: 1 }, replaySafe: false },
+    {
+      state: "a possible send before classification",
+      facts: { toolCallCount: 0, didSendViaMessagingTool: true },
+      replaySafe: false,
+    },
+    { state: "a rejected close", facts: new Error("close failed"), replaySafe: false },
+  ])("checks replay of the verification notice with $state", async ({ facts, replaySafe }) => {
+    if (facts instanceof Error) {
+      toolsMock.close.mockRejectedValueOnce(facts);
+    } else if (facts) {
+      toolsMock.close.mockResolvedValueOnce(facts);
+    }
+    streamMock.consume.mockImplementation(
+      async (params: {
+        onPromptStarted: () => void;
+        onOutputEvent: (event: Record<string, unknown>) => Promise<void>;
+      }) => {
+        params.onPromptStarted();
+        await params.onOutputEvent({
+          type: "text_delta",
+          stream: "assistant",
+          text: "⚠ Verification Required",
+        });
+        return { sawOutput: true, terminalStatus: "completed" };
+      },
+    );
+    const input = facts ? withTools() : makeInput();
+    const result = await runInHarnessToolAuthorityForTest(input, "acpx", async (prepared) =>
+      runAcpHarnessAttempt({
+        input: prepared as AgentHarnessAttemptParamsV2,
+        runtime: facts ? toolsRuntime() : makeRuntime(),
+        agent: "antigravity",
+        harnessId: "acp-antigravity",
+        label: "Antigravity",
+        command: ["agy", "acp"],
+        generationSignal: new AbortController().signal,
+      }),
+    );
+    expect(result.terminal).toMatchObject({
+      kind: "failed",
+      error: expect.objectContaining({ message: expect.stringContaining("HTTP 403") }),
+    });
+    expect(toolsMock.close).toHaveBeenCalledTimes(facts ? 1 : 0);
+    expect(transcriptMock.appendStrict).not.toHaveBeenCalled();
+    expect(result.replayMetadata).toMatchObject({
+      replaySafe,
+      hadPotentialSideEffects: !replaySafe,
+    });
+  });
+
+  it.each([
     { chunks: ["\n⚠ Verification Required\n"], regular: false },
     { chunks: ["\n⚠ Verif", "ication Required\n"], regular: false },
     { chunks: ["⚠ Verification Required for this example"], regular: true },

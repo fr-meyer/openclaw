@@ -159,6 +159,7 @@ export async function runAcpHarnessAttempt(params: {
   const toolMetas: EmbeddedRunAttemptResult["toolMetas"] = [];
   let messages: AgentMessage[] = [];
   let loopback: ToolLoopback | undefined;
+  let openedLoopback = false;
   const closeLoopback = () => {
     const owned = loopback;
     loopback = undefined;
@@ -230,6 +231,7 @@ export async function runAcpHarnessAttempt(params: {
       loopback = await input.hostCapabilities.openToolLoopback?.({
         excludedTools: ["sessions_yield"],
       });
+      openedLoopback = Boolean(loopback);
       assertActive();
       await runtime.close({
         handle,
@@ -781,6 +783,10 @@ export async function runAcpHarnessAttempt(params: {
       );
     }
   }
+  // Close can fail or flag an unclassified request after the drain deadline.
+  const unknownToolActivity =
+    openedLoopback &&
+    (!toolFacts || (toolFacts.didSendViaMessagingTool === true && toolFacts.toolCallCount === 0));
   const { toolCallCount = 0, ...deliveredFacts } = toolFacts ?? {};
   const result: EmbeddedRunAttemptResult = {
     terminal: timedOut
@@ -821,8 +827,8 @@ export async function runAcpHarnessAttempt(params: {
     ...deliveredFacts,
     cloudCodeAssistFormatError: false,
     replayMetadata: {
-      hadPotentialSideEffects: toolMetas.length > 0 || toolCallCount > 0,
-      replaySafe: (!started || accountCheckFailed) && toolCallCount === 0,
+      hadPotentialSideEffects: unknownToolActivity || toolMetas.length > 0 || toolCallCount > 0,
+      replaySafe: !unknownToolActivity && (!started || accountCheckFailed) && toolCallCount === 0,
     },
     itemLifecycle: {
       startedCount: toolMetas.length,
