@@ -16,6 +16,7 @@ import type {
   createGatewayStartupOperations,
 } from "./run-loop-startup.js";
 
+/** Settle the failed generation before recovery can admit another startup. */
 export async function settleGatewayStartupFailure({
   error: err,
   failedServer,
@@ -83,6 +84,8 @@ export async function settleGatewayStartupFailure({
   } finally {
     signals.openStore();
   }
+  // The startup owner uses this error only when native retirement is unconfirmed.
+  // Keep its dependencies retained, including when the installation was replaced.
   if (
     collectNestedErrorCandidates(err).some((error) => error instanceof GatewayStartupCleanupError)
   ) {
@@ -95,7 +98,10 @@ export async function settleGatewayStartupFailure({
     await exitReplacedInstallation(replacement);
     return "stop";
   }
+  // Keep TCC recovery after clean restart failures, but never reuse a
+  // generation whose startup cleanup failed. The outer CLI exits nonzero.
   if (startupFailureEndsLoop() || err instanceof GatewayStartupCleanupError) {
+    // A signal during close can turn deferred prerequisite recovery into terminal cleanup.
     completeStartupFailure(maintenanceRequired?.code);
     await cleanup.waitForCleanup();
     if (!cleanup.failed && !cleanup.drained && !cleanup.retained) {
@@ -103,10 +109,12 @@ export async function settleGatewayStartupFailure({
         try {
           await cleanup.waitForPersistence(iterationStartupOperations.drain());
         } catch (startupError) {
+          // The admission scope remembers the original refusal as well as joining work.
           if (startupError !== err) {
             throw startupError;
           }
         }
+        // A clean kernel rollback does not own process-wide providers or snapshots.
         if (!cleanup.retained) {
           await cleanup.drainProcessResources();
         }
@@ -118,6 +126,7 @@ export async function settleGatewayStartupFailure({
   }
   markFailedWithoutServerHandle();
   if (!hasPendingStartupRequest()) {
+    // A failed listener must release its lock for daemon restart/stop.
     if (!canWaitForTailscaleServe) {
       await releaseLockIfHeld();
     }
