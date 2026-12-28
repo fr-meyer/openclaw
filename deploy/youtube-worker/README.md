@@ -244,6 +244,12 @@ attempt or archive changes. Only `Resume` supplies `--resume-blocked`; cron's
 launch path cannot authorize a stopped/blocked checkpoint. Valid archives and
 terminal skips are reused; attempts and prior logs are retained.
 
+If an attempted item exhausts its budget or is skipped, the worker preserves
+its unfinished directory as `partial-<video-id>` beside `archive/` before
+publishing the final status. This keeps partial files out of the bundle and
+leaves the original diagnostic and attempt count intact. An invalid manifest,
+unsafe tree, destination collision or failed move blocks packaging for review.
+
 Initial staging is prepared in a private sibling directory and atomically
 published with all source pins, a free OS lock and a pending checkpoint before
 worker startup. Interruption before publication leaves no authoritative chunk;

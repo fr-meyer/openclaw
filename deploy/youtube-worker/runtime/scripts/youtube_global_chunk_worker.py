@@ -432,6 +432,8 @@ def validate_archive(root: Path, video_id: str) -> tuple[bool, str | None]:
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     except Exception as exc:
         return False, f"invalid manifest: {exc}"
+    if not isinstance(manifest, dict):
+        return False, "invalid archive manifest"
     if manifest.get("video_id") != video_id:
         return False, f"video_id mismatch: {manifest.get('video_id')!r}"
     status = str(manifest.get("status") or "")
@@ -457,6 +459,23 @@ def validate_archive(root: Path, video_id: str) -> tuple[bool, str | None]:
     if media:
         return False, f"unexpected media files: {media[:10]}"
     return True, None
+
+
+def preserve_partial_archive(root: Path, video_id: str) -> bool:
+    folder = root / video_id
+    destination = root.parent / f"partial-{video_id}"
+    try:
+        safe, _ = validate_archive_write_boundary(root, video_id)
+        if not safe or os.path.lexists(destination) or os.path.lexists(folder / "manifest.json"):
+            return False
+        if any(path.suffix.lower() in MEDIA_EXTENSIONS for path in folder.rglob("*")):
+            return False
+        folder.rename(destination)
+        fsync_directory(root.parent)
+        fsync_directory(root)
+    except OSError:
+        return False
+    return True
 
 
 def process_interrupted(detail: str, returncode: int | None = None) -> bool:
@@ -883,11 +902,25 @@ def run_worker(args: argparse.Namespace) -> int:
 
     failures = []
     for item in items:
-        ok, error = validate_archive(archive, item["video_id"])
+        video_id = item["video_id"]
+        ok, error = validate_archive(archive, video_id)
         if ok:
             item["state"] = "archived"
-        elif item["state"] not in TERMINAL_SKIP_STATES:
-            failures.append({"video_id": item["video_id"], "error": error})
+            continue
+        skipped = item["state"] in TERMINAL_SKIP_STATES
+        if item["state"] == "archived":
+            print(json.dumps({"state": "checkpoint_refused", "reason": "checkpoint archive validation failed"}))
+            return finish(9)
+        if os.path.lexists(archive / video_id):
+            finished = item["attempts"] > 0 and (skipped or item["attempts"] == args.max_attempts)
+            if not finished or archive != base / "archive" or not preserve_partial_archive(archive, video_id):
+                write_status(
+                    "blocked_configuration", current_video_id=video_id,
+                    circuit_open=True, circuit_reason="unsafe_archive_boundary",
+                )
+                return finish(4)
+        if not skipped:
+            failures.append({"video_id": video_id, "error": error})
     final_state = "complete" if not failures else "complete_with_blocked"
     write_status(final_state, validation_failures=failures)
     append_event(events_path, "worker_finished", state=final_state, failures=failures)
