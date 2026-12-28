@@ -11,6 +11,7 @@ import type {
   ScheduledExecutionFacts,
 } from "./execution-context.js";
 import type { ScheduledExecutionContext } from "./scheduled-occurrence.js";
+import type { CronScheduledToolPolicy } from "./scheduled-tool-policy.js";
 
 const contextsByRun = new WeakMap<OperationalRunInstanceRef, ScheduledExecutionContext>();
 
@@ -25,6 +26,30 @@ export function bindScheduledExecutionContext(
       contextsByRun.delete(run);
     }
   };
+}
+
+export function hasScheduledAccountOwner(
+  run: OperationalRunInstanceRef | undefined,
+  policy: Extract<CronScheduledToolPolicy, { mode: "account" }>,
+): boolean {
+  const context = run ? contextsByRun.get(run) : undefined;
+  const admitted = context?.toolPolicy.policy;
+  if (
+    !context?.authority.owner ||
+    !context.assertOwnerCurrent ||
+    context.placement !== "child" ||
+    context.principal.kind !== "parent" ||
+    context.principal.requester.kind === "unknown" ||
+    context.principal.parent.sessionKey !== policy.ownerSessionKey ||
+    admitted?.mode !== "account" ||
+    admitted.ownerSessionKey !== policy.ownerSessionKey ||
+    admitted.ownerAccountId !== policy.ownerAccountId ||
+    context.toolPolicy.execTarget?.ask
+  ) {
+    return false;
+  }
+  context.assertOwnerCurrent();
+  return true;
 }
 
 /**
