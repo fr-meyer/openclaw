@@ -314,6 +314,49 @@ export function renderMarkdownWithMarkers(ir, options) {
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("argparse lock", result.stderr)
 
+    def test_trixie_node_pins_bind_both_images_and_slim_digest(self):
+        docker = self.root / "Dockerfile"
+        original = docker.read_text()
+        pair = original.replace("BOOKWORM", "TRIXIE").replace("bookworm", "trixie")
+        pair = pair.replace("a" * 64, "b" * 64, 1)
+        digest = 'ARG OPENCLAW_NODE_TRIXIE_SLIM_DIGEST="sha256:' + "a" * 64 + '"\n'
+        stage = 'FROM ${OPENCLAW_NODE_TRIXIE_SLIM_IMAGE} AS base-runtime\n'
+        local = "ARG OPENCLAW_NODE_TRIXIE_SLIM_DIGEST\n"
+        valid = pair + digest + stage + local
+        script = f"console.log(JSON.stringify(readRuntimeExpectations({json.dumps(str(self.root))})))"
+        for text in (valid, valid.replace("\n", "\r\n")):
+            docker.write_bytes(text.encode())
+            result = self.run_js(script)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(json.loads(result.stdout), {
+                **self.expected, "dockerfileSha256": hashlib.sha256(text.encode()).hexdigest()
+            })
+        for case, changed in {
+            "mixed names": valid.replace("TRIXIE", "BOOKWORM", 1),
+            "wrong build family": valid.replace("trixie", "bookworm", 1),
+            "wrong runtime family": valid.replace("trixie-slim", "bookworm-slim"),
+            "wrong role": valid.replace("trixie-slim", "trixie"),
+            "version mismatch": valid.replace(self.node_version, "1.2.3", 1),
+            "unpinned": valid.replace("@sha256:" + "b" * 64, ""),
+            "short digest": valid.replace("b" * 64, "b" * 63),
+            "wrong registry": valid.replace("docker.io", "example.org", 1),
+            "missing digest": pair,
+            "wrong digest": pair + digest.replace("a" * 64, "b" * 64),
+            "duplicate digest": pair + digest + digest,
+            "duplicate image": pair + valid,
+            "two families": original + valid,
+            "unknown family": valid.replace("TRIXIE", "OTHER").replace("trixie", "other"),
+            "malformed shadow": valid + "arg OPENCLAW_NODE_TRIXIE_IMAGE=latest\n",
+            "local override": valid + digest,
+            "late declaration": stage + pair + digest,
+            "Bookworm mismatch": original + digest.replace("TRIXIE", "BOOKWORM").replace("a" * 64, "b" * 64),
+        }.items():
+            with self.subTest(case=case):
+                docker.write_text(changed)
+                result = self.run_js(script)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("matching exact Node", result.stderr)
+
     def test_wrong_runtime_versions_and_source_lock_refuse(self):
         self.assertNotEqual(self.inspect({**self.expected, "nodeVersion": "1.2.3"}).returncode, 0)
         for name in (self.markdown, self.argparse):
