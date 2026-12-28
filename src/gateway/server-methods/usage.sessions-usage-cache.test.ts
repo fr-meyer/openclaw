@@ -204,7 +204,7 @@ describe("sessions.usage result cache and owner attribution", () => {
           const clients = new Map(
             [member, outsider].map((profile) => [profile.id, usageClient(profile.id)]),
           );
-          const list = async (profileId: string) => {
+          const list = async (profileId: string, summed = false) => {
             const [ok, payload, error] = usageReply(
               await invokeUsage(
                 "sessions.usage",
@@ -212,6 +212,7 @@ describe("sessions.usage result cache and owner attribution", () => {
                   range: "all",
                   agentId: "main",
                   ...(projectionKind === "overview" ? { projection: projectionKind } : {}),
+                  ...(projectionKind === "overview" && !summed ? { query: "has:usage" } : {}),
                 },
                 runtimeConfig,
                 { client: clients.get(profileId), context },
@@ -228,6 +229,10 @@ describe("sessions.usage result cache and owner attribution", () => {
           try {
             const scope = { agentId: "main", sessionKey: keys[0]!, storePath, env: state.env };
             await addSessionMember(scope, { identityId: member.id, addedBy: owner.id });
+            if (projectionKind === "overview") {
+              expect((await list(member.id, true)).keys).toEqual([keys[0]]);
+              expect((await list(outsider.id, true)).keys).toEqual([]);
+            }
             // Detail reads the range p95 from the visible sessions' transcripts; the overview
             // keeps the stored p95.
             expect(await list(member.id)).toEqual({
@@ -238,6 +243,9 @@ describe("sessions.usage result cache and owner attribution", () => {
             expect(await list(outsider.id)).toEqual({ keys: [], tokens: 0, p95: undefined });
             expect(await removeSessionMember(scope, member.id)).not.toBeNull();
             expect(await list(member.id)).toEqual({ keys: [], tokens: 0, p95: undefined });
+            if (projectionKind === "overview") {
+              expect((await list(member.id, true)).keys).toEqual([]);
+            }
           } finally {
             projection.dispose();
           }

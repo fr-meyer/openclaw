@@ -178,7 +178,10 @@ describe("exec approvals config", () => {
         },
       },
     };
-    const resolved = resolveExecApprovalsFromFile({ file, agentId: "main" });
+    const resolved = resolveExecApprovalsFromFile({
+      file: parseLegacy(file.agents),
+      agentId: "main",
+    });
     const patterns = hasMain ? ["/bin/main", "/bin/legacy"] : ["/bin/legacy"];
     expect(resolved.agent.ask).toBe(hasMain ? "always" : "off");
     expect(resolved.allowlist.map((entry) => entry.pattern)).toEqual(patterns);
@@ -196,7 +199,10 @@ describe("exec approvals config", () => {
           default: { security: "deny", ask: "always", askFallback: "deny" },
         },
       };
-      const resolved = resolveExecApprovalsFromFile({ file, agentId: "main" });
+      const resolved = resolveExecApprovalsFromFile({
+        file: parseLegacy(file.agents),
+        agentId: "main",
+      });
       expect(resolved.agent).toMatchObject({
         security: "deny",
         ask: "always",
@@ -237,6 +243,8 @@ describe("exec approvals config", () => {
         default: { security: "bogus", ask: "Always", askFallback: "nope" },
       },
     } as unknown as ExecApprovalsFile;
+    expect(parseLegacyExecApprovals(JSON.stringify(file)).ok).toBe(false);
+    expect(tryParsePersistedExecApprovals(JSON.stringify(file))).toBeNull();
     const resolved = resolveExecApprovalsFromFile({ file, agentId: "main" });
     expect(resolved.agent).toMatchObject({ security: "deny", ask: "on-miss", askFallback: "deny" });
     expect(resolved.agentSources).toEqual({
@@ -256,6 +264,93 @@ describe("exec approvals config", () => {
     const parsed = parseLegacy({ main: { mcpTools: [grant] }, default: { ask: "off" } });
     expect(parsed.agents?.main).toMatchObject({ mcpTools: [grant], ask: "off" });
     expect(parsed.agents?.default).toBeUndefined();
+  });
+
+  it("keeps stricter wildcard restrictions with malformed legacy fields", () => {
+    const file = {
+      version: 1,
+      defaults: { security: "full", ask: "off", askFallback: "full" },
+      agents: {
+        "*": { security: "deny", ask: "always", askFallback: "deny" },
+        default: { security: "bogus", ask: "Always", askFallback: "nope" },
+      },
+    } as unknown as ExecApprovalsFile;
+    const resolved = resolveExecApprovalsFromFile({ file, agentId: "main" });
+    expect(resolved.agent).toMatchObject({ security: "deny", ask: "always", askFallback: "deny" });
+    expect(resolved.agentSources).toEqual({
+      security: "agents.*.security",
+      ask: "agents.*.ask",
+      askFallback: "agents.*.askFallback",
+    });
+  });
+
+  it.each([false, true])("Doctor migrates agents.default with main present=%s", (hasMain) => {
+    const grant = {
+      server: "project.docs",
+      tool: "write_note",
+      source: "allow-always",
+      addedAt: 123,
+    };
+    const mainGrant = { ...grant, tool: "read_note" };
+    const parsed = parseLegacy({
+      ...(hasMain && {
+        main: { ask: "always", allowlist: ["/bin/main"], mcpTools: [mainGrant] },
+      }),
+      default: {
+        security: "deny",
+        ask: "off",
+        askFallback: "deny",
+        autoAllowSkills: true,
+        allowlist: ["/bin/legacy"],
+        mcpTools: [grant],
+      },
+    });
+    expect(parsed.agents?.main).toMatchObject({
+      security: "deny",
+      ask: hasMain ? "always" : "off",
+      askFallback: "deny",
+      autoAllowSkills: true,
+      mcpTools: hasMain ? [mainGrant, grant] : [grant],
+    });
+    expect(parsed.agents?.main?.allowlist?.map((entry) => entry.pattern)).toEqual(
+      hasMain ? ["/bin/main", "/bin/legacy"] : ["/bin/legacy"],
+    );
+    expect(parsed.agents?.default).toBeUndefined();
+  });
+
+  it.each(["main", undefined, ""])("uses wildcard and defaults for agent ID %j", (agentId) => {
+    const resolved = resolveExecApprovalsFromFile({
+      agentId,
+      file: {
+        version: 1,
+        defaults: { askFallback: "deny" },
+        agents: {
+          "*": { security: "deny", ask: "always", allowlist: [{ pattern: "/bin/wildcard" }] },
+          "": { security: "full", allowlist: [{ pattern: "/bin/empty" }] },
+          default: {
+            security: "allowlist",
+            ask: "on-miss",
+            askFallback: "allowlist",
+            autoAllowSkills: true,
+            allowlist: [{ pattern: "/bin/legacy" }],
+          },
+        },
+      },
+    });
+    expect(resolved.agent).toEqual({
+      security: "deny",
+      ask: "always",
+      askFallback: "deny",
+      autoAllowSkills: false,
+    });
+    expect(resolved.agentSources).toEqual({
+      security: "agents.*.security",
+      ask: "agents.*.ask",
+      askFallback: "defaults.askFallback",
+    });
+    expect(resolved.allowlist.map((entry) => entry.pattern)).toEqual(["/bin/wildcard"]);
+    expect(resolved.file.agents).not.toHaveProperty("main");
+    expect(resolved.file.agents?.default?.allowlist?.[0]?.pattern).toBe("/bin/legacy");
   });
 
   it("keeps legacy string allowlist entries while normalizing them", () => {

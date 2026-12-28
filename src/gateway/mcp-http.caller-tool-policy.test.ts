@@ -20,71 +20,75 @@ vi.mock("../config/io.js", async (importOriginal) => ({
 
 const runtime = mcp.useLoopbackServerForTest();
 
-it("lets a served tool re-assert this turn's tool policy through the CLI bridge", async () => {
-  const runId = "run-caller-tool-policy";
-  const admission = prepareAgentRunAdmission({
-    cfg: {},
-    facts: {
-      runId,
-      agentId: "main",
-      ingress: { kind: "system", boundary: "mcp-http-caller-tool-policy-test", state: "present" },
-    },
-    operationalRunInstance: createOperationalRunInstanceRef(runId),
-  });
-  let caller: ReturnType<typeof getGatewayToolCallerIdentity>;
-  resolveTools.mockResolvedValue(
-    mcp.scopedToolFixture(
-      [
-        {
-          name: "bash",
-          label: "Test tool",
-          description: "Capture the caller",
-          parameters: Type.Object({}),
-          execute: async () => {
-            caller = getGatewayToolCallerIdentity();
-            return { content: [{ type: "text" as const, text: "ok" }], details: {} };
-          },
-        },
-        markAgentToolExecutionUnavailable({
-          name: "github_search",
-          label: "GitHub search",
-          description: "search",
-          parameters: Type.Object({}),
-          execute: async () => ({
-            content: [{ type: "text" as const, text: "unavailable" }],
-            details: {},
-          }),
-        }),
-      ],
-      "/tmp/caller-tool-policy",
-    ),
-  );
-  try {
-    const grant = mintMcpLoopbackClientGrant({
-      context: {
-        sessionKey: "agent:main:main",
+it.each(["bash", "github_read"] as const)(
+  "lets a served %s re-assert this turn's tool policy through the CLI bridge",
+  async (toolName) => {
+    const runId = `run-caller-tool-policy-${toolName}`;
+    const admission = prepareAgentRunAdmission({
+      cfg: {},
+      facts: {
+        runId,
         agentId: "main",
-        senderIsOwner: true,
-        toolsAllow: ["bash", "github_search"],
+        ingress: { kind: "system", boundary: "mcp-http-caller-tool-policy-test", state: "present" },
       },
-      toolPolicyConfig: { session: { mainKey: "main" } },
-      runtimeOwnerToken: runtime().ownerToken,
-      admittedRunContext: await admission.admit("gateway", `gateway-${runId}`),
+      operationalRunInstance: createOperationalRunInstanceRef(runId),
     });
-    const captureKey = "capture-caller-tool-policy";
-    mcp.captureGrant(grant.token, captureKey, runtime().ownerToken);
-    const payload = await mcp.readOkMcpPayload(
-      await mcp.sendLoopbackToolCall({
-        token: grant.token,
-        name: "bash",
-        headers: { "x-openclaw-cli-capture-key": captureKey },
-      }),
+    let caller: ReturnType<typeof getGatewayToolCallerIdentity>;
+    resolveTools.mockResolvedValue(
+      mcp.scopedToolFixture(
+        [
+          {
+            name: toolName,
+            label: "Test tool",
+            description: "Capture the caller",
+            parameters: Type.Object({}),
+            execute: async () => {
+              caller = getGatewayToolCallerIdentity();
+              return { content: [{ type: "text" as const, text: "ok" }], details: {} };
+            },
+          },
+          markAgentToolExecutionUnavailable({
+            name: "github_search",
+            label: "GitHub search",
+            description: "search",
+            parameters: Type.Object({}),
+            execute: async () => ({
+              content: [{ type: "text" as const, text: "unavailable" }],
+              details: {},
+            }),
+          }),
+        ],
+        "/tmp/caller-tool-policy",
+      ),
     );
-    expect(payload.result?.isError).toBe(false);
-    expect(() => caller?.assertToolAllowed?.("bash")).not.toThrow();
-    expect(() => caller?.assertToolAllowed?.("exec")).toThrow(/not allowed/);
-    expect(() => caller?.assertToolAllowed?.("github_search")).toThrow(/not allowed/);
-  } finally {
-    admission.close();
-  }
-});
+    try {
+      const grant = mintMcpLoopbackClientGrant({
+        context: {
+          sessionKey: "agent:main:main",
+          agentId: "main",
+          senderIsOwner: true,
+          ...(toolName === "bash" ? { toolsAllow: ["bash", "github_search"] } : {}),
+        },
+        toolPolicyConfig: { session: { mainKey: "main" } },
+        runtimeOwnerToken: runtime().ownerToken,
+        admittedRunContext: await admission.admit("gateway", `gateway-${runId}`),
+      });
+      const captureKey = `capture-caller-tool-policy-${toolName}`;
+      mcp.captureGrant(grant.token, captureKey, runtime().ownerToken);
+      const payload = await mcp.readOkMcpPayload(
+        await mcp.sendLoopbackToolCall({
+          token: grant.token,
+          name: toolName,
+          headers: { "x-openclaw-cli-capture-key": captureKey },
+        }),
+      );
+      expect(payload.result?.isError).toBe(false);
+      expect(caller?.assertToolAllowed).toBeTypeOf("function");
+      expect(() => caller?.assertToolAllowed?.(toolName)).not.toThrow();
+      expect(() => caller?.assertToolAllowed?.("exec")).toThrow(/not allowed/);
+      expect(() => caller?.assertToolAllowed?.("github_search")).toThrow(/not allowed/);
+    } finally {
+      admission.close();
+    }
+  },
+);

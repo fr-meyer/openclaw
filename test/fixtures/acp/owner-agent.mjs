@@ -12,6 +12,7 @@ import { agent, methods, ndJsonStream, PROTOCOL_VERSION } from "@agentclientprot
 const directory = process.argv[2];
 const modelControls = process.argv.slice(3).includes("--model-controls");
 const loadSession = !process.argv.slice(3).includes("--no-session-load");
+const httpMcp = process.argv.slice(3).includes("--http-mcp");
 const holdModeControl = process.argv.slice(3).includes("--hold-mode-control");
 const holdNewSession = process.argv.slice(3).includes("--hold-new-session");
 const holdPromptReply = process.argv.slice(3).includes("--hold-prompt-reply");
@@ -101,6 +102,7 @@ agent()
       loadSession,
       sessionCapabilities: { close: {} },
       ...(imagePrompts ? { promptCapabilities: { image: true } } : {}),
+      ...(httpMcp ? { mcpCapabilities: { http: true } } : {}),
     },
     authMethods: [],
   }))

@@ -447,8 +447,10 @@ describe("direct embedded retry lifecycle", () => {
             expect.arrayContaining([expect.objectContaining({ text: "Recovered reply" })]),
           );
         } else {
-          expect(result.payloads).toEqual(
-            expect.arrayContaining([expect.objectContaining({ isError: true })]),
+          expect(result.meta.stopReason).toBe("error");
+          expect(result.payloads).toEqual([expect.objectContaining({ isError: true })]);
+          expect(result.payloads).not.toContainEqual(
+            expect.objectContaining({ text: "Recovered reply" }),
           );
         }
         for (const [attempt] of mockedRunEmbeddedAttempt.mock.calls.slice(1)) {

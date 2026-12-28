@@ -806,6 +806,8 @@ extension OpenClawChatViewModel {
     }
 
     func advanceSessionGeneration() {
+        self.pendingCachedSelection?.task.cancel()
+        self.pendingCachedSelection = nil
         self.cancelHistoryInvalidationRefresh()
         self.cancelTranscriptCacheRead()
         self.sessionGeneration &+= 1
