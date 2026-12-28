@@ -24,7 +24,10 @@ vi.mock("../cli-runner/prepare-mcp.js", () => ({
   prepareCliMcpToolProjection: vi.fn(
     async (
       params: object,
-      { context, preparedSandbox }: {
+      {
+        context,
+        preparedSandbox,
+      }: {
         context: { excludedToolNames?: string[] };
         preparedSandbox?: unknown;
       },
