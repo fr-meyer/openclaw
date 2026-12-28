@@ -21,8 +21,16 @@ replacement for private-operation assessment.
 For the PR's **actual `main` base**, assessment accepts only the existing native
 upstream `.github/workflows/ci.yml` named `CI`, its exact run/attempt/check URL,
 current PR/head/base association, and current head or current synthetic merge
-commit. Every observed job must have completed without failure/cancellation;
-the exact bound check must succeed. This does not accept any arbitrary green
+commit. Supply the complete job inventory for one attempt. Each job must
+belong to that run, attempt, branch and commit. Every job must have completed
+without failure or cancellation. The unique `preflight`, `security-fast` and
+`openclaw/ci-gate` jobs must succeed. Bind the check ID to the last of these
+and require its successful lane and workflow revision checks. Partial reruns
+without all three jobs do not qualify. For offline main assessment, pass
+`--jobs` a JSON object containing the API's `total_count` and the combined
+`jobs` array from every page of the same attempt. A bare array has no count.
+The CI job and the Security Review commit status are separate records even
+when their names match. This does not accept any arbitrary green
 workflow or relabel historical image-producer attestations. This API currently
 accepts the native `pull_request` route, not arbitrary manual/scheduled runs.
 

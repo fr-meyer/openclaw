@@ -371,9 +371,16 @@ def assess_pullfrog(evidence, reviews, snapshot):
 
 def assess_native_ci(evidence, pr, run, jobs):
     """Exact native CI component; not review, merge or release acceptance."""
+    need(all(type(evidence["run"].get(key)) is int and evidence["run"][key] > 0
+             for key in ("runId", "attempt", "checkRunId")), "invalid native CI identifiers")
+    need(type(run.get("id")) is int and type(run.get("run_attempt")) is int,
+         "invalid native CI run or attempt")
     need(run.get("id") == evidence["run"]["runId"] and run.get("run_attempt") == evidence["run"]["attempt"], "check run identity changed")
     need(run.get("event") == "pull_request" and run.get("conclusion") == "success", "PR check run is not successful")
-    need(run.get("repository", {}).get("full_name") == evidence["repository"], "check run repository changed")
+    need(evidence.get("repositoryId") == REPOSITORY_ID and
+         all(type(run.get(key)) is dict and run[key].get("id") == REPOSITORY_ID and
+             run[key].get("full_name") == evidence["repository"]
+             for key in ("repository", "head_repository")), "check run repository changed")
     need(run.get("head_branch") == evidence["headRef"], "check run branch changed")
     # PR runs may execute the current synthetic merge ref instead of the head.
     run_sha = run.get("head_sha")
@@ -383,10 +390,13 @@ def assess_native_ci(evidence, pr, run, jobs):
     need(type(associated) is list, "check run lacks PR association")
     matching_prs = [item for item in associated if type(item) is dict and
                     type(item.get("number")) is int and item["number"] == evidence["prNumber"]]
-    need(len(matching_prs) == 1 and type(matching_prs[0].get("head")) is dict and
-         type(matching_prs[0].get("base")) is dict and
-         matching_prs[0]["head"].get("sha") == evidence["headSha"] and
-         matching_prs[0]["base"].get("sha") == evidence["baseSha"],
+    need(len(matching_prs) == 1 and
+         all(type(matching_prs[0].get(side)) is dict and
+             matching_prs[0][side].get("sha") == evidence[side + "Sha"] and
+             matching_prs[0][side].get("ref") == ref and
+             type(matching_prs[0][side].get("repo")) is dict and
+             matching_prs[0][side]["repo"].get("id") == REPOSITORY_ID
+             for side, ref in (("head", evidence["headRef"]), ("base", evidence["target"]))),
          "check run PR/head/base association changed")
     need(run.get("path", "").split("@", 1)[0] == WORKFLOW and run.get("name") == "CI" and
          type(run.get("workflow_id")) is int and run["workflow_id"] > 0,
@@ -395,12 +405,40 @@ def assess_native_ci(evidence, pr, run, jobs):
          evidence["run"]["workflowSha"] in (evidence["headSha"], pr.get("merge_commit_sha")),
          "native CI workflow source differs from current head/merge commit")
     need(run.get("status") == "completed", "native CI run is incomplete")
-    need(type(jobs) is list and jobs and all(job.get("status") == "completed" and
+    need(type(jobs) is list and jobs and all(type(job) is dict and job.get("status") == "completed" and
          job.get("conclusion") in ("success", "skipped", "neutral") for job in jobs),
          "native CI jobs are failed, cancelled or incomplete")
-    expected_url = f"https://api.github.com/repos/{evidence['repository']}/check-runs/{evidence['run']['checkRunId']}"
-    matching = [job for job in jobs if job.get("check_run_url") == expected_url]
-    need(len(matching) == 1 and matching[0].get("conclusion") == "success", "exact PR check is not successful")
+    checks = f"https://api.github.com/repos/{evidence['repository']}/check-runs/"
+    job_ids, check_urls = set(), set()
+    for job in jobs:
+        job_id, url = job.get("id"), job.get("check_run_url")
+        need(type(job_id) is int and job_id > 0 and job_id not in job_ids and
+             isinstance(url, str) and re.fullmatch(re.escape(checks) + r"[1-9][0-9]*", url) and
+             url not in check_urls, "missing or duplicate native job or check identity")
+        need(type(job.get("run_id")) is int and job["run_id"] == run["id"] and
+             type(job.get("run_attempt")) is int and job["run_attempt"] == run["run_attempt"] and
+             job.get("head_sha") == run_sha and job.get("head_branch") == evidence["headRef"] and
+             job.get("workflow_name") == run["name"], "native job belongs to another execution")
+        job_ids.add(job_id)
+        check_urls.add(url)
+
+    def successful_job(name):
+        selected = [job for job in jobs if job.get("name") == name]
+        need(len(selected) == 1 and selected[0]["conclusion"] == "success",
+             "expected one successful native job: " + name)
+        return selected[0]
+
+    successful_job("preflight")
+    successful_job("security-fast")
+    gate = successful_job("openclaw/ci-gate")
+    need(gate["check_run_url"] == checks + str(evidence["run"]["checkRunId"]),
+         "exact PR check must be openclaw/ci-gate")
+    steps = gate.get("steps")
+    need(type(steps) is list and all(type(step) is dict for step in steps), "missing CI gate steps")
+    for name in ("Verify selected CI lanes", "Confirm validated workflow revision"):
+        proof = [step for step in steps if step.get("name") == name]
+        need(len(proof) == 1 and proof[0].get("status") == "completed" and
+             proof[0].get("conclusion") == "success", "CI gate lacks full validation: " + name)
     return {"required": True, "workflow": WORKFLOW, "runId": run["id"],
             "attempt": run["run_attempt"], "checkRunId": evidence["run"]["checkRunId"]}
 
@@ -531,14 +569,34 @@ def fetch_pullfrog_threads(number, read_graphql, deadline):
 
 def pages(fetch, path, key=None):
     collected = []
+    total = None
     for page in range(1, 11):
         result = fetch(f"{path}?per_page=100&page={page}")
+        need(key is None or type(result) is dict, "invalid GitHub collection")
         entries = result.get(key) if key else result
-        need(type(entries) is list, "invalid GitHub page")
+        need(type(entries) is list and len(entries) <= 100, "invalid GitHub page")
         collected.extend(entries)
+        if key == "jobs":
+            count = result.get("total_count")
+            need(type(count) is int and len(collected) <= count <= 1000 and
+                 (total is None or total == count), "native job count changed or invalid")
+            total = count
+            if len(collected) == total:
+                return collected
+            need(len(entries) == 100, "incomplete native job inventory")
         if len(entries) < 100:
             return collected
     raise Refusal("GitHub result exceeds ten-page bound")
+
+
+def offline_jobs(evidence, snapshot):
+    if evidence.get("target") != "main":
+        return []
+    need(type(snapshot) is dict and type(snapshot.get("jobs")) is list and
+         type(snapshot.get("total_count")) is int and
+         0 < snapshot["total_count"] == len(snapshot["jobs"]) <= 1000,
+         "offline assessment requires a complete, counted job snapshot")
+    return snapshot["jobs"]
 
 
 def assess_live(evidence, fetch=fetch_public_json, read_graphql=None):
@@ -667,7 +725,7 @@ def cli():
         run = json.loads(args.run.read_text()) if args.run else {}
         value = assess_current(evidence, json.loads(args.pr.read_text()),
                                json.loads(args.reviews.read_text()), run,
-                               jobs.get("jobs", jobs) if isinstance(jobs, dict) else jobs,
+                               offline_jobs(evidence, jobs),
                                json.loads(args.dependencies.read_text()) if args.dependencies else (),
                                json.loads(args.pullfrog.read_text()) if args.pullfrog else None)
     output = json.dumps(value, indent=2, sort_keys=True) + "\n"
