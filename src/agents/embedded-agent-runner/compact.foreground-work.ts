@@ -23,6 +23,7 @@ import { resolveGlobalLane } from "./lanes.js";
 import { log } from "./logger.js";
 import type { EmbeddedAgentCompactResult } from "./types.js";
 
+/** Both compaction runtimes cancel pending queue admission before releasing their writer. */
 export function enqueueCompactionInLanes<T>(
   params: Pick<
     CompactEmbeddedAgentSessionParams,
@@ -74,6 +75,7 @@ export function enqueueCompactionInLanes<T>(
   }
 }
 
+/** A timeout can return a result while the exact turn still owns raw work and disposal. */
 export async function withQueuedCompactionTurn(
   admission: SessionTurnAdmission,
   run: (
@@ -102,6 +104,7 @@ export async function withQueuedCompactionTurn(
         }
         throw error;
       } finally {
+        // Standalone callers may get a result early, but this turn retains raw work.
         await AsyncWorkScope.runWhenAllIdle(
           () => [work],
           () => work.drain(),
@@ -113,6 +116,7 @@ export async function withQueuedCompactionTurn(
   return await result.promise;
 }
 
+/** Keeps physical cleanup separate from the compaction result and transcript fences. */
 export async function runForegroundCompactionWork(
   run: (owner: {
     adoptLease: (lease: PreparedModelRuntimeLease) => ContextEngineMaintenanceResources;
@@ -164,6 +168,7 @@ export async function runForegroundCompactionWork(
               return {
                 closeFactoryWork,
                 release: async () => {
+                  // Fast maintenance still shares any admitted foreground preparation tails.
                   await closeForegroundWork();
                   await acquired[Symbol.asyncDispose]();
                 },
@@ -191,6 +196,7 @@ export async function runForegroundCompactionWork(
       try {
         await closeForegroundWork();
         if (!engineTransferred) {
+          // Factory services can need their disposer to start before their signal closes.
           const disposal = factoryContext(() =>
             factoryWork.track(async () => {
               try {

@@ -1,3 +1,4 @@
+// Web tool runtime-context tests cover late-bound config snapshots and provider selection.
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { resolveWebToolRuntimeContext } from "./web-tool-runtime-context.js";
 

@@ -15,6 +15,8 @@ import { resolveAgentHarnessPolicy } from "./harness/policy.js";
 import { splitTrailingAuthProfile } from "./model-ref-profile.js";
 import { resolveModelRuntimePolicy } from "./model-runtime-policy.js";
 
+// Harness runtime discovery feeds plugin preloading/setup. Only plugin runtimes
+// are selectable here; built-in OpenClaw/default runtime ids are excluded.
 function isSelectablePluginRuntime(runtime: string | undefined): runtime is string {
   return (
     Boolean(runtime) && !isDefaultAgentRuntimeId(runtime) && runtime !== OPENCLAW_AGENT_RUNTIME_ID
@@ -44,6 +46,7 @@ export function resolveConfiguredModelHarnessRuntime(params: {
     modelId: parsed.modelId,
     agentId: params.agentId,
   };
+  // Match preferences on the model while retaining the profile for implicit routing.
   const configured = resolveModelRuntimePolicy({
     ...policyParams,
     modelId: policyModel.modelId,
@@ -121,14 +124,20 @@ function pushConfiguredModelRuntimeIds(
   }
 }
 
+/** Options for collecting configured agent harness runtimes. */
 export type ConfiguredAgentHarnessRuntimeOptions = {
   includeImplicitRuntimePreferences?: boolean;
 };
 
+/** Lists configured plugin harness runtime ids referenced by agent/model config. */
 export function collectConfiguredAgentHarnessRuntimes(
   config: OpenClawConfig,
   options: ConfiguredAgentHarnessRuntimeOptions = {},
 ): string[] {
+  // Roster facts are memoized for the whole batch: per-reference policy
+  // resolution otherwise re-projects the roster O(agents × models) times,
+  // which blocks the event loop on large fleets. The batch is a
+  // pure read of config.
   return withAgentRosterFactsBatch(config, () => {
     const runtimes = new Set<string>();
     const includeImplicitRuntimePreferences = options.includeImplicitRuntimePreferences ?? true;

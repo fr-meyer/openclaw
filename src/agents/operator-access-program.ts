@@ -9,6 +9,7 @@ type OperatorModelExecutionPolicy = Pick<AdmittedRunOperatorAuthority, "modelPol
   rolePolicy?: AccessRolePolicy;
 };
 
+/** Admin authority includes execution capabilities unless the role sets an explicit ceiling. */
 export function isOperatorAccessProgramAllowed(
   authority: Pick<OperatorModelExecutionPolicy, "scopes" | "rolePolicy"> | undefined,
   program: CyberAccessProgram | undefined,
@@ -28,6 +29,7 @@ export function resolvePermittedOperatorCyberAccessPrograms(
   );
 }
 
+/** Native dispatch must retain exact policy checks for model or Access restrictions. */
 export function requiresOperatorModelExecutionPolicy(
   authority: OperatorModelExecutionPolicy | undefined,
 ): boolean {
@@ -38,7 +40,9 @@ export function requiresOperatorModelExecutionPolicy(
   );
 }
 
+/** Built-in execution is checked by its host identity; plugin selections need exact enforcement. */
 export function resolveAgentHarnessOperatorPolicyError(
+  // Runtime types consume this policy leaf; accept only their capability contract.
   harness: { id: string; nativeModelPolicySupport?: "exact" } | undefined,
   authority: OperatorModelExecutionPolicy | undefined,
 ): string | undefined {

@@ -38,6 +38,7 @@ export function resolveSessionSkillResourceMounts(): ResourceContext["mounts"] |
   return context?.mounts;
 }
 
+/** Only the placement carrying this turn's exact delivery may consume its catalog. */
 export function resolveSessionSkillResourceCatalog(mounts?: ResourceContext["mounts"]) {
   const context = resources.getStore();
   if (!context || mounts !== context.mounts) {

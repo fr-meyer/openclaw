@@ -35,6 +35,7 @@ type ActiveExecution = {
   stop: () => Promise<void>;
 };
 
+// This is a projection of live custody owners, never recovery or execution authority.
 const active = new Map<string, ActiveExecution>();
 
 function expected(record: SandboxPersistentExecRecord): SandboxPersistentExecExpected {
@@ -88,10 +89,13 @@ async function settleWorkspace(store: Store, record: SandboxPersistentExecRecord
       await assertWorkspace();
     },
   );
+  // The exact child is extinct. Retain its cleanup receipt until checkpointing,
+  // sibling runtime resume, and projection lease settlement have all completed.
   await assertWorkspace();
   await removeConfirmed(store, record, { requireWorkspaceBinding: true });
 }
 
+/** Dead-controller recovery only stops the original process; it cannot resume execution. */
 async function recoverRecord(
   store: Store,
   previous: SandboxPersistentExecRecord,
@@ -146,6 +150,7 @@ export async function hasSandboxPersistentExecCustody(params: {
   );
 }
 
+/** Reconcile inert allocations whose controller died before publishing the Docker response. */
 export async function recoverSandboxPersistentExecOrphans(entries: SandboxRegistryEntry[]) {
   const store = createSandboxPersistentExecStore();
   await recoverOrphanContainers(store, await store.list(), entries);
@@ -170,6 +175,8 @@ async function recoverOrphanContainers(
   }
   for (const target of targets.values()) {
     for (const receipt of await listDockerPersistentExecContainers(target, store.custodyScope)) {
+      // Reservation precedes allocation. A fresh read protects another live controller;
+      // a late response after deleted custody cannot ever pass durable START admission.
       const current = await store.list();
       store.assertCurrent();
       if (!current.some((record) => record.attemptId === receipt.attemptId)) {
@@ -179,6 +186,7 @@ async function recoverOrphanContainers(
   }
 }
 
+/** Called before taking a workspace settlement lease; ordinary checkpoints keep streams alive. */
 export async function settleSandboxPersistentExecsForRetirement(params: {
   containerName: string;
   containerId?: string;
@@ -200,6 +208,7 @@ export async function settleSandboxPersistentExecsForRetirement(params: {
     containerName: params.containerName,
     containerId: params.containerId,
   });
+  // Failed local settlement may include a workspace checkpoint failure even after extinction.
   const failures = stopped.filter(
     (result): result is PromiseRejectedResult => result.status === "rejected",
   );
@@ -218,6 +227,7 @@ export async function settleSandboxPersistentExecsForRetirement(params: {
   return { unresolved, localOwnerKeys };
 }
 
+/** One owner holds container custody, current authority, and workspace finalization per attempt. */
 export function createSandboxPersistentExecOwner(params: { scheduler: GatewayScheduler }) {
   let retainedStore: Store | undefined;
   const storeForOwner = () => (retainedStore ??= createSandboxPersistentExecStore());
@@ -313,7 +323,10 @@ export function createSandboxPersistentExecOwner(params: { scheduler: GatewaySch
           return settlement;
         }
         settlement = (async () => {
+          // Cancellation fences admission immediately, then joins preparation before
+          // changing its durable receipt. A late prepare cannot publish after cleanup.
           await initialization.promise;
+          // Join any current-authority check before terminal cleanup.
           await authorityCheckFlight?.catch(() => {});
           if (!record) {
             return;
@@ -406,6 +419,7 @@ export function createSandboxPersistentExecOwner(params: { scheduler: GatewaySch
                 scheduleAuthorityCheck();
               }
             } catch {
+              // Clearing the flight before settlement avoids joining this callback itself.
               authorityCheckFlight = undefined;
               await settle();
             } finally {

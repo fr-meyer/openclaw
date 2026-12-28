@@ -1,3 +1,4 @@
+/** Repairs persisted provider replay state after provider-confirmed rejection. */
 import { emitSessionTranscriptUpdate } from "../../sessions/transcript-events.js";
 import type { AgentMessage } from "../runtime/index.js";
 import { log } from "./logger.js";

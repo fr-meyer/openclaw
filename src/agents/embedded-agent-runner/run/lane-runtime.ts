@@ -10,6 +10,8 @@ export const EMBEDDED_RUN_LANE_TIMEOUT_GRACE_MS = 30_000;
 
 export function resolveEmbeddedRunLaneTimeoutMs(timeoutMs: number): number {
   const defaultLaneTimeoutMs = DEFAULT_AGENT_TIMEOUT_MS + EMBEDDED_RUN_LANE_TIMEOUT_GRACE_MS;
+  // "No timeout" resolves to the timer-safe MAX_TIMER sentinel upstream.
+  // This is the preflight/legacy idle backstop; a runtime deadline handoff replaces it.
   if (!Number.isFinite(timeoutMs) || timeoutMs <= 0 || timeoutMs >= MAX_TIMER_TIMEOUT_MS) {
     return defaultLaneTimeoutMs;
   }
@@ -32,6 +34,8 @@ export function resolveEmbeddedRunSessionLanePolicy(
       : ["cron", "memory", "overflow"].includes(trigger ?? "")
         ? "background"
         : "normal";
+  // Inter-session work must yield to humans without losing already-admitted
+  // user work when the Gateway lifecycle rotates while it waits.
   return {
     priority: inputProvenance?.kind === "inter_session" ? "background" : triggerPriority,
     canResumeAcrossRotation: triggerPriority === "foreground",

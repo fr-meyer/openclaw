@@ -55,6 +55,7 @@ export function createCliProfileResolutionError(
   };
 }
 
+/** Typed terminal fact for a selected profile that fails before CLI spawn. */
 export class CliAuthProfilePreparationError extends FailoverError {
   declare readonly profileId: string;
   declare readonly provider: string;

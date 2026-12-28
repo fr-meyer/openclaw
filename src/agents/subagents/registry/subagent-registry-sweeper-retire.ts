@@ -44,6 +44,7 @@ export async function retireSupersededSubagentRun(params: {
       transcriptTarget?.expectedWriterRunId &&
     params.isCurrent?.(current) !== false;
   const admitted = params.runs.get(params.runId);
+  // Supersession survives retirement of the successor while external cleanup awaits.
   const superseded =
     admitted &&
     (admitted.killReconciliation?.supersededAt !== undefined ||

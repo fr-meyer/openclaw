@@ -1,5 +1,6 @@
 import type { Skill } from "../../skills/loading/session.js";
 
+/** Prompt metadata exposed to before_agent_start extensions. */
 export interface BuildSystemPromptOptions {
   customPrompt?: string;
   selectedTools?: string[];

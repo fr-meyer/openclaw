@@ -43,6 +43,7 @@ export function projectCliBackendLifecycleEvent(
   if (event.phase === "start") {
     return { phase: "start" };
   }
+  // Copy only the contract fields; this delta is published verbatim on the agent event.
   return {
     phase: "end",
     completed: event.completed,

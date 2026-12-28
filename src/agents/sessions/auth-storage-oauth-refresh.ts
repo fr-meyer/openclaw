@@ -93,6 +93,7 @@ export async function refreshAuthStorageOAuthCredential(params: {
         }
         return { result: authoritative };
       });
+      // Backend completion captures credential sources before runtime publication.
       params.commit(current);
     },
     refresh: async (credential, data) => {

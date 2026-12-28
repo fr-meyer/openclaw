@@ -1,3 +1,4 @@
+/** Complete provider model fixtures with typed scenario overrides. */
 import type { Api, Model } from "openclaw/plugin-sdk/llm";
 
 type FixtureModel<TApi extends Api> = Omit<Model<TApi>, "headers"> & {
@@ -8,7 +9,9 @@ type ProviderModelFixture<TApi extends Api> = Partial<
   Omit<Model<TApi>, "id" | "provider" | "api" | "baseUrl">
 > &
   Pick<Model<TApi>, "id" | "provider" | "baseUrl"> & {
+    /** Transport aliases intentionally exercise normalization before the canonical API is restored. */
     api: string;
+    /** Guarded transport accepts this provider metadata extension before SDK normalization. */
     requestTimeoutMs?: number;
   };
 

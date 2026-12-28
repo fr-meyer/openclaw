@@ -115,6 +115,7 @@ function assertAuthorizationChallenge(storeKey: string, value: unknown): void {
   }
 }
 
+/** Parse a canonical row without discarding SDK extension fields. */
 export function parseMcpOAuthStoreJson(storeKey: string, raw: string): McpOAuthStore {
   let value: unknown;
   try {
@@ -260,6 +261,7 @@ export function readMcpOAuthStatusesInDatabase(
       .where("store_key", "in", sqliteStringSet(storeKeys)),
   ).rows;
   const rowsByKey = new Map(rows.map((row) => [row.store_key, row]));
+  // Decode in caller order so a corrupt row reports the same first failing principal.
   return storeKeys.map((storeKey) =>
     projectMcpOAuthCredentialsStatus(storeFromRow(storeKey, rowsByKey.get(toUSVString(storeKey))), {
       includeRecheck: true,

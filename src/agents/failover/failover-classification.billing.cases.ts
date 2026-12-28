@@ -45,6 +45,7 @@ export const billingCases = [
     expected: reason("billing"),
   },
   {
+    // xAI hook corpus.
     id: "xai-403-spending-limit",
     source: "extensions/xai/index.test.ts",
     signal: {

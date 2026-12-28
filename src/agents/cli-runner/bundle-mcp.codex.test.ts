@@ -138,6 +138,7 @@ describe("Codex app-server MCP projection of plugin bundle servers", () => {
       sessionId,
     );
     expect(Object.keys(patch?.mcp_servers ?? {}).toSorted()).toEqual(["docs", "tracker"]);
+    // A single-client bundle server must stay free for Codex's own connection.
     const catalog = peekSessionMcpRuntime({ sessionId })?.peekCatalog();
     expect([...new Set(catalog?.tools.map((tool) => tool.serverName))]).toEqual(["docs"]);
   });

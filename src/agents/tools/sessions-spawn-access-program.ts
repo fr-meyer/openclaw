@@ -16,6 +16,7 @@ export const SESSIONS_SPAWN_CYBER_ACCESS_PROGRAM_SCHEMA = optionalStringEnum(
   },
 );
 
+/** Strict tool schemas send null for omitted optionals; null keeps inheritance. */
 export function readSessionsSpawnCyberAccessProgram(
   params: Record<PropertyKey, unknown>,
   runtime: "subagent" | "acp",

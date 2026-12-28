@@ -90,6 +90,7 @@ describe("provider normalization through catalog planning", () => {
 
     const published = await publish(providers, { agentDir });
 
+    // Exact authored rows beat aliases; the first exact row keeps its configured details.
     expect(published.providers?.google?.models).toEqual([expected]);
     expect(published.providers?.google?.apiKey).toBe("GOOGLE_API_KEY");
 
@@ -143,6 +144,7 @@ describe("provider normalization through catalog planning", () => {
       }),
     };
     const published = await publish(providers);
+    // Env refs persist the env-name marker; non-env refs collapse to a non-secret sentinel.
     expect(published.providers?.openai?.headers).toEqual({
       Authorization: "secretref-env:OPENAI_HEADER_TOKEN",
       "X-Tenant-Token": NON_ENV_SECRETREF_MARKER,

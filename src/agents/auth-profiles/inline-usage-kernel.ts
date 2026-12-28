@@ -46,6 +46,7 @@ export type InlineAuthFailureOperations = AuthProfileAuthorizationOperations &
     "authProfiles.usage": { input: AuthProfileUsageInput; output: AuthProfileUsageResult };
   };
 
+/** The admitted agent transaction owns the fresh read, health reduction, and durable cells. */
 export function recordInlineAuthFailureInDatabase(
   database: EngineConnection,
   databasePath: string,
@@ -70,6 +71,8 @@ export function recordInlineAuthFailureInDatabase(
     throw new AuthProfileStoreUnreadableError(databasePath);
   }
   const store = loaded ?? { version: AUTH_STORE_VERSION, profiles: {} };
+  // The bounded CLI auth scope supplies its captured shared read-through facts.
+  // Persist only state that the existing local-save owner retains.
   const inheritedUsageStats = Object.fromEntries(
     Object.entries(input.inheritedUsageStats ?? {}).filter(
       ([profileId]) => store.profiles[profileId] || profileId.startsWith("inline-api-key:"),
@@ -91,6 +94,8 @@ export function recordInlineAuthFailureInDatabase(
     store,
     selectionProfiles: store.profiles,
   });
+  // A state row needs the same empty credential-store anchor as ordinary auth saves.
+  // Existing credential bytes belong to credential mutations, not usage bookkeeping.
   if (credentials.status === "missing") {
     writeAuthProfileJsonCell(database, "store", "agent", {
       version: AUTH_STORE_VERSION,

@@ -1,3 +1,5 @@
+// Sandbox user fallback tests cover docker.user resolution from explicit config
+// or workspace ownership.
 import { describe, expect, it, vi } from "vitest";
 import { resolveSandboxDockerUser } from "./docker-user.js";
 import type { SandboxDockerConfig } from "./types.js";

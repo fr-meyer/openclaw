@@ -41,6 +41,7 @@ function countCompletedLines(text: string): number {
   return count;
 }
 
+/** Counts only newline-terminated content so partial streamed JSON never guesses a line. */
 export function countStreamingFileMutationLines(
   kind: FileMutationToolName,
   args: Record<string, unknown>,
@@ -94,6 +95,7 @@ function readCodexChangeDelta(args: Record<string, unknown>): FileMutationDelta 
   return files.length > 0 ? { files, added, removed } : undefined;
 }
 
+/** Reads complete tool arguments using task-fold line semantics. */
 export function readCompletedFileMutationDelta(
   kind: FileMutationToolName,
   args: Record<string, unknown>,

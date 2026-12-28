@@ -1,3 +1,4 @@
+// Verifies OpenAI-compatible streaming payloads, failures, and transport wrapping.
 import type { MutableAssistantOutput } from "@openclaw/ai/transports";
 import type { Api, Model } from "openclaw/plugin-sdk/llm";
 import { testing } from "./openai-transport-stream.test-support.js";
@@ -92,6 +93,7 @@ export function createAzureResponsesModel(): Model<"azure-openai-responses"> {
 }
 
 export function neverYieldsStream(): AsyncIterable<unknown> {
+  // Simulates an HTTP stream that opened but never delivered the first SSE event.
   return {
     [Symbol.asyncIterator]() {
       return {

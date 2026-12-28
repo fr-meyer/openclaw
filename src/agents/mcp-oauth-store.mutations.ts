@@ -67,6 +67,7 @@ function applyMcpOAuthAuthorizationChallenge(
   return next;
 }
 
+/** Apply an SDK or flow operation to the authoritative transaction snapshot. */
 export function applyMcpOAuthMutation(
   store: McpOAuthStore,
   mutation: McpOAuthMutation,

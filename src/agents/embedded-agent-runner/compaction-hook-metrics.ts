@@ -1,3 +1,4 @@
+/** Effect-free compaction accounting, shared with worker-local replay preparation. */
 import type { AgentMessage } from "../runtime/index.js";
 import type { CompactionRequestBudget } from "../sessions/compaction/preparation.types.js";
 import { estimateCompactedRequestTokens } from "../sessions/compaction/request-budget.js";
@@ -18,6 +19,7 @@ function estimateCompactionMessageTokens(
   }
 }
 
+/** Builds before-hook metrics while tolerating providers that cannot estimate all messages. */
 export function buildBeforeCompactionHookMetrics(params: {
   originalMessages: AgentMessage[];
   currentMessages: AgentMessage[];
@@ -37,6 +39,7 @@ export function buildBeforeCompactionHookMetrics(params: {
   };
 }
 
+/** Estimates compacted-session token count and rejects impossible growth from stale estimates. */
 export function estimateTokensAfterCompaction(
   params: {
     observedTokenCount?: number;

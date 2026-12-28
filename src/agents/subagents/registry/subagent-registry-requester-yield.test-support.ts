@@ -8,6 +8,7 @@ import {
 import { saveSubagentRegistryChangesToSqlite } from "./subagent-registry-state.fixture.test-support.js";
 import type { SubagentRunRecord } from "./subagent-registry.types.js";
 
+/** Seed SQLite, then exercise the real single-write transfer and admitted worker mutation owners. */
 export function createRequesterInitialTransferFixture(
   runs: Map<string, SubagentRunRecord>,
   beforeWrite?: (...runIds: string[]) => void,
@@ -33,6 +34,7 @@ export function createRequesterInitialTransferFixture(
   };
 }
 
+/** Mirrors the lifecycle controller: prepare requester cron authority, mark, then release. */
 export async function markRequesterTurnYieldedWithAuthority(
   params: Omit<Parameters<typeof markRequesterTurnYieldedInRuns>[0], "preparedAuthority">,
 ): Promise<number> {

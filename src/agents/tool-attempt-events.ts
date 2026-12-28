@@ -82,6 +82,7 @@ function classifyResultOutcome(
     return "blocked";
   }
   if (name === "exec") {
+    // Pending approvals, backgrounded commands, and indeterminate node outcomes are not complete.
     const status = readToolResultStatus(result);
     if (
       status === "approval-pending" ||

@@ -1,3 +1,4 @@
+// Live-sweeps discovered model profiles with optional provider/model filters and probes.
 import { writeSync } from "node:fs";
 import { defaultApiRegistry } from "@openclaw/ai/internal/runtime";
 import { prepareModelForSimpleCompletion } from "@openclaw/ai/transports";
@@ -130,6 +131,7 @@ type OllamaRuntimeApi = {
 
 const describeLive = LIVE ? describe : describe.skip;
 
+/** Keep direct transport inputs and plugin runtime readers on the same sweep config. */
 function useLiveCompletionConfig(config: OpenClawConfig): Disposable {
   const runtimeConfig = useLiveTestRuntimeConfig(config);
   activeLiveCompletionConfig = config;
@@ -165,6 +167,7 @@ function parseCsvFilter(raw?: string): Set<string> | null {
 function parseExplicitLiveModelRefs(
   filter: Set<string> | null,
 ): Array<{ provider: string; id: string }> {
+  // Explicit refs use provider/model syntax; bare provider filters are handled elsewhere.
   if (!filter) {
     return [];
   }
@@ -262,6 +265,7 @@ async function ensureLiveProviderApisRegistered(params: {
   config: OpenClawConfig;
   providers: readonly string[] | undefined;
 }): Promise<void> {
+  // Ollama Cloud models share the plugin's "ollama" API transport.
   if (
     !params.providers?.some((provider) => {
       const id = normalizeProviderId(provider);
@@ -270,6 +274,8 @@ async function ensureLiveProviderApisRegistered(params: {
   ) {
     return;
   }
+  // Live Vitest setup installs a stub plugin registry for channel tests; direct
+  // model probes still need the public Ollama runtime registered in-process.
   const runtimeApiUrl = new URL("../../extensions/ollama/runtime-api.ts", import.meta.url).href;
   const { createConfiguredOllamaStreamFn } = (await import(
     /* @vite-ignore */ runtimeApiUrl
@@ -1237,6 +1243,8 @@ async function completeOkWithRetry(params: {
   if (first.text.length > 0) {
     return first;
   }
+  // Some providers (for example Moonshot Kimi and MiniMax M2.5) may emit
+  // reasoning blocks first and only return text once token budget is higher.
   return await runOnce(256);
 }
 
@@ -1710,6 +1718,7 @@ describeLive("live models (profile keys)", () => {
               : undefined;
           const apiKey = anthropicApiKey ?? requireApiKey(apiKeyInfo, model.provider);
           try {
+            // Special regression: OpenAI requires replayed `reasoning` items for tool-only turns.
             if (
               model.provider === "openai" &&
               model.api === "openai-responses" &&
@@ -1749,6 +1758,8 @@ describeLive("live models (profile keys)", () => {
                 .join(" ")
                 .trim();
 
+              // Occasional flake: model answers in text instead of tool call (or adds text).
+              // Retry a couple times with a stronger instruction so we still exercise the tool-only replay path.
               for (let i = 0; i < 2 && (!toolCall || firstText.length > 0); i += 1) {
                 firstUserContent =
                   "Call the tool `noop` with {}. IMPORTANT: respond ONLY with the tool call; no other text.";
@@ -1814,6 +1825,7 @@ describeLive("live models (profile keys)", () => {
                 {
                   apiKey,
                   reasoning: resolveLiveTestReasoning(model),
+                  // Headroom: reasoning summary can consume most of the output budget.
                   maxTokens: 256,
                 },
                 perModelTimeoutMs,

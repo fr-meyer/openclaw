@@ -15,6 +15,7 @@ export type SandboxPersistentExecPhase =
   | "stopped";
 
 export type SandboxPersistentExecReservation = {
+  /** Stable across source replacement; unresolved custody prevents a second launch. */
   ownerKey: string;
   sourceIdentity: string;
   attemptId: string;

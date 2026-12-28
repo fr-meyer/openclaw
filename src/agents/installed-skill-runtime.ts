@@ -13,6 +13,7 @@ import type { SandboxContext } from "./sandbox/types.js";
 import { resolveSessionSkillResourceCatalog } from "./session-placement-skill-resources.js";
 import { getAgentWorkspaceAccess, WorkspaceAccessUnavailableError } from "./workspace-access.js";
 
+/** Bind already-admitted identities to the filesystem owner for this attempt. */
 export function prepareInstalledSkillCatalog(params: {
   snapshot: SkillSnapshot | undefined;
   workspaceDir: string;
@@ -45,6 +46,7 @@ export function prepareInstalledSkillCatalog(params: {
       (skill) =>
         !skill.disableModelInvocation &&
         (!fallback || fallback.has(skill.name)) &&
+        // Legacy snapshots cannot identify renamed secret owners reliably.
         (!unavailableOwners || keys.get(skill.name) !== undefined) &&
         !isSkillSecretOwnerUnavailable(keys.get(skill.name) ?? skill.name),
     )
@@ -99,6 +101,8 @@ export function prepareInstalledSkillCatalog(params: {
           params.assertCurrent?.();
           return content;
         };
+        // This resource owner supports whole reads only. Its document bridge
+        // is not a substitute for bounded skill-resource authority.
       }
       const resourceRoot =
         !sandbox?.enabled &&
@@ -108,6 +112,7 @@ export function prepareInstalledSkillCatalog(params: {
         path.isAbsolute(skill.filePath)
           ? prepareSkillResourceRoot(path.dirname(skill.filePath), skill.resourceRootIdentity)
           : undefined;
+      // Missing admission must not create an unhandled rejection before a companion read.
       void resourceRoot?.catch(() => undefined);
       const contentHash =
         sandbox?.enabled && typeof deliveredContent === "string"

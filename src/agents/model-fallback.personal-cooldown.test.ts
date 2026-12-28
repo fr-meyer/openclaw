@@ -164,6 +164,7 @@ describe("personal account fallback cooldown summaries", () => {
               });
             },
           }).catch((error: unknown) => error);
+          // The enforced model-wide reset stays the last matching expiry.
           expect(err).toMatchObject({ reason: "rate_limit", rateLimitResetAt: last });
           const text = buildKnownAgentRunFailureReplyPayload({
             err,

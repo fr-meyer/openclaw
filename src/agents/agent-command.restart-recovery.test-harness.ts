@@ -130,6 +130,7 @@ export function registerAgentCommandRecoveryCases(
         return { deliverySucceeded: true };
       });
       await agentCommand({ message: "hello", to: "+1234567890", sessionKey: scope.sessionKey });
+      // Replaying the same turn must not count its usage twice.
       await transcript.persistCliTurnTranscript(
         expectDefined(persistedParams, "CLI turn parameters"),
       );

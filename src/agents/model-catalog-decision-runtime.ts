@@ -10,6 +10,7 @@ import type { ModelAuthAvailabilityEvaluation } from "./model-auth-availability.
 import type { ModelCatalogEntry } from "./model-catalog.types.js";
 import type { AgentRuntimePolicyScope } from "./model-runtime-policy.js";
 
+/** Public runtime and thinking consume this same route/account decision. */
 export function resolveCatalogDecisionRuntime(
   params: {
     cfg: OpenClawConfig;
@@ -67,6 +68,8 @@ export function resolveCatalogDecisionRuntime(
             (policy.runtime === "auto" ? "openclaw" : policy.runtime),
         };
       })();
+  // Route projection must retain the native owner that supplied availability. Recomputing
+  // implicit policy from its API-key route alone would relabel that owner as OpenClaw.
   const runtime =
     selected.policy.runtimeSource === "implicit" &&
     !selected.policy.forcedByEnvironment &&

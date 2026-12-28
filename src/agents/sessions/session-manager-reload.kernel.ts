@@ -1,3 +1,4 @@
+// Borrowed native reads do not hydrate or acquire host session managers.
 import { readSessionTranscriptBoundedActiveContextCore } from "../../config/sessions/session-accessor.sqlite-active-context.js";
 import {
   inspectTranscriptEventsSync,

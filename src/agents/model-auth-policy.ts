@@ -5,6 +5,7 @@ import type {
 import { resolveProviderModelPolicySurface } from "../plugins/provider-model-routes.js";
 import { resolveProviderModelRouteAuthRequirement } from "./provider-model-route-auth.js";
 
+/** Credential renewal and inference authorization are independent provider contracts. */
 export function resolveProviderModelAuthPolicy(
   context: ProviderModelAuthPolicyContext,
 ): ProviderModelAuthPolicy {

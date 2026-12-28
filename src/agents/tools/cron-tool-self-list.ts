@@ -39,6 +39,7 @@ export async function listCronSelfJob(params: {
   requestPage: (params: { limit: number; offset: number }) => Promise<unknown>;
 }): Promise<unknown> {
   let offset = 0;
+  // Concurrent inventory edits are best effort; a repeated list reads their new positions.
   for (let pageNumber = 0; pageNumber < CRON_SELF_LIST_MAX_PAGES; pageNumber += 1) {
     const page = readCanonicalCronListPage(
       await params.requestPage({ limit: params.pageSize, offset }),

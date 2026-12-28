@@ -22,6 +22,7 @@ export function resolveModelProviderAuthConfig(
 export function resolveModelProviderAuthConfig(
   params: ModelProviderAuthConfigParams,
 ): OpenClawConfig | undefined;
+/** Endpoint-conditioned aliases follow the selected model before any auth state mutation. */
 export function resolveModelProviderAuthConfig(
   params: ModelProviderAuthConfigParams,
 ): OpenClawConfig | undefined {

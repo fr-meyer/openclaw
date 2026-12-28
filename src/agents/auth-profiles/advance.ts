@@ -8,6 +8,7 @@ export async function advanceAuthProfileCandidate<Candidate>(params: {
     if (index <= params.state.profileIndex) {
       continue;
     }
+    // Exhaustion must not depend on credential-health bookkeeping succeeding.
     params.state.profileIndex = index;
     if (params.isAvailable(candidate, index) && (await params.tryPrepare(candidate, index))) {
       return true;

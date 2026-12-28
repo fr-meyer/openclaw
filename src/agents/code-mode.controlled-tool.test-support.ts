@@ -2,6 +2,7 @@ import { vi } from "vitest";
 import { createDeferred } from "../../test/helpers/promise.js";
 import type { AnyAgentTool } from "./tools/common.js";
 
+/** A real bridge tool whose implementation settles only when the test releases it. */
 export function controlledTool(tool: AnyAgentTool) {
   const started = createDeferred<AbortSignal | undefined>();
   const release = createDeferred();

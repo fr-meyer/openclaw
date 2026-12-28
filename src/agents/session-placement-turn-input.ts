@@ -1,5 +1,6 @@
 import type { RunEmbeddedAgentParamsWithSessionFile } from "./embedded-agent-runner/run/internal-params.js";
 
+/** Bind caller-local execution to the admitted turn's authority and prepared input. */
 export async function withSessionPlacementTurnInput<T>(
   caller: RunEmbeddedAgentParamsWithSessionFile,
   admitted: RunEmbeddedAgentParamsWithSessionFile,

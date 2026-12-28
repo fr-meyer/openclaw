@@ -37,6 +37,7 @@ export type PersistWorkerRecordResult = {
 };
 
 export type PersistRecordOptions = AppendPersistenceOptions & {
+  /** Retry fence captured from the durable snapshot that passed validation. */
   expectedMutationAt?: number | null;
 };
 
@@ -100,6 +101,7 @@ export function adoptPersistedMessage(
   }
   const effectiveParentId = adoptCommittedMessagePayload(entry, result, idempotencyLookup);
   if (result.messageId !== entry.id) {
+    // A concurrent keyed user is adopted only after reloading its current path.
     if (!result.anchor) {
       throw new Error(`Session transcript anchor was not returned: ${result.messageId}`);
     }

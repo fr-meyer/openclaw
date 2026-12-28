@@ -1,5 +1,6 @@
 import type { OpenClawConfig } from "../../config/types.openclaw.js";
 
+/** Why runtime="acp" cannot spawn from this session. */
 export function resolveSessionsSpawnAcpUnavailableMessage(opts?: {
   sandboxed?: boolean;
   config?: OpenClawConfig;

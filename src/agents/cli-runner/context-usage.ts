@@ -1,3 +1,4 @@
+/** Keep only the latest CLI observation while a store write or its cooldown is pending. */
 export function createCliContextPublisher(publish: (tokens: number) => Promise<void>) {
   let latest: number | undefined;
   let written: number | undefined;

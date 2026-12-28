@@ -11,6 +11,7 @@ type FormQuestionReservation = {
   isCurrent?: () => boolean;
 };
 
+/** A host-only capability supplied by the originating MCP request, never by RPC parameters. */
 export type McpFormResourceOwner = {
   sessionKey: string;
   agentId: string;
@@ -22,6 +23,7 @@ export type McpFormResourceOwner = {
 const owners = resolveGlobalMap<string, McpFormResourceOwner>(
   Symbol.for("openclaw.mcpFormResourceOwners"),
   (entries) => {
+    // Disposal unregisters owners, so reset retires the set captured at admission.
     for (const owner of Array.from(entries.values())) {
       owner.dispose();
     }
@@ -48,6 +50,7 @@ function resourceProjection(question: { resource?: unknown; options?: unknown })
   return JSON.stringify({ resource: question.resource, options: question.options });
 }
 
+/** Called by the existing question dispatch owner before it sends question.request. */
 export function reserveMcpFormQuestion(params: {
   questionId: string;
   sessionKey: string;
@@ -102,6 +105,7 @@ export function reserveMcpFormQuestion(params: {
   return release;
 }
 
+/** Select only a host-reserved live record and its unchanged, compiler-owned resource field. */
 export function requireMcpFormQuestion(params: {
   viewId: string;
   requestId: string;
@@ -128,6 +132,7 @@ export function requireMcpFormQuestion(params: {
   return owner;
 }
 
+/** The pending-question owner attests its private entry once; public ID reuse cannot rebind it. */
 export function bindMcpFormQuestionRecord(record: QuestionRecord, isCurrent: () => boolean): void {
   for (const question of record.questions) {
     const viewId = question.resource?.viewId;

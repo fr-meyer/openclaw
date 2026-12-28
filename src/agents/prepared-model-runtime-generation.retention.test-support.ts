@@ -21,6 +21,7 @@ function completeRun(): WeakRef<Uint8Array> {
     },
     { once: true },
   );
+  // The retiring stack frame closes over run state, as the real run cleanup does.
   const finish = () => {
     retirePreparedModelRuntimeGeneration(owner);
     return history.byteLength;

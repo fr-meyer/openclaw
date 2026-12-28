@@ -49,6 +49,7 @@ export async function writeListToolsMcpServer(
     resourceReadJsonRpcError?: boolean;
     resourceReadResult?: ReadResourceResult;
     promptPageCursors?: Array<string | null>;
+    /** Holds resources/list and prompts/list replies until this file exists. */
     utilityListReleasePath?: string;
   },
   receiptEndpoint: string,
@@ -311,6 +312,8 @@ process.on("SIGINT", shutdown);`,
   );
 }
 
+// Runtime invalidation/recovery and App expiry expose no completion promise.
+// A native tick also works while tests fake the product's RPC timers.
 export async function waitForRuntimeState(
   predicate: () => boolean | Promise<boolean>,
   description: string,

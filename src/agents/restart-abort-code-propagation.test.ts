@@ -6,6 +6,7 @@ import {
 } from "./openai-transport-stream.test-harness.js";
 import { createAgentRunRestartAbortError } from "./run-termination.js";
 
+/** Exercise coded cancellation through the real transport terminal assembly. */
 function runTerminalTransportTurn(signal: AbortSignal) {
   const model = makeCompletionsModel({
     id: "restart-abort-probe",
@@ -17,6 +18,9 @@ function runTerminalTransportTurn(signal: AbortSignal) {
     maxTokens: 4096,
   });
   const output = createAssistantOutput(model);
+  // Mirrors the try/catch every transport wraps its stream in
+  // (openai-completions-transport.ts): finalize throws for an aborted signal
+  // and the catch turns that error into the persisted terminal message.
   try {
     finalizeTransportStream({
       stream: { push: vi.fn(), end: vi.fn() },

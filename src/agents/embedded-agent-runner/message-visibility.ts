@@ -15,6 +15,8 @@ import { hasAnyNonEmptyString as hasNonEmptyStringArray } from "../delivery-evid
 function collectMediaUrlsFromRecord(
   record: Record<string, unknown>,
   output: Set<string>,
+  // Payloads arrive as in-process `unknown` objects, so a malformed
+  // self-referential `attachments` chain must not recurse indefinitely.
   seen = new WeakSet<object>(),
 ) {
   if (seen.has(record)) {
@@ -89,6 +91,7 @@ export function getTranscriptMessageRole(message: unknown): string | undefined {
   return typeof role === "string" ? role : undefined;
 }
 
+/** Recognizes persisted progress without mistaking an ordinary assistant answer for completion. */
 export function isIntermediateAssistantTranscriptMessage(message: unknown): boolean {
   const record = asOptionalObjectRecord(message);
   if (record?.role !== "assistant") {
@@ -105,5 +108,7 @@ export function isIntermediateAssistantTranscriptMessage(message: unknown): bool
     return phase === "commentary";
   }
   const fallback = asOptionalRecord(record.openclawStreamFallback);
+  // Keyed segments are durable progress items; unkeyed/current fallbacks can
+  // become the final answer and must never bypass restart completion checks.
   return fallback?.source === "segment" && hasNonEmptyString(fallback.itemId);
 }

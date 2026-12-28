@@ -1,3 +1,4 @@
+/** Container image admission and Docker daemon availability diagnostics. */
 import { DEFAULT_SANDBOX_IMAGE } from "./constants.js";
 import { execContainer, type SandboxContainerEngine } from "./container-engine.js";
 

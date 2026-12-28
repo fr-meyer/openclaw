@@ -1,5 +1,6 @@
 import type { AnyAgentTool } from "./agent-tools.types.js";
 
+/** Data projection needs no executor, policy resolution, or tool admission. */
 type ToolDefinitionSource = Pick<AnyAgentTool, "name" | "description" | "parameters"> &
   Partial<
     Pick<

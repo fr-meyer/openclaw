@@ -9,6 +9,8 @@ type ToolOutputSchemaVariants = {
   canNarrow: boolean;
 };
 
+// Publications own metadata; weak views leave validator retention with the content LRU.
+// Mutable schemas must still be read on every call.
 const immutableOutputSchemas = new WeakMap<
   object,
   { variants: ToolOutputSchemaVariants; selected: Map<number, WeakRef<object>> }
@@ -103,6 +105,7 @@ function canNarrowOutputSchema(schema: unknown): boolean {
   return visit(schema, 0);
 }
 
+/** Derive the complete output union and its input-dependent branches together. */
 export function defineToolOutputSchema(options: {
   inputProperty: string;
   variants: Readonly<Record<string, TSchema>>;
@@ -125,6 +128,7 @@ export function defineToolOutputSchema(options: {
   });
 }
 
+/** Read the annotation and conservatively determine whether its branches can be narrowed. */
 export function readToolOutputSchemaVariants(
   schema: unknown,
 ): ToolOutputSchemaVariants | undefined {
@@ -185,6 +189,7 @@ export function captureToolOutputSelection(
   return { inputProperty, value: typeof value === "string" ? value : undefined };
 }
 
+/** Missing, dynamic, or unmapped input values retain the complete output contract. */
 export function selectToolOutputSchema(schema: unknown, input: unknown): unknown {
   if (!isRecord(schema)) {
     return schema;
@@ -206,6 +211,8 @@ export function selectToolOutputSchema(schema: unknown, input: unknown): unknown
   if (schema.allOf !== undefined && !Array.isArray(schema.allOf)) {
     throw new TypeError("Invalid tool output allOf constraint.");
   }
+  // Reference-bearing schemas retain their original root, including recursive alternatives.
+  // Reference-free schemas can be narrowed while preserving every other root constraint.
   const selected = { ...schema, allOf: [...(schema.allOf ?? []), { $ref: `#/anyOf/${index}` }] };
   if (selections) {
     selections.set(index, new WeakRef(freezeJsonSnapshot(selected)));

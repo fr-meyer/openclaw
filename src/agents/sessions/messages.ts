@@ -1,3 +1,4 @@
+/** Session message conversion and image policy, shared by normal turns and fork reconstruction. */
 import { convertToLlm as convertHarnessMessages } from "../../../packages/agent-core/src/harness/messages.js";
 import type { AgentMessage } from "../../../packages/agent-core/src/types.js";
 import type { Message } from "../../llm/types.js";
@@ -25,6 +26,7 @@ export function convertToLlm(messages: AgentMessage[]): Message[] {
   return converted;
 }
 
+/** Apply the session's image policy before either inline or deferred media reaches a provider. */
 export function convertToLlmWithBlockImages(
   messages: AgentMessage[],
   blockImages: boolean,
@@ -66,6 +68,7 @@ const blockMessageImages = memoizeFrozenPlainDataProjection((message: Message): 
       );
     }),
   });
+  // Runtime facts override persisted facts during materialization; never rewrite parent metadata.
   return hasDeferredImages && media
     ? attachRuntimePromptMediaFacts(
         next,

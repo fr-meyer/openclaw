@@ -46,6 +46,8 @@ export function resolveLiveSubagentModelConfig(): LiveSubagentModelConfig {
 }
 
 export function requireLiveSubagentAuth(config: LiveSubagentModelConfig): void {
+  // Live E2E runs need the provider credential that matches the selected model
+  // family; fail early before gateway startup.
   if (config.provider !== "ollama") {
     expect(process.env[config.requiredEnv]?.trim(), config.requiredEnv).toBeTruthy();
   }
@@ -221,6 +223,7 @@ export function createLiveSubagentState(
       OPENCLAW_SKIP_CRON: "1",
       OPENCLAW_SKIP_BROWSER_CONTROL_SERVER: "1",
       OPENCLAW_SKIP_CANVAS_HOST: "1",
+      // Agent admission needs the reply runtime published by normal startup.
       OPENCLAW_TEST_MINIMAL_GATEWAY: "0",
       OPENCLAW_DISABLE_BUNDLED_PLUGINS: undefined,
       OPENCLAW_BUNDLED_PLUGINS_DIR: path.resolve("extensions"),

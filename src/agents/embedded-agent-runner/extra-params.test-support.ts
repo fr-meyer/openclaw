@@ -86,6 +86,7 @@ export function runExtraParamsCase<TPayload extends Record<string, unknown>>(
     captured.headers = options?.headers;
     captured.options = options;
     options?.onPayload?.(params.payload, model);
+    // Wrappers need push/result/iterate, but no real provider.
     return {
       push() {},
       result: async () => undefined,

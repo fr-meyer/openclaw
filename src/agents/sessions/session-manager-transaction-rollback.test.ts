@@ -221,6 +221,7 @@ it.each(["rollback", "top-level", "enclosing transaction"] as const)(
           }).toThrow(expect.objectContaining({ name: "SessionTranscriptWriterClaimReboundError" }));
         };
         if (mode === "enclosing transaction") {
+          // Catch before COMMIT so it cannot mask a late append rejection.
           transaction(appendAndCatch, dbOptions(first));
         } else {
           appendAndCatch();

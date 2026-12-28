@@ -4,6 +4,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { hasErrnoCode } from "../../infra/errno.js";
 import { execContainer, type SandboxContainerEngine } from "./container-engine.js";
 
+/** Capture before installation: after exit, even inspect waits for conmon cleanup. */
 export async function capturePodmanBuilderCgroup(engine: SandboxContainerEngine, id: string) {
   if (
     process.platform !== "linux" ||
@@ -34,6 +35,8 @@ export async function capturePodmanBuilderCgroup(engine: SandboxContainerEngine,
     ) {
       return undefined;
     }
+    // Podman's systemd CgroupPath is the container scope, including descendants.
+    // Pin that reported path, never a guessed name or a later path lookup.
     events = await fs.open(path.join(root, relative, "cgroup.events"), "r");
     const handle = events;
     const buffer = Buffer.alloc(4096);
@@ -59,6 +62,8 @@ export async function capturePodmanBuilderCgroup(engine: SandboxContainerEngine,
               return;
             }
           } catch (error) {
+            // kernfs returns ENODEV on this pinned file after cgroup removal.
+            // Linux rejects removal while tasks or live child cgroups remain.
             if (hasErrnoCode(error, "ENODEV")) {
               return;
             }
@@ -73,6 +78,8 @@ export async function capturePodmanBuilderCgroup(engine: SandboxContainerEngine,
     };
   } catch {
     await events?.close();
+    // Without an exact local cgroup-v2 capture, only the engine wait/inspect
+    // path can prove extinction (including recovery after losing this handle).
     return undefined;
   }
 }

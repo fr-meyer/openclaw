@@ -44,6 +44,7 @@ export type CodeModeExecutorRunOptions = {
   inlineHost?: CodeModeExecutorInlineHost;
 };
 
+/** One-shot custody of a parked execution; resuming transfers its resources to the next result. */
 export type CodeModeExecutorContinuation = {
   readonly executor: CodeModeExecutorId;
   readonly retainedBytes: number;
@@ -51,6 +52,7 @@ export type CodeModeExecutorContinuation = {
     input: CodeModeExecutorResumeInput,
     options: CodeModeExecutorRunOptions,
   ) => Promise<CodeModeWorkerResult>;
+  /** Revokes resume and joins cleanup; failed cleanup is retryable, consumed continuations are inert. */
   dispose: () => Promise<void>;
 };
 

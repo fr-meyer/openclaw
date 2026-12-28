@@ -52,6 +52,7 @@ let sessionStorePath: string;
 const callGatewayMock = vi.fn(async (request: GatewayRequest) => {
   const method = request.method;
   if (method === "agent.wait") {
+    // Keep wait unresolved from the RPC path so lifecycle fallback logic is exercised.
     return { status: "pending" };
   }
   if (method === "chat.history") {
@@ -103,6 +104,8 @@ vi.mock("../../../config/sessions.js", async () => ({
   updateSessionStore: vi.fn(),
 }));
 
+// The sqlite session accessor bypasses loadSessionStore, so serve session
+// entries (requester lookups included) from the same in-memory fixture.
 vi.mock("../../../config/sessions/session-accessor.js", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../../../config/sessions/session-accessor.js")>()),
   loadSessionEntry: (scope: { sessionKey: string }) => sessionStore[scope.sessionKey],
@@ -193,6 +196,7 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
+  // Failed assertions must also release the delivery owned by this test.
   releaseAgentCallGate?.();
   releaseAgentCallGate = undefined;
   try {
@@ -445,6 +449,8 @@ it("settles a yielded batch after racing sibling deliveries", async () => {
   });
 
   expect(await markYielded(requesterTurnRunId)).toBe(2);
+  // The beta completion owns the earlier controller source. Let that turn
+  // settle before the later yielded-batch followup can claim the mailbox.
   agentCallGates.delete(betaSessionKey);
   releaseAgentCallGate?.();
   await settleYieldedTurn(requesterTurnRunId, [
@@ -579,6 +585,7 @@ it("caps frozen output at 100KB and retains it after keep cleanup", async () => 
   await flushAsync();
   await agentCallWaits.settle();
 
+  // Cleanup evicts resident payloads; the public reader hydrates the retained result.
   const prepared = await mod.prepareSubagentRunsByRunIds([runId]);
   const retained = prepared.consume((runs) => runs.get(runId));
   expect(retained.ready).toBe(true);
@@ -605,6 +612,7 @@ it("records a bare aborted end event as cancellation after retry grace", async (
   expect(getAgentCalls()).toHaveLength(0);
   expect(findRun(runId)?.execution.status).toBe("running");
 
+  // The confirmed kill retires its row, so read its outcome from the last published row.
   let lastPublished: SubagentRunRecord | undefined;
   const stopRecording = subscribeSubagentRunChanges("projection", () => {
     lastPublished = structuredClone(mod.getSubagentRunByRunId(runId)) ?? lastPublished;
@@ -620,6 +628,7 @@ it("records a bare aborted end event as cancellation after retry grace", async (
     endedReason: "subagent-killed",
     execution: { outcome: { status: "error", error: "subagent run terminated" } },
   });
+  // The requester did not issue this kill, so it hears the stopped outcome exactly once.
   expect(getAgentCalls()).toHaveLength(1);
   expect(JSON.stringify(getAgentCalls()[0]?.params)).toContain(
     "ended without a result: 1 stopped, killed, or deleted before finishing",

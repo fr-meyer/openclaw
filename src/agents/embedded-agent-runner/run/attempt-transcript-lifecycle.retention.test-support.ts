@@ -1,3 +1,4 @@
+/** Retention child: disposed attempts collect while deliberately retained controls stay live. */
 import assert from "node:assert/strict";
 import { setImmediate } from "node:timers/promises";
 import {

@@ -5,6 +5,7 @@ import type { AuthProfileCredentialSource } from "../auth-profiles/types.js";
 export type ApiKeyCredential = {
   type: "api_key";
   key: string;
+  /** Secret-free native presence carried only by in-memory discovery credentials. */
   nativeAuth?: ProviderSyntheticAuthResult["nativeAuth"];
 };
 

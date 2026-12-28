@@ -65,6 +65,8 @@ function resolveEntryForSessionKey(params: {
   );
   for (const agentId of candidateAgentIds) {
     const storePath = resolveSessionStorePathCore(params.cfg.session?.store, { agentId });
+    // A fixed path still exposes an agent-scoped logical view. Reusing another
+    // agent's snapshot can erase cross-agent lineage or adopt the wrong row.
     const cacheKey = `${storePath}\0${normalizeAgentId(agentId)}`;
     let store = params.cache.get(cacheKey);
     if (!store) {

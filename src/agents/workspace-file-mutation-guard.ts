@@ -6,6 +6,7 @@ import {
 import { withExistingOpenClawStateDatabaseCurrentReadOnly } from "../state/openclaw-state-db-readonly.js";
 import type { WorkspaceStateGuard } from "./workspace-state-store.worker-contract.js";
 
+/** Admit only the synchronous hold read; the caller's effects remain outside admission. */
 export function assertCurrentAgentDeletionRecoveryHolds(
   predicate: AgentDeletionRecoveryHoldPredicate,
 ): void {
@@ -17,6 +18,7 @@ export function assertCurrentAgentDeletionRecoveryHolds(
   );
 }
 
+/** Filesystem grants retain the current recovery read, outside SQLite writer grants. */
 export function createWorkspaceFileMutationGuard(
   guard?: WorkspaceStateGuard,
 ): (() => void) | undefined {

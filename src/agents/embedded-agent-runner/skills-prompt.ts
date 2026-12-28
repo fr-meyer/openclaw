@@ -17,6 +17,8 @@ export async function prepareRuntimeSkillEntries(params: RuntimeSkillsPromptPara
   const preparedEntries = await resolveEmbeddedRunSkillEntries({
     assertCurrent: params.assertCurrent,
     workspaceDir: inputs.skillsWorkspaceDir,
+    // Sandbox fallbacks stay inside their materialized skill workspace;
+    // host execution skills are not mounted there.
     ...(params.sandbox?.enabled === true
       ? {}
       : {

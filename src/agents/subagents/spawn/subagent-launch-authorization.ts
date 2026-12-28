@@ -1,3 +1,4 @@
+/** Authorization captured when a trusted sessions_spawn request selects a model. */
 export type SubagentLaunchAuthorization = {
   modelOverride: {
     provider?: string;
@@ -5,6 +6,7 @@ export type SubagentLaunchAuthorization = {
   };
 };
 
+/** Applies only the exact model choice authorized during spawn planning. */
 export function applySubagentLaunchAuthorization(
   request: Record<string, unknown>,
   authorization?: SubagentLaunchAuthorization,

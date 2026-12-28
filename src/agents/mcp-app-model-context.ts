@@ -20,6 +20,7 @@ export type McpAppModelContextState = {
 
 type Snapshot = NonNullable<McpAppModelContextState> & { leased?: boolean };
 type UpdateModelContextParams = { content?: unknown; structuredContent?: unknown };
+// The runtime and exact view lease own the lifetime; neither transcript nor config stores App data.
 const contexts = new WeakMap<SessionMcpRuntime, Map<object, Snapshot>>();
 const listeners = new WeakMap<object, Set<(state: McpAppModelContextState) => void>>();
 
@@ -123,6 +124,7 @@ export function updateMcpAppModelContext(
   return { _meta: { "openai/modelContext": { updateId } } };
 }
 
+/** User attachment removal is optimistic only against the exact rendered revision. */
 export function removeMcpAppModelContextItem(
   runtime: SessionMcpRuntime,
   view: object,
@@ -150,6 +152,7 @@ export function removeMcpAppModelContextItem(
   return getMcpAppModelContext(runtime, view);
 }
 
+/** Keep presentation metadata in the host, never in the next-turn model input. */
 function modelContent(block: ContentBlock): ContentBlock {
   const { _meta: _presentation, ...content } = block;
   if (content.type === "resource") {
@@ -159,6 +162,7 @@ function modelContent(block: ContentBlock): ContentBlock {
   return content;
 }
 
+/** Native user input keeps image bytes out of text while preserving resource and structured data. */
 export function projectMcpAppModelContextInput(
   appContexts: Array<{ content?: ContentBlock[]; structuredContent?: Record<string, unknown> }>,
   imageOffset = 0,
@@ -236,6 +240,7 @@ export function leaseMcpAppModelContextForTurn(params: {
   }));
   let committed = false;
   return {
+    // Harness adapters consume these as conversation input, including native image blocks.
     modelContext,
     assertCurrent: () => {
       params.runtime.assertOwnerCurrent?.();

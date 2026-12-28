@@ -31,6 +31,7 @@ export type ToolDisplaySpec = {
   label?: string;
   detailKeys?: string[];
   actions?: Record<string, ToolDisplayActionSpec>;
+  /** Concise operation context; diagnostic detail keys stay available separately. */
   progress?: ToolDisplayProgressSpec;
 };
 
@@ -38,6 +39,7 @@ type CoerceDisplayValueOptions = {
   includeFalsy?: boolean;
 };
 
+/** Beyond this nesting depth, a value does not contribute to the compact display preview. */
 const TOOL_DISPLAY_ARRAY_DEPTH_LIMIT = 64;
 
 function coerceDisplayValue(
@@ -87,6 +89,7 @@ function coerceDisplayValue(
       if (!display) {
         continue;
       }
+      // The fourth visible value determines the ellipsis; later items cannot affect the preview.
       if (values.length === 3) {
         return `${values.join(", ")}…`;
       }
@@ -213,6 +216,7 @@ export function resolveToolDetailForArgs(params: {
   detailCoerce?: CoerceDisplayValueOptions;
   detailFormatKey?: (raw: string) => string;
 }): string | undefined {
+  // Card arguments belong to the card renderer; generic summaries must not expose them.
   if (isAgentPlanProgressToolName(params.toolKey)) {
     return undefined;
   }

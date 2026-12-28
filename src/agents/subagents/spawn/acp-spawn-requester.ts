@@ -97,6 +97,7 @@ export async function resolveAcpSpawnRequesterState(params: {
   );
   params.assertActive?.();
   return {
+    // Thread-bound requesters require an explicit request to avoid unsolicited progress chatter.
     streamToParent:
       params.streamToParentRequested ||
       (params.spawnMode === "run" && !params.requestThreadBinding && sessionRelayRouteUsable),

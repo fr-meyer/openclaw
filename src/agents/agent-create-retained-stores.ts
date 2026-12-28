@@ -53,6 +53,7 @@ export function selectedRecoveryPaths(
     .map((entry) => entry.path);
 }
 
+/** Explicit restoration prepares old stores under Doctor custody before they become live. */
 export async function migrateRetainedAgentStores(params: {
   agentId: string;
   paths: readonly string[];
@@ -152,6 +153,7 @@ export async function migrateRetainedAgentStores(params: {
         }),
       );
       if (!result.versionMigrations?.length) {
+        // Full-image backups leave undeclared version transitions to Doctor's maintenance owner.
         await maintenance.run(() =>
           withAgentDatabaseMaintenanceLease({ env, processBound: true }, async (owner) => {
             for (const migration of migrations) {

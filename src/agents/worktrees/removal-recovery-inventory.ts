@@ -9,6 +9,7 @@ import type { ManagedWorktreeRecord } from "./types.js";
 
 type Entry = { filename: string; mode: string; oid: string; size: number };
 
+/** Match physical checkout bytes to the original capture under Git's filename/content policy. */
 export async function createRemovalRecoveryInventory(params: {
   record: Pick<ManagedWorktreeRecord, "path" | "repoRoot">;
   snapshot: string;
@@ -64,6 +65,8 @@ export async function createRemovalRecoveryInventory(params: {
       .update(`blob ${bytes.length}\0`)
       .update(bytes)
       .digest("hex");
+  // Each four-byte $Id$ can expand to OID length + 8 bytes; encoding
+  // conversion can then use four bytes per character. Include BOM slack.
   const checkoutBytes = (entry: Entry) => entry.size * (snapshot.length + 8) + 65536;
   const inventory = (conversionCandidates?: string[]) => {
     const found = new Set<string>();
@@ -126,6 +129,8 @@ export async function createRemovalRecoveryInventory(params: {
     const conversions: string[] = [];
     inventory(conversions);
     if (conversions.length) {
+      // Most files match their blobs directly. Only mismatches need Git's
+      // trusted checkout representation (e.g. text eol=crlf), never a clean filter.
       await withWorktreeGitConfig(
         record.repoRoot,
         true,

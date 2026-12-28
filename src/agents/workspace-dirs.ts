@@ -11,6 +11,7 @@ export function listAgentWorkspaceDirs(
   ];
 }
 
+/** Lists only entry-authored workspace paths without requiring a valid default marker. */
 export function listExplicitAgentWorkspaceDirs(cfg: OpenClawConfig): string[] {
   const dirs = new Set<string>();
   for (const entry of listAgentEntries(cfg)) {

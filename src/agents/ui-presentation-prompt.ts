@@ -1,5 +1,6 @@
 import { asOptionalRecord } from "@openclaw/normalization-core/record-coerce";
 
+/** Tool eligibility and results own surface support; do not infer it from channel names. */
 export function buildUiPresentationPrompt(params: {
   screenToolName?: string;
   showWidgetToolName?: string;
@@ -11,6 +12,8 @@ export function buildUiPresentationPrompt(params: {
   const messageProperties = asOptionalRecord(
     asOptionalRecord(params.messageTool?.parameters)?.properties,
   );
+  // Source-only completion grants and other channels expose message without ClawHub.
+  // Use the resolved schema so unavailable card actions never enter the prompt.
   const clawHubMessageToolName =
     messageProperties && Object.hasOwn(messageProperties, "clawhub")
       ? params.messageTool?.name

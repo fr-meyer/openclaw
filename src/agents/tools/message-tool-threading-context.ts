@@ -7,6 +7,7 @@ type CurrentChannel = Pick<
   "currentChannelId" | "currentChatType" | "currentChannelProvider" | "currentMessagingTarget"
 >;
 
+/** Threading context for a direct tool send; undefined when the run carries no channel facts. */
 export function buildMessageToolThreadingContext(
   current: CurrentChannel,
   thread: Pick<ChannelThreadingToolContext, "currentThreadTs" | "replyToMode">,
@@ -36,6 +37,8 @@ export function buildMessageToolThreadingContext(
     replyToMode: thread.replyToMode,
     hasRepliedRef: options?.hasRepliedRef,
     sameChannelThreadRequired: options?.sameChannelThreadRequired,
+    // Direct tool invocations should not add cross-context decoration.
+    // The agent is composing a message, not forwarding from another chat.
     skipCrossContextDecoration: true,
   };
 }

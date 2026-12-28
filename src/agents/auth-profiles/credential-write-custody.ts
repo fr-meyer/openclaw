@@ -26,6 +26,7 @@ const retainedTransactions = resolveGlobalSingleton(
   () => new WeakMap<EngineConnection, { lease: StateDatabaseSchemaLease; unknown: boolean }>(),
 );
 
+/** Reuse native custody; standalone SDK callers take the existing exclusive offline lease. */
 export function withAuthProfileCredentialOwner<T>(
   databasePath: string,
   operation: (retainTransaction?: (database: EngineConnection) => void) => T,
@@ -81,11 +82,13 @@ export function withAuthProfileCredentialOwner<T>(
       retainedTransactions.delete(sqlPublicationAnchor(db));
       lease.release();
     };
+    // Stage first so rollback releases after credential facts; commit release is an observer.
     transactionOwnsLease = stageSqliteTransactionState(sqlPublicationAnchor(db), {
       stage: () => retainedTransactions.set(sqlPublicationAnchor(db), owner),
       commit() {},
       rollback: release,
       invalidate: () => {
+        // Unknown native outcomes retain exclusive custody until owner restart.
         owner.unknown = true;
       },
     });
@@ -104,6 +107,7 @@ export function withAuthProfileCredentialOwner<T>(
   );
 }
 
+/** The native opener captures the shared root, including agents outside the state directory. */
 export function withAuthProfileCredentialWriteCustody<T>(
   database: EngineConnection,
   operation: () => T,

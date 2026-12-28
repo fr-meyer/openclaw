@@ -58,6 +58,7 @@ describeLive("watched child follow-up yield", () => {
           );
           initialGate.release(initialResult);
           await waitForFinal(parentKey, initialMarker, `${initialMarker}\n${initialResult}`);
+          // The visible parent reply precedes the committed consumption of its completion wake.
           const child = await until("original completion wake committed", () =>
             listSubagentRunsForRequester(parentKey).find(
               (run) =>
@@ -178,6 +179,7 @@ describeLive("watched child follow-up yield", () => {
             "the watched child produces exactly one completion wake",
           ).toHaveLength(1);
           expect(extractFirstTextBlock(completionInputs[0])).toContain(followupResult);
+          // Session-state watches may produce an intentionally silent turn before completion.
           expect(
             finalReplies(completedMessages, "").filter((text) => !isSilentReplyText(text)),
           ).toEqual([`${followupMarker}\n${followupResult}`]);

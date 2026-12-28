@@ -7,6 +7,7 @@ export type OAuthProfileLockKey = {
   provider: string;
 };
 
+/** Serialize every mutation that can create, consume, or remove one OAuth generation. */
 export async function withOAuthProfileLock<T>(
   key: OAuthProfileLockKey,
   operation: () => Promise<T>,
@@ -19,6 +20,7 @@ export async function withOAuthProfileLock<T>(
   );
 }
 
+/** Acquire multiple profile locks in stable order to avoid cross-profile deadlocks. */
 export async function withOAuthProfileLocks<T>(
   keys: readonly OAuthProfileLockKey[],
   operation: () => Promise<T>,

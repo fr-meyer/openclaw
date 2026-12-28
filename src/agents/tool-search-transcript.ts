@@ -16,6 +16,7 @@ function freezeJsonSnapshot(value: unknown): unknown {
       freezeJsonSnapshot(nested);
     }
   } else {
+    // JSON decoding owns this graph; enumerate it without a values array per object.
     for (const key in value) {
       if (Object.hasOwn(value, key)) {
         freezeJsonSnapshot(Reflect.get(value, key));
@@ -25,6 +26,8 @@ function freezeJsonSnapshot(value: unknown): unknown {
   return Object.freeze(value);
 }
 
+// A tool can rewrite its result after jsonResult. Reuse the producer's text
+// only if native serialization still reaches exactly that plain text content.
 function isEncodedTextContent(content: unknown, text: string): boolean {
   if (!Array.isArray(content) || isProxy(content) || content.length !== 1) {
     return false;
@@ -48,6 +51,7 @@ function isEncodedTextContent(content: unknown, text: string): boolean {
   );
 }
 
+/** Capture a stable JSON-safe result before delayed transcript settlement. */
 export function snapshotToolSearchTargetTranscriptResult(
   result: AgentToolResult<unknown>,
 ): AgentToolResult<unknown> {
@@ -80,6 +84,8 @@ export function snapshotToolSearchTargetTranscriptResult(
     throw new Error("Tool Search target result could not be captured for transcript projection.");
   }
   if (hasDetails && !("details" in snapshot)) {
+    // `details` presence selects callValue unwrapping. JSON serialization drops
+    // an explicit undefined, so restore that marker before freezing the envelope.
     snapshot.details =
       result.details === undefined ? undefined : toToolSearchJsonSafe(result.details);
   }
@@ -87,6 +93,7 @@ export function snapshotToolSearchTargetTranscriptResult(
     snapshot.content = [{ type: "text", text }];
   }
   const target = freezeJsonSnapshot(snapshot) as AgentToolResult<unknown>;
+  // The envelope may retain undefined details; only its sealed JSON children are canonical.
   for (const key in snapshot) {
     const value = Object.hasOwn(snapshot, key) ? snapshot[key] : undefined;
     if (value && typeof value === "object") {

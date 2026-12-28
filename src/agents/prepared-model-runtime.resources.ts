@@ -31,6 +31,7 @@ const state = resolveGlobalSingleton(
   }),
 );
 
+/** The original view stays authoritative until ordinary retirement or explicit process close. */
 class PreparedRegistryResources {
   private readonly completion = createDeferredCore();
   private readonly releases = new Set<Promise<void>>();
@@ -68,6 +69,7 @@ class PreparedRegistryResources {
           release = completion.promise;
           const pending = this.trackRelease(claim.release);
           this.claims--;
+          // The final generation lease joins original-view and donor cleanup as well.
           void (this.claims === 0 ? this.close() : pending).then(
             completion.resolve,
             completion.reject,
@@ -81,6 +83,7 @@ class PreparedRegistryResources {
   close(): Promise<void> {
     if (!this.closed) {
       this.closed = true;
+      // This revokes the original view now; physical claims still protect admitted work.
       void this.trackRelease(this.acquired.releaseRegistry);
     }
     if (this.claims === 0 && !this.finishing) {
@@ -122,6 +125,7 @@ class PreparedRegistryResources {
   }
 }
 
+/** Batch scopes retain selected sources through later catalog work; idle publication owns custody only. */
 export class PreparedModelRuntimeBuildResources {
   private readonly registries = new Set<PluginRegistry>();
   private readonly releases = new AsyncDisposableStack();
@@ -147,10 +151,12 @@ export class PreparedModelRuntimeBuildResources {
     let releaseWork = () => {};
     let completion: Promise<void> | undefined;
     const releaseClaim = () => (completion ??= releaseRuntimePluginWork(release, releaseWork));
+    // External registry owners keep physical custody, but construction still owns finite work.
     this.releases.defer(releaseClaim);
     try {
       releaseWork = retainRuntimePluginWork([registry], "prepared-construction");
     } catch (error) {
+      // Acquisition cleanup may wait for this claim; start it now and let the stack join it.
       void releaseClaim().catch(() => {});
       throw error;
     }
@@ -177,6 +183,7 @@ export class PreparedModelRuntimeBuildResources {
       try {
         assertLifetime();
         this.retainRegistry(acquired.registry);
+        // The build claim now owns finite work before producer custody crosses another await.
         acquired.releaseWork();
       } catch (error) {
         await releaseRuntimePluginWork(() => resources.close(), acquired.releaseWork);
@@ -197,6 +204,7 @@ export class PreparedModelRuntimeBuildResources {
   }
 }
 
+/** Borrow the immutable view's prepared owner, including its adopted donor registrations. */
 export function retainPreparedModelRuntimeSnapshotResources(
   snapshot: Pick<PreparedModelRuntimeSnapshot, "pluginRegistry">,
 ): (PreparedModelRuntimeResourceClaim & { assertOpen: () => void }) | undefined {
@@ -208,10 +216,12 @@ export function retainPreparedModelRuntimeSnapshotResources(
   return { release: claim.release, assertOpen: () => resources.assertOpen() };
 }
 
+/** Executable borrowers retain their own callable authority until their operation settles. */
 export function acquirePreparedModelRuntimeSnapshotInvocation(
   snapshot: Pick<PreparedModelRuntimeSnapshot, "pluginRegistry">,
 ) {
   const registry = snapshot.pluginRegistry;
+  // The snapshot owner fences new work before any of its plugin instances are acquired.
   if (registry) {
     state.registries.get(registry)?.assertOpen();
   }
@@ -253,12 +263,14 @@ export function acquirePreparedModelRuntimeSnapshotInvocation(
   };
 }
 
+/** Fence owned views before joining builds or the callers that still hold physical claims. */
 export async function closeEphemeralPreparedModelRuntimeResources(): Promise<void> {
   const results = await Promise.allSettled(
     [...state.views].map(async (view) => {
       try {
         await view.close();
       } catch (error) {
+        // Completed faults are observed once; required prerequisites still own their resources.
         if (hasRetainedPluginRuntimeCloseError(error) || state.views.delete(view)) {
           throw error;
         }

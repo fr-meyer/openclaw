@@ -175,6 +175,7 @@ it("retains unchanged transports and catalogs across publication, including acti
 }) => {
   const { config, params, get, publish } = await fixture();
   const original = await get();
+  // The session's own server lists again when it starts; that catalog must survive publication.
   const healthy = await probe(original, "healthy");
   const originalCatalog = await original.getCatalog();
   const held = path.join(params.workspaceDir, "held-call");
@@ -554,6 +555,7 @@ it("joins config retirement cleanup before installing a replacement transport", 
     installed = true;
     return runtime;
   });
+  // Let ready producers drain while the server deliberately holds DELETE open.
   await setImmediate();
   expect(installed).toBe(false);
   releaseClose();

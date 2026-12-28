@@ -1,3 +1,4 @@
+/** Model-selection config fixtures for fallback and off-catalog routes. */
 import type { OpenClawConfig } from "../../config/types.openclaw.js";
 
 export function createFixtureRouteModels(): OpenClawConfig["models"] {

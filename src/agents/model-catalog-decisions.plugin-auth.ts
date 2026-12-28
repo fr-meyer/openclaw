@@ -8,6 +8,7 @@ import { withPluginRuntimeGenerationScope } from "../plugins/runtime/generation-
 import type { CreateModelAuthAvailabilityResolverParams } from "./model-auth-availability.types.js";
 import { isAuthModeAllowedForModel } from "./model-auth-policy.js";
 
+/** Plugin-owned auth hooks for the catalog availability resolver, bound to one plugin generation. */
 export function createCatalogPluginAuth({
   cfg,
   workspaceDir,
@@ -42,6 +43,7 @@ export function createCatalogPluginAuth({
             },
             resolveLoadedProviderRuntimePlugin,
           );
+          // Credential and model policy must observe the same prepared owner generation.
           const compatible =
             isAuthModeAllowedForModel({
               provider,
@@ -72,6 +74,7 @@ export function createCatalogPluginAuth({
       }
     },
     canRefreshProviderOAuth: (provider) => {
+      // Discovery and execution can load a provider that the picker generation does not need.
       if (oauthRefreshProviders?.includes(normalizeProviderIdForAuth(provider))) {
         return true;
       }

@@ -12,6 +12,7 @@ export function readCodeModeStoreKey(key: unknown): string {
   return key;
 }
 
+/** Validate history once at its reader, retaining only each key's final write. */
 export function collectCodeModeStoreWrites(
   entries: Iterable<unknown>,
   incremental = false,

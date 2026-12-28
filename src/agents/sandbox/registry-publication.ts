@@ -36,6 +36,7 @@ const publication = createKeyedStateDomainPublication<RegistryRow>({
   changedOwnerMessage: "Sandbox registry commit receipt is invalid",
 });
 
+/** Typed kernels publish rows; raw SQL/trigger writers remain incomplete and retain live guards. */
 export const sandboxRegistryPublication = {
   subscribeFacts(listener: (change: FactChange) => void) {
     return publication.subscribeFacts((change) =>
@@ -55,8 +56,10 @@ export const sandboxRegistryPublication = {
   },
 };
 
+/** Capture the same postimages for native installation and transport, including no-op settlement. */
 export function withSandboxRegistryWorkerReceipt<T>(database: EngineConnection, write: () => T): T {
   const { result, receipt } = publication.capture(database, write);
+  // A large postimage cannot make a committed command replayable after transport rejection.
   deferSqliteWorkerCommitReceipt(
     database,
     serialize(receipt).byteLength <= SQLITE_WORKER_MAX_MESSAGE_BYTES
@@ -67,6 +70,7 @@ export function withSandboxRegistryWorkerReceipt<T>(database: EngineConnection, 
   return result;
 }
 
+/** Native settlement owns pending facts even when the ordinary worker reply is lost. */
 export function withSandboxRegistryPublication(
   factory: SqliteWorkerAdmissionFactory,
   identity: () => string,

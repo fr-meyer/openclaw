@@ -1,3 +1,4 @@
+/** Route-aware auth checks for model-picker callers. */
 import { hashRuntimeConfigValue } from "../config/runtime-snapshot.js";
 import type { OpenClawConfig } from "../config/types.openclaw.js";
 import { getOrCreatePromise } from "../shared/lazy-promise.js";
@@ -21,6 +22,7 @@ export type ProviderModelAuthChecker = ((
   ): Promise<ModelAuthAvailabilityEvaluation>;
 };
 
+/** Creates a cached provider-auth evaluator bound to one agent/runtime context. */
 export function createProviderAuthChecker(params: {
   cfg?: OpenClawConfig;
   agentId?: string;

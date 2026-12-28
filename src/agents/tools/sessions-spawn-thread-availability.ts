@@ -2,6 +2,7 @@ import { supportsThreadBindingSpawn } from "../../channels/conversation-resoluti
 import { resolveThreadBindingSpawnPolicy } from "../../channels/thread-bindings-policy.js";
 import type { OpenClawConfig } from "../../config/types.openclaw.js";
 
+/** Whether the requester's channel can bind a new native or ACP child to a thread. */
 export function resolveSessionsSpawnThreadAvailability(opts?: {
   config?: OpenClawConfig;
   agentChannel?: string;

@@ -43,6 +43,7 @@ export function unwrapSessionManagerPublication(
     : request;
 }
 
+/** Entry and transcript postimages share one native receipt and one observer boundary. */
 export function createSessionManagerPublicationHooks(params: {
   agentId: string;
   storePath: string;
@@ -210,6 +211,7 @@ export function createSessionManagerPublicationHooks(params: {
         }
       });
       void retained.settled.then((outcome) => {
+        // Drain a queued COMMIT before classifying its native settlement.
         const nativeCommit = admission.committed;
         if (!committed) {
           const rolledBack =

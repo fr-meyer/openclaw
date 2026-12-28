@@ -1,3 +1,4 @@
+/** Shared auth-store read policy with synchronous and captured-worker adapters. */
 import { isDeepStrictEqual } from "node:util";
 import type { Result } from "@openclaw/normalization-core/result";
 import type { OpenClawConfig } from "../../config/types.openclaw.js";
@@ -267,6 +268,8 @@ export function createAuthProfileStoreReadRuntime(host: StoreReadHost) {
     >,
     env?: NodeJS.ProcessEnv,
   ): AuthProfileStoreReadSequence<AuthProfileStore | null> {
+    // Ambient snapshots may include non-portable shared profiles. A bounded exec
+    // scope composes its view from the actual local store and its filtered base.
     if (getScopedSharedAuthStore()) {
       return null;
     }
@@ -346,6 +349,7 @@ export function createAuthProfileStoreReadRuntime(host: StoreReadHost) {
     );
   }
 
+  /** Read persisted auth profiles off-thread without runtime external profiles. */
   async function loadAuthProfileStoreWithoutExternalProfilesAsync(
     agentDir?: string,
     options?: Parameters<typeof loadAuthProfileStoreWithoutExternalProfiles>[1],
@@ -357,6 +361,7 @@ export function createAuthProfileStoreReadRuntime(host: StoreReadHost) {
     );
   }
 
+  /** Catalog labels use the same persisted-source selection as the credential read. */
   async function loadAuthProfileStoreForCatalogAsync(
     agentDir: string,
     options?: Parameters<typeof loadAuthProfileStoreWithoutExternalProfiles>[1],
@@ -424,6 +429,7 @@ export function createAuthProfileStoreReadRuntime(host: StoreReadHost) {
     );
   }
 
+  /** Read canonical auth facts off-thread, including runtime and external profile overlays. */
   async function ensureAuthProfileStoreAsync(
     agentDir?: string,
     options?: Parameters<typeof ensureAuthProfileStore>[1],
@@ -475,6 +481,9 @@ export function createAuthProfileStoreReadRuntime(host: StoreReadHost) {
       externalRefresh: true,
     });
     if (hasScopedExternalCliOverlay(externalCli)) {
+      // Scoped turn/control-plane resolution returns only the requested overlay, but the lifecycle
+      // snapshot must retain unrelated external profiles. Publish the merged owner fact so prepared
+      // model and chat metadata generations converge without reopening credential sources.
       if (!isDeepStrictEqual(materialized, runtimeStore)) {
         updateRuntimeAuthProfileStoreSnapshot(materialized, effectiveAgentDir);
       }
@@ -502,6 +511,7 @@ export function createAuthProfileStoreReadRuntime(host: StoreReadHost) {
     );
   }
 
+  /** Read canonical auth facts off-thread without external profile overlays. */
   async function ensureAuthProfileStoreWithoutExternalProfilesAsync(
     agentDir?: string,
     options?: Parameters<typeof ensureAuthProfileStoreWithoutExternalProfiles>[1],
@@ -620,6 +630,7 @@ export function createAuthProfileStoreReadRuntime(host: StoreReadHost) {
     options: { config: OpenClawConfig; inheritedAuthDir?: string; skipCredentials?: boolean },
     env: NodeJS.ProcessEnv,
   ): AuthProfileStoreReadSequence<AuthProfileStore | undefined> {
+    // The shared-owner decision is itself a captured read, before selecting published facts.
     if (!options.inheritedAuthDir) {
       yield* readSharedAuthPath();
     }
@@ -655,6 +666,7 @@ export function createAuthProfileStoreReadRuntime(host: StoreReadHost) {
     );
   }
 
+  /** Prepare a recorded provider without putting persisted SQLite reads on the caller's thread. */
   async function prepareAuthProfileProvider(params: {
     agentDir: string;
     profileId: string;

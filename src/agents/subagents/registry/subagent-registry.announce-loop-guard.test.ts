@@ -1,3 +1,5 @@
+// Announce loop-guard tests prove deferred delivery retries through its time
+// window, then gives up instead of looping forever after repeated failures.
 import { afterEach, beforeAll, beforeEach, describe, expect, test, vi } from "vitest";
 import {
   clearRuntimeConfigSnapshot,

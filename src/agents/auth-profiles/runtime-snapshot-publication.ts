@@ -13,6 +13,7 @@ import {
 import type { AuthProfileDatabase } from "./sqlite.js";
 import type { AuthProfileStore, AuthProfileStoreOwner } from "./types.js";
 
+/** Publish canonical facts while retaining the current host's same-owner overlays. */
 export function publishPreparedRuntimeAuthProfileStoreSnapshot(
   agentDir: string | undefined,
   existing: OwnedRuntimeAuthProfileStoreSnapshotEntry,
@@ -25,6 +26,7 @@ export function publishPreparedRuntimeAuthProfileStoreSnapshot(
 ): void {
   const { predecessor, candidates } = options;
   let rebuilt = refreshed;
+  // Resolved secrets and external profiles belong to their producer, not just a matching ref.
   if (runtimeAuthProfileSnapshotSharesOwner(existing.owner, owner)) {
     const currentMaterialized = preserveResolvedSecretBackedCredentials({
       next: refreshed,
@@ -59,6 +61,8 @@ export type RuntimeSnapshotPublication = {
 export function publishRuntimeSnapshotsAfterCommit(
   publication: RuntimeSnapshotPublication,
 ): boolean {
+  // A committed write can no longer roll back, so publication failure must
+  // evict only the exact derived owner that could now be stale.
   try {
     return publication.publish();
   } catch (err) {

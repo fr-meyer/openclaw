@@ -1,6 +1,7 @@
 import { OPENCLAW_EMBEDDED_CONTEXT_ENGINE_HOST } from "../../context-engine/host-compat.js";
 import type { AgentHarnessV2 } from "./types.js";
 
+/** Shared descriptor facts; invocation and built-in identity stay with the factory. */
 export const BUILTIN_AGENT_HARNESS_METADATA: Pick<
   AgentHarnessV2,
   | "id"

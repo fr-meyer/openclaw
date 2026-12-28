@@ -1,3 +1,4 @@
+/** Creates a WeakMap-backed runtime registry keyed by SessionManager object identity. */
 export function createSessionManagerRuntimeRegistry<TValue>() {
   const registry = new WeakMap<object, TValue>();
 

@@ -13,6 +13,7 @@ type ManualCompactionPreflight<P = CompactionPreparation> =
   | { compactable: true; preparation: P }
   | { compactable: false; reason: "Already compacted" | "Nothing to compact (session too small)" };
 
+/** Plans manual compaction without aborting or otherwise mutating the active session. */
 export function preflightManualSessionCompaction(
   pathEntries: SessionEntry[],
   settings: CompactionSettings,
@@ -32,6 +33,7 @@ export function preflightManualSessionCompaction(
   );
 }
 
+/** Array and fact callers share the explicit manual minimum-tail retry and no-op reason. */
 export function preflightManualCompactionPreparation<P>(
   settings: CompactionSettings,
   lastEntryType: string | undefined,
@@ -39,6 +41,8 @@ export function preflightManualCompactionPreparation<P>(
 ): ManualCompactionPreflight<P> {
   let result = prepare(settings);
   if (result.ok && !result.value) {
+    // Explicit manual compaction uses the smallest valid history rather than
+    // treating a session that fits the configured keep budget as a no-op.
     result = prepare({ ...settings, keepRecentTokens: 0 });
   }
   if (!result.ok) {

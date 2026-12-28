@@ -18,6 +18,7 @@ const {
   withTrustedEnvProxyGuardedFetchModeMock,
   managedStreamCleanupRegistrations,
 } = vi.hoisted(() => {
+  // Mock FinalizationRegistry so stream cleanup registrations are directly assertable.
   const managedStreamCleanupRegistrationsLocal: Array<{
     callback: (held: { finalize: () => Promise<void> }) => void;
     held: { finalize: () => Promise<void> };
@@ -94,6 +95,7 @@ vi.mock("./provider-request-config.js", () => ({
   resolveProviderRequestPolicyConfig: resolveProviderRequestPolicyConfigMock,
 }));
 
+// Static re-exports can load the transport before Vitest installs these mocks.
 const { buildGuardedModelFetch } = await import("./provider-transport-fetch.js");
 export {
   buildGuardedModelFetch,
@@ -132,6 +134,7 @@ export function installProviderTransportFetchTestHooks() {
 }
 
 export function latestGuardedFetchParams(): Record<string, unknown> {
+  // All transport calls should pass through the SSRF-guarded fetch seam.
   const calls = fetchWithSsrFGuardMock.mock.calls;
   const params = calls[calls.length - 1]?.[0];
   if (!params || typeof params !== "object") {

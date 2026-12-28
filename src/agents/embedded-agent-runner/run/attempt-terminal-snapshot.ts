@@ -2,6 +2,7 @@ import type { AgentTerminalSnapshot } from "../../agent-terminal-snapshot.js";
 import { prepareTerminalAssistantReply } from "../../assistant-terminal-reply.js";
 import type { AgentMessage } from "../../runtime/index.js";
 
+/** The caller supplies only the terminal message anchored to this attempt's prompt boundary. */
 export function captureAgentTerminalSnapshot(params: {
   terminalMessage: AgentMessage | undefined;
   reachedPromptBoundary: boolean;
@@ -62,6 +63,7 @@ export function captureAgentTerminalSnapshot(params: {
                 stopReason === "aborted"
               ? stopReason
               : "other",
+    // This snapshot does not infer media delivery from transcript text or tool output.
     mediaObserved: "unknown",
   };
 }

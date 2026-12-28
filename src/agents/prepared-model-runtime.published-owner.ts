@@ -72,6 +72,7 @@ type PublishedModelRuntimeContext = {
   owners: Map<string, PreparedModelRuntimeOwner>;
 };
 
+/** Loads a published owner or delegates missing-owner activation to its lifecycle boundary. */
 export async function loadPreparedModelRuntimeOwner<T>(
   rawInput: PreparedModelRuntimeInput,
   context: PublishedModelRuntimeContext,
@@ -107,9 +108,11 @@ export async function loadPreparedModelRuntimeOwner<T>(
   }
   await activateStandalone(input);
   assertLifetime();
+  // Concurrent reloads may make this request fail; the next request uses the new owner.
   return await projectNormalizedModelRuntimeOwner(input, context, project, assertLifetime);
 }
 
+/** Bind passive reads and retained acquisitions to the same publication owner. */
 export function createPublishedModelRuntimeAccess(
   context: PublishedModelRuntimeContext,
   getPublishedReplacement: PublishedModelRuntimeContext["getPendingReplacement"],
@@ -127,6 +130,7 @@ export function createPublishedModelRuntimeAccess(
   };
 }
 
+/** Prepare raw read inputs once before projecting their published owner. */
 async function projectPublishedModelRuntimeOwner<T>(
   rawInput: PreparedModelRuntimeInput,
   context: PublishedModelRuntimeContext,
@@ -138,6 +142,7 @@ async function projectPublishedModelRuntimeOwner<T>(
   }
   assertLifetime();
   const input = normalizePreparedModelRuntimeInput(rawInput);
+  // Explicit empty raw fields constrain lookup even when normalization omits them.
   return await projectNormalizedModelRuntimeOwner(
     input,
     context,
@@ -149,6 +154,7 @@ async function projectPublishedModelRuntimeOwner<T>(
   );
 }
 
+/** Retain normalized read facts, including their lifetime, across publication waits. */
 async function projectNormalizedModelRuntimeOwner<T>(
   input: PreparedModelRuntimeInput,
   context: PublishedModelRuntimeContext,
@@ -159,6 +165,7 @@ async function projectNormalizedModelRuntimeOwner<T>(
     input.runtimePluginSelections === undefined,
 ): Promise<T> {
   let replacement = context.getPendingReplacement(input);
+  // A superseded gate resolves early; follow its successors like lease admission does.
   for (let waits = 0; replacement && waits < 3; waits += 1) {
     assertPreparedModelRuntimeAdmissionCanWait();
     await replacement.promise;
@@ -182,6 +189,7 @@ async function projectNormalizedModelRuntimeOwner<T>(
     await existing.pending;
     assertLifetime();
   }
+  // An overlapping reload may fail this read; the next request selects its replacement.
   if (existing?.needsRefresh) {
     throw existing.refreshError ?? new Error("prepared model runtime refresh is pending");
   }

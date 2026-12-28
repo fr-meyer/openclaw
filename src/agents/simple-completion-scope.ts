@@ -1,6 +1,7 @@
 import { resolveModelAsync } from "./embedded-agent-runner/model.js";
 import type { PreparedModelRuntimeSnapshot } from "./prepared-model-runtime.js";
 
+/** Shipped SDK resolver callbacks do not supply core-owned logical reference facts. */
 export type SimpleCompletionModelResolver = (
   ...args: Parameters<typeof resolveModelAsync>
 ) => Promise<Omit<Awaited<ReturnType<typeof resolveModelAsync>>, "logicalRef">>;
@@ -11,6 +12,7 @@ export type PreparedSimpleCompletionResolverContext = Readonly<{
   workspaceDir: string;
 }>;
 
+/** Bind every resolution in one completion to one prepared generation and store pair. */
 export function createPreparedSimpleCompletionResolverContext(params: {
   preparedModelRuntime: PreparedModelRuntimeSnapshot;
   workspaceDir: string;
@@ -18,6 +20,7 @@ export function createPreparedSimpleCompletionResolverContext(params: {
   agentRuntimeId?: string;
   selectedModelStores?: boolean;
 }): PreparedSimpleCompletionResolverContext {
+  // Custom SDK resolvers retain their mutable catalog; core resolves the normalized row first.
   const stores = params.selectedModelStores
     ? undefined
     : params.preparedModelRuntime.createStores();

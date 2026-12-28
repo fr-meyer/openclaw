@@ -32,6 +32,7 @@ function sandboxedCliConfig(params: { sandboxMode?: "all"; cliModel?: boolean })
   return { agents: { defaults: { models, ...sandbox } } };
 }
 
+// Keep classification, sandbox admission and dispatch real; stub only the runners.
 export function registerSandboxedDelegatedCliTests(harness: SandboxedCliHarness) {
   const { runStoredAttempt, seedSessionStore } = harness;
 

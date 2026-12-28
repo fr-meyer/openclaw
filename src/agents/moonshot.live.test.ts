@@ -1,3 +1,4 @@
+// Live smoke test for Moonshot OpenAI-compatible completions behavior.
 import { type Model, streamSimple } from "openclaw/plugin-sdk/llm";
 import { registerSingleProviderPlugin } from "openclaw/plugin-sdk/plugin-test-runtime";
 import type { ModelProviderConfig } from "openclaw/plugin-sdk/provider-model-shared";

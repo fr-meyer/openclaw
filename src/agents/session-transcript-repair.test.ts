@@ -173,6 +173,7 @@ describe("sanitizeToolUseResultPairing", () => {
   });
 
   it("keeps parallel tool results when code-mode display turns arrive first", () => {
+    // Display-only assistant turns must not cause synthetic results before real results arrive.
     const input = castAgentMessages([
       sparseAssistant([
         toolCall("call_search", "lcm_expand_query"),
@@ -480,10 +481,13 @@ describe("sanitizeToolCallInputs allowed-name filtering", () => {
         stopReason: "toolUse",
         content: [
           toolCall("call_ok", "read", { path: "/a" }),
+          // Finalized legacy Responses calls lose only their scratch buffer.
           partialCall("call_partial|fc_123", '{"command": "ls"}', { command: "ls" }),
           { ...toolCall("call_empty|fc_789", "session_status"), partialJson: "" },
+          // Interrupted Anthropic and Responses calls remain incomplete, even with parsed args.
           partialCall("toolu_123", '{"command":'),
           partialCall("call_truncated|fc_456", '{"command":"ls"', { command: "ls" }),
+          // Missing required input is also an interrupted artifact and should drop.
           { ...legacyRead("call_partial2", ""), input: null, partialJson: '{"path":' },
         ],
       },

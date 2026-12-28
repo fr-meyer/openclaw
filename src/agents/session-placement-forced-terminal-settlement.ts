@@ -1,6 +1,7 @@
 import type { SessionSourceAssertion } from "../config/sessions/session-source-authority.js";
 import { AsyncContext } from "../shared/async-context.js";
 
+// Carry exact turn cleanup to its reply and backend owners; never recover by session id.
 const forcedTerminalSettlement = new AsyncContext<{
   settle: () => Promise<void>;
   assertCurrent: SessionSourceAssertion;
@@ -26,6 +27,7 @@ export function resolveSessionPlacementTurnSettlementAssertion():
   return forcedTerminalSettlement.getStore()?.assertCurrent;
 }
 
+/** A new admission must acquire its own claim, never inherit its invoker's. */
 export function withoutSessionPlacementForcedTerminalSettlement<T>(
   task: () => Promise<T>,
 ): Promise<T> {

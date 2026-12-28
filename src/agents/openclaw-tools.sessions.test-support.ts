@@ -62,6 +62,7 @@ export function createSessionsSendGatewayScope() {
   return { context, resolveGatewayContext, isWebchatConnect: () => false };
 }
 
+/** The mocked Gateway must retain the real followup owner before acknowledging its input. */
 export function mockAcceptedChildFollowup() {
   callGatewayMock.mockImplementation(async (request: GatewayCall) => {
     if (request.method !== "agent") {

@@ -22,6 +22,7 @@ export function resolveEmbeddedRunConfig(
   );
 }
 
+/** Native sessions attest their own model later; ordinary requests are checked before runtime preparation. */
 export function assertInitialOperatorModelPolicy(
   params: Pick<
     RunEmbeddedAgentInternalParams,

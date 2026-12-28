@@ -1,3 +1,4 @@
+/** Provider auth-pin policy for credentials discovered outside OpenClaw storage. */
 import { findNormalizedProviderValue } from "@openclaw/model-catalog-core/provider-id";
 import type { OpenClawConfig } from "../../config/types.openclaw.js";
 import {
@@ -6,6 +7,7 @@ import {
 } from "../provider-auth-aliases.js";
 import type { AuthProfileCredential } from "./types.js";
 
+/** Returns whether ambient credential material agrees with a provider's declared auth mode. */
 export function isAmbientCredentialAllowedByProviderAuthPin(params: {
   config?: OpenClawConfig;
   authAliasLookupParams?: Omit<ProviderAuthAliasLookupParams, "config">;

@@ -20,6 +20,7 @@ import {
 } from "./store-update.worker.js";
 import { recordAuthProfileUsageInDatabase } from "./usage-kernel.js";
 
+/** The canonical agent executor lends its connection and transaction/commit admission. */
 export function bindSqliteWorkerBackend(
   _input: unknown,
   context: SqliteWorkerDatabaseContext,

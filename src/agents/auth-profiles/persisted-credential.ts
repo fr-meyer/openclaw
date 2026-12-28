@@ -91,6 +91,7 @@ export function normalizeRawCredentialEntry(
     const keyRef = parseSecretRef(entry.keyRef);
     const metadata = normalizeCredentialMetadata(entry.metadata);
     if (keyRef) {
+      // Canonical refs can alias frozen cached rows; runtime stores remain mutable.
       normalized.keyRef = structuredClone(keyRef);
     } else if (key !== undefined) {
       normalized.key = key;
@@ -141,6 +142,7 @@ export function normalizeRawCredentialEntry(
   return normalized;
 }
 
+/** Secret references persist without their resolved literals; native write intent follows the projection. */
 export function serializeAuthProfileCredential(
   credential: AuthProfileCredential,
 ): AuthProfileCredential {

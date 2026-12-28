@@ -67,6 +67,7 @@ export function cacheRunnerConfig(params: {
   };
 }
 
+/** Real provider event envelopes shared by cache and fork tests; no runtime is mocked here. */
 export function providerResponse(params: {
   api: WireApi;
   model: string;

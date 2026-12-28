@@ -51,6 +51,7 @@ describe("native Ollama pre-tool narration", () => {
       expected.push(narration);
       expect(texts()).toEqual(expected);
 
+      // Native Ollama keeps the same unsigned text through the tool boundary.
       endText(unsigned, narration);
       await subscription.waitForPendingEvents();
       expect(texts()).toEqual(expected);

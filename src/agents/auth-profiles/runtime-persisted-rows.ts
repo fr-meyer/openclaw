@@ -15,6 +15,7 @@ type RowsReader = {
   assertCurrent: () => void;
 };
 
+/** Persisted rows follow their source owner, independently of resolved snapshot publication. */
 type Entry = {
   identity: string | undefined;
   receipt: object;
@@ -33,6 +34,8 @@ export const runtimeAuthProfileRowsCache = {
   },
   recordSource(databasePath: string, identity: string, store: AuthProfileStore | null) {
     const entry = entries.get(databasePath);
+    // Runtime postimages omit private authorization lifetimes. Keep the complete rows
+    // when this publication describes the same admitted source without an auth write.
     if (
       store &&
       entry?.canonical &&
@@ -48,6 +51,7 @@ export const runtimeAuthProfileRowsCache = {
       receipt: readAuthProfileRowsReceipt(databasePath),
       revision: getRuntimeAuthProfileStoreMutationRevisionAtDatabasePath(databasePath),
       canonical: false,
+      // Persisted values precede runtime secret overlays but omit private lifetimes.
       rows: source
         ? freezeJsonSnapshot({
             store: { status: "readable", raw: buildPersistedAuthProfileSecretsStore(source) },
@@ -123,6 +127,8 @@ export const runtimeAuthProfileRowsCache = {
         const rows = await reader.read();
         if (rows.store.status !== "unreadable" && rows.state.status !== "unreadable") {
           freezeJsonSnapshot(rows);
+          // A write overtaking discovery invalidates this receipt at the next lookup.
+          // Actual credential use still checks the credential owner's live authority.
           entries.set(databasePath, {
             identity: reader.identity,
             receipt,

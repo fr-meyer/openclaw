@@ -51,6 +51,7 @@ function rewriteUser(manager: SessionManager, entryId: string, text: string, tim
 }
 
 afterEach(async () => {
+  // Reconcile workers can otherwise retain the shared state lock into later tests.
   await cleanupTrackedSessionState(tempDirs.dirs, tempDirs.cleanup);
 });
 

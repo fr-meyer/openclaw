@@ -3,6 +3,7 @@ import type { AgentRuntimeSessionSpawnContext } from "../../gateway/agent-runtim
 
 const sessionSpawnContext = new AsyncLocalStorage<AgentRuntimeSessionSpawnContext>();
 
+/** Scope signed session-creation authority to one local Gateway tool call. */
 export function runWithGatewaySessionSpawnContext<T>(
   context: AgentRuntimeSessionSpawnContext,
   run: () => Promise<T>,

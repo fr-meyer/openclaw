@@ -37,6 +37,7 @@ function parseCredentialEntry(
   };
 }
 
+/** Parses canonical credential fields without importing retired encodings. */
 export function parseAuthProfileCredential(
   raw: unknown,
   fallbackProvider?: string,
@@ -65,6 +66,7 @@ function warnRejectedCredentialEntries(source: string, rejected: RejectedCredent
   });
 }
 
+/** Coerces a persisted auth profile store payload into the current store shape. */
 export function coercePersistedAuthProfileStore(raw: unknown): AuthProfileStore | null {
   if (!isRecord(raw)) {
     return null;

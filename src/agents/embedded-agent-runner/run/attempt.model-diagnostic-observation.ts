@@ -32,6 +32,7 @@ type ModelCallObservationState = {
   providerAcceptanceKind?: ProviderAcceptance["kind"];
   responseStatus?: number;
   responseStreamBytes: number;
+  /** Observed provider callbacks/chunks, not recovery or visible-content progress. */
   lastProviderActivityAtMs?: number;
   terminalReason?: "stop" | "length" | "toolUse" | "error" | "aborted";
   timeToFirstByteMs?: number;
@@ -76,6 +77,8 @@ function jsonLength(
         const chars = promptStringLengths.owned.get(part) ?? jsonLength(part, false);
         if (chars !== undefined) {
           promptStringLengths.owned.set(part, chars);
+          // Owned roots are deeply frozen JSON. Native serialization still owns
+          // the surrounding keys, separators and mutable envelope semantics.
           omittedChars += chars - 2;
           return "";
         }
@@ -84,6 +87,8 @@ function jsonLength(
         return part;
       }
       const cached = !utf8 ? promptStringLengths?.previous.get(key)?.get(this) : undefined;
+      // Keep large strings out of the combined JSON allocation. Native encoding
+      // still owns escaping, surrogate handling, toJSON, and container semantics.
       let chars = cached?.text === part ? cached.chars : undefined;
       if (chars === undefined) {
         const encoded = JSON.stringify(part);
@@ -120,6 +125,8 @@ function responseStreamChunkByteLength(chunk: unknown): number | undefined {
     if (!("partial" in chunk)) {
       return jsonLength(chunk, true);
     }
+    // Plain stream deltas can carry an accumulated partial snapshot. Byte metrics
+    // count the new stream payload, not the answer-so-far replay.
     const { partial: _partial, ...snapshotlessChunk } = chunk;
     return jsonLength(snapshotlessChunk, true);
   } catch {
@@ -149,11 +156,14 @@ function streamContextModelContentFields(
 }
 
 export function createModelPromptStats() {
+  // Share each field's weak holder index across messages within this attempt.
+  // Exact text is its revision; walk containers to observe compaction and hook edits.
   let previous: PromptStringLengths = new Map();
   const owned = new WeakMap<object, number>();
   return (streamContext: ModelCallRequestContext) => {
     const current: PromptStringLengths = new Map();
     const stats = streamContextModelPromptStats(streamContext, { previous, current, owned });
+    // Drop deleted fields and compacted history even if their holders remain alive.
     previous = current;
     return stats;
   };
@@ -217,6 +227,9 @@ function observeModelCallTerminalMessage(state: ModelCallObservationState, value
       state.terminalSucceeded = true;
       state.terminalReason = stopReason;
     }
+    // The stream contract returns failed assistant messages without throwing.
+    // Keep their terminal fact for both iterator and result-only completion.
+    // Abort state takes precedence over transport errors raised during cancellation.
     if (value.role === "assistant" && (stopReason === "error" || stopReason === "aborted")) {
       state.terminalReason = stopReason;
       state.terminalError ??= Object.assign(
@@ -245,6 +258,10 @@ function observeOutputMessageContent(state: ModelCallObservationState, chunk: un
   } catch {
     return;
   }
+  // Terminal events carry the final AssistantMessage with usage — `done` for
+  // success, `error` for aborted/error streams. Capture usage from either so
+  // iterated error-terminated calls still report the per-call usage that the
+  // model.call.error event and its OTel span already expose.
   if (message !== undefined) {
     observeModelCallTerminalMessage(state, message);
     if (state.contentCapture?.outputMessages) {
@@ -260,6 +277,9 @@ function observeModelResponse(
   kind: "chunk" | "result",
   captureByteStats: boolean,
 ): void {
+  // A result decorator can settle long after the terminal stream chunk. Do not
+  // label that bookkeeping delay as new provider activity. Result-only adapters
+  // still have an observed response when their result first arrives.
   if (!state.terminalEventEmitted && (kind === "chunk" || state.terminalReason === undefined)) {
     state.lastProviderActivityAtMs = Date.now();
   }
@@ -355,6 +375,8 @@ export function createModelObserver(params: {
     },
     observeFinalResult(eventBase: ModelCallEventBase, startedAt: number, result: unknown) {
       observeModelResponse(state, startedAt, result, "result", params.captureByteStats);
+      // Queue semantic progress beside model lifecycle events so request starts,
+      // progress, and the next request retain their authoritative FIFO ordering.
       if (!state.semanticProgressEmitted && isSemanticModelCallResult(result)) {
         state.semanticProgressEmitted = true;
         emitCoreSemanticRunProgressDiagnosticEvent(

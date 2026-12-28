@@ -23,6 +23,8 @@ receipt.once("message", (request) => {
         }
       },
     }).enable();
+    // Seed one real collection after cells finish. Instrumentation must not
+    // schedule event-loop work in response and keep an idle isolate collecting.
     collect();
     setTimeout(() => {
       hook.disable();
@@ -33,6 +35,7 @@ receipt.once("message", (request) => {
     }, 60_000);
     return;
   }
+  // The parent observed task settlement; advance the worker's idle-GC timer without sleeping.
   mock.timers.tick(1500);
   const collections = post.mock.calls.filter((call) => {
     const method: string = call.arguments[0];

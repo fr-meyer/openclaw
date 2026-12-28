@@ -4,6 +4,7 @@ import { getReplyOperationSessionReader } from "../../../sessions/session-contro
 import { matchesSubagentChildSessionOwner } from "./subagent-child-owner-match.js";
 import type { SubagentRunRecord } from "./subagent-registry.types.js";
 
+/** Persisted cohort identity is not liveness; only its current physical requester can hold it. */
 export function isClaimedByLiveRequesterTurn(
   entry: SubagentRunRecord,
   runId = entry.requesterTurnRunId,

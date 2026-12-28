@@ -42,6 +42,7 @@ export function getSubagentDepthFromEntryLookup(
       return storedDepth;
     }
 
+    // parentSessionKey also links operator UI threads; only spawnedBy carries lineage.
     const parentKey = normalizeOptionalString(entry?.spawnedBy);
     if (!parentKey) {
       return undefined;
@@ -53,6 +54,7 @@ export function getSubagentDepthFromEntryLookup(
   return depthFromStore(raw) ?? fallbackDepth;
 }
 
+/** Classifies coordination from the exact session entry and its canonical ACP metadata. */
 export function isSubagentSessionFromEntry(
   sessionKey: string,
   entry:

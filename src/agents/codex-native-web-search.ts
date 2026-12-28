@@ -1,3 +1,4 @@
+/** Reports whether native search matters for the configured agent model. */
 import type { OpenClawConfig } from "../config/types.openclaw.js";
 import {
   hasAvailableCodexAuth,
@@ -6,6 +7,7 @@ import {
 import { resolveCodexNativeWebSearchConfig } from "./codex-native-web-search.shared.js";
 import { resolveDefaultModelForAgent } from "./model-selection.js";
 
+/** True when Codex native web search should appear relevant for an agent. */
 export async function isCodexNativeWebSearchRelevant(params: {
   config: OpenClawConfig;
 }): Promise<boolean> {
@@ -24,6 +26,8 @@ export async function isCodexNativeWebSearchRelevant(params: {
   const configuredModelApi = configuredProvider?.models?.find(
     (candidate) => candidate.id === defaultModel.model,
   )?.api;
+  // If explicit config/auth did not opt in, model API eligibility can still make
+  // native search relevant for Codex-routable defaults.
   return isCodexNativeSearchEligibleModel({
     modelProvider: defaultModel.provider,
     modelApi: configuredModelApi ?? configuredProvider?.api,

@@ -27,6 +27,7 @@ import * as authConfig from "./model-auth-provider-config.js";
 import { resolveManagedSecretRefRuntimeProviderAuth } from "./model-auth-runtime-config.js";
 import type { ResolvedProviderAuth } from "./model-auth-runtime-shared.js";
 
+/** Precomputed provider-auth lookup tables reused during one runtime turn. */
 export type RuntimeProviderAuthLookup = {
   envApiKey: Pick<
     EnvApiKeyLookupOptions,
@@ -156,6 +157,9 @@ function resolveRuntimeAvailableProviderAuth<T>(
     return authConfig.hasSyntheticLocalProviderAuthConfig({ ...params, cfg: params.cfg, provider });
   }
 
+  // Callers that supply the auth store get inline provider keys hidden while
+  // their billing/auth cooldown is active, so browse and tool selection stop
+  // advertising a credential the resolver would refuse to hand back.
   const unusableUntil = params.store
     ? authConfig.resolveInlineProviderApiKeyCooldownUntil(params.store, provider)
     : null;
@@ -246,6 +250,7 @@ export function hasRuntimeAvailableProviderAuth(params: RuntimeProviderAuthParam
   );
 }
 
+/** Prepare external auth only after immediate credentials and discovery scope permit it. */
 export async function prepareRuntimeAvailableProviderAuth(
   params: RuntimeProviderAuthParams & { signal?: AbortSignal },
 ): Promise<boolean> {
@@ -306,6 +311,7 @@ function resolveNonSecretSyntheticProviderAuth(
     : undefined;
 }
 
+/** A managed process owns auth only when its provider supplies a non-secret credential. */
 export function resolveManagedLocalProviderAuth(
   params: SyntheticProviderAuthParams,
   resolveFromConfig?: ResolveSyntheticProviderAuth,
@@ -365,10 +371,12 @@ function resolveProviderSyntheticRuntimeAuth(
   };
 }
 
+/** Prepare native readiness without widening explicit managed-credential authority. */
 export async function prepareSyntheticLocalProviderAuth(
   params: SyntheticProviderAuthParams & { signal?: AbortSignal },
 ): Promise<ResolvedProviderAuth | null> {
   params.signal?.throwIfAborted();
+  // Static credential ownership wins over agent config, including explicit no-auth.
   if (resolveProviderAuthScope({ ...params, config: params.cfg }) === "plugin") {
     return resolveSyntheticLocalProviderAuth(params);
   }
@@ -400,6 +408,8 @@ export async function prepareSyntheticLocalProviderAuth(
     runtimeConfig !== params.cfg
       ? await prepare(runtimeConfig)
       : undefined;
+  // Consume the exact completed results, including absence. A second lookup can
+  // change provider identity or repeat a pure hook; a replaced runtime config has no fact.
   return resolveSyntheticLocalProviderAuth(params, (config) =>
     config === params.cfg ? direct : config === runtimeConfig ? runtimeAuth : undefined,
   );
@@ -418,6 +428,8 @@ function resolveSyntheticLocalProviderAuth(
       "prepared route excludes plugin credentials",
     );
   }
+  // Direct attempts can read pure/captured markers, but cannot prepare external
+  // auth or replace an explicit SecretRef with a synthetic credential.
   if (
     params.allowPluginSyntheticAuth === false &&
     authConfig.hasSecretRefProviderApiKey(params.cfg, params.provider)
@@ -435,6 +447,9 @@ function resolveSyntheticLocalProviderAuth(
     return null;
   }
 
+  // Custom providers pointing at a local server (e.g. llama.cpp, vLLM, LocalAI)
+  // typically don't require auth. Synthesize a local key so the auth resolver
+  // doesn't reject them when the user left the API key blank during setup.
   if (authConfig.hasSyntheticLocalProviderAuthConfig(params)) {
     return {
       apiKey: CUSTOM_LOCAL_AUTH_MARKER,

@@ -20,6 +20,7 @@ type RemoteJournalOwner = {
   assertCurrent: () => void;
 };
 
+/** The serving Cron owner mutates history; the original deletion lease retains the remote outcome. */
 export async function beginRemoteAgentDeletionJournal(
   owner: RemoteJournalOwner,
   entry: AgentDeletionInput,
@@ -77,6 +78,7 @@ export async function rollbackRemoteAgentDeletionJournal(
   owner.assertCurrent();
 }
 
+/** Publish the committed path fence before observers can consume the updated journal. */
 export function fenceAgentDeletionJournalPaths(
   owner: AgentDeletionWorkerAuthority,
   journal: AgentDeletionJournalEntry,

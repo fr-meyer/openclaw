@@ -10,6 +10,7 @@ import type {
   AgentHarnessSessionRuntimeParamsV1,
 } from "./types.js";
 
+/** Admit native session setup through the same host authority owner, without a prompt, transcript or model attempt. */
 export async function prepareAgentHarnessSessionRuntime(params: {
   ownerPluginId: string;
   nativeModelPolicySupport?: "exact";

@@ -1,3 +1,5 @@
+// noVNC auth tests cover observer URL construction, one-time tokens, and
+// password generation for sandbox browser viewing.
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   buildNoVncObserverTokenUrl,
@@ -9,6 +11,8 @@ describe("noVNC auth helpers", () => {
   afterEach(() => vi.restoreAllMocks());
 
   it("issues one-time short-lived observer tokens", () => {
+    // Observer tokens are bearer access to a browser session, so consumption is
+    // one-shot and bounded by a short TTL.
     vi.spyOn(Date, "now").mockReturnValueOnce(1000).mockReturnValue(1050);
     const token = issueNoVncObserverToken({
       noVncPort: 50123,

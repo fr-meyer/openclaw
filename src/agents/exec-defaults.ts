@@ -32,6 +32,7 @@ import {
   resolveSessionPermissionExecPolicy,
 } from "./session-permission-exec-mode.js";
 
+/** Session-scoped exec fields that may be carried across an isolated runtime boundary. */
 export type ExecSessionDefaults = Pick<
   SessionEntry,
   | "execHost"
@@ -43,11 +44,14 @@ export type ExecSessionDefaults = Pick<
   | "createdActor"
 >;
 
+// Resolved exec config layers come from global config, agent config, and per-call overrides.
 export type ExecPolicyOverrides = Pick<
   ExecToolConfig,
   "host" | "mode" | "security" | "ask" | "node"
 >;
 
+// Gather the shared config state once so exec resolution applies one
+// agent/global/session precedence order.
 export function resolveExecConfigState(
   params: Omit<
     ResolveExecDefaultsParams,
@@ -102,6 +106,7 @@ export function resolveNodeExecEligibility(
   };
 }
 
+/** Resolve node availability without reading the approval store on the caller thread. */
 export async function resolveNodeExecEligibilityAsync(
   params: Omit<ResolveExecDefaultsParams, "scope" | "elevatedRequested">,
 ): Promise<{ canExec: boolean; node?: string }> {
@@ -116,6 +121,7 @@ export type ResolveExecDefaultsParams = {
   execOverrides?: ExecPolicyOverrides;
   agentId?: string;
   sessionKey?: string;
+  /** Resolve agents.defaults/tools.exec without applying any roster entry override. */
   scope?: { kind: "defaults" };
   sandboxAvailable?: boolean;
   elevatedRequested?: boolean;
@@ -140,6 +146,7 @@ type ExecDefaultsPreparation =
       resolve: (file: ExecApprovalsFile) => ResolvedExecDefaults;
     };
 
+/** Resolve policy inputs first; only the host-floor branch requests approval state. */
 export function prepareExecDefaults(
   params: ResolveExecDefaultsParams,
   preparedSandbox?: ReturnType<typeof resolveSandboxRuntimeStatus>,
@@ -169,6 +176,7 @@ export function prepareExecDefaults(
     sandboxAvailable,
     sandboxRequired,
   });
+  // Sandboxes enforce isolation themselves; their implicit deny is not a participant file ceiling.
   const defaultSecurity =
     resolved.effectiveHost === "sandbox" && !params.participationCeiling ? "deny" : "full";
   const sessionPermissionPolicy = params.sessionEntry?.permissionMode
@@ -177,6 +185,8 @@ export function prepareExecDefaults(
         params.execOverrides,
       )
     : undefined;
+  // Full sessions bypass host floors only while effective security remains full;
+  // ask-only tightening still applies without restoring those floors.
   const bypassHostApprovalFloors =
     !params.participationCeiling &&
     params.sessionEntry?.permissionMode === "full" &&
@@ -194,6 +204,7 @@ export function prepareExecDefaults(
       }
     }
     const modePolicy = resolveExecModePolicy(layeredPolicy);
+    // Approval files bound every policy source except explicit admin-only full sessions.
     let security =
       approvalDefaults?.security !== undefined
         ? minSecurity(modePolicy.security, approvalDefaults.security)
@@ -267,6 +278,7 @@ export function resolveExecDefaults(
     : preparation.resolve(preparation.suppliedApprovals ?? loadExecApprovals());
 }
 
+/** Prepare session classification and host approval floors through their existing workers. */
 export async function resolveExecDefaultsAsync(
   params: ResolveExecDefaultsParams,
 ): Promise<ResolvedExecDefaults> {
@@ -293,6 +305,7 @@ export async function resolveExecDefaultsAsync(
   );
 }
 
+/** Called inside retained session-reader scopes, before synchronous tool construction. */
 export async function resolvePreparedExecDefaultsAsync(
   preparation: ExecDefaultsPreparation,
   loadApprovals: () => Promise<ExecApprovalsFile>,

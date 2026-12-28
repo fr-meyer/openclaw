@@ -33,6 +33,7 @@ export function normalizeNativeOperationCwd(
   return path.resolve(attemptCwd ?? process.cwd(), normalized);
 }
 
+/** Capture non-secret environment facts once; the harness owns their placement. */
 export function prepareAgentHarnessEnvironment(params: {
   config?: OpenClawConfig;
   agentId?: string;
@@ -44,7 +45,9 @@ export function prepareAgentHarnessEnvironment(params: {
     cfg: params.config,
     agentId: params.sandboxAgentId ?? resolveSessionAgentIdStrict(params),
   });
+  // The automatic CLI shim alone must not change native login-shell defaults.
   const hasConfiguredPrefix = normalizePathPrepend(execConfig.configuredPathPrepend).length > 0;
+  // Capture only tool lookup, not arbitrary host environment or installation custody.
   // SAFETY: findPathKey reads only key names, so optional process.env values are unused.
   const pathKey = findPathKey(process.env as Record<string, string>);
   const localToolEnv = hasConfiguredPrefix ? { [pathKey]: process.env[pathKey] ?? "" } : undefined;

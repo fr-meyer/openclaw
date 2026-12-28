@@ -17,6 +17,7 @@ export type AuthProfileAuthorizationOperations = {
   };
 };
 
+/** The existing auth row is the only durable owner; enrollment is a credential-preserving CAS. */
 export function enrollAuthProfileAuthorizationInDatabase(
   database: EngineConnection,
   kind: "agent" | "shared-state",

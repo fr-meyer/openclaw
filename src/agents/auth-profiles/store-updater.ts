@@ -1,3 +1,4 @@
+/** Auth updater surface and its native maintenance/runtime dispatch. */
 import { isSqliteLockError } from "../../infra/sqlite-error-diagnostics.js";
 import { getOpenClawDatabaseMaintenanceScope } from "../../state/openclaw-state-db-async-lifecycle.js";
 import { isUserModelAuthProfileId } from "../../state/user-model-account-id.js";
@@ -51,6 +52,7 @@ export function createAuthProfileStoreUpdater(
   },
 ) {
   const { applyScopedAuthReadThrough } = host;
+  /** Update under the write lock; null on contention or changed inherited read facts. */
   return async function updateAuthProfileStoreWithLock(params: {
     agentDir?: string;
     profileId?: string;
@@ -91,6 +93,7 @@ export function createAuthProfileStoreUpdater(
         env: params.stateDir ? undefined : (getScopedAuthProfileEnv() ?? workerWrites?.env),
         assertEnvironment: workerWrites?.assertOwner,
       };
+      // Doctor keeps maintenance custody; catalog writes stay in their admitted worker request.
       if (workerWrites || getOpenClawDatabaseMaintenanceScope()?.ownsSchemaMaintenance) {
         const updateNative = () =>
           runAuthProfileWriteTransaction(

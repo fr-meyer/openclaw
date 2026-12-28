@@ -25,6 +25,7 @@ import {
 import { getRuntimeConfig } from "./subagent-announce.runtime.js";
 
 const tempDirs = useAutoCleanupTempDirTracker(afterEach);
+// Unmocked transcript-archive reads open the agent database beside this store.
 let storePath: string;
 
 export let sessionStore: Record<

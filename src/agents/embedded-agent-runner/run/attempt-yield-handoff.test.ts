@@ -49,6 +49,7 @@ it.each([
         SessionManager.open(target, state.workspaceDir).getPersistedEntries(),
         state.workspaceDir,
       );
+      // Seed a large clean projection in one commit; yield still owns the later rewrite.
       for (let index = 0; index < 4_001; index += 1) {
         seed.appendCustomEntry("fixture-history", { index });
       }
@@ -82,6 +83,7 @@ it.each([
         retainedBytes > 0
           ? manager.appendCustomEntry("retained-plugin-state", metadata)
           : undefined;
+      // A live yield still has the synthetic abort that normal history loading omits.
       session.agent.state.messages = [user, toolResult, aborted];
       try {
         await handleEmbeddedAttemptPromptError({
@@ -94,6 +96,7 @@ it.each([
           yieldDetected: true,
           yieldMessage,
         });
+        // Reopen exactly as the next queued attempt does, with no unrelated await.
         const reopened = SessionManager.open(target, state.workspaceDir, {
           ...limits,
           maxBytes: retainedBytes > 0 ? 8 * 1024 * 1024 : 4096,

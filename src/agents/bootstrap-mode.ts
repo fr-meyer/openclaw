@@ -1,6 +1,9 @@
+// Bootstrap mode resolver for deciding whether a run gets full, limited, or no
+// workspace bootstrap files.
 export type BootstrapMode = "full" | "limited" | "none";
 export type BootstrapContextRunKind = "default" | "cron";
 
+/** Resolve the bootstrap mode for one agent run. */
 export function resolveBootstrapMode(params: {
   bootstrapPending: boolean;
   runKind?: BootstrapContextRunKind;
@@ -13,6 +16,7 @@ export function resolveBootstrapMode(params: {
     return "none";
   }
   if (params.runKind === "cron") {
+    // Background maintenance turns should not consume or mutate bootstrap state.
     return "none";
   }
   if (!params.isPrimaryRun || !params.isInteractiveUserFacing) {

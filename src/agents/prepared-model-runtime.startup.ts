@@ -5,6 +5,7 @@ import type {
   PreparedModelRuntimeReplacement,
 } from "./prepared-model-runtime.types.js";
 
+/** The startup wait is bounded; each published agent still owns complete runtime/auth facts. */
 export class PreparedModelRuntimeStartup {
   readonly #foreground = createDeferredCore();
   #stage = "previous generation completion";

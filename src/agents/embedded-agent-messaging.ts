@@ -22,11 +22,14 @@ const MESSAGE_TOOL_CONVERSATION_CREATE_ACTIONS = new Set([
   "createforumtopic",
 ]);
 
+/** Return true when a message action creates a visible destination conversation. */
 export function isMessageToolConversationCreateActionName(action: unknown): boolean {
   const normalized = normalizeOptionalString(action)?.toLowerCase() ?? "";
   return MESSAGE_TOOL_CONVERSATION_CREATE_ACTIONS.has(normalized);
 }
 
+// Provider docking: any plugin with `actions` opts into messaging tool handling.
+/** Return true for core or channel-plugin messaging tool names. */
 export function isMessagingTool(toolName: string): boolean {
   return CORE_MESSAGING_TOOLS.has(toolName) || isPluginNativeMessagingTool(toolName);
 }
@@ -36,6 +39,7 @@ export function isPluginNativeMessagingTool(toolName: string): boolean {
   return toolName === "message" || Boolean(providerId && getChannelPlugin(providerId)?.actions);
 }
 
+/** Return true when the specific tool invocation is an outbound send. */
 export function isMessagingToolSendAction(
   toolName: string,
   args: Record<string, unknown>,
@@ -50,6 +54,7 @@ export function isMessagingToolSendAction(
   );
 }
 
+/** Return true when a visible delivery has one target worth recording as evidence. */
 export function isMessagingToolTargetEvidenceAction(
   toolName: string,
   args: Record<string, unknown>,
@@ -67,6 +72,7 @@ export function isMessagingToolTargetEvidenceAction(
   return isMessagingToolSendAction(toolName, args);
 }
 
+/** Return true when a messaging invocation can create visible outbound delivery. */
 export function isMessagingToolDeliveryAction(
   toolName: string,
   args: Record<string, unknown>,

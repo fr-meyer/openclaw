@@ -11,6 +11,8 @@ export function extractTextContent(content: unknown): string {
 }
 
 export function replaceAgentMessageInPlace(target: AgentMessage, replacement: AgentMessage): void {
+  // Agent-core stores the finalized message object before emitting message_end.
+  // Mutating it in place keeps agent state, later events, and persistence in sync.
   if (target === replacement) {
     return;
   }

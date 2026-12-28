@@ -8,6 +8,7 @@ import type { CliOutput } from "../cli-output-contracts.js";
 import { resolveClaudeCliProjectDirForWorkspace } from "../command/claude-cli-project-dir.js";
 import { normalizeUsage, type NormalizedUsage } from "../usage.js";
 
+/** Only a local, provider-owned terminal receipt can select a child file. Never follow a path from a hook. */
 export async function readClaudeChildUsage(
   { nativeSessionId: sessionId, runs }: NonNullable<CliOutput["childRuns"]>,
   project: Parameters<typeof resolveClaudeCliProjectDirForWorkspace>[0],
@@ -48,6 +49,7 @@ export async function readClaudeChildUsage(
         continue;
       }
       budget -= file.buffer.length;
+      // Validate the native file envelope before following links or interpreting usage.
       const row = z.object({
         sessionId: z.literal(sessionId),
         agentId: z.literal(agent),
@@ -81,6 +83,7 @@ export async function readClaudeChildUsage(
           continue;
         }
         const r = decoded.data;
+        // A resumed file contains older invocations. Follow only descendants of this turn's prompt.
         const prompt =
           r.type === "user" && typeof r.promptId === "string"
             ? r.promptId
@@ -130,6 +133,7 @@ export async function readClaudeChildUsage(
           prompts.set(prompt, prompts.get(prompt)! - 1);
         }
       }
+      // A result does not promise a disk flush. A missing final request leaves a lower bound.
       incomplete ||= [...prompts.values()].some((n) => n !== 0);
     }
   } catch {

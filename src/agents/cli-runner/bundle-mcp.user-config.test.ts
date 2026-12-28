@@ -1,3 +1,4 @@
+/** Tests merging user OpenClaw MCP server config into Claude bundle-MCP overlays. */
 import fs from "node:fs/promises";
 import path from "node:path";
 import { text } from "node:stream/consumers";

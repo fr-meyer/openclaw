@@ -3,6 +3,7 @@ export type AgentRunTerminalDeliverySnapshot = {
   resultCount: number;
 };
 
+/** Rejects malformed lifecycle/RPC input and projects only the bounded delivery fact. */
 export function normalizeAgentRunTerminalDeliverySnapshot(
   value: unknown,
 ): AgentRunTerminalDeliverySnapshot | undefined {

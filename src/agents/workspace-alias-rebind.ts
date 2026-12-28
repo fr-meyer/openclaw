@@ -47,6 +47,8 @@ function directoryIdentity(workspacePath: string): string | undefined {
   }
 }
 
+// Stored identities discard Unicode spelling. Inspect every matching filesystem
+// spelling, including ancestors, so a surviving original cannot lose its history.
 function existingWorkspacePathSpellings(storedPath: string): string[] {
   const root = path.parse(storedPath).root;
   let parents = [root];
@@ -102,6 +104,7 @@ export type RepointedWorkspaceAliasFacts = {
   state: ReturnType<typeof readWorkspaceMoveState>;
 };
 
+/** Read the old owner without adopting the alias's new target. */
 export function detectRepointedWorkspaceAlias(
   workspaceDir: string,
   options: OpenClawStateDatabaseOptions = {},
@@ -224,6 +227,7 @@ export function inspectWorkspaceAliasMove(
   return { kind: "ready" as const, aliases: [...aliases.values()] };
 }
 
+/** Transfer only a confirmed move; source history is never rebuilt from templates. */
 export async function rebindRepointedWorkspaceAlias(
   workspaceDir: string,
   expected: RepointedWorkspaceAliasFacts,
@@ -253,6 +257,8 @@ export async function rebindRepointedWorkspaceAlias(
     storedSetup: expected.state.setup,
   });
   await verifyConfiguration?.();
+  // Resolve filesystem facts after asynchronous planning, before BEGIN.
+  // Missing historical aliases must not let later cleanup delete the moved owner.
   const filesystem = inspectWorkspaceAliasMove(workspaceDir, expected, configuredWorkspaceDirs);
   if (filesystem.kind === "blocked") {
     return filesystem.outcome;

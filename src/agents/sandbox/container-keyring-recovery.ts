@@ -1,3 +1,4 @@
+/** Reclaim one inactive runtime only after container creation exhausts the host key quota. */
 import { listExecSessionsForCancellation } from "../bash-process-registry.js";
 import { execContainer, type SandboxContainerEngine } from "./container-engine.js";
 import { containerState } from "./container-inspect.js";
@@ -16,8 +17,11 @@ function hasActiveUsage(scopeKey: string): boolean {
   try {
     agentId = resolveSandboxAgentId(scopeKey);
   } catch {
+    // Builder and legacy scopes have no agent identity; leave their runtimes alone.
     return true;
   }
+  // Process scopes can differ from workspace/profile scopes. Overprotect the agent
+  // rather than guessing which container owns a still-running or uncertain exec.
   return (
     isSandboxContainerInUse(scopeKey) ||
     listExecSessionsForCancellation().some(

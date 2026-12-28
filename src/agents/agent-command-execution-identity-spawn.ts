@@ -14,6 +14,7 @@ type AgentCommandExecutionIdentityCarrier = {
   [EXECUTION_IDENTITY_SPAWN_FACTS]?: AgentCommandExecutionIdentitySpawnFacts;
 };
 
+/** Attach authenticated spawn facts without widening the public AgentCommandOpts contract. */
 export function withAgentCommandExecutionIdentitySpawnFacts<T extends AgentCommandOpts>(
   opts: T,
   facts: AgentCommandExecutionIdentitySpawnFacts | undefined,

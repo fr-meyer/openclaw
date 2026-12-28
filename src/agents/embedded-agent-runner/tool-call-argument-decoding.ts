@@ -35,6 +35,7 @@ function decodeToolCallArgumentsHtmlEntitiesInMessage(message: unknown): void {
   }
 }
 
+/** Wraps a stream function so tool-call arguments are decoded before consumers inspect them. */
 export function createHtmlEntityToolCallArgumentDecodingWrapper(baseStreamFn: StreamFn): StreamFn {
   return (model, context, options) =>
     mapAssistantMessageStream(baseStreamFn(model, context, options), (stream) => {
@@ -44,6 +45,7 @@ export function createHtmlEntityToolCallArgumentDecodingWrapper(baseStreamFn: St
         decodeToolCallArgumentsHtmlEntitiesInMessage(message);
         return message;
       };
+      // Tool execution can consume final results or partial/message events.
       return wrapStreamObjectEvents(stream, (event) => {
         decodeToolCallArgumentsHtmlEntitiesInMessage(event.partial);
         decodeToolCallArgumentsHtmlEntitiesInMessage(event.message);

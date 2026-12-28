@@ -16,6 +16,7 @@ type ModelSnapshotSourceEntry = {
   data?: unknown;
 };
 
+/** Scan the already-selected active branch without cloning transcript-owned payloads. */
 export function readModelSnapshotStateFromEntries(
   entries: readonly ModelSnapshotSourceEntry[],
 ): ModelSnapshotState {

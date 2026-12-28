@@ -18,8 +18,10 @@ export type LocalAttachmentExecutionContext = {
   maxChars: number;
 };
 
+// Classification inspects signatures and a bounded text sample, never the full document.
 const ATTACHMENT_HEADER_BYTES = 8192;
 
+/** Resolve current managed documents for an eligible local host execution only. */
 export async function prepareLocalWorkspaceAttachments(params: {
   media: readonly MediaFact[];
   execution: LocalAttachmentExecutionContext;
@@ -96,6 +98,7 @@ export async function prepareLocalWorkspaceAttachments(params: {
       }
       files.push(file);
     } catch {
+      // An unavailable input keeps its extraction outcome; cancellation must still stop dispatch.
       assertCurrent();
     }
   }
@@ -103,10 +106,12 @@ export async function prepareLocalWorkspaceAttachments(params: {
   const note = files.length
     ? [
         "For file tools, use the verified attachment paths below. Media references identify attachments; they are not filesystem paths.",
+        // Keep metadata from requesting skills/plugins while preserving decoded file identities.
         JSON.stringify(files).replaceAll("$", "\\u0024").replaceAll("@", "\\u0040"),
       ].join("\n")
     : undefined;
   if (metadataChars > maxChars || (note && note.length > maxChars)) {
+    // Optional path metadata must not prevent the admitted request from running.
     return undefined;
   }
   return note;

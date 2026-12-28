@@ -167,6 +167,7 @@ it.each([false, true])(
       }
       return commandResult();
     });
+    // Released builds recorded HOST even when the newer client selected CONNECTION.
     const releasedEntry = {
       containerName,
       backendId: "podman",
@@ -205,6 +206,7 @@ it.each([false, true])(
     };
     const recreateOptions = { session: scopeKey, all: false, browser: false, force: true };
     const recreate = async () => {
+      // Each CLI invocation discovers its own process target after operator env changes.
       vi.resetModules();
       (await import("../../config/config.js")).setRuntimeConfigSnapshot(config);
       const { sandboxRecreateCommand } = await import("../../commands/sandbox.js");
@@ -228,6 +230,7 @@ it.each([false, true])(
     await expectRefusal();
     await expect(recreate()).rejects.toThrow("active Podman connection changed");
     await expectRefusal();
+    // Losing A's endpoint does not remove its container or make B its replacement.
     oldUnreachable = true;
     await expect(ensure()).rejects.toThrow("connection refused");
     await expectRefusal();
@@ -235,6 +238,7 @@ it.each([false, true])(
     await expect(recreate()).rejects.toThrow("connection refused");
     await expectRefusal();
 
+    // The operator restores the recorded endpoint; recreate does not rewrite or bypass its fence.
     oldUnreachable = false;
     await recreate();
     expect(await readRegistryEntry(containerName)).toBeNull();

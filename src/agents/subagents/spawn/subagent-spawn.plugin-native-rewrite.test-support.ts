@@ -333,6 +333,7 @@ export function registerNativePluginRewriteCases(options: NativePluginSpawnTestO
         expect([sameIdForeign.details, foreign.details]).toMatchObject([notOwner, notOwner]);
         expect([own.details, reentrant]).toMatchObject([done, done]);
         resetGlobalHookRunner();
+        // Even reusing the completed native call ID must not retain its host-only owner.
         const after = await ordinaryB.execute(expectDefined(outerCallId, "outer call ID"), {
           ids: [childB.runId, childA.runId],
           timeoutSeconds: 0,
@@ -365,6 +366,7 @@ export function registerNativePluginRewriteCases(options: NativePluginSpawnTestO
       name: "fingerprint replaced",
       rewrite: { [SWARM_CODE_MODE_REQUEST_FINGERPRINT]: "different" },
     },
+    // A hook must not quietly unblind a child the plugin asked to keep blind.
     { name: "blind cleared", rewrite: { blind: undefined }, blind: true },
     { name: "blind disabled", rewrite: { blind: false }, blind: true },
   ])("native plugin rejects incompatible finalized rewrite: $name", async ({ rewrite, blind }) => {
@@ -399,6 +401,7 @@ export function registerNativePluginRewriteCases(options: NativePluginSpawnTestO
       );
       const keys = () => listSessionEntryKeysReadOnly({ storePath: bound.storePath });
       const before = await keys();
+      // The child would inherit blinding, and a fork would copy the requester's own transcript.
       await expect(
         native.spawn({ requestId: "inherited-fork", task: "forked", context: "fork" }),
       ).rejects.toThrow('Blind spawns require context="isolated"');

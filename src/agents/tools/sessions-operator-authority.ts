@@ -15,6 +15,10 @@ export function captureSessionControlAuthority(prepared?: AdmittedRunOperatorAut
   const caller = getGatewayToolCallerIdentity()?.operatorAuthority;
   const scope = getPluginRuntimeGatewayRequestScope();
   const ambient = scope?.client?.internal?.operatorRunAuthority;
+  // An admitted run owns its continuation authority, whether it arrives as the caller
+  // identity or as the run's own prepared authority. The ambient client may still belong
+  // to a completed recovery request or scheduled occurrence that launched this run. A
+  // prepared authority that is the ambient client's own keeps its live-client check.
   const retained = caller || (prepared && prepared !== ambient) ? undefined : ambient;
   const authority = prepared ?? caller ?? invocation?.operatorRunAuthority ?? retained;
   if (!authority) {
@@ -47,17 +51,21 @@ export function captureSessionControlAuthority(prepared?: AdmittedRunOperatorAut
   };
 }
 
+/** Availability only; the target guard and underlying Gateway policy still apply. */
 export function hasSessionControlAuthority(prepared?: AdmittedRunOperatorAuthority): boolean {
   return captureSessionControlAuthority(prepared)?.allows("operator.write") ?? false;
 }
 
+/** Create and rename use the existing creator-scoped session write grant, not general controls. */
 export function hasSessionWriteAuthority(prepared?: AdmittedRunOperatorAuthority): boolean {
   return captureSessionControlAuthority(prepared)?.allows("operator.sessions.write") ?? false;
 }
 
+/** Default guest exposure adds independent creation and label-only management, never full controls. */
 export function prepareSandboxSessionTools(params: {
   policy?: SandboxToolPolicy;
   senderIsOwner?: boolean;
+  /** Captured policy owner; null explicitly projects a run without an operator. */
   authority?: AdmittedRunOperatorAuthority | null;
 }): { policy?: SandboxToolPolicy; renameOnly: boolean } {
   const policy = params.policy;
@@ -65,6 +73,8 @@ export function prepareSandboxSessionTools(params: {
   if (params.senderIsOwner !== false || !policy || !defaultAllow || defaultAllow !== policy.allow) {
     return { policy, renameOnly: false };
   }
+  // Catalog projection belongs to the captured run, not the request asking to
+  // compare it. Tool execution still intersects current caller authority.
   const authority = params.authority;
   if (authority) {
     assertAdmittedRunOperatorAuthority(authority);

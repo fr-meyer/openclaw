@@ -13,6 +13,7 @@ function isRecoverableNativeHarnessBindingReason(reason: unknown): boolean {
   );
 }
 
+/** Native binding failures permit context-engine fallback after clearing the stale binding. */
 export function isRecoverableNativeHarnessBindingFailure(
   result: EmbeddedAgentCompactResult | undefined,
 ): boolean {

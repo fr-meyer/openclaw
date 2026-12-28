@@ -11,6 +11,7 @@ import {
 import { operatorMcpOAuthIdentity, requesterMcpOAuthIdentity } from "./mcp-oauth-identity.js";
 import { resolveMcpTransportConfig } from "./mcp-transport-config.js";
 
+/** Native-selected credential route. Kept privately for exact, bounded unsubscribe cleanup. */
 export type McpEventConnectionSelector = {
   serverName: string;
   server: BundleMcpServerConfig;
@@ -20,6 +21,7 @@ export type McpEventConnectionSelector = {
   requesterResolver: boolean;
 };
 
+/** Adapter only: credential state, refresh, and revocation remain with their existing owners. */
 export async function prepareMcpEventCredentialConnection(
   selector: McpEventConnectionSelector,
   assertCallerCurrent: () => void,
@@ -57,6 +59,7 @@ export async function prepareMcpEventCredentialConnection(
           retainAuthority: true,
         })
       ).get(selector.serverName);
+      // Take cleanup ownership before checking a caller that may have retired during resolution.
       authority = resolved?.authority;
       assertCurrent();
       if (!resolved || !authority) {

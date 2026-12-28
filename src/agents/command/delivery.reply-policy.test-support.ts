@@ -1,3 +1,4 @@
+// Registered with the existing delivery fixture; no additional runtime boot.
 import { expect, it, type Mock } from "vitest";
 import {
   markReplyPayloadForSourceSuppressionDelivery,

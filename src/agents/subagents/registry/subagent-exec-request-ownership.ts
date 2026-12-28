@@ -9,6 +9,7 @@ export type SubagentExecRequestController = {
 };
 
 export type SubagentRequestSessionOrigin = {
+  /** The requester transcript an abort selected; a kill holds it with a transcript lease. */
   target: Readonly<SessionGeneration>;
   acceptsRequest: (identity: Readonly<ExecRequestIdentity>) => boolean;
 };
@@ -18,6 +19,7 @@ const requestBindings = new WeakMap<
   { owners: readonly ExecRequestOwner[]; controller: SubagentExecRequestController }
 >();
 
+/** Registration publishes this relationship; IDs alone cannot reconstruct it later. */
 export function bindSubagentExecRequestOwners(
   entry: SubagentRunRecord,
   owners: readonly ExecRequestOwner[] | undefined,
@@ -40,6 +42,7 @@ export function readSubagentExecRequestOwners(entry: SubagentRunRecord) {
   return requestBindings.get(getSubagentRunRuntimeKey(entry))?.owners;
 }
 
+/** Selection supplies current request custody or a freshly authorized session origin. */
 export function readSubagentExecRequestController(
   entry: SubagentRunRecord,
   acceptsOwner: (owner: ExecRequestOwner) => boolean,

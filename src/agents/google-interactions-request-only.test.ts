@@ -196,6 +196,7 @@ describe("Google Interactions request-only eligibility", () => {
         buildRuntimeContextCustomMessage("Current runtime context."),
         "context",
       );
+      // Dispatched fallbacks append context without duplicating the committed user.
       const fallbackContext = expectDefined(
         projectSystemUpdateMessage(
           buildSystemUpdateMessage("Refreshed runtime context.", "runtime-context", true, "append"),

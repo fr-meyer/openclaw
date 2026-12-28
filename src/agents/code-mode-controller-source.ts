@@ -1,5 +1,7 @@
+/** Guest globals and host bridge shared by Code Mode JavaScript executors. */
 import { MAX_CODE_MODE_PENDING_TOOL_CALLS } from "./code-mode-worker-types.js";
 
+/** Console is guest-only diagnostic text, not a host logging capability. */
 export const CODE_MODE_CONTROLLER_SOURCE = String.raw`
 (() => {
   // Stack-trace call sites expose frame functions (QuickJS: every frame; V8:

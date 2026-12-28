@@ -1,3 +1,4 @@
+// xAI schema tests lock the live-supported JSON Schema bounds used by tools.
 import { normalizeToolParameterSchema } from "@openclaw/ai/internal/tool-schema";
 import { describe, expect, it } from "vitest";
 

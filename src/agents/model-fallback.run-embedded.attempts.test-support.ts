@@ -26,6 +26,7 @@ export function createModelFallbackAttemptMocks(
     runEmbeddedAttemptMock.mockImplementation(async (params: unknown) => {
       const attemptParams = params as EmbeddedAttemptParams;
       if (attemptParams.provider === primaryProvider) {
+        // Keep route/receipt scenarios bounded with a provider-reported retry cap.
         return { ...(await makePrimaryAttempt(attemptParams)), providerRetryMaxRetries: 3 };
       }
       if (attemptParams.provider === "groq") {

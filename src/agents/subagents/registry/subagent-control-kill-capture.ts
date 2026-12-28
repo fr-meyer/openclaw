@@ -11,6 +11,7 @@ import type { SessionTarget } from "../../../sessions/session-controller.target.
 import type { SubagentKillInputSnapshot } from "./subagent-control.types.js";
 import type { SubagentRunRecord } from "./subagent-registry.types.js";
 
+/** Capture physical source and admission owners before descendant discovery can yield. */
 export function captureSubagentKillSources(params: {
   target: SessionTarget;
   entry: SubagentRunRecord;

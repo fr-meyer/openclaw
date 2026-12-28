@@ -43,6 +43,7 @@ it.for(["cursor", "eof"])(
       return;
     }
     expect(observed.resultCount).toBe(8);
+    // Small retained pages must not retain eight multi-megabyte decoded sources.
     expect(observed.heapUsedIncrease).toBeLessThan(1024 * 1024);
     expect(observed.externalIncrease).toBeLessThan(1024 * 1024);
   },

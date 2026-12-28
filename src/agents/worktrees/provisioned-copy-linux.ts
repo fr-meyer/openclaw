@@ -23,6 +23,7 @@ async function openDirectory(target: string): Promise<FileHandle | undefined> {
   }
 }
 
+/** The unpublished destination is owned by preparation; source names may change at any time. */
 export async function copyProvisionedPathsLinux(
   sourceRoot: Root,
   destinationRoot: Root,
@@ -39,6 +40,7 @@ export async function copyProvisionedPathsLinux(
     }
     return undefined;
   }
+  // Retain procfs once; the helper probes its access and GNU cp before mutation.
   await using proc = await fs
     .open("/proc/self/fd", constants.O_RDONLY | constants.O_DIRECTORY)
     .catch(() => undefined);
@@ -180,6 +182,7 @@ export async function copyProvisionedPathsLinux(
           }
           let target = destinations.get(prefix);
           if (target === undefined) {
+            // Pending files outlive this recursive directory visit; pin its admitted parent.
             target = fsSync.openSync(
               `${descriptorPath(destination)}/.`,
               constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW,

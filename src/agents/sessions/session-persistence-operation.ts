@@ -1,3 +1,4 @@
+/** Share preparation and error handling between the sync SDK adapter and awaited worker IO. */
 export type SessionPersistenceStep = { sync(): void; async(): Promise<void> };
 
 export function* sessionPersistenceStep<T>(

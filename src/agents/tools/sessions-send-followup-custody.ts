@@ -12,6 +12,7 @@ import { getGatewayToolCallerIdentity } from "./gateway-caller-context.js";
 
 class FollowupAccessChangedError extends Error {}
 
+/** Prepare current facts through their worker owner; no stored identity becomes authority. */
 export async function prepareSessionsSendFollowup(params: {
   runId: string;
   requesterTurnRunId?: string;
@@ -97,6 +98,7 @@ export async function prepareSessionsSendFollowup(params: {
         throw new Error("Followup completion custody was released.");
       }
       captured.assertCurrent();
+      // The prepared reader owns canonical routing, physical store and incarnation fencing.
       for (const read of facts) {
         const current = read.readCurrent(getRuntimeConfig()).target;
         if (!current?.entry || current.entry.archivedAt !== undefined) {
@@ -117,6 +119,7 @@ export async function prepareSessionsSendFollowup(params: {
           },
           currentFacts,
           {
+            // The role the sending turn was admitted with; a role change applies to its next turn.
             policy:
               actor.kind === "system"
                 ? undefined
@@ -148,6 +151,8 @@ export async function prepareSessionsSendFollowup(params: {
           isCurrent: () => assertionSucceeds(assertCurrent),
         }),
       );
+      // The observer and the admitted parent share the prepared custody. Either
+      // can finish first; release its readers only after both owners are done.
       authorityReleased = requesterAuthority === undefined;
     }
     return {

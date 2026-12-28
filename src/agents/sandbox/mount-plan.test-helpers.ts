@@ -3,6 +3,7 @@ import * as engine from "./container-engine.js";
 import * as sourceNamespace from "./docker-mount-source.js";
 import { updateRegistry } from "./registry.js";
 
+/** Model engine inspection only; registry, mount selection and read authority stay real. */
 export async function mockStoppedWorkspaceContainer(
   workspaceDir: string,
   containerRoot = "/workspace",

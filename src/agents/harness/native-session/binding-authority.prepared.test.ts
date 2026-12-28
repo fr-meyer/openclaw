@@ -76,6 +76,7 @@ it.each([
     { agentId: "policy", sessionKey: policyKey },
     { sessionId: "policy", updatedAt: 1, sandboxMode: "off" },
   );
+  // Drain seed maintenance before measuring the final authority read.
   await closeOpenClawAgentDatabaseByPathAsync(
     resolveOpenClawAgentSqlitePath({ agentId: "policy", env }),
     "policy",
@@ -183,6 +184,7 @@ it.each([
           )
           .run(policyKey);
       }
+      // Exercise malformed-row parsing rather than a warmed fact or revoked source.
       sessionChanges.invalidate({
         agentId: "policy",
         sessionKey: policyKey,

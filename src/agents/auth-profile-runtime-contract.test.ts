@@ -1,3 +1,4 @@
+// Attempt composition lives in command/attempt-execution.cli.test.ts; keep this matrix runtime-free.
 import {
   AUTH_PROFILE_RUNTIME_CONTRACT as contract,
   createAuthAliasManifestRegistry,

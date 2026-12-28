@@ -33,6 +33,7 @@ export function executeSessionMaintenance(
   scope: SessionTranscriptWriteScope,
   context: SessionMaintenanceContext,
 ): SessionMaintenanceOperations[keyof SessionMaintenanceOperations]["output"] {
+  // The host retains reconciliation beyond this worker command's lifetime.
   let projectionNeedsReconcile = false;
   const projection = {
     scheduleProjectionReconcile: false,

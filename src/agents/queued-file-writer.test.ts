@@ -1,3 +1,4 @@
+// Verifies ordered append logs retain restrictive permissions and reject symlinks.
 import fs from "node:fs";
 import path from "node:path";
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -51,6 +52,7 @@ describe("getQueuedFileWriter", () => {
   });
 
   it("refuses to append through a symlinked parent directory", async () => {
+    // Parent directory symlinks are as dangerous as leaf-file symlinks.
     const tmpDir = tempDirs.make("openclaw-queued-writer-");
     const targetDir = path.join(tmpDir, "target");
     const linkDir = path.join(tmpDir, "link");

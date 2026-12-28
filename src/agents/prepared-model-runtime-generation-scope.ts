@@ -26,6 +26,7 @@ function readBorrowedRuntimeSnapshot(this: BorrowedRuntimeSnapshot) {
   return this.snapshot;
 }
 
+/** Native async resources retain the clearable borrow, never its caller's lexical context. */
 export function createPreparedModelRuntimeSnapshotBorrow(snapshot: PreparedModelRuntimeSnapshot) {
   const borrowed: BorrowedRuntimeSnapshot = { snapshot };
   return {
@@ -36,6 +37,7 @@ export function createPreparedModelRuntimeSnapshotBorrow(snapshot: PreparedModel
   };
 }
 
+/** Borrow authority closes before the retained generation begins asynchronous disposal. */
 export function scopePreparedModelRuntimeLease(lease: PreparedModelRuntimeLease) {
   const borrow = createPreparedModelRuntimeSnapshotBorrow(lease.snapshot);
   let disposal: Promise<void> | undefined;
@@ -56,6 +58,7 @@ export function scopePreparedModelRuntimeLease(lease: PreparedModelRuntimeLease)
   };
 }
 
+/** Keeps the exact admitted generation available to nested embedded agent runs. */
 export function withPreparedModelRuntimePluginGenerationScope<T>(
   generation: PreparedModelRuntimePluginGeneration,
   run: () => T,
@@ -72,18 +75,21 @@ export function withPreparedModelRuntimePluginGenerationScope<T>(
   );
 }
 
+/** Detached queue drains re-admit on the current generation, never a predecessor's scope. */
 export function runOutsidePreparedModelRuntimePluginGenerationScope<T>(run: () => T): T {
   return runOutsideRemoteModelCatalogSnapshot(() =>
     preparedModelRuntimePluginGenerationScope.exit(() => runOutsidePluginInvocationScope(run)),
   );
 }
 
+/** Exact admitted generation active for nested prepared model-runtime acquisition. */
 export function getPreparedModelRuntimePluginGeneration():
   | PreparedModelRuntimePluginGeneration
   | undefined {
   return preparedModelRuntimePluginGenerationScope.getStore()?.generation;
 }
 
+/** Borrows the exact parent snapshot only while its owning turn lease remains open. */
 export function getPreparedModelRuntimeBorrowedSnapshot(
   generation: PreparedModelRuntimePluginGeneration,
 ): PreparedModelRuntimeSnapshot | undefined {

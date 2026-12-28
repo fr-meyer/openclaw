@@ -19,6 +19,7 @@ export type IsolatedCliRunParams = RunCliAgentParams & {
   preparedRunAdmission: PreparedAgentRunAdmission;
 };
 
+// Vitest can hoist a local declaration, but rejects an exported declaration.
 const isolatedCompletionMocks = vi.hoisted(() => ({
   acquireAgentRunPreparedModelRuntime: vi.fn(),
   ensureSelectedAgentHarnessPlugin: vi.fn(async () => {}),
@@ -95,6 +96,8 @@ vi.mock("./prepared-model-runtime.js", () => ({
   acquireReadOnlyPreparedModelRuntime: isolatedCompletionMocks.acquireAgentRunPreparedModelRuntime,
 }));
 vi.mock("./simple-completion-runtime.js", async () => ({
+  // Selection stays real so utility completions can be prepared end to end;
+  // only host credential preparation is owned by the test.
   ...(await vi.importActual<typeof import("./simple-completion-runtime.js")>(
     "./simple-completion-runtime.js",
   )),
@@ -115,6 +118,7 @@ vi.mock("../infra/tmp-openclaw-dir.js", () => ({
   resolvePreferredOpenClawTmpDir: () => "/tmp",
 }));
 
+// Static re-exports can load runtime before mocks.
 const { runIsolatedCompletion } = await import("./isolated-completion.js");
 export { runIsolatedCompletion };
 

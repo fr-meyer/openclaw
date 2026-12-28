@@ -90,6 +90,7 @@ export function registerArchiveCancellationTests({
     await addKilled("killed-tombstone-retry", {
       runId,
       cleanup: "delete",
+      // The requester already knows; exercise direct archive retirement.
       killReconciliation: {
         killedAt: now - 5 * 60_000,
         taskCancellationAccepted: true,

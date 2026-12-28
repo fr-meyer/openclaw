@@ -32,6 +32,7 @@ export function recordEmbeddedToolTrajectoryEvent(
       });
     }
   } catch (error) {
+    // Optional capture must retain the queued handlers' failure containment.
     ctx.log.debug(`tool trajectory capture failed: ${String(error)}`);
   }
 }

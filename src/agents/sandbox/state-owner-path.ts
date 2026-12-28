@@ -31,6 +31,7 @@ function assertCanonicalPath(evidence: SandboxStateOwnerPath, current: string): 
   }
 }
 
+/** Worker-side physical selection; the host grants live custody after this can block. */
 export function assertSandboxStateOwnerPathCurrent(evidence: SandboxStateOwnerPath): void {
   assertCanonicalPath(evidence, resolveIdentityPathViaExistingAncestorSync(evidence.path));
 }

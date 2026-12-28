@@ -1,3 +1,4 @@
+// Shared sessions_spawn test harness for gateway, registry, and lifecycle mocks.
 import os from "node:os";
 import path from "node:path";
 import { onTestFinished, vi, type Mock } from "vitest";
@@ -49,6 +50,7 @@ type EventWaiter = {
 };
 
 const hoisted = vi.hoisted(() => {
+  // Hoisted state backs module mocks that must exist before test imports resolve.
   const callGatewayMock = vi.fn();
   const sessionStore: Record<string, TestSessionEntry> = {};
   let nextRunId = 0;
@@ -157,6 +159,7 @@ export async function waitForSessionsSpawnEvent(
   predicate: () => boolean,
   timeoutMs = 5_000,
 ): Promise<void> {
+  // Lifecycle assertions wait on explicit predicates instead of fixed sleeps.
   if (predicate()) {
     return;
   }
@@ -197,6 +200,7 @@ export function setSessionsSpawnAnnounceFlowOverride(next: RunSubagentAnnounceFl
 }
 
 export async function getSessionsSpawnTool(opts: CreateOpenClawToolsOpts) {
+  // Lazily installs test deps before constructing the real sessions_spawn tool.
   if (!cachedSubagentSpawnTesting) {
     const { testing: subagentSpawnTesting } =
       await import("./subagents/spawn/subagent-spawn.test-support.js");
@@ -248,6 +252,7 @@ export async function getSessionsSpawnTool(opts: CreateOpenClawToolsOpts) {
       persistenceStubInstalled = false;
     });
   }
+  // Prepare the async announcement mock before lifecycle assertions start waiting.
   await import("./subagents/announce/subagent-announce.js");
   if (!cachedCreateSessionsSpawnTool) {
     ({ createSessionsSpawnTool: cachedCreateSessionsSpawnTool } =
@@ -302,6 +307,7 @@ export function setupSessionsSpawnGatewayMock(setupOpts: SessionsSpawnGatewayMoc
     if (request.method === "agent") {
       const runId = hoisted.nextRunId();
       const params = request.params as { lane?: string; sessionKey?: string } | undefined;
+      // Capture only the subagent run metadata.
       if (params?.lane === "subagent") {
         childRunId = runId;
         childSessionKey = params.sessionKey ?? "";
@@ -434,6 +440,7 @@ vi.mock("../config/sessions.js", async () => ({
   },
 }));
 
+// Same module, different specifier (used by tools under src/agents/tools/*).
 vi.mock("../../config/config.js", () => ({
   getRuntimeConfig: () => hoisted.state.configOverride,
   resolveGatewayPort: () => 18789,

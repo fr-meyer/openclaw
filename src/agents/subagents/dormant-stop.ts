@@ -28,6 +28,7 @@ function projectDormantStopResult(result: SubagentAdminKillResult): DormantStopR
   };
 }
 
+/** Capture registry-owned work that ordinary executor cancellation cannot reach. */
 export function captureDormantSubagentStop(params: {
   sessionKey: string;
   agentId?: string;
@@ -38,6 +39,7 @@ export function captureDormantSubagentStop(params: {
     undefined,
     params.agentId,
   );
+  // The child index and exact-run lookup share the registry's resident record.
   if (
     !entry ||
     (!isSubagentRunQueued(entry) && !isSubagentPausedByYield(entry)) ||

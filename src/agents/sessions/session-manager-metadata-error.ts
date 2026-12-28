@@ -4,6 +4,7 @@ import { resolveGlobalSingleton } from "../../shared/global-singleton.js";
 import { recordModelFallbackStop } from "../model-fallback-stop.js";
 import type { ModelChangeEntry, ThinkingLevelChangeEntry } from "./session-manager-types.js";
 
+/** A known metadata append cannot be replayed when its local view or publication fails. */
 export const SessionMetadataCommittedError = resolveGlobalSingleton(
   Symbol.for("openclaw.sessionMetadataCommittedError"),
   () =>

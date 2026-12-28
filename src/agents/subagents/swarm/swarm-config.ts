@@ -16,6 +16,7 @@ function normalizeRawConfig(value: SwarmConfig): Exclude<SwarmConfig, boolean> {
   return typeof value === "boolean" ? { enabled: value } : value;
 }
 
+/** Resolve global and per-agent Swarm configuration into bounded runtime values. */
 export function resolveSwarmConfig(
   config?: OpenClawConfig,
   agentId?: string,

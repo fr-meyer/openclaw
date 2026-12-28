@@ -27,6 +27,7 @@ function resolveLegacySourceAgentDir(
   return agentDir ? resolveUserPath(agentDir) : resolveSharedMainAuthAgentDir(env);
 }
 
+/** Capture the fixed legacy candidates before the producer's environment can change. */
 export function resolveLegacyAuthProfileSourceCandidates(params: {
   agentDir?: string;
   env?: NodeJS.ProcessEnv;
@@ -44,6 +45,7 @@ export function resolveLegacyAuthProfileSourceCandidates(params: {
   return candidates;
 }
 
+/** Detect retired files by name; only migration diagnostics may inspect provider metadata. */
 export function listLegacyAuthProfileSources(params: {
   agentDir?: string;
   env?: NodeJS.ProcessEnv;

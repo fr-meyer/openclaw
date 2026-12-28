@@ -22,6 +22,7 @@ function captureCandidates(stores: readonly string[]) {
     .map((pathname) => ({ path: pathname, identity: readDatabasePathIdentitySync(pathname) }));
 }
 
+/** Retain lexical families, physical aliases, and absences before discovery yields. */
 export function prepareAgentSessionStoreDeletionSafety(
   cfg: OpenClawConfig,
   agentId: string,

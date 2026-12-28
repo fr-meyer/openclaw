@@ -2,6 +2,7 @@ import { isDeepStrictEqual } from "node:util";
 import { normalizeProviderId } from "@openclaw/model-catalog-core/provider-id";
 import { resolveRuntimeStoreKey } from "./mutation-lineage.js";
 
+/** Secret-free proof that one exact provider/model transport completed with usable auth. */
 export type RuntimeAuthMaterialization = Readonly<{
   provider: string;
   modelId: string;
@@ -26,6 +27,7 @@ function notify(agentDir?: string): void {
   });
 }
 
+/** Records successful auth at the boundary that proved one exact runtime route. */
 export function recordRuntimeAuthMaterialization(
   params: RuntimeAuthMaterialization & { agentDir?: string },
 ): boolean {
@@ -56,6 +58,7 @@ export function recordRuntimeAuthMaterialization(
   return true;
 }
 
+/** Revokes all facts backed by one runtime owner after a classified auth failure. */
 export function revokeRuntimeAuthMaterializations(params: {
   agentDir?: string;
   provider: string;
@@ -89,6 +92,7 @@ export function getPreparedRuntimeAuthMaterializations(
   return materializations.get(resolveRuntimeStoreKey(agentDir)) ?? [];
 }
 
+/** Clears materializations for an already resolved canonical auth database owner. */
 export function clearRuntimeAuthMaterializationsAtDatabasePath(databasePath: string): void {
   materializations.delete(databasePath);
 }

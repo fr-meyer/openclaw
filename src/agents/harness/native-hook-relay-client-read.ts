@@ -10,6 +10,7 @@ import {
 
 export type NativeHookRelayClientRead = { relayId: string; stateDbPath: string };
 
+/** One-shot locator admission never initializes or migrates shared state. */
 export function readNativeHookRelayClientRecord(
   params: NativeHookRelayClientRead,
   busyTimeoutMs: number,

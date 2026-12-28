@@ -22,6 +22,7 @@ export const openingCliForks = resolveGlobalSingleton(
 
 export type LiveCliForkRequester = CliForkOpening & { runId: string };
 
+// A fork may start after its parent settles. Keep only IDs and bound abandoned forks.
 const requesters = resolveGlobalSingleton(
   Symbol.for("openclaw.liveCliForkRequesters"),
   () => new LruCache<LiveCliForkRequester & { userEntryId: string }>(1024),
@@ -44,6 +45,7 @@ export function rememberCliForkRequester(
   requester: { userEntryId: string; run?: OperationalRunInstanceRef } | undefined,
 ): void {
   if (target.readSource && requester?.run) {
+    // Replay uses the selected database. Its configured sessions.json address can also move.
     const key = forkKey(
       {
         agentId: target.agentId,

@@ -70,6 +70,7 @@ beforeEach(() => {
   resetFallbackSkipCacheForTest();
 });
 
+// withModelFallbackWorkspace clears runtime config after closing each case.
 it.each([
   ["recovery", true, false, "mock-1 compact mock-1"],
   ["exhaustion", false, false, "mock-1 compact mock-1 mock-2"],

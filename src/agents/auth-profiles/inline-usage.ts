@@ -47,6 +47,7 @@ function inlineAuthFailureError(payload: OpenClawStateWorkerErrorPayload): Error
   return hydrateOpenClawStateWorkerError(error, { includeOrdinary: true });
 }
 
+/** The retry controller's inline failure belongs to its explicit agent database. */
 export async function persistInlineAuthFailure(
   agentDir: string,
   input: Omit<InlineAuthFailureInput, "expectedCredentials" | "inheritedUsageStats">,
@@ -179,6 +180,7 @@ async function persistPreparedInlineAuthFailure(
                 }
                 const { receipt } = result;
                 durableReceipt = receipt;
+                // Publication failure cannot turn a known commit into a retryable failed write.
                 try {
                   await publishInlineAuthFailure(owner, receipt, readTarget, assertCurrent);
                 } catch (error) {
@@ -224,6 +226,7 @@ async function persistPreparedInlineAuthFailure(
       );
     } catch (error) {
       if (durableReceipt) {
+        // Retirement cannot prevent invalidation of a completed write's derived views.
         invalidateRuntimeAuthProfileStoreSnapshotsForOwner(owner);
         reportCommittedInlineAuthFailure(
           "auth usage committed before publication or cleanup failed",

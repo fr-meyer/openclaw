@@ -140,6 +140,7 @@ vi.mock("./prepared-model-catalog-worker.js", async (importOriginal) => ({
         providerIds: Parameters<typeof preparedModelRuntimeMocks.runPreparedModelCatalogWorker>[0],
       ) => {
         const catalog = await preparedModelRuntimeMocks.runPreparedModelCatalogWorker(providerIds);
+        // Real worker replies always pair inventory with the observed auth generation.
         setPreparedModelFullCatalogAuth(
           catalog,
           getPreparedModelFullCatalogAuth(catalog) ?? {
@@ -261,6 +262,7 @@ vi.mock("./agent-scope.js", async () => ({
   ...(await vi.importActual<typeof import("./agent-scope.js")>("./agent-scope.js")),
   ...agentScopeMocks,
 }));
+// Keep the real projection when reply-fallback swaps in real availability resolvers.
 vi.mock("./model-selection-config.js", async (importOriginal) => ({
   ...(await importOriginal<typeof import("./model-selection-config.js")>()),
   resolveEffectiveModelFallbacks: () => undefined,
@@ -389,6 +391,7 @@ vi.mock("./model-discovery-context.js", async (importOriginal) => {
   return { resolveModelWorkspaceDir, resolveModelPluginMetadataSnapshot: () => undefined };
 });
 
+// Lifecycle fixtures own persistence timing; real database admission is covered by Gateway tests.
 vi.mock("../state/openclaw-agent-execution.js", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../state/openclaw-agent-execution.js")>()),
   prepareOpenClawAgentDatabaseExecution: async () => {},
@@ -448,6 +451,7 @@ export function usePreparedModelRuntimeHarness(
     await resetPreparedModelRuntimeHarness(state);
   });
   afterEach(async ({ task }) => {
+    // Suite-owned work must settle before the common owner resets runtime and removes its files.
     await beforeCleanup?.();
     await cleanupPreparedModelRuntimeHarness(state, task.result?.state === "fail");
   });
@@ -555,6 +559,8 @@ export async function cleanupPreparedModelRuntimeHarness(
   state: OpenClawTestState,
   failed: boolean,
 ): Promise<void> {
+  // A failed assertion may precede an async owner's terminal join. Reset is not a drain;
+  // keep that namespace alive rather than deleting files a late build may still capture.
   if (failed) {
     await state.restoreEnv();
     console.warn(`Retained prepared-model fixture after failed test: ${state.root}`);

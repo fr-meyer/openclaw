@@ -19,6 +19,7 @@ export type WorkspaceFilesystemEvidence = {
   names?: string[];
 };
 
+/** Session writers carry the original target to their existing physical custody boundary. */
 export function createWorkspaceFilesystemSource(
   evidence: WorkspaceFilesystemEvidence,
   assertCurrent: () => void,
@@ -92,6 +93,8 @@ function assertObservation(
       currentWorkspacePath: current.canonical,
     });
   }
+  // Admit first directory creation through an unchanged alias, then pin that
+  // inode too. New root entries still invalidate the name observation.
   if (
     initial.root.some(
       (fact, index) =>

@@ -16,6 +16,7 @@ type NativeHookRelayBridgeRow = {
   expires_at_ms: unknown;
 };
 
+/** Validate and convert a persisted native relay locator row. */
 export function readNativeHookRelayBridgeRecordRow(
   row: NativeHookRelayBridgeRow | undefined,
 ): NativeHookRelayBridgeRecord | undefined {
