@@ -19,10 +19,7 @@ const sharedInteractionEntries = new Set([
 ]);
 const chatInteractionEntries = new Set([
   "ui/src/pages/chat/chat-composer-capability-host.tsx",
-  "ui/src/pages/chat/components/chat-context-breakdown.tsx",
   "ui/src/components/markdown-live.ts",
-  // Cached environment facts reveal without another network round trip.
-  "ui/src/pages/chat/components/chat-details-environment-body.tsx",
   "ui/src/pages/chat/chat-pane-session-operations.ts",
   "ui/src/pages/chat/chat-send-delivery.runtime.ts",
   // Keep the first live reply and common actions to one network round trip.
