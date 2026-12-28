@@ -1,42 +1,13 @@
-import { asOptionalRecord } from "@openclaw/normalization-core/record-coerce";
 import { Type } from "typebox";
 import { defineToolOutputSchema } from "./schema/tool-output-schema.js";
 
-const closed = { additionalProperties: false } as const;
-const ProcessExecutionFactsSchema = Type.Object(
-  {
-    runId: Type.String(),
-    sessionId: Type.Optional(Type.String()),
-    pid: Type.Optional(Type.Number()),
-    mode: Type.Union([Type.Literal("child"), Type.Literal("pty"), Type.Literal("anchored-shell")]),
-    stdinMode: Type.Union([
-      Type.Literal("inherit"),
-      Type.Literal("pipe-open"),
-      Type.Literal("pipe-closed"),
-      Type.Literal("pty"),
-    ]),
-    cleanup: Type.Object(
-      {
-        ownership: Type.Union([Type.Literal("supervisor"), Type.Literal("external")]),
-        processTreeRequired: Type.Boolean(),
-        processTreeOwnerCount: Type.Number(),
-      },
-      closed,
-    ),
-  },
-  closed,
-);
-
 const sessionProperties = {
-  execution: Type.Optional(ProcessExecutionFactsSchema),
   sessionId: Type.String(),
   name: Type.Optional(Type.String()),
 };
 const inputProperties = {
   stdinWritable: Type.Boolean(),
   waitingForInput: Type.Boolean(),
-  idleMs: Type.Number(),
-  lastOutputAt: Type.Number(),
 };
 const exitProperties = {
   exitCode: Type.Optional(Type.Number()),
@@ -44,6 +15,7 @@ const exitProperties = {
   exitReason: Type.Optional(Type.String()),
   timedOut: Type.Optional(Type.Boolean()),
   noOutputTimedOut: Type.Optional(Type.Boolean()),
+  finalizationFailed: Type.Optional(Type.Literal(true)),
 };
 const terminalStatus = Type.Union([Type.Literal("completed"), Type.Literal("failed")]);
 const sessionListProperties = {
@@ -55,6 +27,7 @@ const sessionListProperties = {
   tail: Type.String(),
   truncated: Type.Boolean(),
 };
+const closed = { additionalProperties: false } as const;
 
 const ProcessFailureSchema = Type.Object(
   { status: Type.Literal("failed"), error: Type.String() },
@@ -72,6 +45,7 @@ const ProcessListOutputSchema = Type.Union([
               ...sessionListProperties,
               status: Type.Literal("running"),
               pid: Type.Optional(Type.Number()),
+              followUp: Type.Optional(Type.String()),
               ...inputProperties,
             },
             closed,
@@ -91,22 +65,19 @@ const ProcessListOutputSchema = Type.Union([
     closed,
   ),
 ]);
+const pollProperties = { ...sessionProperties, output: Type.String(), aggregated: Type.String() };
 const ProcessPollOutputSchema = Type.Union([
   ProcessFailureSchema,
   Type.Object(
     {
       status: Type.Literal("running"),
-      ...sessionProperties,
+      ...pollProperties,
       ...inputProperties,
-      aggregated: Type.String(),
       retryInMs: Type.Optional(Type.Number()),
     },
     closed,
   ),
-  Type.Object(
-    { status: terminalStatus, ...sessionProperties, ...exitProperties, aggregated: Type.String() },
-    closed,
-  ),
+  Type.Object({ status: terminalStatus, ...pollProperties, ...exitProperties }, closed),
 ]);
 const logProperties = {
   ...sessionProperties,
@@ -133,24 +104,36 @@ const ProcessInputOutputSchema = Type.Union([
   ProcessFailureSchema,
   Type.Object({ status: Type.Literal("running"), ...sessionProperties }, closed),
 ]);
+const ProcessControlCompletedSchema = Type.Object(
+  { status: Type.Literal("completed"), name: Type.Optional(Type.String()) },
+  closed,
+);
+const cancellationProperties = {
+  status: Type.Literal("completed"),
+  ...sessionProperties,
+  cancellationRequested: Type.Literal(true),
+  terminationConfirmed: Type.Literal(false),
+};
+const ProcessKillOutputSchema = Type.Union([
+  ProcessFailureSchema,
+  Type.Object({ status: terminalStatus, ...sessionProperties, ...exitProperties }, closed),
+  Type.Object(
+    {
+      ...cancellationProperties,
+      followUp: Type.Object({ action: Type.Literal("poll"), sessionId: Type.String() }, closed),
+    },
+    closed,
+  ),
+]);
+const ProcessRemoveOutputSchema = Type.Union([
+  ProcessFailureSchema,
+  ProcessControlCompletedSchema,
+  Type.Object(cancellationProperties, closed),
+]);
 const ProcessControlOutputSchema = Type.Union([
   ProcessFailureSchema,
-  Type.Object({ status: Type.Literal("completed"), name: Type.Optional(Type.String()) }, closed),
+  ProcessControlCompletedSchema,
 ]);
-
-/** Poll is the only process action that returns an aggregate for one session. */
-export function isProcessPollResultDetails(value: unknown): boolean {
-  const details = asOptionalRecord(value);
-  return Boolean(
-    details &&
-    typeof details.sessionId === "string" &&
-    (details.status === "running" || details.status === "completed") &&
-    (typeof details.aggregated === "string" ||
-      (details.persistedDetailsTruncated === true &&
-        Array.isArray(details.originalDetailKeys) &&
-        details.originalDetailKeys.includes("aggregated"))),
-  );
-}
 
 /** Structured process details, shared by eager and lazy tool construction. */
 export const ProcessToolOutputSchema = defineToolOutputSchema({
@@ -163,8 +146,8 @@ export const ProcessToolOutputSchema = defineToolOutputSchema({
     "send-keys": ProcessInputOutputSchema,
     submit: ProcessInputOutputSchema,
     paste: ProcessInputOutputSchema,
-    kill: ProcessControlOutputSchema,
+    kill: ProcessKillOutputSchema,
     clear: ProcessControlOutputSchema,
-    remove: ProcessControlOutputSchema,
+    remove: ProcessRemoveOutputSchema,
   },
 });

@@ -1,7 +1,6 @@
-// Memory Core plugin module owns ranked search-window filtering and diagnostics.
-import { formatErrorMessage } from "openclaw/plugin-sdk/error-runtime";
 import {
   resolveMemoryIndexIdentityDiagnostic,
+  readMemorySearchManagerStatus,
   resolveMemoryIndexSearchDiagnostic,
   MEMORY_SEARCH_DEADLINE_CONTROL,
   type MemoryIndexIdentityDiagnostic,
@@ -59,19 +58,8 @@ type MemorySearchToolVisibility = {
   sandboxed: boolean;
 };
 
-function isClosedMemoryStoreError(error: unknown): boolean {
-  const message = formatErrorMessage(error).toLowerCase();
-  return (
-    message.includes("database is not open") ||
-    message.includes("database connection is not open") ||
-    message.includes("database handle is closed") ||
-    message.includes("memory index manager is closed")
-  );
-}
-
 export async function executeMemorySearchToolQuery(params: {
   initialManager: ManagerState;
-  refreshManager: () => Promise<ManagerState | null>;
   query: MemorySearchToolQuery;
   visibility: MemorySearchToolVisibility;
   signal: AbortSignal;
@@ -83,9 +71,9 @@ export async function executeMemorySearchToolQuery(params: {
 }) {
   const startedAt = Date.now();
   const runtimeDebug: MemorySearchRuntimeDebug[] = [];
-  let active = params.initialManager;
-  let partialGeneration = 0;
+  const active = params.initialManager;
   const { query, signal, visibility } = params;
+  signal.throwIfAborted();
   // Product recall may index transcripts without adding them to ordinary model search.
   // Explicit corpus selection is authorized by the tool owner before this point.
   const searchSources =
@@ -102,24 +90,22 @@ export async function executeMemorySearchToolQuery(params: {
     visibility,
     searchSources,
     startedAt,
+    signal,
   };
 
   const searchOnce = async () => {
-    params.onRebuildNotice?.(captureMemoryRebuildNotice(active.manager.status()));
-    const allowedSources = searchSources ? new Set(searchSources) : undefined;
     const searchesSessions = searchSources?.includes("sessions") === true;
-    const indexedCandidateCount = searchesSessions
-      ? (active.manager.status().sourceCounts ?? [])
-          .filter((entry) => allowedSources?.has(entry.source))
-          .reduce((total, entry) => total + entry.chunks, 0)
-      : query.resultLimit;
-    // A zero-count index can populate during first-search bootstrap. Reserve the
-    // full bounded window so that bootstrap cannot recreate post-filter starvation.
-    const availableCandidates =
-      indexedCandidateCount > 0 ? indexedCandidateCount : MEMORY_SEARCH_POST_FILTER_MAX_CANDIDATES;
+    if (params.onRebuildNotice) {
+      const status = await readMemorySearchManagerStatus(active.manager, { includeCounts: false });
+      signal.throwIfAborted();
+      params.onRebuildNotice(captureMemoryRebuildNotice(status));
+    }
+    // Search already bounds available hits; no inventory scan is needed before
+    // reserving room for session visibility filtering or first-search bootstrap.
     const searchWindow = searchesSessions
-      ? Math.min(MEMORY_SEARCH_POST_FILTER_MAX_CANDIDATES, availableCandidates)
+      ? MEMORY_SEARCH_POST_FILTER_MAX_CANDIDATES
       : query.resultLimit;
+    signal.throwIfAborted();
     const candidates = await active.manager.search(query.text, {
       maxResults: searchWindow,
       minScore: query.minScore,
@@ -132,7 +118,9 @@ export async function executeMemorySearchToolQuery(params: {
       onDebug: (debug) => runtimeDebug.push(debug),
       onPartialResults: params.onPartialResults
         ? (partialCandidates) => {
-            const generation = ++partialGeneration;
+            if (signal.aborted) {
+              return;
+            }
             params.onPartialResults?.(null);
             // Session visibility can change while semantic retrieval waits. A deadline
             // cannot reuse earlier session authority, so retain only durable memory files.
@@ -142,7 +130,6 @@ export async function executeMemorySearchToolQuery(params: {
             if (!memoryCandidates?.length || signal.aborted) {
               return;
             }
-            // Finalization yields; only the latest permitted snapshot survives fallback.
             void finalizeMemorySearchToolQuery({
               active,
               searched: { candidates: memoryCandidates, searchWindow },
@@ -151,7 +138,7 @@ export async function executeMemorySearchToolQuery(params: {
               effectiveMode: "keyword-only",
             }).then(
               (result) => {
-                if (generation === partialGeneration && !signal.aborted) {
+                if (!signal.aborted) {
                   params.onPartialResults?.(result.pausedIndexIdentity ? null : result);
                 }
               },
@@ -161,34 +148,25 @@ export async function executeMemorySearchToolQuery(params: {
         : undefined,
       ...(searchSources ? { sources: searchSources } : {}),
     });
-    return { searched: { candidates, searchWindow }, status: active.manager.status() };
+    signal.throwIfAborted();
+    return {
+      searched: { candidates, searchWindow },
+      status: await readMemorySearchManagerStatus(active.manager, { includeCounts: false }),
+    };
   };
 
-  let searched: Awaited<ReturnType<typeof searchOnce>>;
   try {
-    searched = await searchOnce();
-  } catch (error) {
-    if (!isClosedMemoryStoreError(error)) {
-      throw error;
-    }
-    partialGeneration += 1;
-    params.onPartialResults?.(null);
-    const refreshed = await params.refreshManager();
-    if (!refreshed) {
-      throw error;
-    }
-    active = refreshed;
-    searched = await searchOnce();
+    const searched = await searchOnce();
+    return await finalizeMemorySearchToolQuery({
+      active,
+      ...searched,
+      ...queryContext,
+      runtimeDebug,
+    });
   } finally {
-    partialGeneration += 1;
+    // The search or visibility work may have settled before cancellation reached this continuation.
+    signal.throwIfAborted();
   }
-
-  return await finalizeMemorySearchToolQuery({
-    active,
-    ...searched,
-    ...queryContext,
-    runtimeDebug,
-  });
 }
 
 async function finalizeMemorySearchToolQuery(params: {
@@ -200,24 +178,30 @@ async function finalizeMemorySearchToolQuery(params: {
   searchSources: MemorySource[] | undefined;
   runtimeDebug: MemorySearchRuntimeDebug[];
   startedAt: number;
+  signal: AbortSignal;
   effectiveMode?: string;
 }) {
-  const { active, searched, query, visibility, searchSources, runtimeDebug, startedAt } = params;
-  const status = params.status ?? active.manager.status();
+  const { active, searched, query, visibility, searchSources, runtimeDebug, startedAt, signal } =
+    params;
+  signal.throwIfAborted();
+  const status =
+    params.status ??
+    (await readMemorySearchManagerStatus(active.manager, { includeCounts: false }));
+  signal.throwIfAborted();
   const pausedIndexIdentity = resolveMemoryIndexIdentityDiagnostic(status);
-  // A pending chunking upgrade on an otherwise matching index degrades to
+  // A pending format upgrade on an otherwise matching corpus degrades to
   // keyword-only results instead of pausing memory search; every other
   // mismatch still withholds all candidates. Keyword results still need a
   // usable FTS index — the manager's fallback requires the same, so without
   // it there is no retrieval path and the tool must keep the paused
   // diagnostic instead of reporting a successful empty search.
-  const chunkingUpgradeKeywordOnly =
+  const formatUpgradeKeywordOnly =
     pausedIndexIdentity?.status === "mismatched" &&
     pausedIndexIdentity.owner === "openclaw" &&
-    pausedIndexIdentity.code === "chunking_version" &&
-    pausedIndexIdentity.chunkingVersionOnly === true &&
+    (pausedIndexIdentity.chunkingVersionOnly === true ||
+      pausedIndexIdentity.lexicalCompatible === true) &&
     Boolean(status.fts?.enabled && status.fts?.available);
-  if (pausedIndexIdentity && !chunkingUpgradeKeywordOnly) {
+  if (pausedIndexIdentity && !formatUpgradeKeywordOnly) {
     return {
       searchStartedAt: startedAt,
       status,
@@ -235,15 +219,15 @@ async function finalizeMemorySearchToolQuery(params: {
     sandboxed: visibility.sandboxed,
     hits: searched.candidates,
     conversationRecall: query.conversationRecall,
+    signal,
   });
+  signal.throwIfAborted();
   if (searchSources) {
     const allowedSources = new Set(searchSources);
     filtered = filtered.filter((hit) => allowedSources.has(hit.source));
   }
-  if (query.requestedCorpus === "sessions") {
-    filtered = filtered.filter((hit) => hit.source === "sessions");
-  } else if (query.requestedCorpus === "memory") {
-    filtered = filtered.filter((hit) => hit.source === "memory");
+  if (query.requestedCorpus === "sessions" || query.requestedCorpus === "memory") {
+    filtered = filtered.filter((hit) => hit.source === query.requestedCorpus);
   }
 
   const rawResults = filtered.slice(0, query.resultLimit);

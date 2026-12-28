@@ -96,8 +96,7 @@ export function resolveWorkspaceQualifiedSlackTarget(
   }
 }
 
-function isUnambiguousSlackUserId(rawId: string): boolean {
-  const id = rawId.trim();
+function isUnambiguousSlackUserId(id: string): boolean {
   return /^[UW][A-Z0-9]+$/.test(id) || /^[uw][0-9][a-z0-9]{7,}$/.test(id);
 }
 
@@ -169,6 +168,18 @@ export function normalizeSlackMessagingTarget(raw: string): string | undefined {
   return parseSlackTarget(raw, { defaultKind: "channel" })?.normalized;
 }
 
+/** Session and delivery identities stay folded; Slack API boundaries restore ID casing. */
+export function resolveSlackDeliveryTarget(params: {
+  conversationId: string;
+  parentConversationId?: string;
+}): { to?: string; threadId?: string } {
+  const parent = params.parentConversationId?.trim();
+  const child = params.conversationId.trim();
+  return parent && parent !== child
+    ? { to: normalizeSlackMessagingTarget(parent), threadId: child }
+    : { to: normalizeSlackMessagingTarget(child) };
+}
+
 export function slackTargetsMatch(left: string, right: string): boolean {
   const leftTarget = normalizeSlackMessagingTarget(left);
   const rightTarget = normalizeSlackMessagingTarget(right);
@@ -177,23 +188,12 @@ export function slackTargetsMatch(left: string, right: string): boolean {
 
 export function looksLikeSlackTargetId(raw: string): boolean {
   const trimmed = raw.trim();
-  if (!trimmed) {
-    return false;
-  }
-  if (/^<@([A-Z0-9]+)>$/i.test(trimmed)) {
-    return true;
-  }
-  if (/^(user|channel):/i.test(trimmed)) {
-    return true;
-  }
-  if (/^slack:/i.test(trimmed)) {
-    return true;
-  }
-  if (/^team:/i.test(trimmed)) {
-    return true;
-  }
-  if (/^[@#]/.test(trimmed)) {
-    return true;
-  }
-  return /^[CUWGD][A-Z0-9]{8,}$/i.test(trimmed);
+  return (
+    /^<@([A-Z0-9]+)>$/i.test(trimmed) ||
+    /^(user|channel):/i.test(trimmed) ||
+    /^slack:/i.test(trimmed) ||
+    /^team:/i.test(trimmed) ||
+    /^[@#]/.test(trimmed) ||
+    /^[CUWGD][A-Z0-9]{8,}$/i.test(trimmed)
+  );
 }

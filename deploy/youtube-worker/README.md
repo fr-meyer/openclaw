@@ -131,6 +131,100 @@ the Windows asset rollback receipt/copies before resuming scheduled work. A
 prepared/interrupted deployment is recovery state; preserve its journal rather
 than guessing, deleting it or launching a worker.
 
+## Notification-only source installation
+
+The same deployment owner has an explicit `--notification-only` variant for a
+known stopped, blocked run. It does not release/resume that run or make it idle.
+The ordinary full installer and rollback still require no active lease.
+
+This variant admits one existing full-bundle baseline, then changes only
+`youtube_global_windows_supervisor.py`, `youtube_worker_alerts.py`,
+`youtube_safe_diagnostics.py`, `youtube_windows_deployment.py` and the existing
+`state/config/windows-deployment.json` integrity receipt. That receipt records
+the new GCP source revision separately from its unchanged native asset revision
+and full baseline. Windows configuration bytes/modes, cutover, worker, adapter,
+wrapper, archiver, checkpoints, attempts, archives and import receipts remain
+unchanged. There is no Windows installation handshake or scheduler edit.
+
+Supply `--baseline-release` for the actually installed full release. Source
+review and offline proofs remain exact-candidate bound. `native_windows` must
+be explicitly `inherited`, with its original evidence digest, baseline release
+digest, exact assets, worker and adapter hashes; do not label a new native test
+passed. A fresh operator receipt (`--readiness`) has schema
+`openclaw.youtube.windows-notification-readiness.v1`, `checked_at` within 60
+seconds, exact `canary_id`, `lease_id`, `node_id`, `node_connected: true`,
+`assets`, actual `worker_account`, actual adapter/archiver/wrapper SHA-256
+readbacks, `configuration_sha256`, `cutover_sha256`, `checkpoint_sha256`, and the existing normalized read-only `Probe`
+result as `remote`. Obtain it through the existing authorized coordinator and
+local Windows account; it must prove stopped worker, free OS lock, unchanged
+checkpoint/staging and account/assets. Receipt data alone never replaces the
+authoritative graph, reread under supervisor, same-run reconcile and coordinator
+nonblocking locks. Unknown recovery/import/finalization outcomes are refused.
+
+```sh
+python3 deploy/youtube-worker/deployment.py plan --notification-only \
+  --workspace <existing-workspace> --data-root <existing-data-root> \
+  --release <candidate-release.json> --configuration <unchanged-windows-worker.json> \
+  --baseline-release <installed-full-release.json> --readiness <fresh-readiness.json>
+python3 deploy/youtube-worker/deployment.py activate --notification-only \
+  --workspace <existing-workspace> --data-root <existing-data-root> \
+  --release <candidate-release.json> --configuration <unchanged-windows-worker.json> \
+  --baseline-release <installed-full-release.json> --readiness <fresh-readiness.json> \
+  --proofs <candidate-proofs.json> --expected-current <plan.json> --journal <new-journal.json>
+python3 deploy/youtube-worker/deployment.py rollback \
+  --journal <recorded-journal.json> --readiness <fresh-readiness.json>
+```
+
+The read-only notification plan requires fresh readiness and runs the complete
+inventory, installed graph and existing-command preflight without creating or
+acquiring deployment locks. Activation repeats this preflight before its
+boundary, then rereads it under all three locks; a plan never supplies live
+authority. Rollback also refuses unsafe state before acquiring its boundary.
+
+Historical leases and run manifests are streamed rather than retained as a list.
+Each directory admits at most 4096 direct entries, including ignored names;
+only fixed `manifest.json` children are inspected, without recursive scanning.
+All records, including completed history and other nodes, must be readable JSON
+objects. An explicit `node` must be an object: `null`, booleans, numbers, strings
+and arrays are refused, including falsey values. Inactive leases and terminal
+runs may omit historical node data. Active leases and nonterminal runs require
+a nonempty string node identity; empty objects cannot establish live ownership.
+Each record/read is capped at 2 MiB, and one admission has a 16 MiB
+aggregate actual-read budget and a five-second monotonic budget. The installed
+lifecycle still owns every graph, item, lease, staging and checkpoint decision;
+its read primitives share this budget, including its repeated lease scan.
+Directory and file metadata watches reject concurrent growth or replacement.
+Nothing is filtered away merely to fit a budget, and no automatic retry is made.
+
+These bounds cover the measured production inventory of 1207 lease records
+(1.03 MB) and 710 manifests (3.26 MB), including repeated lifecycle reads and
+the existing maximum of 25 bound items. Memory retains one parsed historical
+record, at most one selected owner per directory and bounded metadata watches.
+Over-budget or changed inventories require a new reviewed preparation; do not
+delete history or raise a production guard during activation. Existing-command
+admission retains its process/argv caps and adds a five-second scan budget.
+
+The transaction has a 30-second total monotonic deadline, including admission,
+durable writes, readback and journal commit. Kernel operations can delay signal
+delivery; an expired command never reports success on return to user space.
+It refuses existing commands through bounded Linux process evidence. New cron
+commands take the existing supervisor lock before imports and quietly skip a
+busy boundary; the reader also rejects a stale loaded supervisor. Use a normal
+cron gap; do not pause scheduling. Files are individually atomic under the
+existing journal, not one filesystem-wide atomic swap.
+
+Timeout, interruption or lost response can leave a prepared or committed
+journal. Inspect that recorded outcome; never repeat activation. Explicit
+rollback requires the same fresh stopped-run proof and protected preimages,
+restores only known before/after bytes and original modes, durably removes a
+new helper, and retains the notification database/tombstones. Drift or unknown
+outcomes stop recovery. Rollback retains the new startup fence while restoring
+dependencies and the baseline receipt, then restores the baseline supervisor
+last. The mode admits only the original full baseline; a
+second notification-only upgrade needs a separately reviewed owner contract.
+The journal is a private deployment artifact under the workspace's
+`.openclaw/tmp/`; it cannot target runtime source, the ledger or run state.
+
 ## Explicit stopped-run recovery
 
 Read the authoritative same active lease and all item bindings. Probe the
@@ -239,43 +333,82 @@ python3 scripts/youtube_global_windows_supervisor.py notification-status
 ```
 
 This source repair adds one managed helper to the versioned release inventory.
-Activation continues to require the existing between-run boundary. It cannot
-replace source/configuration beneath an active pinned run. Prepare the exact
-release, review and offline evidence now; separately approve same-run recovery
-and normal finalization before attempting a later idle deployment boundary.
+Full-bundle activation requires the existing between-run boundary. It cannot
+replace source/configuration beneath an active pinned run. The explicit
+notification-only variant above preserves those pins and uses its own narrow
+admission in the same owner. Never recover extraction merely to open a
+notification deployment boundary.
 Preserve notification state on rollback so an old incident is not re-emitted.
 
-## Proposed bounded rate-limit recovery policy
+## Opt-in GCP rate-limit recovery
 
-This notification repair does not install a retry timer or authorize extraction.
-`waiting_network_cooldown` currently opens a circuit and exits without a
-deadline. New-batch launch intervals and daily limits do not define HTTP 429
-recovery timing. Elapsed waiting is eligibility for an approved attempt, never
-proof that the source restriction cleared.
+This source adds finite recovery eligibility, not permission to extract. Installing
+it leaves all grants unarmed. Existing new-batch launch limits are unchanged.
+An elapsed wait alone never clears a source restriction or authorizes a Resume.
 
-A separately reviewed coordinator policy can use these finite bounds:
+The existing GCP coordinator owns one checkpoint-bound grant per run. Its normal
+five-minute reconciliation job can consume an explicitly approved grant once:
 
-- First explicit recovery: not before four hours after the immutable recorded
-  429 occurrence, with fresh same-lease/checkpoint/node/lock/pin proofs.
-- A new 429 stops immediately. A second recovery requires separate approval
-  and eight hours after that new occurrence. Permit at most two recovery
-  dispatch intents for the entire run, including uncertain outcomes, across
-  changing videos and checkpoints; do not replenish that budget on restart.
-- Preserve the existing per-video attempt cap. If the rate-limited item already
-  exhausted it, hold for review instead of skipping it and continuing extraction.
-- A valid future structured `Retry-After` must never be shortened. A value
-  beyond a proposed 24-hour planning horizon becomes a manual hold, not a
-  downward-clamped wait. The current stderr-only contract does not retain this
-  header, so no returned reset time can be inferred from it.
-- Bot, authentication, configuration and unexpected failures remain explicit
-  manual holds. No timer, circuit reset, replacement batch or route change
-  can authorize their recovery.
+- First recovery: at least four hours after the immutable native 429 occurrence.
+- A proven new 429 stops the worker again. A second recovery needs a different
+  approval reference and at least eight hours after that new occurrence.
+- At most two durable dispatch intents for the entire run, including legacy
+  requests and uncertain outcomes. Changing video/checkpoint or restarting does
+  not replenish this budget. Readiness failure before intent consumes no slot.
+- A grant expires 24 hours after approval. Routine polls never extend its due or
+  expiry times. Offline/busy readiness can wait until expiry; changed bindings,
+  checkpoint or failure class hold the grant for review.
+- Keep the three-attempt per-video cap. An exhausted rate-limited item holds
+  before dispatch, rather than letting the worker pass it and extract later items.
+- A validated optional UTC `--retry-after-at` can only extend the policy wait.
+  A deadline more than 24 hours after the occurrence holds instead of being
+  shortened. Current extractor stderr does not preserve HTTP headers; do not
+  infer a returned reset time or make a provider call to obtain one.
+- Auth, bot, configuration, interruption and unexpected failures cannot arm rate
+  timers. Their existing explicit manual recovery contracts remain separate.
 
-Implement any future deadline/budget in GCP's existing coordinator and recovery
-receipt contract, leaving Windows checkpoint bytes and staged components intact.
-Routine polling must not move the immutable occurrence/deadline. Reuse the
-existing durable intent-before-RPC/no-replay semantics, and consume no recovery
-slot for readiness failures before dispatch.
+After separate recovery authorization and a fresh supported Probe, an operator
+can arm a single future continuation without immediately calling Resume:
+
+```sh
+python3 scripts/youtube_global_windows_canary.py arm-rate --canary-id <existing-id> \
+  --checkpoint-sha256 <fresh-digest> --approval-reference <recorded-one-attempt-approval>
+python3 scripts/youtube_global_windows_canary.py recovery-status --canary-id <existing-id>
+python3 scripts/youtube_global_windows_canary.py cancel-rate --canary-id <existing-id> \
+  --checkpoint-sha256 <armed-digest>
+```
+
+The explicit `resume` command accepts the same `--approval-reference` and optional
+`--retry-after-at`; it creates a rate grant if absent and dispatches only if due
+and freshly fenced. Existing non-rate manual Resume remains checkpoint-bound.
+A dispatched checkpoint always returns `already_requested`, never a second RPC.
+Expired/held receipts cannot be renewed by polls or overwritten with a new grant;
+operator review is required. Cancel changes only an undispatched grant to held.
+
+`resume-requests/<checkpoint>.json` remains the external-tool request contract,
+now with v2 approval/occurrence/deadline/ordinal fields. Existing v1 receipts stay
+byte-exact and count toward the run-wide budget. The owner validates at most 64
+receipts, 64 KiB each and 1 MiB total; malformed or excessive histories hold.
+The same per-run reconcile and pool coordinator locks serialize CLI, cancellation
+and both supervisor paths. After awaited readiness, the owner rereads authority
+and writes/fsyncs intent before the one no-retry adapter RPC. A lost reply retains
+uncertain intent. Only observation/normal reconciliation follows; no replay.
+
+Fresh checks preserve the active lease, every item/node binding, the stopped
+worker/free OS lock, staged worker/adapter/URL/native pins and checkpoint bytes.
+Valid archives, terminal skips, attempts and logs are reused. Successful output
+uses the existing validated packaging/import/finalization path. No lease reset,
+replacement batch, credential change, Windows install or notification mutation
+belongs to this recovery.
+
+The separate `--coordinator-only --baseline-deployment <installed-receipt>`
+deployment variant can update only GCP canary/supervisor/source verification and
+the deployment receipt while preserving a stopped run and all native/notification
+bytes. It validates the exact installed e9 notification or compatible coordinator
+baseline, captures resume-request directory absence/content/modes, and refuses
+armed or unconfirmed intent. Full-bundle and notification-only deployment
+contracts remain unchanged. Activation and recovery need separate approvals;
+activation never arms a grant.
 
 ## Offline tests
 

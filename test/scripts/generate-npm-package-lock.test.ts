@@ -1,19 +1,25 @@
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 // Npm Package Lock Generator tests cover transient npm package-lock behavior.
 import path from "node:path";
+import { createSync as createTar } from "tar/raw";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   applyPackageExtensionPeerMetadata,
   collectOverrideViolations,
+  exactVersionFromOverrideSpec,
+  exactOverrideRulesFromOverrides,
+  createNpmLockCommand,
+  validateLocalPackageArtifacts,
+  collectUnallowedOverrideViolations,
   collectPnpmLockViolations,
+  collectPnpmLockPlatformViolations,
+  collectNpmPlatformOptionalDependencies,
   createNpmPackageLockInstallStrategyArgs,
   createNpmLockExecOptions,
-  createNpmLockCommand,
   disableDependencyShrinkwrapOverrideConflictSources,
-  exactOverrideRulesFromOverrides,
-  exactVersionFromOverrideSpec,
+  validationOverrideRulesFromOverrides,
   normalizeNpmVersionDrift,
   normalizeOverrides,
   packageJsonForNpmLock,
@@ -29,6 +35,10 @@ import {
 import { useAutoCleanupTempDirTracker } from "../helpers/temp-dir.js";
 
 const tempDirs = useAutoCleanupTempDirTracker(afterEach);
+
+function writeJson(file: string, value: unknown) {
+  writeFileSync(file, JSON.stringify(value));
+}
 
 describe("generate-npm-package-lock", () => {
   function repoRelativePath(value: string): string {
@@ -197,17 +207,11 @@ describe("generate-npm-package-lock", () => {
       const invalidRoot = path.join(root, "invalid-tooling-policy");
       mkdirSync(invalidRoot);
       writeFileSync(path.join(invalidRoot, "pnpm-lock.yaml"), "invalid: [");
-      writeFileSync(
-        path.join(root, "pnpm-lock.yaml"),
-        JSON.stringify({
-          packages: { "fixture-dep@1.0.0": { resolution: { integrity: "sha512-fixture" } } },
-        }),
-      );
+      writeJson(path.join(root, "pnpm-lock.yaml"), {
+        packages: { "fixture-dep@1.0.0": { resolution: { integrity: "sha512-fixture" } } },
+      });
       writeFileSync(path.join(root, "pnpm-workspace.yaml"), "{}\n");
-      writeFileSync(
-        path.join(root, "package.json"),
-        JSON.stringify({ name: "source-fixture", version: "1.0.0" }),
-      );
+      writeJson(path.join(root, "package.json"), { name: "source-fixture", version: "1.0.0" });
       const script = `import { generateNpmPackageLocks } from ${JSON.stringify(new URL("../../scripts/generate-npm-package-lock.mts", import.meta.url).href)};
       console.log(JSON.stringify(await generateNpmPackageLocks({ rootDir: ${JSON.stringify(root)}, packageDirs: [${JSON.stringify(root)}], jobs: ${jobs} })));`;
       const scriptPath = path.join(root, "generate.mjs");
@@ -233,6 +237,48 @@ describe("generate-npm-package-lock", () => {
       });
     },
   );
+
+  it("reads pnpm policy once per generation and refreshes it on the next call", () => {
+    const root = tempDirs.make("openclaw-npm-policy-lifetime-");
+    writeFileSync(path.join(root, "pnpm-workspace.yaml"), "{}\n");
+    writeJson(path.join(root, "pnpm-lock.yaml"), { packages: {} });
+    writeJson(path.join(root, "package.json"), { name: "policy-fixture", version: "1.0.0" });
+    const script = `import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
+const lockPath = ${JSON.stringify(path.join(root, "pnpm-lock.yaml"))};
+const read = fs.readFileSync;
+let reads = 0;
+fs.readFileSync = function(file, ...args) {
+  if (String(file) === lockPath) reads++;
+  return read.call(this, file, ...args);
+};
+syncBuiltinESMExports();
+const { generateNpmPackageLock } = await import(${JSON.stringify(new URL("../../scripts/generate-npm-package-lock.mts", import.meta.url).href)});
+const first = JSON.parse(generateNpmPackageLock(${JSON.stringify(root)}));
+const firstReads = reads;
+fs.writeFileSync(lockPath, "invalid: [");
+let error;
+try { generateNpmPackageLock(${JSON.stringify(root)}); } catch (caught) { error = caught.message; }
+console.log(JSON.stringify({ first, firstReads, nextReads: reads - firstReads, error }));`;
+    const result = spawnSync(
+      process.execPath,
+      ["--import", import.meta.resolve("tsx"), "--input-type=module", "-e", script],
+      {
+        encoding: "utf8",
+        env: {
+          ...process.env,
+          OPENCLAW_NPM_PACKAGE_LOCK_REPO_ROOT: root,
+          npm_config_offline: "true",
+        },
+      },
+    );
+    expect(result.status, result.stderr).toBe(0);
+    const observed = JSON.parse(result.stdout);
+    expect(observed.first).toMatchObject({ name: "policy-fixture", lockfileVersion: 3 });
+    expect(observed.firstReads).toBe(1);
+    expect(observed.nextReads).toBe(1);
+    expect(observed.error).toContain("Flow sequence");
+  });
 
   it("accepts strict npm-lock command timeout and buffer overrides", () => {
     expect(
@@ -277,14 +323,11 @@ describe("generate-npm-package-lock", () => {
     const localDir = path.join(root, "local");
     mkdirSync(localDir);
     writeFileSync(path.join(root, "pnpm-workspace.yaml"), "{}\n");
-    writeFileSync(
-      path.join(localDir, "package.json"),
-      JSON.stringify({
-        dependencies: { "local-child": "2.0.0" },
-        peerDependencies: { "absent-optional-peer": "^1.0.0" },
-        peerDependenciesMeta: { "absent-optional-peer": { optional: true } },
-      }),
-    );
+    writeJson(path.join(localDir, "package.json"), {
+      dependencies: { "local-child": "2.0.0" },
+      peerDependencies: { "absent-optional-peer": "^1.0.0" },
+      peerDependenciesMeta: { "absent-optional-peer": { optional: true } },
+    });
     const snapshots = {
       "first@1.0.0": { dependencies: { helper: "8.0.0" } },
       "second@1.0.0": { optionalDependencies: { helper: "8.0.0" } },
@@ -294,13 +337,10 @@ describe("generate-npm-package-lock", () => {
       "local-child@2.0.0": {},
       "packed@1.0.0": { dependencies: { helper: "8.0.0" } },
     };
-    writeFileSync(
-      path.join(root, "pnpm-lock.yaml"),
-      JSON.stringify({
-        packages: Object.fromEntries(Object.keys(snapshots).map((key) => [key, {}])),
-        snapshots,
-      }),
-    );
+    writeJson(path.join(root, "pnpm-lock.yaml"), {
+      packages: Object.fromEntries(Object.keys(snapshots).map((key) => [key, {}])),
+      snapshots,
+    });
     const manifest = {
       dependencies: {
         alias: "npm:first@1.0.0",
@@ -341,6 +381,73 @@ describe("generate-npm-package-lock", () => {
     expect(policy.legacy).toEqual({ ...policy.native, host: undefined });
     expect(policy.empty).toEqual({});
     expect(policy.missing).toContain("no runtime resolution for absent@1.0.0");
+  });
+
+  it("pins a transitive workspace range to the pnpm resolution", () => {
+    const root = tempDirs.make("openclaw-npm-ranged-workspace-policy-");
+    writeJson(path.join(root, "pnpm-workspace.yaml"), {
+      overrides: {
+        forked: "^2.0.0",
+        "parent@1.0.0>forked": "1.0.0",
+      },
+    });
+    writeJson(path.join(root, "pnpm-lock.yaml"), {
+      packages: {
+        "parent@1.0.0": {},
+        "other@1.0.0": {},
+        "forked@1.0.0": {},
+        "forked@2.0.0": {},
+      },
+      snapshots: {
+        "parent@1.0.0": { dependencies: { forked: "1.0.0" } },
+        "other@1.0.0": { dependencies: { forked: "2.0.0" } },
+        "forked@1.0.0": {},
+        "forked@2.0.0": {},
+      },
+    });
+    const script = `import { readNpmLockOverrides } from ${JSON.stringify(new URL("../../scripts/generate-npm-package-lock.mts", import.meta.url).href)};
+      console.log(JSON.stringify(readNpmLockOverrides({ dependencies: { parent: "1.0.0", other: "1.0.0" } }, ${JSON.stringify(root)})));`;
+    const result = spawnSync(
+      process.execPath,
+      ["--import", import.meta.resolve("tsx"), "--input-type=module", "-e", script],
+      { encoding: "utf8", env: { ...process.env, OPENCLAW_NPM_PACKAGE_LOCK_REPO_ROOT: root } },
+    );
+
+    expect(result.status, result.stderr).toBe(0);
+    expect(JSON.parse(result.stdout)).toEqual({
+      parent: { ".": "1.0.0", forked: "1.0.0" },
+      other: { ".": "1.0.0", forked: "2.0.0" },
+      forked: "2.0.0",
+      "parent@1.0.0": { forked: "1.0.0" },
+      "other@1.0.0": { forked: "2.0.0" },
+    });
+  });
+
+  it("keeps npm aliases when expanding qualified pins and their nested children", () => {
+    const root = tempDirs.make("openclaw-npm-qualified-alias-");
+    const overrides = {
+      "adapter@^1.0.0": "npm:real-adapter@2.0.0",
+      "adapter@2.0.0": { child: "3.0.0" },
+      "host@1.0.0": { helper: "npm:@scope/real-helper@4.0.0" },
+      "helper@4.0.0": { ".": "4.0.0", leaf: "5.0.0" },
+    };
+    writeFileSync(path.join(root, "pnpm-workspace.yaml"), JSON.stringify({ overrides }));
+    writeFileSync(path.join(root, "pnpm-lock.yaml"), "{}\n");
+    const script = `import { readNpmLockOverrides } from ${JSON.stringify(new URL("../../scripts/generate-npm-package-lock.mts", import.meta.url).href)};
+      console.log(JSON.stringify(readNpmLockOverrides({}, ${JSON.stringify(root)})));`;
+    const result = spawnSync(
+      process.execPath,
+      ["--import", import.meta.resolve("tsx"), "--input-type=module", "-e", script],
+      { encoding: "utf8", env: { ...process.env, OPENCLAW_NPM_PACKAGE_LOCK_REPO_ROOT: root } },
+    );
+
+    expect(result.status, result.stderr).toBe(0);
+    expect(JSON.parse(result.stdout)).toEqual({
+      "adapter@^1.0.0": { ".": "npm:real-adapter@2.0.0", child: "3.0.0" },
+      "adapter@2.0.0": { child: "3.0.0" },
+      "host@1.0.0": { helper: { ".": "npm:@scope/real-helper@4.0.0", leaf: "5.0.0" } },
+      "helper@4.0.0": { ".": "4.0.0", leaf: "5.0.0" },
+    });
   });
 
   it("uses scoped forks unless peer contexts conflict under one parent", () => {
@@ -437,69 +544,6 @@ describe("generate-npm-package-lock", () => {
     });
 
     expect(collectOverrideViolations(lockfile, overrideRules)).toHaveLength(2);
-    const scopedRules = exactOverrideRulesFromOverrides({
-      protobufjs: "8.4.0",
-      "node-domexception": "npm:@nolyfill/domexception@1.0.28",
-      "@openclaw/codex@^0.75.4": {
-        protobufjs: "7.5.9",
-        "node-domexception": "1.0.0",
-      },
-    });
-    expect(collectOverrideViolations(lockfile, scopedRules)).toEqual([]);
-    expect(disableDependencyShrinkwrapOverrideConflictSources(lockfile, scopedRules)).toEqual([]);
-    expect(lockfile.packages["node_modules/@openclaw/codex"]).toHaveProperty("hasShrinkwrap", true);
-    expect(
-      collectOverrideViolations(
-        lockfile,
-        exactOverrideRulesFromOverrides({
-          protobufjs: "7.5.9",
-          "node-domexception": "1.0.0",
-          "@openclaw/codex@^0.75.4": {
-            protobufjs: "8.4.0",
-            "node-domexception": "npm:@nolyfill/domexception@1.0.28",
-          },
-        }),
-      ),
-    ).toHaveLength(2);
-    expect(
-      collectOverrideViolations(
-        lockfile,
-        exactOverrideRulesFromOverrides({
-          protobufjs: "8.4.0",
-          "node-domexception": "npm:@nolyfill/domexception@1.0.28",
-          "@openclaw/codex@>=1.0.0": {
-            protobufjs: "7.5.9",
-            "node-domexception": "1.0.0",
-          },
-        }),
-      ),
-    ).toHaveLength(2);
-    const rootTransitionRules = exactOverrideRulesFromOverrides({
-      protobufjs: "7.5.9",
-      "node-domexception": "1.0.0",
-      "fetch-blob": "4.0.0",
-      "@openclaw/codex@^0.75.4": {
-        "node-domexception": "npm:@nolyfill/domexception@1.0.28",
-      },
-    });
-    expect(collectOverrideViolations(lockfile, rootTransitionRules)).toEqual([]);
-    const rootTransitionViolations = collectOverrideViolations(
-      lockfile,
-      exactOverrideRulesFromOverrides({
-        protobufjs: "7.5.9",
-        "node-domexception": "npm:@nolyfill/domexception@1.0.28",
-        "fetch-blob": "4.0.0",
-        "@openclaw/codex@^0.75.4": {
-          "node-domexception": "1.0.0",
-        },
-      }),
-    );
-    expect(rootTransitionViolations).toHaveLength(1);
-    expect(rootTransitionViolations[0]).toMatchObject({
-      path: "node_modules/@openclaw/codex/node_modules/fetch-blob/node_modules/node-domexception",
-      actualVersion: "1.0.0",
-      expectedVersion: "1.0.28",
-    });
     expect(disableDependencyShrinkwrapOverrideConflictSources(lockfile, overrideRules)).toEqual([
       "node_modules/@openclaw/codex",
     ]);
@@ -509,52 +553,1126 @@ describe("generate-npm-package-lock", () => {
     ).toBeUndefined();
   });
 
-  it("detects npm package-lock entries that bypass the pnpm lock", () => {
-    const lockfile = {
-      packages: {
-        "": {},
-        "node_modules/react": {
-          version: "19.2.6",
-        },
-        "node_modules/@nolyfill/domexception": {
-          version: "1.0.28",
-        },
-      },
-    };
-    const pnpmPackages = new Set(["react@19.2.4", "@nolyfill/domexception@1.0.28"]);
+  // R1-NPM-1 finite edge-policy regressions. Source only in the repair packet.
+  function policyViolations(lockfile: unknown, overrides: Record<string, unknown>) {
+    return collectUnallowedOverrideViolations(
+      lockfile,
+      validationOverrideRulesFromOverrides(overrides),
+      overrides,
+    );
+  }
 
-    expect(collectPnpmLockViolations(lockfile, pnpmPackages, new Map())).toEqual([
-      {
-        packageKey: "react@19.2.6",
-        path: "node_modules/react",
-      },
-    ]);
-  });
-
-  it("detects npm package-lock integrity drift from the pnpm lock", () => {
-    const packageKey = "react@19.2.4";
+  it("validates range overrides without flattening nested policy", () => {
+    const overrides = { foo: "^2.0.0", parent: { foo: "~1.2.0" } };
+    expect(validationOverrideRulesFromOverrides(overrides)).toEqual({ foo: "^2.0.0" });
     expect(
-      collectPnpmLockViolations(
+      policyViolations(
         {
           packages: {
-            "node_modules/react": {
-              version: "19.2.4",
-              integrity: "sha512-unreviewed",
-            },
+            "": { dependencies: { parent: "1.0.0" } },
+            "node_modules/parent": { version: "1.0.0", dependencies: { foo: "^1.0.0" } },
+            "node_modules/foo": { version: "1.2.4" },
           },
         },
-        new Set([packageKey]),
-        new Map([[packageKey, new Set(["sha512-reviewed"])]]),
+        overrides,
+      ),
+    ).toEqual([]);
+    expect(
+      policyViolations(
+        {
+          packages: {
+            "": { dependencies: { foo: "^1.0.0" } },
+            "node_modules/foo": { version: "1.2.4" },
+          },
+        },
+        overrides,
       ),
     ).toEqual([
-      {
-        path: "node_modules/react",
-        packageKey,
-        actualIntegrity: "sha512-unreviewed",
-        expectedIntegrities: ["sha512-reviewed"],
-      },
+      expect.objectContaining({
+        path: "node_modules/foo",
+        expectedSpec: "^2.0.0",
+      }),
     ]);
   });
+
+  it("rejects a scoped conflict even when the hoisted copy satisfies the global rule", () => {
+    const overrides = { foo: "^2.0.0", parent: { ".": "1.0.0", foo: "^1.0.0" } };
+    const lockfile = {
+      packages: {
+        "": { dependencies: { parent: "1.0.0" } },
+        "node_modules/parent": {
+          version: "1.0.0",
+          hasShrinkwrap: true,
+          dependencies: { foo: "2.0.0" },
+        },
+        "node_modules/foo": { version: "2.1.0" },
+      },
+    };
+    expect(policyViolations(lockfile, overrides)).toEqual([
+      expect.objectContaining({
+        path: "node_modules/foo",
+        expectedSpec: "^1.0.0",
+        shrinkwrapSources: ["node_modules/parent"],
+      }),
+    ]);
+    expect(
+      disableDependencyShrinkwrapOverrideConflictSources(
+        lockfile,
+        validationOverrideRulesFromOverrides(overrides),
+        overrides,
+      ),
+    ).toEqual(["node_modules/parent"]);
+  });
+
+  it("matches selectors using incoming ranges rather than the installed version", () => {
+    const overrides = { "parent@1.0.0": { foo: "1.0.0" } };
+    const findings = policyViolations(
+      {
+        packages: {
+          "": { dependencies: { parent: "^1.0.0" } },
+          "node_modules/parent": { version: "1.1.0", dependencies: { foo: "2.0.0" } },
+          "node_modules/foo": { version: "2.0.0" },
+        },
+      },
+      overrides,
+    );
+    expect(findings).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ path: "node_modules/parent", expectedSpec: "1.0.0" }),
+        expect.objectContaining({ path: "node_modules/foo", expectedSpec: "1.0.0" }),
+      ]),
+    );
+  });
+
+  it("enforces a qualified parent's implicit version and attributes the incoming source", () => {
+    const overrides = { "parent@1.0.0": { foo: "1.0.0" } };
+    expect(
+      policyViolations(
+        {
+          packages: {
+            "": { dependencies: { wrapper: "1.0.0" } },
+            "node_modules/wrapper": {
+              version: "1.0.0",
+              hasShrinkwrap: true,
+              dependencies: { parent: "^1.0.0" },
+            },
+            "node_modules/parent": { version: "1.1.0", dependencies: { foo: "1.0.0" } },
+            "node_modules/foo": { version: "1.0.0" },
+          },
+        },
+        overrides,
+      ),
+    ).toEqual([
+      expect.objectContaining({
+        path: "node_modules/parent",
+        expectedSpec: "1.0.0",
+        shrinkwrapSources: ["node_modules/wrapper"],
+      }),
+    ]);
+  });
+
+  it("preserves legitimate hoisted peer and separate global occurrences", () => {
+    const overrides = { foo: "2.0.0", parent: { ".": "1.0.0", foo: "1.0.0" } };
+    const lockfile = {
+      packages: {
+        "": { dependencies: { parent: "1.0.0", other: "1.0.0" } },
+        "node_modules/parent": { version: "1.0.0", peerDependencies: { foo: "1.0.0" } },
+        "node_modules/foo": { version: "1.0.0" },
+        "node_modules/other": { version: "1.0.0", dependencies: { foo: "2.0.0" } },
+        "node_modules/other/node_modules/foo": { version: "2.0.0" },
+      },
+    };
+    expect(policyViolations(lockfile, overrides)).toEqual([]);
+    expect(
+      disableDependencyShrinkwrapOverrideConflictSources(
+        lockfile,
+        validationOverrideRulesFromOverrides(overrides),
+        overrides,
+      ),
+    ).toEqual([]);
+  });
+
+  it("checks every incoming policy context for a shared hoisted occurrence", () => {
+    const overrides = { first: { foo: "1.0.0" }, second: { foo: "2.0.0" } };
+    expect(
+      policyViolations(
+        {
+          packages: {
+            "": { dependencies: { first: "1.0.0", second: "1.0.0" } },
+            "node_modules/first": { version: "1.0.0", dependencies: { foo: "*" } },
+            "node_modules/second": {
+              version: "1.0.0",
+              hasShrinkwrap: true,
+              dependencies: { foo: "*" },
+            },
+            "node_modules/foo": { version: "1.0.0" },
+          },
+        },
+        overrides,
+      ),
+    ).toEqual([
+      expect.objectContaining({
+        path: "node_modules/foo",
+        expectedSpec: "2.0.0",
+        shrinkwrapSources: ["node_modules/second"],
+      }),
+    ]);
+  });
+
+  it("keeps the nearest nested policy ahead of global and qualified sibling policies", () => {
+    const overrides = {
+      foo: "3.0.0",
+      parent: { ".": "1.0.0", child: { ".": "1.0.0", foo: "1.0.0" } },
+      "parent@1.0.0": { child: { ".": "1.0.0", foo: "2.0.0" } },
+    };
+    expect(
+      policyViolations(
+        {
+          packages: {
+            "": { dependencies: { parent: "1.0.0" } },
+            "node_modules/parent": { version: "1.0.0", dependencies: { child: "1.0.0" } },
+            "node_modules/child": { version: "1.0.0", dependencies: { foo: "*" } },
+            "node_modules/foo": { version: "2.0.0" },
+          },
+        },
+        overrides,
+      ),
+    ).toEqual([
+      expect.objectContaining({
+        path: "node_modules/foo",
+        expectedSpec: "1.0.0",
+      }),
+    ]);
+  });
+
+  it("uses optional dependency precedence for incoming selector matching", () => {
+    const overrides = { foo: "2.0.0", "parent@1.0.0": { foo: "1.0.0" } };
+    expect(
+      policyViolations(
+        {
+          packages: {
+            "": { dependencies: { parent: "1.0.0" }, optionalDependencies: { parent: "2.0.0" } },
+            "node_modules/parent": { version: "2.0.0", dependencies: { foo: "*" } },
+            "node_modules/foo": { version: "2.0.0" },
+          },
+        },
+        overrides,
+      ),
+    ).toEqual([]);
+  });
+
+  it.each([undefined, "foo", "other-foo"])(
+    "rejects same-version alias identity mismatch (%s)",
+    (name) => {
+      const overrides = { foo: "npm:@patched/foo@^1.0.0" };
+      expect(
+        policyViolations(
+          {
+            packages: {
+              "": { dependencies: { foo: "1.0.0" } },
+              "node_modules/foo": { name, version: "1.0.0" },
+            },
+          },
+          overrides,
+        ),
+      ).toEqual([
+        expect.objectContaining({
+          path: "node_modules/foo",
+          expectedPackageName: "@patched/foo",
+        }),
+      ]);
+      expect(
+        policyViolations(
+          {
+            packages: {
+              "": { dependencies: { foo: "1.0.0" } },
+              "node_modules/foo": { name: "@patched/foo", version: "1.0.0" },
+            },
+          },
+          overrides,
+        ),
+      ).toEqual([]);
+    },
+  );
+
+  it("attributes only failing incoming shrinkwrap sources, not unrelated holders", () => {
+    const overrides = { bad: { foo: "2.0.0" }, good: { foo: "1.0.0" } };
+    const lockfile = {
+      packages: {
+        "": { dependencies: { bad: "1.0.0", good: "1.0.0" } },
+        "node_modules/bad": {
+          version: "1.0.0",
+          hasShrinkwrap: true,
+          dependencies: { foo: "*" },
+        },
+        "node_modules/good": {
+          version: "1.0.0",
+          hasShrinkwrap: true,
+          dependencies: { foo: "*" },
+        },
+        "node_modules/foo": { version: "1.0.0" },
+      },
+    };
+    expect(
+      disableDependencyShrinkwrapOverrideConflictSources(
+        lockfile,
+        validationOverrideRulesFromOverrides(overrides),
+        overrides,
+      ),
+    ).toEqual(["node_modules/bad"]);
+    expect(lockfile.packages["node_modules/good"].hasShrinkwrap).toBe(true);
+    expect(lockfile.packages["node_modules/foo"].version).toBe("1.0.0");
+  });
+
+  it("rejects unsupported policy and incomparable qualified edges conservatively", () => {
+    for (const overrides of [
+      { foo: "latest" },
+      { foo: "npm:@patched/foo@latest" },
+      { "foo@not-a-range": "1.0.0" },
+      { foo: { ".": null } },
+    ]) {
+      expect(() => validationOverrideRulesFromOverrides(overrides)).toThrow();
+    }
+    expect(() =>
+      policyViolations(
+        {
+          packages: {
+            "": { dependencies: { parent: "file:./parent.tgz" } },
+            "node_modules/parent": { version: "1.0.0" },
+          },
+        },
+        { "parent@^1.0.0": {} },
+      ),
+    ).toThrow("unsupported incoming npm override edge");
+  });
+
+  // R5 source-only regressions. These declarations were not executed in authoring.
+  it.each(["1.0.0", "2.0.0"])(
+    "does not activate incoming-inapplicable installed-version siblings (foo=%s)",
+    (version) => {
+      const overrides = { parent: { foo: "1.0.0" }, "parent@2.0.0": { foo: "2.0.0" } };
+      const findings = policyViolations(
+        {
+          packages: {
+            "": { dependencies: { parent: "1.0.0" } },
+            "node_modules/parent": { version: "2.0.0", dependencies: { foo: "*" } },
+            "node_modules/foo": { version },
+          },
+        },
+        overrides,
+      );
+      expect(findings).toEqual(
+        version === "1.0.0"
+          ? []
+          : [
+              expect.objectContaining({
+                path: "node_modules/foo",
+                expectedSpec: "1.0.0",
+              }),
+            ],
+      );
+    },
+  );
+
+  it.each(["1.0.0", "2.0.0"])(
+    "keeps a nearest selected child ahead of qualified farther ancestors (foo=%s)",
+    (version) => {
+      const overrides = {
+        parent: { child: { foo: "1.0.0" } },
+        "child@1.0.0": { foo: "2.0.0" },
+      };
+      const findings = policyViolations(
+        {
+          packages: {
+            "": { dependencies: { parent: "1.0.0" } },
+            "node_modules/parent": { version: "1.0.0", dependencies: { child: "1.0.0" } },
+            "node_modules/child": { version: "1.0.0", dependencies: { foo: "*" } },
+            "node_modules/foo": { version },
+          },
+        },
+        overrides,
+      );
+      expect(findings).toEqual(
+        version === "1.0.0"
+          ? []
+          : [
+              expect.objectContaining({
+                path: "node_modules/foo",
+                expectedSpec: "1.0.0",
+              }),
+            ],
+      );
+    },
+  );
+
+  it.each(["1.0.0", "2.0.0"])(
+    "selects one actual-name alias child scope without harvesting siblings (foo=%s)",
+    (version) => {
+      const overrides = {
+        alias: "npm:real@1.0.0",
+        "real@1.0.0": { foo: "1.0.0" },
+        "real@^1.0.0": { foo: "2.0.0" },
+      };
+      const findings = policyViolations(
+        {
+          packages: {
+            "": { dependencies: { alias: "npm:real@1.0.0" } },
+            "node_modules/alias": { name: "real", version: "1.0.0", dependencies: { foo: "*" } },
+            "node_modules/foo": { version },
+          },
+        },
+        overrides,
+      );
+      expect(findings).toEqual(
+        version === "1.0.0"
+          ? []
+          : [
+              expect.objectContaining({
+                path: "node_modules/foo",
+                expectedSpec: "1.0.0",
+              }),
+            ],
+      );
+    },
+  );
+
+  it.each([undefined, "other"])(
+    "does not lend actual-name child ownership to an unverified alias identity (%s)",
+    (name) => {
+      const findings = policyViolations(
+        {
+          packages: {
+            "": { dependencies: { alias: "npm:real@1.0.0" } },
+            "node_modules/alias": { name, version: "1.0.0", dependencies: { foo: "*" } },
+            "node_modules/foo": { version: "2.0.0" },
+          },
+        },
+        { alias: "npm:real@1.0.0", "real@1.0.0": { foo: "1.0.0" } },
+      );
+      expect(findings).toEqual([
+        expect.objectContaining({
+          path: "node_modules/alias",
+          expectedPackageName: "real",
+        }),
+      ]);
+    },
+  );
+
+  it.each([
+    { rule: "1.0.0", name: "alias", version: "1.0.0" },
+    { rule: "^2.0.0", name: "alias", version: "2.1.0" },
+    { rule: { ".": "1.0.0" }, name: "alias", version: "1.0.0" },
+    { rule: { ".": "^2.0.0" }, name: "alias", version: "2.1.0" },
+    { rule: "npm:other@^2.0.0", name: "other", version: "2.1.0" },
+  ])(
+    "uses the effective replacement identity for an incoming alias (%j)",
+    ({ rule, name, version }) => {
+      expect(
+        policyViolations(
+          {
+            packages: {
+              "": { dependencies: { wrapper: "1.0.0" } },
+              "node_modules/wrapper": {
+                version: "1.0.0",
+                hasShrinkwrap: true,
+                dependencies: { alias: "npm:real@^1.0.0" },
+              },
+              "node_modules/alias": { name, version },
+            },
+          },
+          { alias: rule },
+        ),
+      ).toEqual([]);
+    },
+  );
+
+  it.each([
+    { rule: "1.0.0", name: "real", version: "1.0.0", expectedName: "alias" },
+    { rule: "^2.0.0", name: "real", version: "2.1.0", expectedName: "alias" },
+    { rule: "1.0.0", name: "alias", version: "2.0.0", expectedName: "alias" },
+    { rule: "npm:other@^2.0.0", name: "real", version: "2.1.0", expectedName: "other" },
+  ])(
+    "rejects a stale identity or wrong version after alias replacement (%j)",
+    ({ rule, name, version, expectedName }) => {
+      expect(
+        policyViolations(
+          {
+            packages: {
+              "": { dependencies: { wrapper: "1.0.0" } },
+              "node_modules/wrapper": {
+                version: "1.0.0",
+                dependencies: { alias: "npm:real@^1.0.0" },
+              },
+              "node_modules/alias": { name, version },
+            },
+          },
+          { alias: rule },
+        ),
+      ).toEqual([
+        expect.objectContaining({
+          path: "node_modules/alias",
+          expectedPackageName: expectedName,
+        }),
+      ]);
+    },
+  );
+
+  it.each([
+    { label: "no replacement", overrides: {} },
+    { label: "bare wildcard", overrides: { alias: "*" } },
+    { label: "object wildcard", overrides: { alias: { ".": "*" } } },
+    { label: "selector-only child scope", overrides: { "alias@^1.0.0": { child: "1.0.0" } } },
+  ])("preserves incoming alias identity for $label", ({ overrides }) => {
+    for (const name of ["real", "alias"]) {
+      const findings = policyViolations(
+        {
+          packages: {
+            "": { dependencies: { wrapper: "1.0.0" } },
+            "node_modules/wrapper": {
+              version: "1.0.0",
+              dependencies: { alias: "npm:real@^1.0.0" },
+            },
+            "node_modules/alias": { name, version: "1.0.0", dependencies: { child: "1.0.0" } },
+            "node_modules/child": { version: "1.0.0" },
+          },
+        },
+        overrides,
+      );
+      expect(findings).toEqual(
+        name === "real"
+          ? []
+          : [
+              expect.objectContaining({
+                path: "node_modules/alias",
+                expectedPackageName: "real",
+              }),
+            ],
+      );
+    }
+  });
+
+  it("does not lend superseded alias target children to an ordinary replacement", () => {
+    expect(
+      policyViolations(
+        {
+          packages: {
+            "": { dependencies: { wrapper: "1.0.0" } },
+            "node_modules/wrapper": {
+              version: "1.0.0",
+              dependencies: { alias: "npm:real@^1.0.0" },
+            },
+            "node_modules/alias": { name: "alias", version: "2.0.0", dependencies: { child: "*" } },
+            "node_modules/child": { version: "1.0.0" },
+          },
+        },
+        { alias: "2.0.0", "real@2.0.0": { child: "9.0.0" } },
+      ),
+    ).toEqual([]);
+  });
+
+  it("carries byte-verified direct artifact policy through the normalization selection seam", () => {
+    const root = tempDirs.make("openclaw-npm-artifact-policy-");
+    // Exercise the byte verifier, not a fabricated verified-array capability.
+    // This is a hash-binding regression, not packed archive/runtime acceptance.
+    const bytes = readFileSync(new URL(import.meta.url));
+    const artifact = {
+      name: "patched",
+      version: "1.0.0",
+      spec: "file:./patched.tgz",
+      integrity: `sha512-${createHash("sha512").update(bytes).digest("base64")}`,
+    };
+    writeFileSync(path.join(root, "patched.tgz"), bytes);
+    const verified = validateLocalPackageArtifacts(root, [artifact]);
+    const overrides = { "patched@1.0.0": { child: "2.0.0" } };
+    const manifest = packageJsonForNpmLock(
+      { dependencies: { patched: "1.0.0" } },
+      overrides,
+      verified,
+    );
+    const context = {
+      localPackageArtifacts: verified,
+      effectiveOverrides: normalizeOverrides(manifest.overrides),
+    };
+    const lockfile = {
+      packages: {
+        "": { dependencies: { patched: artifact.spec } },
+        "node_modules/patched": {
+          name: "patched",
+          version: "1.0.0",
+          integrity: artifact.integrity,
+          resolved: "file:patched.tgz",
+          dependencies: { child: "*" },
+        },
+        "node_modules/child": { version: "2.0.0" },
+      },
+    };
+    const collect = () =>
+      collectUnallowedOverrideViolations(
+        lockfile,
+        validationOverrideRulesFromOverrides(overrides),
+        overrides,
+        context,
+      );
+    expect(collect()).toEqual([]);
+    lockfile.packages["node_modules/child"].version = "1.0.0";
+    expect(collect()).toEqual([
+      expect.objectContaining({ path: "node_modules/child", expectedSpec: "2.0.0" }),
+    ]);
+    expect(() =>
+      collectUnallowedOverrideViolations(lockfile, {}, overrides, {
+        ...context,
+        localPackageArtifacts: [artifact],
+      }),
+    ).toThrow("unverified local package artifact policy binding");
+    lockfile.packages["node_modules/patched"].integrity = "sha512-different";
+    expect(collect).toThrow("npm lock differs from local package artifact");
+    lockfile.packages["node_modules/patched"].integrity = artifact.integrity;
+    lockfile.packages[""].dependencies.patched = "file:./other.tgz";
+    expect(collect).toThrow("npm lock differs from local package artifact: patched");
+  });
+
+  it("keeps artifact first-match shadow resolution and direct occurrence boundaries", () => {
+    const root = tempDirs.make("openclaw-npm-artifact-scope-");
+    const bytes = readFileSync(new URL(import.meta.url));
+    const artifact = {
+      name: "patched",
+      version: "1.0.0",
+      spec: "file:./patched.tgz",
+      integrity: `sha512-${createHash("sha512").update(bytes).digest("base64")}`,
+    };
+    writeFileSync(path.join(root, "patched.tgz"), bytes);
+    const verified = validateLocalPackageArtifacts(root, [artifact]);
+    const overrides = { "patched@1.0.0": { child: "3.0.0" } };
+    const manifest = packageJsonForNpmLock(
+      {
+        dependencies: { patched: "1.0.0" },
+        overrides: { "patched@^1.0.0": { ".": "1.0.0", child: "2.0.0" } },
+      },
+      overrides,
+      verified,
+    );
+    const reentry = packageJsonForNpmLock(manifest, overrides, verified);
+    expect(reentry).toEqual(manifest);
+    const context = {
+      localPackageArtifacts: verified,
+      effectiveOverrides: normalizeOverrides(reentry.overrides),
+    };
+    const lockfile = {
+      packages: {
+        "": { dependencies: { patched: artifact.spec, wrapper: "1.0.0" } },
+        "node_modules/patched": {
+          version: "1.0.0",
+          integrity: artifact.integrity,
+          resolved: "file:patched.tgz",
+          dependencies: { child: "*" },
+        },
+        "node_modules/child": { version: "2.0.0" },
+        "node_modules/wrapper": { version: "1.0.0", dependencies: { patched: artifact.spec } },
+        "node_modules/wrapper/node_modules/patched": { version: "1.0.0" },
+      },
+    };
+    expect(() => collectUnallowedOverrideViolations(lockfile, {}, overrides, context)).toThrow(
+      "unsupported incoming npm override edge",
+    );
+    delete (lockfile.packages["node_modules/wrapper"].dependencies as Record<string, string>)
+      .patched;
+    expect(collectUnallowedOverrideViolations(lockfile, {}, overrides, context)).toEqual([]);
+    expect(() =>
+      collectUnallowedOverrideViolations(lockfile, {}, overrides, {
+        ...context,
+        effectiveOverrides: {},
+      }),
+    ).toThrow("missing effective local package artifact policy");
+  });
+
+  it.each(["1.0.0", "2.0.0"])(
+    "uses actual alias node version rather than its wider incoming range (foo=%s)",
+    (version) => {
+      const overrides = {
+        alias: "npm:real@^1.0.0",
+        "real@1.0.0": { foo: "2.0.0" },
+        "real@^1.0.0": { foo: "1.0.0" },
+      };
+      const findings = policyViolations(
+        {
+          packages: {
+            "": { dependencies: { alias: "npm:real@^1.0.0" } },
+            "node_modules/alias": { name: "real", version: "1.5.0", dependencies: { foo: "*" } },
+            "node_modules/foo": { version },
+          },
+        },
+        overrides,
+      );
+      expect(findings).toEqual(
+        version === "1.0.0"
+          ? []
+          : [
+              expect.objectContaining({
+                path: "node_modules/foo",
+                expectedSpec: "1.0.0",
+              }),
+            ],
+      );
+    },
+  );
+
+  it.each(["valid", "wrong-child", "wrong-global"])(
+    "validates the body-parser qs exception without weakening the global pin (%s)",
+    (scenario) => {
+      const lockfile = {
+        packages: {
+          "": { dependencies: { "body-parser": "2.4.0", holder: "1.0.0", qs: "6.16.0" } },
+          "node_modules/body-parser": {
+            version: "2.4.0",
+            hasShrinkwrap: true,
+            dependencies: { qs: "^6.14.0" },
+          },
+          "node_modules/body-parser/node_modules/qs": { version: "6.16.1" },
+          "node_modules/holder": {
+            version: "1.0.0",
+            hasShrinkwrap: true,
+            dependencies: { qs: "^6" },
+          },
+          "node_modules/qs": { version: "6.16.0" },
+        },
+      };
+      if (scenario === "wrong-child") {
+        lockfile.packages["node_modules/body-parser/node_modules/qs"].version = "6.16.0";
+      }
+      if (scenario === "wrong-global") {
+        lockfile.packages["node_modules/qs"].version = "6.16.1";
+      }
+      const overrides = normalizeOverrides({ qs: "6.16.0", "body-parser@2.4.0>qs": "6.16.1" });
+      expect(
+        disableDependencyShrinkwrapOverrideConflictSources(
+          lockfile,
+          validationOverrideRulesFromOverrides(overrides),
+          overrides,
+        ),
+      ).toEqual(
+        scenario === "valid"
+          ? []
+          : [scenario === "wrong-child" ? "node_modules/body-parser" : "node_modules/holder"],
+      );
+      if (scenario === "valid") {
+        expect(lockfile.packages["node_modules/body-parser"].hasShrinkwrap).toBe(true);
+        expect(lockfile.packages["node_modules/holder"].hasShrinkwrap).toBe(true);
+      }
+    },
+  );
+
+  it("disables a shrinkwrap that violates a scoped rule with the global version", () => {
+    const lockfile = {
+      packages: {
+        "": { dependencies: { parent: "1.0.0" } },
+        "node_modules/parent": {
+          dependencies: { forked: "2.0.0" },
+          hasShrinkwrap: true,
+          version: "1.0.0",
+        },
+        "node_modules/forked": { version: "2.0.0" },
+      },
+    };
+    const overrides = {
+      forked: "2.0.0",
+      parent: { ".": "1.0.0", forked: "1.0.0" },
+    };
+
+    expect(
+      disableDependencyShrinkwrapOverrideConflictSources(
+        lockfile,
+        validationOverrideRulesFromOverrides(overrides),
+        overrides,
+      ),
+    ).toEqual(["node_modules/parent"]);
+  });
+
+  it("matches a scoped override against the incoming dependency range", () => {
+    const lockfile = {
+      packages: {
+        "": { dependencies: { parent: "^1.0.0" } },
+        "node_modules/parent": {
+          dependencies: { forked: "2.0.0" },
+          hasShrinkwrap: true,
+          version: "1.1.0",
+        },
+        "node_modules/forked": { version: "2.0.0" },
+      },
+    };
+    const overrides = {
+      "parent@1.0.0": { forked: "1.0.0" },
+    };
+
+    expect(
+      disableDependencyShrinkwrapOverrideConflictSources(
+        lockfile,
+        validationOverrideRulesFromOverrides(overrides),
+        overrides,
+      ),
+    ).toEqual(["node_modules/parent"]);
+  });
+
+  it.each([
+    {
+      expected: ["node_modules/parent"],
+      name: "plain Git spec",
+      root: { dependencies: { parent: "git+https://example.test/parent.git" } },
+    },
+    {
+      expected: ["node_modules/parent"],
+      name: "hosted Git URL without suffix",
+      root: { dependencies: { parent: "https://github.com/example/parent" } },
+    },
+    {
+      expected: [],
+      name: "hosted archive URL",
+      root: {
+        dependencies: { parent: "https://github.com/example/parent/archive/v1.0.0.tar.gz" },
+      },
+    },
+    {
+      expected: [],
+      name: "local tarball",
+      root: { dependencies: { parent: "file:./parent.tgz" } },
+    },
+    {
+      expected: [],
+      name: "local directory",
+      root: { dependencies: { parent: "../parent" } },
+    },
+    {
+      expected: ["node_modules/parent"],
+      name: "GitHub shorthand",
+      root: { dependencies: { parent: "example/parent" } },
+    },
+    {
+      expected: [],
+      name: "Git semver range",
+      root: { dependencies: { parent: "git+https://example.test/parent.git#semver:^1.0.0" } },
+    },
+    {
+      expected: [],
+      name: "npm alias range",
+      root: { dependencies: { parent: "npm:aliased-parent@^1.0.0" } },
+    },
+    {
+      expected: ["node_modules/parent"],
+      name: "optional dependency precedence",
+      root: {
+        dependencies: { parent: "1.0.0" },
+        optionalDependencies: { parent: "2.0.0" },
+      },
+    },
+  ])(
+    "matches scoped selectors using the effective edge spec ($name)",
+    ({ expected, root, name }) => {
+      const lockfile = {
+        packages: {
+          "": root,
+          "node_modules/parent": {
+            dependencies: { forked: "1.0.0" },
+            hasShrinkwrap: true,
+            version: "1.1.0",
+          },
+          "node_modules/forked": { version: "1.0.0" },
+        },
+      };
+      const overrides = {
+        forked: "2.0.0",
+        "parent@1.0.0": { forked: "1.0.0" },
+      };
+
+      if (
+        !["Git semver range", "npm alias range", "optional dependency precedence"].includes(name)
+      ) {
+        expect(() =>
+          disableDependencyShrinkwrapOverrideConflictSources(
+            lockfile,
+            validationOverrideRulesFromOverrides(overrides),
+            overrides,
+          ),
+        ).toThrow("unsupported incoming npm override edge");
+        return;
+      }
+      expect(
+        disableDependencyShrinkwrapOverrideConflictSources(
+          lockfile,
+          validationOverrideRulesFromOverrides(overrides),
+          overrides,
+        ),
+      ).toEqual(expected);
+    },
+  );
+
+  it("enforces a version-qualified override object's implicit parent version", () => {
+    const lockfile = {
+      packages: {
+        "": { dependencies: { wrapper: "1.0.0" } },
+        "node_modules/wrapper": {
+          dependencies: { parent: "^1.0.0" },
+          hasShrinkwrap: true,
+          version: "1.0.0",
+        },
+        "node_modules/parent": {
+          dependencies: { forked: "1.0.0" },
+          version: "1.1.0",
+        },
+        "node_modules/forked": { version: "1.0.0" },
+      },
+    };
+    const overrides = {
+      "parent@1.0.0": { forked: "1.0.0" },
+    };
+
+    expect(
+      disableDependencyShrinkwrapOverrideConflictSources(
+        lockfile,
+        validationOverrideRulesFromOverrides(overrides),
+        overrides,
+      ),
+    ).toEqual(["node_modules/wrapper"]);
+  });
+
+  it("applies a wildcard scoped override to a plain Git edge", () => {
+    const lockfile = {
+      packages: {
+        "": { dependencies: { parent: "git+https://example.test/parent.git" } },
+        "node_modules/parent": {
+          dependencies: { forked: "2.0.0" },
+          hasShrinkwrap: true,
+          version: "1.1.0",
+        },
+        "node_modules/forked": { version: "2.0.0" },
+      },
+    };
+    const overrides = {
+      forked: "2.0.0",
+      "parent@*": { forked: "1.0.0" },
+    };
+
+    expect(
+      disableDependencyShrinkwrapOverrideConflictSources(
+        lockfile,
+        validationOverrideRulesFromOverrides(overrides),
+        overrides,
+      ),
+    ).toEqual(["node_modules/parent"]);
+  });
+
+  it.each([
+    { actualName: "foo", expected: ["node_modules/parent"], name: "original package" },
+    { actualName: "patched-foo", expected: [], name: "alias target" },
+  ])("validates npm override alias identity ($name)", ({ actualName, expected }) => {
+    const lockfile = {
+      packages: {
+        "": { dependencies: { parent: "1.0.0" } },
+        "node_modules/parent": {
+          dependencies: { foo: "1.0.0" },
+          hasShrinkwrap: true,
+          version: "1.0.0",
+        },
+        "node_modules/foo": { name: actualName, version: "1.0.0" },
+      },
+    };
+    const overrides = { foo: "npm:patched-foo@1.0.0" };
+
+    expect(
+      disableDependencyShrinkwrapOverrideConflictSources(
+        lockfile,
+        validationOverrideRulesFromOverrides(overrides),
+        overrides,
+      ),
+    ).toEqual(expected);
+  });
+
+  it("accepts a hoisted peer that satisfies its scoped override", () => {
+    const lockfile = {
+      packages: {
+        "": { dependencies: { parent: "1.0.0" } },
+        "node_modules/parent": {
+          peerDependencies: { forked: "1.0.0" },
+          version: "1.0.0",
+        },
+        "node_modules/forked": { version: "1.0.0" },
+      },
+    };
+    const overrides = {
+      forked: "2.0.0",
+      parent: { ".": "1.0.0", forked: "1.0.0" },
+    };
+
+    expect(
+      disableDependencyShrinkwrapOverrideConflictSources(
+        lockfile,
+        validationOverrideRulesFromOverrides(overrides),
+        overrides,
+      ),
+    ).toEqual([]);
+  });
+
+  it("selects only top-level optional runtime platform dependencies", () => {
+    const native = { version: "1.2.3", optional: true, os: ["linux"] };
+    expect(
+      collectNpmPlatformOptionalDependencies({
+        packages: {
+          "": { ...native, name: "root" },
+          "node_modules/runtime": native,
+          "node_modules/dev": { ...native, dev: true },
+          "node_modules/dev-and-optional": { ...native, devOptional: true },
+          "node_modules/required": { ...native, optional: false },
+          "node_modules/parent/node_modules/nested": native,
+          "node_modules/trailing/path": native,
+          "node_modules/linked": { ...native, link: true },
+          "node_modules/range": { ...native, version: "^1.2.3" },
+          "node_modules/portable": { version: "1.2.3", optional: true },
+          "node_modules/empty-platform": { ...native, os: [] },
+          "node_modules/malformed-platform": { ...native, os: [false] },
+        },
+      }),
+    ).toEqual({ "dev-and-optional": "1.2.3", runtime: "1.2.3" });
+  });
+
+  it("keeps exact alias identity and CPU or libc-only optional constraints", () => {
+    expect(
+      collectNpmPlatformOptionalDependencies({
+        packages: {
+          "node_modules/native-alias": {
+            name: "@fixture/native",
+            version: "1.2.3-beta.4",
+            optional: true,
+            cpu: ["arm64"],
+          },
+          "node_modules/@fixture/libc": {
+            name: "@fixture/libc",
+            version: "2.0.0",
+            optional: true,
+            libc: ["musl"],
+          },
+        },
+      }),
+    ).toEqual({
+      "@fixture/libc": "2.0.0",
+      "native-alias": "npm:@fixture/native@1.2.3-beta.4",
+    });
+  });
+
+  it.each([
+    ...[{ name: "minimatch", version: "10.2.5", required: "10.2.6" }].flatMap((entry) =>
+      ["11.20.0", "12.1.0", "12.2.0", "12.2.1"].map((npmVersion) =>
+        Object.assign({ npmVersion }, entry),
+      ),
+    ),
+    { name: "ip-address", version: "10.7.2", required: "10.7.4", npmVersion: "12.2.1" },
+    // npm ships its own tar, so the workspace tar override cannot apply to the bundled copy.
+    { name: "tar", version: "7.5.22", required: "8.0.5", npmVersion: "12.2.1" },
+  ])(
+    "limits the npm@$npmVersion bundled exception for $name to its approved occurrence",
+    ({ name, version, required, npmVersion }) => {
+      for (const change of [
+        "approved",
+        "bundle version",
+        "npm version",
+        "path",
+        "unbundled",
+      ] as const) {
+        const installedNpmVersion =
+          change === "npm version" ? `${npmVersion}-unreviewed` : npmVersion;
+        const bundledVersion = change === "bundle version" ? "0.0.1" : version;
+        const npmPath =
+          change === "path" ? "node_modules/other/node_modules/npm" : "node_modules/npm";
+        const childPath = `${npmPath}/node_modules/${name}`;
+        const lockfile = {
+          packages: {
+            "": { dependencies: { npm: installedNpmVersion } },
+            [npmPath]: {
+              version: installedNpmVersion,
+              dependencies: { [name]: bundledVersion },
+              hasShrinkwrap: true,
+            },
+            [childPath]: {
+              version: bundledVersion,
+              ...(change === "unbundled"
+                ? { inBundle: false }
+                : npmVersion !== "11.20.0"
+                  ? { inBundle: true }
+                  : {}),
+            },
+          },
+        };
+        const rules = { [name]: required };
+        const expectedPaths = change === "approved" ? [] : [childPath];
+        expect(
+          collectOverrideViolations(lockfile, rules).map((entry) => entry.path),
+          change,
+        ).toEqual(expectedPaths);
+        expect(
+          collectPnpmLockViolations(
+            lockfile,
+            new Set([`npm@${installedNpmVersion}`, `${name}@${required}`]),
+            new Map(),
+          ).map((entry) => entry.path),
+          change,
+        ).toEqual([childPath]);
+        expect(disableDependencyShrinkwrapOverrideConflictSources(lockfile, rules), change).toEqual(
+          change === "approved" ? [] : [npmPath],
+        );
+      }
+    },
+  );
+
+  it.each(["11.20.0", "12.1.0", "12.2.0", "12.2.1"])(
+    "authenticates npm@%s bundled lock entries against the pnpm-locked archive",
+    (npmVersion) => {
+      const root = tempDirs.make("openclaw-npm-bundle-");
+      const child = "node_modules/@npmcli/arborist";
+      const childPath = `node_modules/npm/${child}`;
+      mkdirSync(path.join(root, "package", child), { recursive: true });
+      writeJson(path.join(root, "package/package.json"), { name: "npm", version: npmVersion });
+      writeJson(path.join(root, "package", child, "package.json"), {
+        name: "@npmcli/arborist",
+        version: "9.9.2",
+      });
+      const archive = path.join(root, "npm.tgz");
+      createTar({ cwd: root, file: archive, gzip: true }, ["package"]);
+      const bytes = readFileSync(archive);
+      const integrity = `sha512-${createHash("sha512").update(bytes).digest("base64")}`;
+      const lockfile = {
+        packages: {
+          "node_modules/npm": { version: npmVersion, integrity },
+          [childPath]: { version: "9.9.2", inBundle: true },
+        },
+      };
+      const pins = new Set([`npm@${npmVersion}`]);
+      const integrities = new Map([[`npm@${npmVersion}`, new Set([integrity])]]);
+      const check = (
+        value: Parameters<typeof collectPnpmLockViolations>[0] = lockfile,
+        tarball = bytes,
+        hashes = integrities,
+      ) => collectPnpmLockViolations(value, pins, hashes, [], tarball);
+      expect(check()).toEqual([]);
+      expect(() => check(lockfile, Buffer.concat([bytes, Buffer.from("changed")]))).toThrow(
+        "integrity",
+      );
+      expect(() => check(lockfile, bytes, new Map())).toThrow("integrity");
+      for (const change of ["version", "path", "unbundled", "name"]) {
+        const entryPath = change === "path" ? `node_modules/other/${child}` : childPath;
+        const changed = {
+          packages: {
+            "node_modules/npm": lockfile.packages["node_modules/npm"],
+            [entryPath]: {
+              version: change === "version" ? "9.9.1" : "9.9.2",
+              inBundle: change !== "unbundled",
+              ...(change === "name" ? { name: "other" } : {}),
+            },
+          },
+        };
+        expect(
+          check(changed).map((entry) => entry.path),
+          change,
+        ).toEqual([entryPath]);
+      }
+    },
+  );
 
   it.each([false, true, "range"])(
     "preserves child override policies when a direct dependency is bound to a local artifact (qualified=%s)",
@@ -717,6 +1835,500 @@ describe("generate-npm-package-lock", () => {
     ]);
   });
 
+  it("preserves scoped hoists and repairs unrelated shrinkwraps in final locks", async () => {
+    const root = tempDirs.make("openclaw-npm-scoped-shrinkwrap-");
+    const packageDir = path.join(root, "plugin");
+    mkdirSync(packageDir);
+
+    const writePackage = (
+      packageRoot: string,
+      manifest: Record<string, unknown>,
+      shrinkwrap?: Record<string, unknown>,
+    ) => {
+      mkdirSync(packageRoot, { recursive: true });
+      writeJson(path.join(packageRoot, "package.json"), manifest);
+      writeFileSync(path.join(packageRoot, "index.js"), "module.exports = true;\n");
+      if (shrinkwrap) {
+        writeJson(path.join(packageRoot, "npm-shrinkwrap.json"), shrinkwrap);
+      }
+    };
+    const packPackage = (source: string) => {
+      const pack = spawnSync(
+        "npm",
+        ["pack", "--json", "--ignore-scripts", "--pack-destination", packageDir],
+        { cwd: source, encoding: "utf8" },
+      );
+      expect(pack.status, pack.stderr).toBe(0);
+      const packed = JSON.parse(pack.stdout);
+      const [{ filename }] = Array.isArray(packed) ? packed : Object.values(packed);
+      const tarball = path.join(packageDir, filename);
+      const manifest = JSON.parse(readFileSync(path.join(source, "package.json"), "utf8"));
+      return {
+        artifact: {
+          name: manifest.name,
+          version: manifest.version,
+          spec: `file:./${filename}`,
+          integrity: `sha512-${createHash("sha512").update(readFileSync(tarball)).digest("base64")}`,
+        },
+        manifest,
+        tarball,
+      };
+    };
+    const registryVersions = (entries: Array<[string, ReturnType<typeof packPackage>]>) =>
+      Object.fromEntries(
+        entries.map(([version, { artifact, manifest, tarball }]) => [
+          version,
+          { integrity: artifact.integrity, manifest, tarball },
+        ]),
+      );
+    const writeParent = (
+      name: string,
+      dependencies: Record<string, string>,
+      withShrinkwrap: boolean,
+    ) => {
+      const source = path.join(root, name);
+      writePackage(source, {
+        name,
+        version: "1.0.0",
+        main: "index.js",
+        dependencies,
+      });
+      if (withShrinkwrap) {
+        writeJson(path.join(source, "npm-shrinkwrap.json"), {
+          name,
+          version: "1.0.0",
+          lockfileVersion: 3,
+          requires: true,
+          packages: {
+            "": { name, version: "1.0.0", dependencies },
+            ...Object.fromEntries(
+              Object.entries(dependencies).map(([dependencyName, version]) => [
+                `node_modules/${dependencyName}`,
+                { version },
+              ]),
+            ),
+          },
+        });
+      }
+      return packPackage(source);
+    };
+
+    const parent = writeParent("parent", { forked: "1.0.0" }, false);
+    const overlap = writeParent("overlap", { forked: "1.0.0", blocked: "1.0.0" }, false);
+    const modern = writeParent("modern", { forked: "2.0.0", blocked: "2.0.0" }, false);
+    const unrelated = writeParent("unrelated", { forked: "1.0.0", blocked: "1.0.0" }, true);
+    const violator = writeParent("violator", { forked: "1.0.0", replacement: "1.0.0" }, true);
+    const broadSource = path.join(root, "broad");
+    writePackage(broadSource, {
+      name: "broad",
+      version: "1.0.0",
+      main: "index.js",
+      optionalDependencies: { overlap: "1.0.0" },
+      peerDependencies: { forked: ">=1" },
+      peerDependenciesMeta: { forked: { optional: true } },
+    });
+    const broad = packPackage(broadSource);
+    const leafPackages = ["1.0.0", "2.0.0"].map((version) => {
+      const source = path.join(root, `leaf-${version}`);
+      writePackage(source, { name: "leaf", version, main: "index.js" });
+      return packPackage(source);
+    });
+    const forkedPackages = ["1.0.0", "2.0.0"].map((version) => {
+      const source = path.join(root, `forked-${version}`);
+      writePackage(source, {
+        name: "forked",
+        version,
+        main: "index.js",
+        dependencies: { leaf: version },
+      });
+      return packPackage(source);
+    });
+    const blockedPackages = ["1.0.0", "2.0.0"].map((version) => {
+      const source = path.join(root, `blocked-${version}`);
+      writePackage(source, { name: "blocked", version, main: "index.js" });
+      return packPackage(source);
+    });
+    const replacementPackages = ["1.0.0", "2.0.0"].map((version) => {
+      const source = path.join(root, `replacement-${version}`);
+      const dependencies = version === "2.0.0" ? { blocked: "1.0.0" } : {};
+      writePackage(
+        source,
+        { name: "replacement", version, main: "index.js", dependencies },
+        version === "2.0.0"
+          ? {
+              name: "replacement",
+              version,
+              lockfileVersion: 3,
+              requires: true,
+              packages: {
+                "": { name: "replacement", version, dependencies },
+                "node_modules/blocked": { version: "1.0.0" },
+              },
+            }
+          : undefined,
+      );
+      return packPackage(source);
+    });
+    const registryConfig = path.join(root, "registry.json");
+    writeJson(registryConfig, {
+      parent: registryVersions([["1.0.0", parent]]),
+      overlap: registryVersions([["1.0.0", overlap]]),
+      modern: registryVersions([["1.0.0", modern]]),
+      broad: registryVersions([["1.0.0", broad]]),
+      unrelated: registryVersions([["1.0.0", unrelated]]),
+      violator: registryVersions([["1.0.0", violator]]),
+      forked: registryVersions(forkedPackages.map((entry) => [entry.artifact.version, entry])),
+      leaf: registryVersions(leafPackages.map((entry) => [entry.artifact.version, entry])),
+      blocked: registryVersions(blockedPackages.map((entry) => [entry.artifact.version, entry])),
+      replacement: registryVersions(
+        replacementPackages.map((entry) => [entry.artifact.version, entry]),
+      ),
+    });
+    const registryScript = path.join(root, "registry.mjs");
+    writeFileSync(
+      registryScript,
+      `import { createServer } from "node:http";
+import { readFileSync } from "node:fs";
+const packages = JSON.parse(readFileSync(process.argv[2], "utf8"));
+const server = createServer((request, response) => {
+  const port = server.address().port;
+  const packageName = request.url?.slice(1);
+  const versions = packageName ? packages[packageName] : undefined;
+  if (versions) {
+    response.setHeader("content-type", "application/json");
+    response.end(JSON.stringify({ name: packageName, "dist-tags": { latest: Object.keys(versions).at(-1) }, versions: Object.fromEntries(Object.entries(versions).map(([version, entry]) => [version, { ...entry.manifest, dist: { integrity: entry.integrity, tarball: \`http://127.0.0.1:\${port}/\${packageName}/-/\${packageName}-\${version}.tgz\` } }])) }));
+    return;
+  }
+  const match = request.url?.match(/^\\/([^/]+)\\/-\\/[^/]+-(.+)\\.tgz$/u);
+  const entry = match ? packages[match[1]]?.[match[2]] : undefined;
+  if (!entry) {
+    response.statusCode = 404;
+    response.end("not found");
+    return;
+  }
+  response.setHeader("content-type", "application/octet-stream");
+  response.end(readFileSync(entry.tarball));
+});
+server.listen(0, "127.0.0.1", () => process.stdout.write(String(server.address().port)));
+process.on("SIGTERM", () => server.close(() => process.exit(0)));
+`,
+    );
+    const registry = spawn(process.execPath, [registryScript, registryConfig], {
+      stdio: ["ignore", "pipe", "inherit"],
+    });
+    const registryPort = await new Promise<number>((resolve, reject) => {
+      registry.once("error", reject);
+      registry.once("exit", (code) => reject(new Error(`fixture registry exited ${code}`)));
+      registry.stdout.once("data", (chunk) => resolve(Number(String(chunk))));
+    });
+    try {
+      const artifacts: unknown[] = [];
+
+      writeJson(path.join(root, "pnpm-workspace.yaml"), {
+        overrides: {
+          parent: "1.0.0",
+          forked: "2.0.0",
+          blocked: "2.0.0",
+          replacement: "2.0.0",
+          "parent@1.0.0>forked": "1.0.0",
+          "unrelated@1.0.0>forked": "1.0.0",
+        },
+      });
+      writeJson(path.join(root, "pnpm-lock.yaml"), {
+        packages: {
+          "parent@1.0.0": {},
+          "overlap@1.0.0": {},
+          "modern@1.0.0": {},
+          "broad@1.0.0": { optionalDependencies: { overlap: "1.0.0" } },
+          "unrelated@1.0.0": {},
+          "violator@1.0.0": {},
+          "forked@1.0.0": {},
+          "forked@2.0.0": {},
+          "leaf@1.0.0": {},
+          "leaf@2.0.0": {},
+          "blocked@1.0.0": {},
+          "blocked@2.0.0": {},
+          "replacement@1.0.0": {},
+          "replacement@2.0.0": {},
+        },
+        snapshots: {
+          "parent@1.0.0": { dependencies: { forked: "1.0.0" } },
+          "overlap@1.0.0": { dependencies: { forked: "1.0.0", blocked: "1.0.0" } },
+          "modern@1.0.0": { dependencies: { forked: "2.0.0", blocked: "2.0.0" } },
+          "broad@1.0.0": { optionalDependencies: { overlap: "1.0.0" } },
+          "unrelated@1.0.0": {
+            dependencies: { forked: "1.0.0", blocked: "2.0.0" },
+          },
+          "violator@1.0.0": {
+            dependencies: { forked: "2.0.0", replacement: "2.0.0" },
+          },
+          "forked@1.0.0": { dependencies: { leaf: "1.0.0" } },
+          "forked@2.0.0": { dependencies: { leaf: "2.0.0" } },
+          "leaf@1.0.0": {},
+          "leaf@2.0.0": {},
+          "blocked@1.0.0": {},
+          "blocked@2.0.0": {},
+          "replacement@1.0.0": {},
+          "replacement@2.0.0": { dependencies: { blocked: "2.0.0" } },
+        },
+      });
+      const generateLock = (
+        dependencies: Record<string, string>,
+        localPackageArtifacts: unknown[],
+      ) => {
+        writeJson(path.join(packageDir, "package.json"), {
+          name: "fixture-plugin",
+          version: "1.0.0",
+          dependencies,
+        });
+        const script = `import { generateNpmPackageLock } from ${JSON.stringify(new URL("../../scripts/generate-npm-package-lock.mts", import.meta.url).href)};
+        console.log(generateNpmPackageLock(${JSON.stringify(packageDir)}, { localPackageArtifacts: ${JSON.stringify(localPackageArtifacts)} }));`;
+        const result = spawnSync(
+          process.execPath,
+          ["--import", import.meta.resolve("tsx"), "--input-type=module", "-e", script],
+          {
+            cwd: root,
+            encoding: "utf8",
+            env: {
+              ...process.env,
+              OPENCLAW_NPM_PACKAGE_LOCK_REPO_ROOT: root,
+              npm_config_registry: `http://127.0.0.1:${registryPort}`,
+            },
+          },
+        );
+        expect(result.status, result.stderr).toBe(0);
+        return JSON.parse(result.stdout);
+      };
+
+      const lock = generateLock(
+        {
+          parent: "1.0.0",
+          unrelated: "1.0.0",
+          violator: "1.0.0",
+          forked: "2.0.0",
+          blocked: "2.0.0",
+        },
+        artifacts,
+      );
+      expect(lock.packages["node_modules/forked"].version).toBe("2.0.0");
+      expect(lock.packages["node_modules/blocked"].version).toBe("2.0.0");
+      expect(lock.packages["node_modules/parent/node_modules/forked"].version).toBe("1.0.0");
+      expect(lock.packages["node_modules/unrelated/node_modules/forked"].version).toBe("1.0.0");
+      expect(lock.packages["node_modules/unrelated/node_modules/blocked"]).toBeUndefined();
+      expect(lock.packages["node_modules/violator/node_modules/forked"]).toBeUndefined();
+      expect(lock.packages["node_modules/replacement"].version).toBe("2.0.0");
+      expect(lock.packages["node_modules/replacement/node_modules/blocked"]).toBeUndefined();
+
+      const hoisted = generateLock({ parent: "1.0.0" }, artifacts);
+      expect(hoisted.packages["node_modules/forked"].version).toBe("1.0.0");
+      expect(hoisted.packages["node_modules/parent/node_modules/forked"]).toBeUndefined();
+
+      writeJson(path.join(root, "pnpm-workspace.yaml"), {
+        overrides: {
+          violator: "^1.0.0",
+          forked: "^2.0.0",
+          replacement: "^2.0.0",
+          blocked: "^2.0.0",
+          "violator@1.0.0>forked": "2.0.0",
+          "violator@1.0.0>replacement": "2.0.0",
+          "replacement@2.0.0>blocked": "2.0.0",
+        },
+      });
+      const nestedOnly = generateLock({ violator: "^1.0.0" }, artifacts);
+      expect(nestedOnly.packages["node_modules/forked"].version).toBe("2.0.0");
+      expect(nestedOnly.packages["node_modules/replacement"].version).toBe("2.0.0");
+      expect(nestedOnly.packages["node_modules/replacement/node_modules/blocked"]).toBeUndefined();
+
+      writeJson(path.join(root, "pnpm-workspace.yaml"), {
+        overrides: {
+          unrelated: "^1.0.0",
+          forked: "^2.0.0",
+          blocked: "^2.0.0",
+        },
+      });
+      const rangedRoots = generateLock({ unrelated: "^1.0.0" }, artifacts);
+      expect(rangedRoots.packages["node_modules/forked"].version).toBe("2.0.0");
+      expect(rangedRoots.packages["node_modules/blocked"].version).toBe("2.0.0");
+      expect(rangedRoots.packages["node_modules/unrelated/node_modules/forked"]).toBeUndefined();
+      expect(rangedRoots.packages["node_modules/unrelated/node_modules/blocked"]).toBeUndefined();
+
+      const installedVersions = (generatedPackages: Record<string, unknown>, name: string) =>
+        Object.entries(generatedPackages)
+          .filter(
+            ([lockPath]) =>
+              lockPath === `node_modules/${name}` || lockPath.endsWith(`/node_modules/${name}`),
+          )
+          .map(([, metadata]) => {
+            if (
+              typeof metadata !== "object" ||
+              metadata === null ||
+              !("version" in metadata) ||
+              typeof metadata.version !== "string"
+            ) {
+              throw new Error(`missing ${name} version metadata`);
+            }
+            return metadata.version;
+          })
+          .toSorted();
+
+      writeJson(path.join(root, "pnpm-workspace.yaml"), {
+        overrides: {
+          overlap: "^1.0.0",
+          forked: "2.0.0",
+          blocked: "2.0.0",
+          leaf: "2.0.0",
+          "overlap@^1.0.0>forked": "1.0.0",
+          "overlap@1.0.0>blocked": "1.0.0",
+          "forked@1.0.0>leaf": "1.0.0",
+        },
+      });
+      const rangedParent = generateLock({ broad: "1.0.0", modern: "1.0.0" }, artifacts);
+      expect(installedVersions(rangedParent.packages, "forked")).toEqual(["1.0.0", "2.0.0"]);
+      expect(installedVersions(rangedParent.packages, "blocked")).toEqual(["1.0.0", "2.0.0"]);
+      expect(installedVersions(rangedParent.packages, "leaf")).toEqual(["1.0.0", "2.0.0"]);
+
+      writeFileSync(path.join(root, "pnpm-workspace.yaml"), "{}\n");
+      const inferredBranches = generateLock({ broad: "1.0.0", modern: "1.0.0" }, artifacts);
+      expect(installedVersions(inferredBranches.packages, "forked")).toEqual(["1.0.0", "2.0.0"]);
+      expect(installedVersions(inferredBranches.packages, "leaf")).toEqual(["1.0.0", "2.0.0"]);
+    } finally {
+      registry.kill();
+    }
+  });
+
+  it.each([
+    "valid",
+    "missing-pin",
+    "ambiguous-pin",
+    "wrong-version",
+    "wrong-alias",
+    "strong-mismatch",
+  ])("generates mirror locks only with matching unambiguous pnpm pins (%s)", async (scenario) => {
+    const root = tempDirs.make("openclaw-npm-sha1-registry-");
+    mkdirSync(path.join(root, "package"));
+    const manifest = { name: "@borewit/text-codec", version: "0.2.2", main: "index.js" };
+    writeJson(path.join(root, "package/package.json"), manifest);
+    writeFileSync(path.join(root, "package/index.js"), "module.exports = 42;\n");
+    const archive = path.join(root, "codec.tgz");
+    createTar({ cwd: root, file: archive, gzip: true }, ["package"]);
+    const bytes = readFileSync(archive);
+    const integrity = `sha512-${createHash("sha512").update(bytes).digest("base64")}`;
+    const shasum = createHash("sha1").update(bytes).digest("hex");
+    writeFileSync(path.join(root, "pnpm-workspace.yaml"), "{}\n");
+    const conflictingIntegrity = `sha512-${Buffer.alloc(64, 3).toString("base64")}`;
+    const packageKey =
+      scenario === "wrong-version"
+        ? "@borewit/text-codec@0.2.3"
+        : scenario === "wrong-alias"
+          ? "other@0.2.2"
+          : "@borewit/text-codec@0.2.2";
+    writeJson(path.join(root, "pnpm-lock.yaml"), {
+      packages: {
+        [packageKey]: {
+          resolution:
+            scenario === "missing-pin"
+              ? {}
+              : { integrity: scenario === "strong-mismatch" ? conflictingIntegrity : integrity },
+        },
+        ...(scenario === "ambiguous-pin"
+          ? {
+              [`${packageKey}(peer@1.0.0)`]: { resolution: { integrity: conflictingIntegrity } },
+            }
+          : {}),
+      },
+      snapshots: { [packageKey]: {} },
+    });
+    writeJson(path.join(root, "package.json"), {
+      name: "registry-fixture",
+      version: "1.0.0",
+      dependencies: { "@borewit/text-codec": "0.2.2", codec: "npm:@borewit/text-codec@0.2.2" },
+    });
+    const registry = spawn(
+      process.execPath,
+      [
+        "--input-type=module",
+        "-e",
+        `
+import { createServer } from 'node:http';
+import { readFileSync } from 'node:fs';
+const manifest = ${JSON.stringify(manifest)};
+const server = createServer((req, res) => {
+  if (req.url === '/codec.tgz') { res.end(readFileSync(${JSON.stringify(archive)})); return; }
+  if (decodeURIComponent(req.url) !== '/@borewit/text-codec') { res.writeHead(404); res.end(); return; }
+  res.setHeader('content-type', 'application/json');
+  res.end(JSON.stringify({ name: manifest.name, 'dist-tags': { latest: manifest.version },
+    versions: { [manifest.version]: { ...manifest, dist: { shasum: ${JSON.stringify(shasum)},
+      ...${JSON.stringify(scenario === "strong-mismatch" ? { integrity } : {})},
+      tarball: 'http://127.0.0.1:' + server.address().port + '/codec.tgz' } } } }));
+});
+server.listen(0, '127.0.0.1', () => process.stdout.write(String(server.address().port)));
+process.on('SIGTERM', () => server.close(() => process.exit(0)));
+`,
+      ],
+      { stdio: ["ignore", "pipe", "inherit"] },
+    );
+    // Register before startup so an early listen failure cannot strand cleanup.
+    const registryClosed = new Promise<void>((resolve) => {
+      registry.once("close", () => resolve());
+    });
+    try {
+      const port = await new Promise<number>((resolve, reject) => {
+        registry.once("error", reject);
+        registry.once("exit", (code) => reject(new Error(`fixture registry exited ${code}`)));
+        registry.stdout.once("data", (chunk) => resolve(Number(String(chunk))));
+      });
+      const result = spawnSync(
+        process.execPath,
+        [
+          "--import",
+          import.meta.resolve("tsx"),
+          "--input-type=module",
+          "-e",
+          `
+import { generateNpmPackageLock } from ${JSON.stringify(new URL("../../scripts/generate-npm-package-lock.mts", import.meta.url).href)};
+console.log(generateNpmPackageLock(${JSON.stringify(root)}));
+`,
+        ],
+        {
+          encoding: "utf8",
+          env: {
+            ...process.env,
+            OPENCLAW_NPM_PACKAGE_LOCK_REPO_ROOT: root,
+            npm_config_registry: `http://127.0.0.1:${port}`,
+            npm_config_cache: path.join(root, "cache"),
+          },
+        },
+      );
+      if (scenario !== "valid") {
+        expect(result.status).not.toBe(0);
+        expect(result.stderr).toContain(
+          scenario === "strong-mismatch"
+            ? `node_modules/@borewit/text-codec integrity ${integrity}, expected ${conflictingIntegrity}`
+            : scenario === "wrong-version" || scenario === "wrong-alias"
+              ? "pnpm-lock.yaml has no runtime resolution for @borewit/text-codec@0.2.2"
+              : "expected one pnpm SHA512 pin",
+        );
+        return;
+      }
+      expect(result.status, result.stderr).toBe(0);
+      const lock = JSON.parse(result.stdout);
+      expect(lock.packages["node_modules/@borewit/text-codec"]).toMatchObject({
+        version: "0.2.2",
+        integrity,
+      });
+      expect(lock.packages["node_modules/codec"]).toMatchObject({
+        name: "@borewit/text-codec",
+        version: "0.2.2",
+        integrity,
+      });
+    } finally {
+      if (registry.exitCode === null && registry.signalCode === null) {
+        registry.kill();
+      }
+      await registryClosed;
+    }
+  });
+
   it.each(["valid", "tampered", "wrong-version", "outside-root", "symlink-escape"])(
     "validates real local dependency tarballs before accepting npm locks (%s)",
     (scenario) => {
@@ -725,50 +2337,42 @@ describe("generate-npm-package-lock", () => {
       const packageDir = path.join(root, "plugin");
       mkdirSync(source);
       mkdirSync(packageDir);
-      writeFileSync(
+      writeJson(
         path.join(root, "pnpm-workspace.yaml"),
-        JSON.stringify(
-          scenario === "valid" ? { overrides: { "fixture-dep>fixture-extra": "3.0.0" } } : {},
-        ),
+        scenario === "valid" ? { overrides: { "fixture-dep>fixture-extra": "3.0.0" } } : {},
       );
-      writeFileSync(
-        path.join(root, "pnpm-lock.yaml"),
-        JSON.stringify({
-          packages: {
-            "fixture-dep@1.0.0": { resolution: { integrity: "sha512-registry" } },
-            ...(scenario === "valid"
-              ? {
-                  "fixture-child@1.0.0": {},
-                  "fixture-child@2.0.0": {},
-                  "fixture-extra@3.0.0": {},
-                  "fixture-sibling@1.0.0": {},
-                }
-              : {}),
-          },
-          snapshots: {
-            "fixture-dep@1.0.0": {},
-            ...(scenario === "valid"
-              ? {
-                  "fixture-dep@1.0.0": {
-                    dependencies: { "fixture-child": "1.0.0", "fixture-sibling": "1.0.0" },
-                  },
-                  "fixture-child@1.0.0": {},
-                  "fixture-child@2.0.0": {},
-                  "fixture-extra@3.0.0": {},
-                  "fixture-sibling@1.0.0": { dependencies: { "fixture-child": "2.0.0" } },
-                }
-              : {}),
-          },
-        }),
-      );
-      writeFileSync(
-        path.join(source, "package.json"),
-        JSON.stringify({
-          name: "fixture-dep",
-          version: scenario === "wrong-version" ? "2.0.0" : "1.0.0",
-          main: "index.js",
-        }),
-      );
+      writeJson(path.join(root, "pnpm-lock.yaml"), {
+        packages: {
+          "fixture-dep@1.0.0": { resolution: { integrity: "sha512-registry" } },
+          ...(scenario === "valid"
+            ? {
+                "fixture-child@1.0.0": {},
+                "fixture-child@2.0.0": {},
+                "fixture-extra@3.0.0": {},
+                "fixture-sibling@1.0.0": {},
+              }
+            : {}),
+        },
+        snapshots: {
+          "fixture-dep@1.0.0": {},
+          ...(scenario === "valid"
+            ? {
+                "fixture-dep@1.0.0": {
+                  dependencies: { "fixture-child": "1.0.0", "fixture-sibling": "1.0.0" },
+                },
+                "fixture-child@1.0.0": {},
+                "fixture-child@2.0.0": {},
+                "fixture-extra@3.0.0": {},
+                "fixture-sibling@1.0.0": { dependencies: { "fixture-child": "2.0.0" } },
+              }
+            : {}),
+        },
+      });
+      writeJson(path.join(source, "package.json"), {
+        name: "fixture-dep",
+        version: scenario === "wrong-version" ? "2.0.0" : "1.0.0",
+        main: "index.js",
+      });
       writeFileSync(path.join(source, "index.js"), "module.exports = 2;\n");
       const pack = spawnSync(
         "npm",
@@ -800,17 +2404,14 @@ describe("generate-npm-package-lock", () => {
               : `file:./${filename}`,
         integrity,
       };
-      writeFileSync(
-        path.join(packageDir, "package.json"),
-        JSON.stringify({
-          name: "fixture-plugin",
-          version: "1.0.0",
-          dependencies: { "fixture-dep": "1.0.0" },
-          ...(scenario === "wrong-version"
-            ? { overrides: { "fixture-dep": { child: "2.0.0" } } }
-            : {}),
-        }),
-      );
+      writeJson(path.join(packageDir, "package.json"), {
+        name: "fixture-plugin",
+        version: "1.0.0",
+        dependencies: { "fixture-dep": "1.0.0" },
+        ...(scenario === "wrong-version"
+          ? { overrides: { "fixture-dep": { child: "2.0.0" } } }
+          : {}),
+      });
       const script = `import { generateNpmPackageLock, readNpmLockOverrides } from ${JSON.stringify(new URL("../../scripts/generate-npm-package-lock.mts", import.meta.url).href)};
       const lock = JSON.parse(generateNpmPackageLock(${JSON.stringify(packageDir)}, { localPackageArtifacts: ${JSON.stringify([artifact])} }));
       console.log(JSON.stringify({ lock, overrides: readNpmLockOverrides({ dependencies: { "fixture-dep": "1.0.0" } }, ${JSON.stringify(packageDir)}) }));`;
@@ -841,7 +2442,7 @@ describe("generate-npm-package-lock", () => {
           scenario === "tampered"
             ? "local package artifact integrity mismatch"
             : scenario === "wrong-version"
-              ? "violates workspace overrides: node_modules/fixture-dep locked 2.0.0, expected 1.0.0"
+              ? "npm lock differs from local package artifact: fixture-dep"
               : scenario === "symlink-escape"
                 ? "local package artifact escapes package root"
                 : "invalid local package artifact",
@@ -851,7 +2452,100 @@ describe("generate-npm-package-lock", () => {
     },
   );
 
-  it("normalizes npm patch-version metadata drift", () => {
+  it.each(
+    (["os", "cpu", "libc"] as const).flatMap((field) =>
+      [undefined, [], ["wrong-platform"], "linux"].map((actualConstraint) => ({
+        field,
+        actualConstraint,
+      })),
+    ),
+  )(
+    "rejects missing or altered optional platform $field: $actualConstraint",
+    ({ field, actualConstraint }) => {
+      const constraints = { os: ["linux"], cpu: ["x64"], libc: ["glibc"] };
+      expect(
+        collectPnpmLockPlatformViolations(
+          {
+            packages: {
+              "node_modules/@fixture/native": {
+                version: "1.0.0",
+                optional: true,
+                ...constraints,
+                [field]: actualConstraint,
+              },
+            },
+          },
+          { packages: { "@fixture/native@1.0.0": constraints } },
+        ),
+      ).toEqual([
+        {
+          actualConstraint,
+          expectedConstraint: constraints[field],
+          field,
+          packageKey: "@fixture/native@1.0.0",
+          path: "node_modules/@fixture/native",
+        },
+      ]);
+    },
+  );
+
+  it("validates platform constraints for aliases and nested versions without changing optionality", () => {
+    const linux = { os: ["linux"], cpu: ["x64"], libc: ["glibc"] };
+    const darwin = { os: ["darwin"], cpu: ["arm64"] };
+    const lockfile = {
+      packages: {
+        "": { name: "@fixture/native", version: "1.0.0" },
+        "node_modules/required-native": { name: "@fixture/native", version: "1.0.0", ...linux },
+        "node_modules/parent/node_modules/native-alias": {
+          name: "@fixture/native",
+          version: "2.0.0",
+          optional: true,
+          ...darwin,
+        },
+        "node_modules/parent/node_modules/@fixture/native": {
+          version: "1.0.0",
+          optional: true,
+          ...linux,
+        },
+        "node_modules/linked-native": { name: "@fixture/native", version: "1.0.0", link: true },
+      },
+    };
+    const pnpmLock = {
+      packages: {
+        "@fixture/native@1.0.0(patch_hash=fixture)": linux,
+        "@fixture/native@https://example.test/native.tgz": { version: "2.0.0", ...darwin },
+      },
+    };
+    expect(collectPnpmLockPlatformViolations(lockfile, pnpmLock)).toEqual([]);
+    expect(lockfile.packages["node_modules/required-native"]).not.toHaveProperty("optional");
+
+    lockfile.packages["node_modules/parent/node_modules/native-alias"].os = ["linux"];
+    expect(collectPnpmLockPlatformViolations(lockfile, pnpmLock)).toEqual([
+      {
+        actualConstraint: ["linux"],
+        expectedConstraint: ["darwin"],
+        field: "os",
+        packageKey: "@fixture/native@2.0.0",
+        path: "node_modules/parent/node_modules/native-alias",
+      },
+    ]);
+  });
+
+  it("accepts equivalent platform constraint order and unconstrained packages", () => {
+    expect(
+      collectPnpmLockPlatformViolations(
+        {
+          packages: {
+            "node_modules/native": { version: "1.0.0", os: ["!win32", "linux"] },
+            "node_modules/portable": { version: "1.0.0" },
+          },
+        },
+        { packages: { "native@1.0.0": { os: ["linux", "!win32"] }, "portable@1.0.0": {} } },
+      ),
+    ).toEqual([]);
+  });
+
+  it("normalizes npm metadata drift without losing optional platform constraints", () => {
     expect(
       normalizeNpmVersionDrift({
         packages: {
@@ -878,6 +2572,7 @@ describe("generate-npm-package-lock", () => {
         "node_modules/@rollup/rollup-linux-x64-gnu": {
           version: "4.53.5",
           cpu: ["x64"],
+          libc: ["glibc"],
           optional: true,
           os: ["linux"],
         },
@@ -972,39 +2667,20 @@ describe("generate-npm-package-lock", () => {
     ).toEqual([]);
   });
 
-  it("targets the changed publishable gateway protocol manifest", () => {
-    expect(
-      npmLockPackageDirsForChangedPaths(["packages/gateway-protocol/package.json"]).map(
-        repoRelativePath,
-      ),
-    ).toEqual(["packages/gateway-protocol"]);
-  });
-
-  it("targets the changed publishable gateway client manifest", () => {
-    expect(
-      npmLockPackageDirsForChangedPaths(["packages/gateway-client/package.json"]).map(
-        repoRelativePath,
-      ),
-    ).toEqual(["packages/gateway-client"]);
-  });
-
-  it("falls back to every npm lock when lockfile ownership is ambiguous", () => {
-    const packageDirs = npmLockPackageDirsForChangedPaths(["pnpm-lock.yaml"]).map(repoRelativePath);
+  it.each([
+    "pnpm-lock.yaml",
+    "pnpm-workspace.yaml",
+    "scripts/generate-npm-package-lock.mts",
+    "scripts/lib/npm-lock-package-selection.mjs",
+    "scripts/lib/npm-lock-package-selection.d.mts",
+    "scripts/lib/record-shared.mjs",
+    "scripts/lib/record-shared.d.mts",
+  ])("falls back to every npm lock when policy ownership changes: %s", (file) => {
+    const packageDirs = npmLockPackageDirsForChangedPaths([file]).map(repoRelativePath);
 
     expect(packageDirs).toContain("");
     expect(packageDirs).toContain("packages/gateway-client");
     expect(packageDirs).toContain("packages/gateway-protocol");
     expect(packageDirs).toContain("extensions/acpx");
-  });
-
-  it("falls back to every npm lock when mixed lockfile changes do not map to packages", () => {
-    const packageDirs = npmLockPackageDirsForChangedPaths([
-      "extensions/acpx/package.json",
-      "pnpm-lock.yaml",
-    ]).map(repoRelativePath);
-
-    expect(packageDirs).toContain("");
-    expect(packageDirs).toContain("extensions/acpx");
-    expect(packageDirs.length).toBeGreaterThan(1);
   });
 });

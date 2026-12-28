@@ -1,20 +1,25 @@
 import { normalizeOptionalString } from "@openclaw/normalization-core/string-coerce";
 import { Type, type Static } from "typebox";
-import type { SessionRow } from "../../../packages/gateway-protocol/src/schema/sessions-row.js";
 import {
   SessionCreatedActorSchema,
   SessionRowSchema,
 } from "../../../packages/gateway-protocol/src/schema/sessions-row.js";
+import { GATEWAY_OWNER_PROFILE_ID } from "../../../packages/gateway-protocol/src/schema/user-profile-constants.js";
 import { getRuntimeConfig } from "../../config/config.js";
 import type { OpenClawConfig } from "../../config/types.openclaw.js";
+import type { GatewaySessionRow } from "../../gateway/session-utils.types.js";
+import {
+  isPrivateSessionAudience,
+  type SessionCreatorReads,
+} from "../../plugin-sdk/session-visibility-internal.js";
+import { resolveSessionToolsVisibility } from "../../plugin-sdk/session-visibility.js";
 import { parseRawSessionConversationRef } from "../../sessions/session-key-utils.js";
-import type { DeliveryContext } from "../../utils/delivery-context.types.js";
 import { stringEnum } from "../schema/typebox.js";
-/**
- * Shared session-tool data shapes and classification helpers.
- *
- * Keeps list/send/status tools aligned on rows, visibility context, and compact kind/channel labels.
- */
+import { resolveGatewayToolOperatorSelection } from "./gateway-caller-context.js";
+import {
+  callAgentToolGatewayRequest,
+  type AgentToolGatewayRequestCaller,
+} from "./in-process-gateway.js";
 import {
   createAgentToAgentPolicy,
   resolveEffectiveSessionToolsVisibility,
@@ -35,11 +40,11 @@ export {
   resolveMainSessionAlias,
   resolveSessionReference,
   resolveVisibleSessionReference,
+  isSessionToolMainAlias,
   isExpectedSessionLookupMiss,
   shouldResolveSessionIdInput,
 } from "./sessions-resolution.js";
 
-/** Coarse session kind used by session list/status tools. */
 export const SESSION_LIST_KINDS = ["main", "group", "cron", "hook", "node", "other"] as const;
 type SessionKind = (typeof SESSION_LIST_KINDS)[number];
 
@@ -55,7 +60,6 @@ const SESSION_KIND_BY_CLASSIFICATION: Readonly<Record<string, SessionKind>> = {
 
 const SessionInventoryActorSchema = Type.Omit(SessionCreatedActorSchema, ["avatarUrl"]);
 
-/** Focused model-facing row contract derived from the Gateway protocol projection. */
 export const SessionListRowSchema = Type.Object(
   {
     ...Type.Pick(SessionRowSchema, [
@@ -74,6 +78,8 @@ export const SessionListRowSchema = Type.Object(
       "derivedTitle",
       "lastMessagePreview",
       "parentSessionKey",
+      "sidebarRoot",
+      "hasBoard",
       "model",
       "contextTokens",
       "totalTokens",
@@ -84,7 +90,7 @@ export const SessionListRowSchema = Type.Object(
     kind: stringEnum(SESSION_LIST_KINDS),
     channel: Type.String(),
     archived: Type.Boolean(),
-    pinned: Type.Boolean(),
+    pinned: Type.Optional(Type.Boolean()),
     createdActor: Type.Optional(SessionInventoryActorSchema),
     owner: Type.Optional(
       Type.Object({ actor: SessionInventoryActorSchema }, { additionalProperties: false }),
@@ -102,28 +108,18 @@ export const SessionListRowSchema = Type.Object(
   { additionalProperties: false },
 );
 
-/** Full Gateway session row consumed by session orchestration internals. */
 export type GatewaySessionListRow = Omit<
-  SessionRow,
-  "classification" | "contextTokens" | "totalTokens"
+  GatewaySessionRow,
+  "classification" | "contextTokens" | "totalTokens" | "updatedAt"
 > & {
-  classification: NonNullable<SessionRow["classification"]>;
+  classification: NonNullable<GatewaySessionRow["classification"]>;
   contextTokens?: number | null;
   totalTokens?: number | null;
-  origin?: {
-    provider?: string;
-    accountId?: string;
-  };
-  category?: string;
-  deliveryContext?: DeliveryContext;
-  abortedLastRun?: boolean;
-  lastChannel?: string;
+  updatedAt?: number;
 };
 
-/** Focused model-facing row returned by sessions_list. */
 export type SessionListRow = Static<typeof SessionListRowSchema>;
 
-/** Resolves config plus sandbox visibility context for a session tool call. */
 export function resolveSessionToolContext(opts?: {
   agentId?: string;
   agentSessionKey?: string;
@@ -135,7 +131,7 @@ export function resolveSessionToolContext(opts?: {
   const cfg = opts?.config ?? getRuntimeConfig();
   return {
     cfg,
-    a2aPolicy: createAgentToAgentPolicy(cfg),
+    a2aPolicy: createAgentToAgentPolicy(cfg, { sandboxed: opts?.sandboxed }),
     // Only read-tool constructors accept this host-bound scope. The temporary
     // auxiliary run keeps its execution identity but can read just the observed session.
     sessionVisibility: opts?.sessionReadScopeKey
@@ -150,7 +146,43 @@ export function resolveSessionToolContext(opts?: {
   };
 }
 
-/** Projects the Gateway's authoritative classification into the tool's coarse kinds. */
+/**
+ * Admit one read call. Under the sandbox spawn-tree clamp, the authenticated requester may also
+ * read sessions they created, decided per row by the visibility owner. The current session's
+ * audience is read once here: results land in its transcript.
+ */
+export async function resolveSessionReadToolContext(
+  opts: Parameters<typeof resolveSessionToolContext>[0],
+  callGateway: AgentToolGatewayRequestCaller = callAgentToolGatewayRequest,
+) {
+  const context = resolveSessionToolContext(opts);
+  let creatorReads: SessionCreatorReads | undefined;
+  const profileId = resolveGatewayToolOperatorSelection().operatorAuthority?.profileId;
+  // The Gateway owner is owner-equivalent on every session, so its sharing role names no creator.
+  if (
+    context.restrictToSpawned &&
+    !opts?.sessionReadScopeKey &&
+    profileId &&
+    profileId !== GATEWAY_OWNER_PROFILE_ID
+  ) {
+    const current = await callGateway<{ session?: { visibility?: string; chatType?: string } }>({
+      method: "sessions.describe",
+      params: { key: context.effectiveRequesterKey },
+    }).catch(() => undefined);
+    creatorReads = {
+      visibility: resolveSessionToolsVisibility(context.cfg),
+      privateAudience: isPrivateSessionAudience(current?.session ?? {}),
+      config: context.cfg,
+    };
+  }
+  // Creator rows are outside the spawn tree; discovery must not pre-drop them.
+  return {
+    ...context,
+    restrictToSpawned: context.restrictToSpawned && !creatorReads,
+    creatorReads,
+  };
+}
+
 export function classifySessionListKind(params: {
   classification: NonNullable<GatewaySessionListRow["classification"]>;
   peerKind?: GatewaySessionListRow["peerKind"];
@@ -161,7 +193,6 @@ export function classifySessionListKind(params: {
   return SESSION_KIND_BY_CLASSIFICATION[params.classification] ?? "other";
 }
 
-/** Derives the best channel label for a session row. */
 export function deriveChannel(params: {
   key: string;
   kind: SessionKind;
@@ -171,13 +202,10 @@ export function deriveChannel(params: {
   if (params.kind === "cron" || params.kind === "hook" || params.kind === "node") {
     return "internal";
   }
-  const channel = normalizeOptionalString(params.channel ?? undefined);
-  if (channel) {
-    return channel;
-  }
-  const lastChannel = normalizeOptionalString(params.lastChannel ?? undefined);
-  if (lastChannel) {
-    return lastChannel;
-  }
-  return parseRawSessionConversationRef(params.key)?.channel ?? "unknown";
+  return (
+    normalizeOptionalString(params.channel) ??
+    normalizeOptionalString(params.lastChannel) ??
+    parseRawSessionConversationRef(params.key)?.channel ??
+    "unknown"
+  );
 }

@@ -1,7 +1,8 @@
 // Memory Core plugin module owns manager cache and close serialization.
+import type { AcquireConfiguredProviderLocalService } from "openclaw/plugin-sdk/embedding-providers";
 import { toErrorObject } from "openclaw/plugin-sdk/error-runtime";
+import { enqueueKeyedTask } from "openclaw/plugin-sdk/keyed-async-queue";
 import type {
-  MemoryEmbeddingProvider,
   MemoryEmbeddingProviderAdapter,
   MemoryEmbeddingProviderCreateResult,
 } from "openclaw/plugin-sdk/memory-core-host-engine-embeddings";
@@ -10,16 +11,10 @@ import {
   type ResolvedMemorySearchConfig,
 } from "openclaw/plugin-sdk/memory-core-host-engine-foundation";
 import type { MemoryEmbeddingProbeResult } from "openclaw/plugin-sdk/memory-core-host-engine-storage";
-import type { MemoryPluginRuntime } from "openclaw/plugin-sdk/memory-core-host-runtime-core";
 import { normalizeAgentId } from "openclaw/plugin-sdk/routing";
-import { racePromiseWithAbortSignal } from "openclaw/plugin-sdk/time-runtime";
-import {
-  resolveMemoryCoreLocalServiceHostIdentity,
-  type MemoryCoreAcquireLocalService,
-} from "./embedding-local-service.js";
+import { resolveMemoryCoreLocalServiceHostIdentity } from "./embedding-local-service.js";
 import {
   MemoryManagerReloadError,
-  prepareMemoryManagerReload,
   type MemoryManagerLifecycle,
   type MemoryReloadState,
 } from "./lifecycle.js";
@@ -27,10 +22,6 @@ import {
 const log = createSubsystemLogger("memory");
 
 export type MemoryIndexManagerPurpose = "default" | "status" | "cli" | "maintenance";
-
-export function isTransientMemoryIndexManagerPurpose(purpose: MemoryIndexManagerPurpose): boolean {
-  return purpose !== "default";
-}
 
 export function normalizeMemoryIndexManagerPurpose(
   purpose: MemoryIndexManagerPurpose | undefined,
@@ -54,22 +45,13 @@ type MemoryManagerRegistryCallbacks<T extends ClosableMemoryManager> = {
   prepare: () => Promise<PreparedMemoryManager<T> | null> | PreparedMemoryManager<T> | null;
 };
 
-export type MemoryManagerAdmission = { signal?: AbortSignal; waitMs?: number };
-
-class MemoryManagerAdmissionUnavailableError extends Error {
-  constructor() {
-    super("Memory manager admission timed out");
-    this.name = "MemoryManagerAdmissionUnavailableError";
-  }
-}
-
 export function resolveMemoryIndexManagerCacheKey(params: {
   agentId: string;
   workspaceDir: string;
   settings: ResolvedMemorySearchConfig;
   providerRequirement: unknown;
   purpose: MemoryIndexManagerPurpose;
-  acquireLocalService?: MemoryCoreAcquireLocalService;
+  acquireLocalService?: AcquireConfiguredProviderLocalService;
 }): string {
   return [
     params.agentId,
@@ -85,6 +67,7 @@ export type MemoryEmbeddingProbeCacheEntry = {
   result: MemoryEmbeddingProbeResult;
   adapters: readonly MemoryEmbeddingProviderAdapter[];
   checkedAtMs: number;
+  /** Compared against `performance.now()` so wall-clock steps cannot extend it. */
   expireAtMs: number;
 };
 
@@ -96,19 +79,15 @@ export type MemoryManagerProviderFactory = (
 
 type ManagerOwnership = {
   key: string;
-  pending: Map<object, MemoryEmbeddingProviderAdapter>;
-  providers: Map<MemoryEmbeddingProvider, MemoryEmbeddingProviderAdapter>;
-  failedAdapters: Set<MemoryEmbeddingProviderAdapter>;
+  adapters: Set<MemoryEmbeddingProviderAdapter>;
   retiring: boolean;
 };
 
-type MemoryReloadChange = Parameters<NonNullable<MemoryPluginRuntime["prepareReload"]>>[0];
 export class MemoryManagerRegistry<T extends ClosableMemoryManager> {
   readonly embeddingProbeCache = new Map<string, MemoryEmbeddingProbeCacheEntry>();
   private readonly cache = new Map<string, T>();
   private readonly scopeOperations = new Map<string, Promise<void>>();
   private closePromise: Promise<void> | null = null;
-  private closeFailed = false;
   private readonly managers = new Map<T, ManagerOwnership>();
   constructor(private readonly lifecycle: MemoryManagerLifecycle = {}) {
     lifecycle.prepare = (reload) => this.prepareManagersForReload(reload);
@@ -123,9 +102,7 @@ export class MemoryManagerRegistry<T extends ClosableMemoryManager> {
     if (!owner) {
       owner = {
         key,
-        pending: new Map(),
-        providers: new Map(),
-        failedAdapters: new Set(),
+        adapters: new Set(),
         retiring: false,
       };
       this.managers.set(manager, owner);
@@ -145,53 +122,14 @@ export class MemoryManagerRegistry<T extends ClosableMemoryManager> {
     if (owner.retiring || this.reload?.retireRuntime || this.reload?.adapters.has(adapter)) {
       throw new MemoryManagerReloadError();
     }
-    const acquisition = {};
-    // Record the exact adapter before creation can yield; late results belong to
-    // this manager's close, including when replacement began during creation.
-    owner.pending.set(acquisition, adapter);
-    try {
-      const result = await create();
-      if (result.provider) {
-        owner.providers.set(result.provider, adapter);
-        owner.failedAdapters.delete(adapter);
-      } else {
-        owner.failedAdapters.add(adapter);
-      }
-      return result;
-    } catch (error) {
-      owner.failedAdapters.add(adapter);
-      throw error;
-    } finally {
-      owner.pending.delete(acquisition);
-    }
-  }
-
-  canPublishProbe(manager: T): boolean {
-    const owner = this.managers.get(manager);
-    return owner !== undefined && !owner.retiring;
+    // Remember attempted adapters, including a primary that fell back.
+    owner.adapters.add(adapter);
+    return await create();
   }
 
   getProbeOwners(manager: T): readonly MemoryEmbeddingProviderAdapter[] {
     const owner = this.managers.get(manager);
-    return owner
-      ? [
-          ...new Set([
-            ...owner.pending.values(),
-            ...owner.providers.values(),
-            ...owner.failedAdapters,
-          ]),
-        ]
-      : [];
-  }
-
-  releaseProvider(manager: T, provider: MemoryEmbeddingProvider): void {
-    this.managers.get(manager)?.providers.delete(provider);
-  }
-
-  prepareReload(
-    change: MemoryReloadChange,
-  ): ReturnType<NonNullable<MemoryPluginRuntime["prepareReload"]>> {
-    return prepareMemoryManagerReload(change, this.lifecycle);
+    return owner ? [...owner.adapters] : [];
   }
 
   private prepareManagersForReload(reload: MemoryReloadState) {
@@ -205,17 +143,18 @@ export class MemoryManagerRegistry<T extends ClosableMemoryManager> {
       // Overlapping reloads join the manager's existing close; retirement alone
       // does not mean its cleanup has completed.
       const selected = [...this.managers].filter(
-        ([, owner]) =>
+        ([manager, owner]) =>
           owner.retiring ||
           reload.retireRuntime ||
-          [...owner.pending.values(), ...owner.providers.values(), ...owner.failedAdapters].some(
-            (adapter) => reload.adapters.has(adapter),
-          ),
+          // No attempted adapter means unknown dependency, not independence.
+          // Drain lazy managers before service stop inherits their cleanup work.
+          (reload.adapters.size > 0 && owner.adapters.size === 0) ||
+          this.getProbeOwners(manager).some((adapter) => reload.adapters.has(adapter)),
       );
       for (const [manager, owner] of selected) {
         owner.retiring = true;
-        // Release reuse before cleanup can yield. Keep the retiring owner so
-        // late provider/probe work cannot publish into its replacement's cache.
+        // Release reuse before cleanup can yield. Keep the retiring owner to
+        // decline late provider creation.
         if (this.cache.get(owner.key) === manager) {
           this.cache.delete(owner.key);
         }
@@ -234,53 +173,28 @@ export class MemoryManagerRegistry<T extends ClosableMemoryManager> {
   }
 
   async acquire(
-    params: {
-      agentId: string;
-      purpose: MemoryIndexManagerPurpose;
-      admission?: MemoryManagerAdmission;
-    },
+    params: { agentId: string; purpose: MemoryIndexManagerPurpose },
     callbacks: MemoryManagerRegistryCallbacks<T>,
   ): Promise<T | null> {
     // A detached search handoff may race global teardown. Decline late
     // maintenance acquisition so closing the default manager cannot wait on itself.
-    if (
-      params.purpose === "maintenance" &&
-      (this.reload?.retireRuntime || this.closePromise || this.closeFailed)
-    ) {
+    if (params.purpose === "maintenance" && (this.reload?.retireRuntime || this.closePromise)) {
       return null;
     }
     if (this.reload?.retireRuntime) {
       throw new MemoryManagerReloadError();
     }
     return await this.runScopeOperation(params, async () => {
-      if (this.reload?.retireRuntime) {
-        throw new MemoryManagerReloadError();
-      }
-      if (this.closeFailed) {
-        await this.retryFailedGlobalClose();
-      }
       const prepared = await callbacks.prepare();
       if (!prepared) {
         return null;
       }
-      if (this.reload?.retireRuntime) {
-        throw new MemoryManagerReloadError();
-      }
-      const transient = isTransientMemoryIndexManagerPurpose(params.purpose);
       const create = async () => {
-        if (this.reload?.retireRuntime) {
-          throw new MemoryManagerReloadError();
-        }
         const manager = await prepared.create();
-        const owner = this.track(manager, prepared.key);
-        if (this.reload?.retireRuntime) {
-          owner.retiring = true;
-          await this.closeEntries([[prepared.key, manager]]);
-          throw new MemoryManagerReloadError();
-        }
+        this.track(manager, prepared.key);
         return manager;
       };
-      if (transient) {
+      if (params.purpose !== "default") {
         return await create();
       }
       const cachedManager = this.cache.get(prepared.key);
@@ -292,16 +206,6 @@ export class MemoryManagerRegistry<T extends ClosableMemoryManager> {
       // The scope queue already serializes creation and replacement for this agent.
       const existing = this.cache.get(prepared.key);
       if (existing) {
-        // Other sidecars may drain between preparation and memory cleanup.
-        // Recheck after the scope await without discarding the manager needed for rollback.
-        const reload = this.reload;
-        if (
-          reload &&
-          (reload.retireRuntime ||
-            this.getProbeOwners(existing).some((adapter) => reload.adapters.has(adapter)))
-        ) {
-          throw new MemoryManagerReloadError();
-        }
         return existing;
       }
       const manager = await create();
@@ -311,7 +215,14 @@ export class MemoryManagerRegistry<T extends ClosableMemoryManager> {
   }
 
   async closeAll(): Promise<void> {
-    await this.runGlobalClose(() => this.retryFailedGlobalClose());
+    const previous = this.closePromise ?? Promise.resolve();
+    const operation = () => this.closeAllUnlocked();
+    const closePromise = previous.then(operation, operation);
+    this.closePromise = closePromise;
+    await closePromise;
+    if (this.closePromise === closePromise) {
+      this.closePromise = null;
+    }
   }
 
   async closeForAgent(params: {
@@ -319,9 +230,7 @@ export class MemoryManagerRegistry<T extends ClosableMemoryManager> {
     purpose: MemoryIndexManagerPurpose;
   }): Promise<void> {
     const scope = { agentId: normalizeAgentId(params.agentId), purpose: params.purpose };
-    await this.runScopeOperation(scope, async () => {
-      await this.closeScopeUnlocked(scope);
-    });
+    await this.runScopeOperation(scope, () => this.closeScopeUnlocked(scope));
   }
 
   deleteIfCurrent(key: string, manager: T): void {
@@ -331,132 +240,16 @@ export class MemoryManagerRegistry<T extends ClosableMemoryManager> {
     }
   }
 
-  private async retryFailedGlobalClose(): Promise<void> {
-    try {
-      await this.closeAllUnlocked();
-      this.closeFailed = false;
-    } catch (err) {
-      this.closeFailed = true;
-      throw err;
-    }
-  }
-
-  private async runGlobalClose(operation: () => Promise<void>): Promise<void> {
-    const previous = this.closePromise ?? Promise.resolve();
-    const closePromise = previous.then(operation, operation);
-    this.closePromise = closePromise;
-    await closePromise;
-    if (this.closePromise === closePromise) {
-      this.closePromise = null;
-    }
-  }
-
   private async runScopeOperation<R>(
-    params: {
-      agentId: string;
-      purpose: MemoryIndexManagerPurpose;
-      admission?: MemoryManagerAdmission;
-    },
+    params: { agentId: string; purpose: MemoryIndexManagerPurpose },
     operation: () => Promise<R>,
   ): Promise<R> {
-    const admission = new AbortController();
-    const callerSignal = params.admission?.signal;
-    const onCallerAbort = () => admission.abort(callerSignal?.reason);
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    let onQueuedAbort: (() => void) | undefined;
-    const disarm = () => {
-      clearTimeout(timer);
-      timer = undefined;
-      callerSignal?.removeEventListener("abort", onCallerAbort);
-      if (onQueuedAbort) {
-        admission.signal.removeEventListener("abort", onQueuedAbort);
-      }
-    };
-    callerSignal?.addEventListener("abort", onCallerAbort, { once: true });
-    if (callerSignal?.aborted) {
-      onCallerAbort();
-    }
-    const waitMs = params.admission?.waitMs;
-    if (waitMs !== undefined && Number.isFinite(waitMs) && waitMs >= 0) {
-      timer = setTimeout(
-        () => admission.abort(new MemoryManagerAdmissionUnavailableError()),
-        waitMs,
-      );
-      timer.unref?.();
-    }
-    try {
-      // One budget covers both admission barriers. Never cancel either shared owner.
-      while (this.closePromise) {
-        const globalClose = this.closePromise;
-        try {
-          await racePromiseWithAbortSignal(
-            globalClose,
-            admission.signal,
-            (signal) => signal.reason,
-          );
-        } catch (error) {
-          if (admission.signal.aborted) {
-            throw error;
-          }
-          if (this.closePromise === globalClose) {
-            await racePromiseWithAbortSignal(
-              () => this.closeAll(),
-              admission.signal,
-              (signal) => signal.reason,
-            );
-          }
-        }
-      }
-      admission.signal.throwIfAborted();
-      let started = false;
-      let abandoned = false;
-      const task = async () => {
-        if (abandoned) {
-          throw admission.signal.reason;
-        }
-        admission.signal.throwIfAborted();
-        started = true;
-        // The bound ends before prepare, replacement close, or factory work starts.
-        disarm();
-        return await operation();
-      };
-      const scopeKey = JSON.stringify([params.agentId, params.purpose]);
-      const previousOperation = this.scopeOperations.get(scopeKey) ?? Promise.resolve();
-      const queued = previousOperation.then(task, task);
-      const tail = queued.then(
-        () => undefined,
-        () => undefined,
-      );
-      this.scopeOperations.set(scopeKey, tail);
-      // Queue ownership survives an abandoned caller; retire the tail only when it settles.
-      void tail.then(() => {
-        if (this.scopeOperations.get(scopeKey) === tail) {
-          this.scopeOperations.delete(scopeKey);
-        }
-      });
-      return await new Promise<R>((resolve, reject) => {
-        onQueuedAbort = () => {
-          if (started) {
-            return;
-          }
-          abandoned = true;
-          // Adopt a rejection so non-Error abort reasons keep their original identity.
-          resolve(
-            Promise.resolve().then(() => {
-              throw admission.signal.reason;
-            }),
-          );
-        };
-        admission.signal.addEventListener("abort", onQueuedAbort, { once: true });
-        if (admission.signal.aborted) {
-          onQueuedAbort();
-        }
-        // Keep observing a rejected abandoned queue callback after our caller exits.
-        queued.then(resolve, reject);
-      });
-    } finally {
-      disarm();
-    }
+    await this.closePromise;
+    return await enqueueKeyedTask({
+      tails: this.scopeOperations,
+      key: JSON.stringify([params.agentId, params.purpose]),
+      task: operation,
+    });
   }
 
   private async closeAllUnlocked(): Promise<void> {

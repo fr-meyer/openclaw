@@ -1,12 +1,12 @@
 import { expectDefined } from "@openclaw/normalization-core";
-// Channel streaming config normalization and progress-draft formatting helpers.
+import { asPositiveInteger } from "@openclaw/normalization-core/number-coercion";
 import { asNullableRecord as asObjectRecord } from "@openclaw/normalization-core/record-coerce";
 import { normalizeOptionalLowercaseString } from "@openclaw/normalization-core/string-coerce";
 import { normalizeTrimmedStringList } from "@openclaw/normalization-core/string-normalization";
 import { sliceUtf16Safe } from "@openclaw/normalization-core/utf16-slice";
 import {
-  formatToolDetail,
   isCommandBearingToolCall,
+  isShellToolDisplayName,
   resolveToolDisplay,
 } from "../agents/tool-display.js";
 import { formatToolAggregate, formatToolAggregateParts } from "../auto-reply/tool-meta.js";
@@ -16,11 +16,9 @@ import type {
   ChannelStreamingCommandTextMode,
   ChannelStreamingProgressConfig,
   StreamingMode,
-  TextChunkMode,
 } from "../config/types.base.js";
-import { redactToolPayloadText } from "../logging/redact.js";
 import { isAgentPlanProgressToolName } from "../session-cards/progress-card-input.js";
-import { selectProgressLabel } from "../shared/progress-labels.js";
+import { fnv1aUtf16 } from "../shared/fnv1a.js";
 import { compactProgressText } from "../shared/text-truncate.js";
 import { escapeMarkdownText } from "../shared/text/escape-markdown.js";
 import { asBoolean } from "../utils/boolean.js";
@@ -31,14 +29,19 @@ import {
 import {
   getProgressDraftLineText,
   isChannelProgressAttentionLine,
+  isChannelProgressPriorityLine,
   type ChannelProgressDraftLine,
 } from "./progress-draft-lines.js";
+import { PROGRESS_TOOL_GLYPHS } from "./progress-tool-glyphs.js";
 import {
   getChannelStreamingConfigObject,
   type StreamingCompatEntry,
 } from "./streaming-config-readers.js";
 
-export { isChannelProgressAttentionLine } from "./progress-draft-lines.js";
+export {
+  isChannelProgressAttentionLine,
+  isChannelProgressPriorityLine,
+} from "./progress-draft-lines.js";
 export type { ChannelProgressDraftLine } from "./progress-draft-lines.js";
 
 export {
@@ -57,10 +60,6 @@ export type {
 } from "../config/types.base.js";
 
 // Runtime reads are nested-only; doctor migrates legacy streaming spellings.
-
-function asInteger(value: unknown): number | undefined {
-  return typeof value === "number" && Number.isInteger(value) ? value : undefined;
-}
 
 function parsePreviewStreamingMode(value: unknown): StreamingMode | null {
   const normalized = normalizeOptionalLowercaseString(value);
@@ -83,10 +82,7 @@ function asCommandTextMode(value: unknown): ChannelStreamingCommandTextMode | un
   return value === "raw" || value === "status" ? value : undefined;
 }
 
-// Short enough that a multi-tool turn is never silent, long enough that a
-// quick answer posts no draft at all: the gate only creates the draft when the
-// timer fires, and finalize cancels it.
-const DEFAULT_PROGRESS_DRAFT_INITIAL_DELAY_MS = 1_500;
+const DEFAULT_PROGRESS_DRAFT_LABELS = ["Working"] as const;
 const DEFAULT_PROGRESS_DRAFT_MAX_LINE_CHARS = 120;
 // Narration is a short paragraph, not a compact tool line; it gets its own
 // budget so the utility-model text is not mid-word truncated at line width.
@@ -116,6 +112,8 @@ export type ChannelProgressLineOptions = {
   detailMode?: "explain" | "raw";
   /** Whether command progress should show raw command text or status-only copy. */
   commandText?: ChannelStreamingCommandTextMode;
+  /** Prefix tool rows with their text glyph; channels opt in, default plain. */
+  toolIcons?: boolean;
 };
 
 export type AgentPlanStepStatus = "pending" | "in_progress" | "completed";
@@ -224,17 +222,6 @@ export type ChannelProgressDraftLineInput =
 
 type ChannelProgressDraftLineKind = ChannelProgressDraftLineInput["event"];
 
-/** Lines that reserve bounded progress capacity. */
-export function isChannelProgressPriorityLine(line: string | ChannelProgressDraftLine): boolean {
-  if (typeof line === "string") {
-    return false;
-  }
-  const status = line.status?.toLowerCase();
-  return (
-    line.kind === "approval" || status === "failed" || status === "error" || status === "blocked"
-  );
-}
-
 type ProgressDraftLineMetadata = {
   correlationKey?: string;
   commandDetailCandidate?: string;
@@ -250,17 +237,6 @@ function compactStrings(values: readonly (string | undefined | null)[]): string[
     .filter((value): value is string => Boolean(value));
 }
 
-function inferToolMeta(
-  name: string | undefined,
-  args: Record<string, unknown> | undefined,
-  detailMode: "explain" | "raw" = "explain",
-) {
-  if (!name || !args) {
-    return undefined;
-  }
-  return formatToolDetail(resolveToolDisplay({ name, args, detailMode }));
-}
-
 function buildNamedProgressLine(
   kind: ChannelProgressDraftLineKind,
   name: string | undefined,
@@ -271,6 +247,7 @@ function buildNamedProgressLine(
     commandDetailCandidate?: string;
     id?: string;
     status?: string;
+    label?: string;
   },
 ): ChannelProgressDraftLine {
   const normalizedName = name?.trim() || "tool_call";
@@ -286,14 +263,20 @@ function buildNamedProgressLine(
   const line = {
     ...(fields?.id ? { id: fields.id } : {}),
     kind,
-    text,
-    label: display.label,
-    icon: display.emoji,
+    text: fields?.label ?? text,
+    label: fields?.label ?? display.label,
+    // Plan and approval rows keep their plain status shape.
+    ...(options?.toolIcons && kind !== "plan" && kind !== "approval"
+      ? { icon: PROGRESS_TOOL_GLYPHS[display.icon] }
+      : {}),
     ...(detail ? { detail } : {}),
     ...(fields?.status ? { status: fields.status } : {}),
     toolName: display.name,
   };
   setProgressDraftLineMetadata(line, fields?.correlationKey, fields?.commandDetailCandidate);
+  if (fields?.label) {
+    line.text = getProgressDraftLineText(line);
+  }
   return line;
 }
 
@@ -308,7 +291,7 @@ function setProgressDraftLineMetadata(
   }
 }
 
-export function copyProgressDraftLineMetadata(
+function copyProgressDraftLineMetadata(
   source: ChannelProgressDraftLine,
   target: ChannelProgressDraftLine,
   previous?: ChannelProgressDraftLine,
@@ -323,22 +306,13 @@ export function copyProgressDraftLineMetadata(
   );
 }
 
-function itemKindToToolName(kind: string | undefined): string | undefined {
-  switch (normalizeOptionalLowercaseString(kind)) {
-    case "command":
-      return "exec";
-    case "patch":
-      return "apply_patch";
-    case "search":
-      return "web_search";
-    case "api":
-      return "api";
-    case "tool":
-      return "tool_call";
-    default:
-      return undefined;
-  }
-}
+const PROGRESS_ITEM_TOOL_NAMES = new Map([
+  ["command", "exec"],
+  ["patch", "apply_patch"],
+  ["search", "web_search"],
+  ["api", "api"],
+  ["tool", "tool_call"],
+]);
 
 function isCommandProgressItem(input: Extract<ChannelProgressDraftLineInput, { event: "item" }>) {
   const itemKind = normalizeOptionalLowercaseString(input.itemKind);
@@ -422,34 +396,43 @@ function buildCommandOutputProgressLine(
 }
 
 export function formatChannelProgressDraftLine(
-  /** Structured progress event to render as one draft line. */
   input: ChannelProgressDraftLineInput,
-  /** Formatting options for tool details and command text. */
   options?: ChannelProgressLineOptions,
 ): string | undefined {
   return buildChannelProgressDraftLine(input, options)?.text;
 }
 
 export function buildChannelProgressDraftLineForEntry(
-  /** Channel streaming config source for command-text defaults. */
   entry: StreamingCompatEntry | null | undefined,
-  /** Structured progress event to render as one draft line. */
   input: ChannelProgressDraftLineInput,
-  /** Formatting options for tool details and command text. */
   options?: ChannelProgressLineOptions,
 ): ChannelProgressDraftLine | undefined {
-  return buildChannelProgressDraftLine(input, {
+  const line = buildChannelProgressDraftLine(input, {
     ...options,
     commandText: options?.commandText ?? resolveChannelStreamingPreviewCommandText(entry),
   });
+  if (
+    line?.toolName &&
+    input.event === "item" &&
+    !isCommandProgressItem(input) &&
+    line.label === input.title?.trim()
+  ) {
+    const labelChars = Array.from(line.label).length;
+    const surroundingChars = Array.from(line.text).length - labelChars;
+    const labelLimit = Math.max(
+      1,
+      resolveChannelProgressDraftMaxLineChars(entry) - surroundingChars,
+    );
+    line.label = compactProgressLineDetail(line.label, labelLimit);
+    line.text = line.label;
+    line.text = getProgressDraftLineText(line);
+  }
+  return line;
 }
 
 export function formatChannelProgressDraftLineForEntry(
-  /** Channel streaming config source for command-text defaults. */
   entry: StreamingCompatEntry | null | undefined,
-  /** Structured progress event to render as one draft line. */
   input: ChannelProgressDraftLineInput,
-  /** Formatting options for tool details and command text. */
   options?: ChannelProgressLineOptions,
 ): string | undefined {
   const line = buildChannelProgressDraftLineForEntry(entry, input, options);
@@ -457,9 +440,7 @@ export function formatChannelProgressDraftLineForEntry(
 }
 
 export function buildChannelProgressDraftLine(
-  /** Structured progress event to normalize into draft-line metadata. */
   input: ChannelProgressDraftLineInput,
-  /** Formatting options for tool details and command text. */
   options?: ChannelProgressLineOptions,
 ): ChannelProgressDraftLine | undefined {
   switch (input.event) {
@@ -471,24 +452,31 @@ export function buildChannelProgressDraftLine(
       }
       const itemId = input.itemId ?? (input.toolCallId ? `tool:${input.toolCallId}` : undefined);
       const commandBearing = isCommandBearingToolCall(input.name, input.args);
+      const display = resolveToolDisplay({
+        name: input.name,
+        args: input.args,
+        detailMode: options?.detailMode ?? "explain",
+      });
+      const { detail } = display.progress ?? display;
       return buildNamedProgressLine(
         input.event,
         input.name,
         [
-          options?.commandText !== "raw" && commandBearing
-            ? undefined
-            : inferToolMeta(input.name, input.args, options?.detailMode),
+          options?.commandText !== "raw" && commandBearing ? undefined : detail,
           input.phase && !input.name ? input.phase : undefined,
         ],
         options,
         {
           correlationKey: commandBearing ? resolveCommandProgressCorrelationKey(input) : undefined,
           id: itemId,
+          label: display.progress?.label,
         },
       );
     }
     case "item": {
-      const name = input.name ?? itemKindToToolName(input.itemKind);
+      const name =
+        input.name ??
+        PROGRESS_ITEM_TOOL_NAMES.get(normalizeOptionalLowercaseString(input.itemKind) ?? "");
       if (isAgentPlanProgressToolName(name)) {
         const status = normalizeOptionalLowercaseString(input.status);
         return status === "failed" || status === "error" || status === "blocked"
@@ -511,9 +499,9 @@ export function buildChannelProgressDraftLine(
           correlationKey: commandBearing ? resolveCommandProgressCorrelationKey(input) : undefined,
           id: resolveProgressDraftLineId(input),
           status: input.status,
+          label: commandBearing ? undefined : input.title?.trim(),
         });
         if (input.title?.trim() && !commandBearing) {
-          line.label = input.title.trim();
           line.detail =
             input.progressText ??
             input.summary ??
@@ -593,132 +581,6 @@ export function buildChannelProgressDraftLine(
     }
   }
   return undefined;
-}
-
-export function createChannelProgressDraftGate(params: {
-  /** Callback that starts the channel progress draft. */
-  onStart: () => void | Promise<void>;
-  /** Delay after the first work event before a draft starts. */
-  initialDelayMs?: number;
-  /** Reports timer-fired startup failures, which have no awaiting caller. */
-  onStartError?: (error: unknown) => void;
-  /** Timer implementation, injectable for tests. */
-  setTimeoutFn?: typeof setTimeout;
-  /** Timer clearer, injectable for tests. */
-  clearTimeoutFn?: typeof clearTimeout;
-}) {
-  const initialDelayMs = params.initialDelayMs ?? DEFAULT_PROGRESS_DRAFT_INITIAL_DELAY_MS;
-  const setTimeoutFn = params.setTimeoutFn ?? setTimeout;
-  const clearTimeoutFn = params.clearTimeoutFn ?? clearTimeout;
-  // Timer starts have no awaiting caller, so preserve observability at this SDK boundary.
-  const reportStartError =
-    params.onStartError ??
-    ((error: unknown) => {
-      console.warn(`[progress-draft] channel progress draft failed to start: ${String(error)}`);
-    });
-  let started = false;
-  let disposed = false;
-  let workEvents = 0;
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  let startPromise: Promise<void> | undefined;
-
-  const clearTimer = () => {
-    if (timer) {
-      clearTimeoutFn(timer);
-      timer = undefined;
-    }
-  };
-
-  const start = (): Promise<void> => {
-    if (disposed || started) {
-      return startPromise ?? Promise.resolve();
-    }
-    if (startPromise) {
-      return startPromise;
-    }
-    clearTimer();
-    started = true;
-    const nextStart = Promise.resolve()
-      .then(params.onStart)
-      .then(() => {
-        if (disposed) {
-          started = false;
-        }
-        if (startPromise === nextStart) {
-          startPromise = undefined;
-        }
-      })
-      .catch((error: unknown) => {
-        if (startPromise === nextStart) {
-          startPromise = undefined;
-        }
-        started = false;
-        throw error;
-      });
-    // Hold one startup promise so timer and explicit starts cannot race into
-    // duplicate draft creation.
-    startPromise = nextStart;
-    return startPromise;
-  };
-
-  const schedule = () => {
-    if (timer || started || disposed || initialDelayMs < 0) {
-      return;
-    }
-    timer = setTimeoutFn(() => {
-      timer = undefined;
-      // Explicit starts rethrow to callers; timer starts must report at the boundary.
-      void start().catch((error: unknown) => {
-        reportStartError(error);
-      });
-    }, initialDelayMs);
-  };
-
-  return {
-    get hasStarted() {
-      return started;
-    },
-    get workEvents() {
-      return workEvents;
-    },
-    async noteWork(): Promise<boolean> {
-      if (disposed) {
-        return false;
-      }
-      workEvents += 1;
-      if (startPromise) {
-        await startPromise;
-        return started;
-      }
-      if (started) {
-        return true;
-      }
-      schedule();
-      return false;
-    },
-    async startNow(): Promise<void> {
-      await start();
-    },
-    cancel(): void {
-      disposed = true;
-      started = false;
-      clearTimer();
-    },
-    reset(): void {
-      clearTimer();
-      started = false;
-      disposed = false;
-      workEvents = 0;
-      startPromise = undefined;
-    },
-  };
-}
-
-export function resolveChannelStreamingChunkMode(
-  entry: StreamingCompatEntry | null | undefined,
-): TextChunkMode | undefined {
-  const mode = getChannelStreamingConfigObject(entry)?.chunkMode;
-  return mode === "length" || mode === "newline" ? mode : undefined;
 }
 
 export function resolveChannelStreamingBlockEnabled(
@@ -896,31 +758,35 @@ export function resolveChannelProgressDraftLabel(params: {
   const normalizedLabel =
     typeof progress.label === "string" ? normalizeOptionalLowercaseString(progress.label) : null;
   if (typeof progress.label === "string" && progress.label.trim() && normalizedLabel !== "auto") {
-    return redactToolPayloadText(progress.label.trim());
+    return progress.label.trim();
   }
   const labels = normalizeTrimmedStringList(progress.labels);
-  const label = selectProgressLabel({
+  // The callback sees selection inputs, not the outer channel arguments.
+  const selection = {
     labels: labels.length > 0 ? labels : undefined,
     seed: params.seed,
     random: params.random,
-  });
-  return label ? redactToolPayloadText(label) : label;
+  };
+  const candidates = selection.labels ?? DEFAULT_PROGRESS_DRAFT_LABELS;
+  const index =
+    selection.seed && selection.seed.length > 0
+      ? fnv1aUtf16(selection.seed) % candidates.length
+      : Math.floor(Math.max(0, Math.min(0.999999, selection.random?.() ?? 0)) * candidates.length);
+  return candidates[index] ?? candidates[0];
 }
 
 export function resolveChannelProgressDraftMaxLines(
   entry: StreamingCompatEntry | null | undefined,
   defaultValue = 8,
 ): number {
-  const configured = asInteger(resolveChannelProgressDraftConfig(entry).maxLines);
-  return configured && configured > 0 ? configured : defaultValue;
+  return asPositiveInteger(resolveChannelProgressDraftConfig(entry).maxLines) ?? defaultValue;
 }
 
 export function resolveChannelProgressDraftMaxLineChars(
   entry: StreamingCompatEntry | null | undefined,
   defaultValue = DEFAULT_PROGRESS_DRAFT_MAX_LINE_CHARS,
 ): number {
-  const configured = asInteger(resolveChannelProgressDraftConfig(entry).maxLineChars);
-  return configured && configured > 0 ? configured : defaultValue;
+  return asPositiveInteger(resolveChannelProgressDraftConfig(entry).maxLineChars) ?? defaultValue;
 }
 
 function compactProgressLineDetail(detail: string, maxChars: number): string {
@@ -1003,15 +869,6 @@ export function compactChannelProgressDraftLine(line: string, maxChars: number):
     }
   }
 
-  const compactCommandPrefixMatch = normalized.match(/^🛠️\s+/u);
-  if (compactCommandPrefixMatch) {
-    const prefix = compactCommandPrefixMatch[0];
-    const compact = compactWithPrefix(prefix, normalized.slice(prefix.length));
-    if (compact) {
-      return compact;
-    }
-  }
-
   return repairCompactedProgressMarkdown(compactProgressText(normalized, maxChars, chars));
 }
 
@@ -1061,26 +918,16 @@ export function formatPlanChecklistLines(
   },
 ): string[] {
   const selected = selectPlanChecklistSteps(steps, options);
-  const marker = (status: AgentPlanStepStatus) =>
-    options.plain
-      ? status === "completed"
-        ? "Completed:"
-        : status === "in_progress"
-          ? "In progress:"
-          : "Pending:"
-      : status === "completed"
-        ? "✅"
-        : status === "in_progress"
-          ? "▸"
-          : "▢";
+  const markers = options.plain
+    ? { completed: "Completed:", in_progress: "In progress:", pending: "Pending:" }
+    : { completed: "✅", in_progress: "▸", pending: "▢" };
   return [
     ...(selected.summary ? [`${options.plain ? "" : "✅ "}${selected.summary}`] : []),
-    ...selected.steps.map((entry) => `${marker(entry.status)} ${entry.step}`),
+    ...selected.steps.map((entry) => `${markers[entry.status]} ${entry.step}`),
   ].map((line) => compactChannelProgressDraftLine(line, options.maxLineChars));
 }
 
 export function normalizeChannelProgressDraftLineIdentity(
-  /** Progress line whose duplicate/update identity should be normalized. */
   line: string | ChannelProgressDraftLine | undefined,
 ): string {
   const text = typeof line === "string" ? line : line ? getProgressDraftLineText(line) : undefined;
@@ -1093,11 +940,8 @@ export function normalizeChannelProgressDraftLineIdentity(
 }
 
 export function mergeChannelProgressDraftLine<TLine extends string | ChannelProgressDraftLine>(
-  /** Existing progress draft lines in display order. */
   lines: TLine[],
-  /** New or updated progress line. */
   line: TLine,
-  /** Merge limits for rolling progress drafts. */
   params: { maxLines: number },
 ): TLine[] {
   // The shipped SDK lacks the compositor's effective preview mode and keeps its attention policy.
@@ -1268,12 +1112,13 @@ export function formatChannelProgressDraftText(params: ChannelProgressDraftTextP
 export function formatChannelProgressDraftTextForStreaming(
   params: ChannelProgressDraftTextParams,
 ): string {
-  return formatProgressDraftText(params, isChannelProgressPriorityLine);
+  return formatProgressDraftText(params, isChannelProgressPriorityLine, true);
 }
 
 function formatProgressDraftText(
   params: ChannelProgressDraftTextParams,
   isPriorityLine: typeof isChannelProgressAttentionLine,
+  reserveRollingLine = false,
 ): string {
   const narration = compactProgressText(
     params.narration?.replace(/\s+/g, " ").trim() ?? "",
@@ -1284,7 +1129,8 @@ function formatProgressDraftText(
   const formatLine = params.formatLine ?? ((line: string) => line);
   const attention = params.lines.filter(isPriorityLine);
   const planLines = formatPlanChecklistLines(params.plan ?? [], {
-    maxLines: maxLines - attention.length,
+    maxLines:
+      maxLines - Math.max(attention.length, reserveRollingLine && params.lines.length ? 1 : 0),
     maxLineChars,
     plain: params.presentation === "summary",
   }).map(formatLine);
@@ -1321,10 +1167,15 @@ function formatProgressDraftText(
                 : undefined;
         return text ? formatLine(compactChannelProgressDraftLine(text, maxLineChars)) : undefined;
       }
-      const text = compactChannelProgressDraftLine(
-        typeof line === "string" ? line : getProgressDraftLineText(line),
-        maxLineChars,
-      );
+      const lineText = typeof line === "string" ? line : getProgressDraftLineText(line);
+      const text =
+        typeof line !== "string" &&
+        isShellToolDisplayName(line.toolName) &&
+        lineText.indexOf(": ") <= 0
+          ? repairCompactedProgressMarkdown(
+              compactProgressLineDetail(lineText.replace(/\s+/g, " ").trim(), maxLineChars),
+            )
+          : compactChannelProgressDraftLine(lineText, maxLineChars);
       if (!text) {
         return undefined;
       }
@@ -1366,4 +1217,3 @@ function formatProgressDraftText(
   params.onPreparedBlocks?.(blocks);
   return [labelBlock, statusHeadline, rollingBlock].filter(Boolean).join("\n\n");
 }
-/* oxlint-disable max-lines -- TODO: split this grandfathered oversized file. */

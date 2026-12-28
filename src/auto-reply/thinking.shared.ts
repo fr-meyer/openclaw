@@ -1,4 +1,4 @@
-/** Shared normalization for thinking, verbosity, tracing, reasoning, and usage directives. */
+import type { ModelCatalogContextWindowOption } from "@openclaw/model-catalog-core/model-catalog-types";
 import {
   type FastMode,
   normalizeFastMode,
@@ -10,7 +10,7 @@ export { normalizeFastMode };
 export type { FastMode };
 
 /** Canonical thinking level values accepted by chat commands and session state. */
-const ALL_THINKING_LEVELS = [
+export const ALL_THINKING_LEVELS = [
   "off",
   "minimal",
   "low",
@@ -20,8 +20,15 @@ const ALL_THINKING_LEVELS = [
   "adaptive",
   "max",
   "ultra",
+  "persistent",
 ] as const;
 export type ThinkLevel = (typeof ALL_THINKING_LEVELS)[number];
+export type ProviderThinkLevel = Exclude<ThinkLevel, "ultra" | "persistent">;
+
+export function isProviderThinkLevel(level: ThinkLevel): level is ProviderThinkLevel {
+  return level !== "ultra" && level !== "persistent";
+}
+
 export type VerboseLevel = "off" | "on" | "full";
 export type TraceLevel = "off" | "on" | "raw";
 export type ElevatedLevel = "off" | "on" | "ask" | "full";
@@ -36,6 +43,9 @@ export type ThinkingCatalogEntry = {
   baseUrl?: string;
   contextWindow?: number;
   contextTokens?: number;
+  contextWindows?: ModelCatalogContextWindowOption[];
+  contextWindowDefault?: string;
+  contextWindowSource?: "synthetic";
   reasoning?: boolean;
   configuredReasoning?: boolean;
   /** Concrete runtime owner of thinking policy; internal and never project to clients. */
@@ -48,6 +58,11 @@ export type ThinkingCatalogEntry = {
     supportsReasoningEffort?: boolean;
     supportedReasoningEfforts?: readonly string[] | null;
     reasoningEffortMap?: Record<string, string>;
+    defaultThinkingLevel?: string;
+    thinkingLevels?: readonly string[];
+    adaptiveThinking?: boolean;
+    thinkingRequired?: boolean;
+    thinkingLevelLabels?: Record<string, string>;
   } | null;
 };
 
@@ -63,7 +78,20 @@ export const THINKING_LEVEL_RANKS: Record<ThinkLevel, number> = {
   xhigh: 60,
   max: 70,
   ultra: 80,
+  persistent: 90,
 };
+
+export function formatThinkingLevelClampNotice(params: {
+  requested?: ThinkLevel;
+  effective?: string;
+  provider: string;
+  model: string;
+}): string | undefined {
+  if (!params.requested || !params.effective || params.requested === params.effective) {
+    return undefined;
+  }
+  return `Thinking level clamped to ${params.effective} for ${params.provider}/${params.model} (requested ${params.requested}; preference retained).`;
+}
 
 /** Normalizes user-provided thinking level strings to the canonical enum. */
 export function normalizeThinkLevel(raw?: string | null): ThinkLevel | undefined {
@@ -72,41 +100,23 @@ export function normalizeThinkLevel(raw?: string | null): ThinkLevel | undefined
     return undefined;
   }
   const collapsed = key.replace(/[\s_-]+/g, "");
-  if (collapsed === "adaptive" || collapsed === "auto") {
-    return "adaptive";
-  }
-  if (collapsed === "max" || collapsed === "maximum") {
-    return "max";
-  }
-  if (collapsed === "ultra") {
-    return "ultra";
-  }
-  if (collapsed === "xhigh" || collapsed === "extrahigh") {
-    return "xhigh";
-  }
   // `none` is a documented provider-native spelling for disabled reasoning; store canonical off.
-  if (["off", "none"].includes(key)) {
-    return "off";
-  }
-  if (["on", "enable", "enabled"].includes(key)) {
-    return "low";
-  }
-  if (["min", "minimal"].includes(key)) {
-    return "minimal";
-  }
-  if (["low", "thinkhard", "think-hard", "think_hard"].includes(key)) {
-    return "low";
-  }
-  if (["mid", "med", "medium", "thinkharder", "think-harder", "harder"].includes(key)) {
-    return "medium";
-  }
-  if (["high", "ultrathink", "thinkhardest", "highest"].includes(key)) {
-    return "high";
-  }
-  if (["think"].includes(key)) {
-    return "minimal";
-  }
-  return undefined;
+  return (
+    normalizeAliasedLevel<ThinkLevel>(collapsed, [
+      ["adaptive", "auto"],
+      ["max", "maximum"],
+      ["ultra"],
+      ["persistent"],
+      ["xhigh", "extrahigh"],
+    ]) ??
+    normalizeAliasedLevel<ThinkLevel>(key, [
+      ["off", "none"],
+      ["low", "on", "enable", "enabled", "thinkhard", "think-hard", "think_hard"],
+      ["minimal", "min", "think"],
+      ["medium", "mid", "med", "thinkharder", "think-harder", "harder"],
+      ["high", "ultrathink", "thinkhardest", "highest"],
+    ])
+  );
 }
 
 /** Returns true for command values that clear an inherited session override. */
@@ -163,19 +173,6 @@ type ResponseUsageDefaultConfig =
   | ResponseUsageInput
   | { default?: ResponseUsageInput; [channel: string]: ResponseUsageInput | undefined };
 
-function resolveMessagesResponseUsageDefault(
-  configured: ResponseUsageDefaultConfig | undefined,
-  channel?: string,
-): ResponseUsageInput | undefined {
-  if (typeof configured === "string") {
-    return configured;
-  }
-  if (configured && typeof configured === "object") {
-    return (channel ? configured[channel] : undefined) ?? configured.default;
-  }
-  return undefined;
-}
-
 export function resolveEffectiveResponseUsage(
   sessionRaw: string | undefined | null,
   configured: ResponseUsageDefaultConfig | undefined,
@@ -185,7 +182,10 @@ export function resolveEffectiveResponseUsage(
   if (sessionNormalized !== undefined) {
     return sessionNormalized;
   }
-  const configDefault = resolveMessagesResponseUsageDefault(configured, channel);
+  const configDefault =
+    typeof configured === "string"
+      ? configured
+      : ((channel ? configured?.[channel] : undefined) ?? configured?.default);
   return resolveResponseUsageMode(configDefault);
 }
 

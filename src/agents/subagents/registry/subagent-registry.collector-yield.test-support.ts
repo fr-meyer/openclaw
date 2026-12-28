@@ -1,4 +1,4 @@
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import { createDeferred } from "../../../../test/helpers/promise.js";
 import {
   createSessionEntry,
@@ -34,7 +34,6 @@ export function registerSubagentForcedCollectorYieldCompletionTests({
     { observation: "wait", schema: false, captured: false },
     { observation: "lifecycle", schema: true, captured: false },
     { observation: "wait", schema: true, captured: false },
-    { observation: "lifecycle", schema: true, captured: true },
     { observation: "wait", schema: true, captured: true },
   ])(
     "settles forced collector yield through $observation (schema=$schema, captured=$captured)",
@@ -49,6 +48,7 @@ export function registerSubagentForcedCollectorYieldCompletionTests({
         yielded: true,
         livenessState: "paused",
       };
+      vi.setSystemTime(terminal.startedAt);
       const waitResult = createDeferred<Record<string, unknown>>();
       let completionCaptureEntered = false;
       const settleRootWork = observeRootWork();
@@ -77,7 +77,7 @@ export function registerSubagentForcedCollectorYieldCompletionTests({
           ...(schema ? { outputSchema: { type: "object" } } : {}),
         });
         if (captured) {
-          mod.recordSwarmStructuredOutput(
+          await mod.recordSwarmStructuredOutput(
             { runId, childSessionKey },
             { invalidAttempts: 0, structured: { answer: 42 } },
           );

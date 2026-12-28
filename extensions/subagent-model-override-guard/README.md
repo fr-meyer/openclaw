@@ -33,10 +33,7 @@ not prohibit callers from supplying an override. Plugin subagent permissions
 govern plugin-originated runs, not the agent's sessions_spawn tool calls. Those
 existing controls therefore cannot replace this trusted tool policy.
 
-The config baseline grows by 26 plugin paths for this new plugin entry, not 26
-new policy settings. The shared plugin entry contributes 21 paths (the entry
-itself, enable switch, hook controls, subagent and LLM permissions, config object
-without a wildcard); the four policy properties and the agentIds item contribute
-five more. No core or channel setting is added. Regenerate the tracked config
-counts and hashes with pnpm config:docs:gen, and justify this opt-in plugin
-surface in the PR body rather than bypassing the config-surface check.
+The generated configuration inventory includes 29 paths for this plugin.
+The shared plugin entry accounts for 24 of those paths. The four policy
+settings and the agentIds item account for the remaining five. The plugin
+adds no core or channel settings.

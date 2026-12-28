@@ -12,6 +12,7 @@ import {
   verifyStableMainCloseout,
 } from "./lib/stable-release-closeout.mjs";
 import { inspectLinuxUpdaterManifest } from "./linux-updater-manifest.mjs";
+import { loadPublicationReleaseNotes } from "./render-github-release-notes.mts";
 
 function parseArgs(argv) {
   const values = new Map();
@@ -19,6 +20,11 @@ function parseArgs(argv) {
     const key = argv[index];
     if (!key.startsWith("--")) {
       throw new Error(`unexpected argument: ${key}`);
+    }
+    if (key === "--stable-soak-waiver" || key === "--lane-waiver") {
+      throw new Error(
+        `${key} was removed. Closeout requires the original strict validation evidence; historical waiver-bearing receipt replay is unsupported, and a fresh run cannot replace its published binding.`,
+      );
     }
     const value = argv[index + 1];
     if (!value || value.startsWith("-")) {
@@ -117,9 +123,17 @@ function main() {
     : {};
   const repository = process.env.GITHUB_REPOSITORY ?? "openclaw/openclaw";
   const mainSha = gitSha(mainDir);
+  const tagSha = gitSha(tagDir);
   const linuxUpdaterObservation = requiresLinuxUpdaterObservation({ release, existingManifest })
     ? inspectLinuxUpdaterManifest({ repository, carrierTag: args.tag })
     : undefined;
+  const withdrawnCompanionAssets =
+    linuxUpdaterObservation?.immutableManifest?.withdrawnCompanionAssets ?? [];
+  if (withdrawnCompanionAssets.length > 0) {
+    console.log(
+      `Linux publication companion assets withdrawn from ${args.tag}: ${withdrawnCompanionAssets.join(", ")}`,
+    );
+  }
   const result = verifyStableMainCloseout({
     // Replay reads the current main feed, so its withdrawal marker lives on main too.
     findAppcastWithdrawal: (withdrawnVersion) =>
@@ -140,7 +154,16 @@ function main() {
     mainPackageJson: readJson(resolve(mainDir, "package.json")),
     tagPackageJson,
     mainRelease: loadReleaseChangelog({ rootDir: mainDir, version }),
-    tagRelease: loadReleaseChangelog({ rootDir: tagDir, version }),
+    tagRelease:
+      args["publication-tooling-root"] && args.tag === `v${version}`
+        ? loadPublicationReleaseNotes({
+            rootDir: tagDir,
+            toolingRoot: args["publication-tooling-root"],
+            targetSha: tagSha,
+            tag: args.tag,
+            version,
+          })
+        : loadReleaseChangelog({ rootDir: tagDir, version }),
     mainAppcast: readFileSync(resolve(mainDir, "appcast.xml"), "utf8"),
     publishedAppcast: args["published-appcast"]
       ? readFileSync(resolve(args["published-appcast"]), "utf8")
@@ -148,13 +171,11 @@ function main() {
     ...thinMacAppcasts,
     release,
     linuxUpdaterObservation,
-    releaseTagSha: gitSha(tagDir),
+    releaseTagSha: tagSha,
     mainSha,
     fullReleaseValidationRunId: args["full-release-validation-run-id"],
     fullReleaseValidationRunAttempt: args["full-release-validation-run-attempt"],
     releasePublishRunId: args["release-publish-run-id"],
-    stableSoakWaiver: args["stable-soak-waiver"] ?? "",
-    laneWaiver: args["lane-waiver"] ?? "",
     rollbackDrillId: args["rollback-drill-id"],
     rollbackDrillDate: args["rollback-drill-date"],
     allowStaleRollbackDrill: args["allow-stale-rollback-drill"] === "true",

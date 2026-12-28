@@ -3,14 +3,27 @@ import {
   findExpiredDeprecatedDoctorRecords,
   main,
 } from "../../scripts/check-doctor-deprecation-registry.js";
-import * as doctorCompat from "../../src/commands/doctor/shared/deprecation-compat.js";
+import type * as DeprecationCompat from "../../src/commands/doctor/shared/deprecation-compat.js";
 import { createCapturedIo } from "../helpers/captured-io.js";
 
-const deadlineRecord = {
-  code: "doctor-test-deadline",
-  status: "deprecated",
-  removeAfter: "2026-07-26",
-} as const;
+// The live registry may hold no deprecated records; the guard's output is checked
+// against a fixed inventory instead.
+const { deadlineRecord } = vi.hoisted(() => ({
+  deadlineRecord: {
+    code: "doctor-test-deadline",
+    status: "deprecated",
+    removeAfter: "2026-07-26",
+  } as const,
+}));
+vi.mock("../../src/commands/doctor/shared/deprecation-compat.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof DeprecationCompat>()),
+  listDoctorDeprecationCompatRecords: () => [
+    deadlineRecord,
+    { ...deadlineRecord, code: "doctor-test-earlier", removeAfter: "2026-07-25" },
+    { ...deadlineRecord, code: "doctor-test-future", removeAfter: "2026-07-27" },
+    { ...deadlineRecord, code: "doctor-test-pending", status: "removal-pending" },
+  ],
+}));
 
 describe("doctor deprecation registry guard", () => {
   it.each([
@@ -31,30 +44,18 @@ describe("doctor deprecation registry guard", () => {
   });
 
   it("prints every offending code and date with actionable guidance", () => {
-    const asOf = "9999-12-31";
-    const [template] = doctorCompat.listDoctorDeprecationCompatRecords();
-    if (!template) {
-      throw new Error("Expected a doctor compatibility record template.");
-    }
-    const records = [{ ...template, ...deadlineRecord }];
-    const registry = vi
-      .spyOn(doctorCompat, "listDoctorDeprecationCompatRecords")
-      .mockReturnValue(records);
-    try {
-      const offenders = findExpiredDeprecatedDoctorRecords(records, asOf);
-      const { io, readStderr } = createCapturedIo();
-      const exitCode = main(["--as-of", asOf], io);
-      const stderr = readStderr();
+    const { io, readStderr } = createCapturedIo();
+    const exitCode = main(["--as-of", deadlineRecord.removeAfter], io);
+    const stderr = readStderr();
 
-      expect(offenders.length).toBeGreaterThan(0);
-      expect(exitCode).toBe(1);
-      for (const offender of offenders) {
-        expect(stderr).toContain(`${offender.code}: removeAfter ${offender.removeAfter}`);
-      }
-      expect(stderr).toContain("Remove each migration after supported-upgrade proof");
-      expect(stderr).toContain("move it to removal-pending with a documented blocker");
-    } finally {
-      registry.mockRestore();
-    }
+    expect(exitCode).toBe(1);
+    expect(stderr).toContain("2 deprecated record(s) reached removeAfter by 2026-07-26");
+    expect(stderr).toContain(
+      "- doctor-test-earlier: removeAfter 2026-07-25\n- doctor-test-deadline: removeAfter 2026-07-26",
+    );
+    expect(stderr).not.toContain("doctor-test-future");
+    expect(stderr).not.toContain("doctor-test-pending");
+    expect(stderr).toContain("Remove each migration after supported-upgrade proof");
+    expect(stderr).toContain("move it to removal-pending with a documented blocker");
   });
 });

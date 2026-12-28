@@ -78,9 +78,7 @@ export function formatMediaPlaceholderText(media: readonly MediaPlaceholderTextF
  * Legacy environment fields consumed by prompt/context builders.
  * @deprecated Pass ordered `InboundMediaFacts[]` as the context's `media` field.
  */
-export type ChannelInboundMediaPayload = {
-  [Key in keyof MediaFactLegacyProjection]: MediaFactLegacyProjection[Key];
-};
+export type ChannelInboundMediaPayload = MediaFactLegacyProjection;
 
 /** Appends an unavailable-media notice to real caption text, or returns the notice alone. */
 export function formatInboundMediaUnavailableText(params: {
@@ -107,31 +105,26 @@ export function toInboundMediaFacts(
   return normalizeMediaFacts(media, defaults);
 }
 
-function resolveProbeKind(media: InboundMediaFacts): MediaProbeKind | undefined {
+function resolveProbeKind(media: InboundMediaFacts): MediaProbeKind | "image" | undefined {
   const kind =
     media.kind ?? kindFromMime(media.contentType) ?? kindFromMime(mimeTypeFromFilePath(media.path));
+  if (kind === "image" && !(media.width && media.height)) {
+    return kind;
+  }
   return kind === "audio" || kind === "video" ? kind : undefined;
 }
 
-type InboundMediaProbeCandidate = {
-  fact: InboundMediaFacts;
-  index: number;
-  kind: MediaProbeKind;
-  localPath: string;
-};
-
-/** Adds best-effort audio/video metadata without probing URL-only media. */
 export async function toInboundMediaFactsWithMetadata(
   media: readonly ChannelInboundMediaInput[] | null | undefined,
-  defaults: {
-    kind?: InboundMediaFacts["kind"];
-    messageId?: string;
-    transcribed?: (media: ChannelInboundMediaInput, index: number) => boolean;
-  } = {},
+  defaults: Parameters<typeof toInboundMediaFacts>[1] = {},
 ): Promise<InboundMediaFacts[]> {
   const facts = toInboundMediaFacts(media, defaults);
-  const enriched = [...facts];
-  const candidates: InboundMediaProbeCandidate[] = [];
+  const candidates: {
+    fact: InboundMediaFacts;
+    index: number;
+    kind: MediaProbeKind | "image";
+    localPath: string;
+  }[] = [];
   for (const [index, fact] of facts.entries()) {
     const kind = resolveProbeKind(fact);
     const localPath = fact.path ? resolveLocalMediaPath(fact.path) : undefined;
@@ -139,6 +132,7 @@ export async function toInboundMediaFactsWithMetadata(
       candidates.push({ fact, index, kind, localPath });
     }
   }
+  candidates.sort((a, b) => Number(a.kind === "image") - Number(b.kind === "image"));
   const metadata = await probeMediaFilesWithinBudget(
     candidates.map((candidate) => ({ filePath: candidate.localPath, kind: candidate.kind })),
     {
@@ -148,9 +142,9 @@ export async function toInboundMediaFactsWithMetadata(
     },
   );
   for (const [candidateIndex, candidate] of candidates.entries()) {
-    enriched[candidate.index] = { ...candidate.fact, ...metadata[candidateIndex] };
+    facts[candidate.index] = { ...candidate.fact, ...metadata[candidateIndex] };
   }
-  return enriched;
+  return facts;
 }
 
 /** Projects facts into history without transient turn-only fields. */
@@ -169,14 +163,10 @@ export function toHistoryMediaEntries(
       kind: entry.kind,
       messageId: entry.messageId,
     };
-    if (entry.durationMs) {
-      historyEntry.durationMs = entry.durationMs;
-    }
-    if (entry.width) {
-      historyEntry.width = entry.width;
-    }
-    if (entry.height) {
-      historyEntry.height = entry.height;
+    for (const key of ["durationMs", "width", "height"] as const) {
+      if (entry[key]) {
+        historyEntry[key] = entry[key];
+      }
     }
     return historyEntry;
   });

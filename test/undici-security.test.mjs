@@ -34,8 +34,8 @@ async function withServer(handler, check) {
   }
 }
 
-void test("actual installed Undici is the minimum fixed 8.12.2", () => {
-  assert.equal(require("undici/package.json").version, "8.12.2");
+void test("actual installed Undici is the locked 8.14.1", () => {
+  assert.equal(require("undici/package.json").version, "8.14.1");
 });
 
 void test(

@@ -7,8 +7,12 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
-import { finished, pipeline } from "node:stream/promises";
-import { EntryData, extract as extractTar, Header, Parser, zlibCodecs } from "tar";
+import { Transform, Writable } from "node:stream";
+import { pipeline } from "node:stream/promises";
+import { createGunzip } from "node:zlib";
+import { inspectTarArchive } from "@openclaw/fs-safe/archive";
+import { root as openRoot } from "@openclaw/fs-safe/root";
+import { extractSync as extractTar, Parser, ReadEntry } from "tar/raw";
 import { coerceErrorMessage } from "./lib/error-format.mts";
 import { collectNpmPackInventory, compareNpmPackInventory } from "./lib/npm-pack-inventory.mts";
 import { assertNpmShrinkwrapDependencies } from "./lib/npm-shrinkwrap-dependencies.mjs";
@@ -18,6 +22,7 @@ import {
   comparePackageDistInventory,
   comparePackageDistContentInventory,
   parsePackageDistContentInventory,
+  PACKAGE_BUNDLED_CONTENT_INVENTORY_RELATIVE_PATH,
   PACKAGE_DIST_CONTENT_INVENTORY_RELATIVE_PATH,
   PACKAGE_DIST_INVENTORY_RELATIVE_PATH,
 } from "./lib/package-dist-inventory-contract.mts";
@@ -27,6 +32,7 @@ import {
   PACKAGE_LIFECYCLE_PENDING_RELATIVE_PATH,
 } from "./lib/package-lifecycle-marker.mjs";
 import { collectForbiddenPackedPathErrors } from "./lib/packed-cargo-policy.mts";
+import { portableExtractionPathKey } from "./lib/portable-extraction-path.mts";
 import { isRecord } from "./lib/record-shared.mjs";
 import { listPackagedStaticExtensionAssetOutputs } from "./lib/static-extension-assets.mts";
 import { WORKSPACE_TEMPLATE_PACK_PATHS } from "./lib/workspace-bootstrap-smoke.mts";
@@ -63,12 +69,31 @@ function fail(message: string): never {
 
 function parseArgs(argv: string[]) {
   const args = argv[0] === "--" ? argv.slice(1) : argv;
+  if (args[0] === "--extract-only") {
+    const [, workspace, sha256, bytes, tarball, ...extra] = args;
+    if (
+      !workspace ||
+      !tarball ||
+      !/^[a-f0-9]{64}$/u.test(sha256 ?? "") ||
+      !/^[1-9][0-9]*$/u.test(bytes ?? "") ||
+      !Number.isSafeInteger(Number(bytes)) ||
+      extra.length
+    ) {
+      throw new Error("Invalid package extraction arguments");
+    }
+    return {
+      help: false,
+      requireBundledWorkspaceDeps: false,
+      tarball,
+      extraction: { workspace, sha256, bytes: Number(bytes) },
+    };
+  }
   let requireBundledWorkspaceDeps = false;
   let tarball = "";
   for (const rawArg of args) {
     const arg = rawArg?.trim() ?? "";
     if (arg === "--help" || arg === "-h") {
-      return { help: true, requireBundledWorkspaceDeps: false, tarball: "" };
+      return { help: true, requireBundledWorkspaceDeps: false, tarball: "", extraction: undefined };
     }
     if (arg === "--require-bundled-workspace-deps") {
       requireBundledWorkspaceDeps = true;
@@ -85,7 +110,7 @@ function parseArgs(argv: string[]) {
   if (!tarball) {
     throw new Error(usage());
   }
-  return { help: false, requireBundledWorkspaceDeps, tarball };
+  return { help: false, requireBundledWorkspaceDeps, tarball, extraction: undefined };
 }
 
 let cliArgs: ReturnType<typeof parseArgs>;
@@ -214,7 +239,7 @@ function runPhase<Result>(label: string, action: () => Result): Result {
   }
 }
 
-async function runAsyncPhase<Result>(
+async function runPhaseAsync<Result>(
   label: string,
   action: () => Promise<Result>,
 ): Promise<Result> {
@@ -234,11 +259,11 @@ type MaterialTarEntry = {
   path: string;
 };
 
-function isRegularTarEntry(entry: EntryData): boolean {
+function isRegularTarEntry(entry: ReadEntry): boolean {
   return entry.type === "File" || entry.type === "OldFile" || entry.type === "ContiguousFile";
 }
 
-function canonicalMaterialPath(entry: EntryData, errors: string[]): string | null {
+function canonicalMaterialPath(entry: ReadEntry, errors: string[]): string | null {
   const rawPath = entry.header.path ?? "";
   const parseParts = (candidate: string): string[] | null => {
     const parts = candidate.split("/");
@@ -279,12 +304,19 @@ function canonicalMaterialPath(entry: EntryData, errors: string[]): string | nul
   return parts.join("/");
 }
 
-// tar@7.5.22 winchars.encode applies this mapping before Windows extraction.
-function portableExtractionPathKey(value: string): string {
-  return value
-    .normalize("NFC")
-    .replace(/[|<>?:]/gu, (char) => String.fromCodePoint(0xf000 + char.codePointAt(0)!))
-    .toLowerCase();
+const TAR_CHUNK_SIZE = 64 * 1024;
+const MAX_TARBALL_DECOMPRESSION_RATIO = 1000;
+
+function isGzipArchive(archivePath: string): boolean {
+  const header = Buffer.allocUnsafe(2);
+  const input = fs.openSync(archivePath, "r");
+  let bytesRead = 0;
+  try {
+    bytesRead = fs.readSync(input, header, 0, header.length, 0);
+  } finally {
+    fs.closeSync(input);
+  }
+  return bytesRead === 2 && header[0] === 0x1f && header[1] === 0x8b;
 }
 
 async function scanTarball(archivePath: string): Promise<{
@@ -293,10 +325,19 @@ async function scanTarball(archivePath: string): Promise<{
 }> {
   const errors: string[] = [];
   const materialEntries: MaterialTarEntry[] = [];
-  const inspectEntry = (entry: EntryData) => {
+  const inspectEntry = (entry: ReadEntry) => {
     const rawPath = entry.header.path ?? entry.path;
     const isFile = isRegularTarEntry(entry);
-    if ((!isFile && entry.type !== "Directory") || Boolean(entry.linkpath)) {
+    // ReadEntry drops linkpath for non-link types, and tar 8 decodes the ustar
+    // linkname field of a regular file as an empty string, so chain on truthiness:
+    // a ustar linkname survives only on the raw header, PAX linkpath only on the
+    // extended headers.
+    const linkpath =
+      entry.linkpath ||
+      entry.header.linkpath ||
+      entry.extended?.linkpath ||
+      entry.globalExtended?.linkpath;
+    if ((!isFile && entry.type !== "Directory") || Boolean(linkpath)) {
       errors.push(`unsupported tar entry type ${entry.type}: ${rawPath}`);
       return;
     }
@@ -317,126 +358,58 @@ async function scanTarball(archivePath: string): Promise<{
     });
   };
 
-  const started = performance.now();
-  const input = fs.createReadStream(archivePath, { highWaterMark: 64 * 1024 });
-  const parser = new Parser({ strict: true });
-  const metaTypes = new Set([
-    "ExtendedHeader",
-    "OldExtendedHeader",
-    "GlobalExtendedHeader",
-    "NextFileHasLongPath",
-    "NextFileHasLongLinkpath",
-  ]);
-  let bodyBlocks = 0;
-  let ended = false;
-  let compressedBytes = 0;
-  let expandedBytes = 0;
-  let tail = Buffer.alloc(0);
-  const drain = () => {
-    for (let event; (event = parser.next()) !== undefined;) {
-      if (event.type === "entry") {
-        // PAX may override a material header's raw size. The tar parser,
-        // not this block observer, decides its actual body boundary.
-        bodyBlocks = Math.ceil(event.entry.size / 512);
-        inspectEntry(event.entry);
-      } else if (event.type === "end") {
-        ended = true;
+  await runPhaseAsync("tar preflight", async () => {
+    // Parser reports ignored entry types too, so unsupported members fail preflight.
+    const parser = new Parser<ReadEntry>(
+      { strict: true },
+      (header, extended, globalExtended) => new ReadEntry(header, extended, globalExtended),
+    );
+    const drain = () => {
+      for (let event = parser.next(); event; event = parser.next()) {
+        if (event.type === "entry") {
+          inspectEntry(event.entry);
+        }
       }
-    }
-  };
-  const pushBlock = (block: Buffer) => {
-    if (bodyBlocks > 0) {
-      bodyBlocks -= 1;
-    } else if (!ended) {
-      const header = new Header(block);
-      bodyBlocks = Math.ceil((header.size ?? 0) / 512);
-      if (metaTypes.has(header.type) && (header.size ?? 0) > parser.maxMetaEntrySize) {
-        // tar7 emitted ignoredEntry for oversized metadata. tar8 skips it
-        // without an entry event. Preserve the old unsupported-type check
-        // before allowing the parser to skip the declared metadata body.
-        inspectEntry(new EntryData(header));
-      }
-    }
-    parser.push(block);
-    drain();
-  };
-  const consume = async (source: AsyncIterable<Uint8Array>, compressed: boolean) => {
-    for await (const chunk of source) {
-      expandedBytes += chunk.byteLength;
-      if (compressed && expandedBytes / compressedBytes > 1000) {
-        throw new Error("max decompression ratio exceeded: greater than 1000");
-      }
-      const bytes = tail.length ? Buffer.concat([tail, chunk]) : Buffer.from(chunk);
-      let offset = 0;
-      for (; offset + 512 <= bytes.length; offset += 512) {
-        pushBlock(bytes.subarray(offset, offset + 512));
-      }
-      tail = Buffer.from(bytes.subarray(offset));
-    }
-    if (tail.length) {
-      parser.push(tail);
-      drain();
+    };
+    // Stream the snapshot through a bounded window: readFileSync + gunzipSync
+    // would materialize the whole archive (and its decompressed copy).
+    let compressedBytes = 0;
+    let decompressedBytes = 0;
+    const sink = new Writable({
+      write(chunk: Buffer, _encoding, callback) {
+        try {
+          decompressedBytes += chunk.byteLength;
+          if (
+            compressedBytes > 0 &&
+            decompressedBytes > MAX_TARBALL_DECOMPRESSION_RATIO * compressedBytes
+          ) {
+            throw new Error(
+              `package tarball exceeds the ${MAX_TARBALL_DECOMPRESSION_RATIO}:1 decompression ratio limit`,
+            );
+          }
+          parser.push(chunk);
+          drain();
+          callback();
+        } catch (error) {
+          callback(error instanceof Error ? error : new Error(String(error)));
+        }
+      },
+    });
+    const source = fs.createReadStream(archivePath, { highWaterMark: TAR_CHUNK_SIZE });
+    if (isGzipArchive(archivePath)) {
+      const compressedCounter = new Transform({
+        transform(chunk: Buffer, _encoding, callback) {
+          compressedBytes += chunk.byteLength;
+          callback(null, chunk);
+        },
+      });
+      await pipeline(source, compressedCounter, createGunzip(), sink);
+    } else {
+      await pipeline(source, sink);
     }
     parser.end();
     drain();
-  };
-  try {
-    // The former no-file parser detected gzip/zstd by magic, not Brotli by
-    // filename. Use those same supported codecs and retain plain tar input.
-    const fd = fs.openSync(archivePath, "r");
-    const prefix = Buffer.alloc(4);
-    let prefixBytes = 0;
-    try {
-      while (prefixBytes < prefix.length) {
-        const count = fs.readSync(fd, prefix, prefixBytes, prefix.length - prefixBytes, null);
-        if (count === 0) {
-          break;
-        }
-        prefixBytes += count;
-      }
-    } finally {
-      fs.closeSync(fd);
-    }
-    const codec = zlibCodecs().find((candidate) =>
-      candidate.detect(prefix.subarray(0, prefixBytes)),
-    );
-    if (!codec) {
-      await consume(input, false);
-    } else {
-      const decoder = codec.decompress();
-      const controller = new AbortController();
-      const countedInput = async function* () {
-        for await (const chunk of input) {
-          compressedBytes += chunk.byteLength;
-          yield chunk;
-        }
-      };
-      const jobs: Promise<unknown>[] = [];
-      try {
-        jobs.push(pipeline(countedInput(), decoder.writable, { signal: controller.signal }));
-        jobs.push(
-          pipeline(decoder.readable, async (source) => consume(source, true), {
-            signal: controller.signal,
-          }),
-        );
-        await Promise.all(jobs);
-      } catch (error) {
-        // The first failure owns the result. Abort the peer and observe
-        // both completions before releasing the snapshot or its decoder.
-        controller.abort(error);
-        await Promise.allSettled(jobs);
-        throw error;
-      }
-    }
-  } finally {
-    input.destroy();
-    await finished(input, { cleanup: true }).catch(() => {});
-    if (phaseTimingsEnabled) {
-      console.error(
-        `check-openclaw-package-tarball: tar preflight completed in ${Math.round(performance.now() - started)}ms`,
-      );
-    }
-  }
+  });
 
   const exactPaths = new Map<string, MaterialTarEntry>();
   const portablePaths = new Map<string, MaterialTarEntry>();
@@ -500,7 +473,10 @@ async function scanTarball(archivePath: string): Promise<{
   };
 }
 
-const archiveRoot = fs.mkdtempSync(path.join(os.tmpdir(), "openclaw-package-tarball-"));
+// Extract-only workspaces belong to the supervising caller, including failure cleanup.
+const archiveRoot =
+  cliArgs.extraction?.workspace ??
+  fs.mkdtempSync(path.join(os.tmpdir(), "openclaw-package-tarball-"));
 const archiveSnapshot = path.join(archiveRoot, "candidate.tgz");
 const extractDir = path.join(archiveRoot, "extract");
 let normalized: string[];
@@ -508,22 +484,60 @@ let tarFileEntries: string[];
 try {
   // Both passes consume one private byte snapshot, so path replacement cannot
   // make preflight approve different bytes than extraction materializes.
-  fs.chmodSync(archiveRoot, 0o700);
-  fs.copyFileSync(tarball, archiveSnapshot, fs.constants.COPYFILE_EXCL);
-  fs.chmodSync(archiveSnapshot, 0o400);
+  if (cliArgs.extraction) {
+    await (
+      await openRoot(archiveRoot)
+    ).copyIn("candidate.tgz", path.resolve(tarball), {
+      overwrite: false,
+      durable: false,
+      mode: 0o400,
+      maxBytes: 1024 ** 3,
+    });
+    const hash = createHash("sha256");
+    for await (const chunk of fs.createReadStream(archiveSnapshot)) {
+      hash.update(chunk);
+    }
+    if (
+      fs.statSync(archiveSnapshot).size !== cliArgs.extraction.bytes ||
+      hash.digest("hex") !== cliArgs.extraction.sha256
+    ) {
+      throw new Error("Portable package snapshot digest/size mismatch");
+    }
+    await inspectTarArchive({
+      archivePath: archiveSnapshot,
+      timeoutMs: 120_000,
+      limits: { maxEntries: 150_000, maxExtractedBytes: 2 * 1024 ** 3, maxArchiveBytes: 1024 ** 3 },
+    });
+  } else {
+    fs.chmodSync(archiveRoot, 0o700);
+    fs.copyFileSync(tarball, archiveSnapshot, fs.constants.COPYFILE_EXCL);
+    fs.chmodSync(archiveSnapshot, 0o400);
+  }
   ({ entries: normalized, files: tarFileEntries } = await scanTarball(archiveSnapshot));
   fs.mkdirSync(extractDir);
-  await runAsyncPhase("tar extract", () =>
+  runPhase("tar extract", () =>
     extractTar({
       cwd: extractDir,
       file: archiveSnapshot,
       preserveOwner: false,
       strict: true,
+      ...(cliArgs.extraction ? { noChmod: false, umask: 0, dmode: 0o755 } : {}),
+      onReadEntry(entry) {
+        if (cliArgs.extraction) {
+          entry.mode =
+            entry.type === "Directory" || ((entry.mode ?? 0) & 0o100) !== 0 ? 0o755 : 0o644;
+        }
+      },
     }),
   );
 } catch (error) {
-  fs.rmSync(archiveRoot, { recursive: true, force: true });
+  if (!cliArgs.extraction) {
+    fs.rmSync(archiveRoot, { recursive: true, force: true });
+  }
   fail(`OpenClaw package tarball preflight failed:\n${coerceErrorMessage(error)}`);
+}
+if (cliArgs.extraction) {
+  process.exit(0);
 }
 const entrySet = new Set(normalized);
 const errors: string[] = [];
@@ -562,27 +576,12 @@ function isLegacyLifecycleMarkerCompatVersion(version: string): boolean {
 }
 
 function readTarEntry(entryPath: string): string {
-  const candidates = [
-    path.join(extractDir, entryPath),
-    path.join(extractDir, "package", entryPath),
-  ];
-  for (const candidate of candidates) {
-    if (fs.existsSync(candidate)) {
-      return fs.readFileSync(candidate, "utf8");
-    }
-  }
-  return "";
+  const filePath = path.join(extractDir, "package", entryPath);
+  return fs.existsSync(filePath) ? fs.readFileSync(filePath, "utf8") : "";
 }
 
-const extractedPackageRoot = fs.realpathSync(
-  fs.existsSync(path.join(extractDir, "package", "package.json"))
-    ? path.join(extractDir, "package")
-    : extractDir,
-);
+const extractedPackageRoot = fs.realpathSync(path.join(extractDir, "package"));
 
-if (!entrySet.has("package.json")) {
-  errors.push("missing package.json");
-}
 if (!normalized.some((entry) => entry.startsWith("dist/"))) {
   errors.push("missing dist/ entries");
 }
@@ -596,26 +595,24 @@ for (const requiredPrefix of REQUIRED_TARBALL_ENTRY_PREFIXES) {
     errors.push(`missing required tar entries under ${requiredPrefix}`);
   }
 }
-let packageVersion = "";
+let packageVersion: string;
 let packageJson: PackageManifest | null = null;
-if (entrySet.has("package.json")) {
-  try {
-    packageJson = JSON.parse(readTarEntry("package.json")) as PackageManifest;
-    packageVersion = typeof packageJson.version === "string" ? packageJson.version : "";
-    errors.push(...collectWorkspaceProtocolDependencyErrors(packageJson, "package.json"));
-    errors.push(
-      ...collectBundledDependencyErrors({
-        packageJson,
-        entries: entrySet,
-        files: normalized,
-        packageRoot: extractedPackageRoot,
-        readText: readTarEntry,
-        requireBundledWorkspaceDeps: cliArgs.requireBundledWorkspaceDeps,
-      }),
-    );
-  } catch {
-    packageVersion = "";
-  }
+try {
+  packageJson = JSON.parse(readTarEntry("package.json")) as PackageManifest;
+  packageVersion = typeof packageJson.version === "string" ? packageJson.version : "";
+  errors.push(...collectWorkspaceProtocolDependencyErrors(packageJson, "package.json"));
+  errors.push(
+    ...collectBundledDependencyErrors({
+      packageJson,
+      entries: entrySet,
+      files: normalized,
+      packageRoot: extractedPackageRoot,
+      readText: readTarEntry,
+      requireBundledWorkspaceDeps: cliArgs.requireBundledWorkspaceDeps,
+    }),
+  );
+} catch {
+  packageVersion = "";
 }
 if (packageJson) {
   errors.push(...collectMissingDeclaredPackageFileErrors(packageJson, new Set(tarFileEntries)));
@@ -764,18 +761,14 @@ if (entrySet.has(PACKAGE_DIST_INVENTORY_RELATIVE_PATH)) {
               path: entry,
               sha256: createHash("sha256").update(bytes).digest("hex"),
               size: bytes.length,
-              mode: fs.statSync(file).mode & 0o777,
+              mode: fs.statSync(file).mode & 0o7777,
             };
           });
-        errors.push(...comparePackageDistContentInventory(expected, actual));
+        errors.push(...comparePackageDistContentInventory(expected, actual, warnings));
       }
 
       const parity = comparePackageDistInventory({
-        files: normalized.filter(
-          (entry) =>
-            entry.startsWith("dist/") &&
-            fs.statSync(path.join(extractedPackageRoot, entry)).isFile(),
-        ),
+        files: tarFileEntries.filter((entry) => entry.startsWith("dist/")),
         inventory: inventoryEntries,
       });
       if (typeof packageJson?.scripts?.postinstall === "string") {
@@ -789,6 +782,31 @@ if (entrySet.has(PACKAGE_DIST_INVENTORY_RELATIVE_PATH)) {
     }
   } catch (error) {
     errors.push(`unreadable ${PACKAGE_DIST_INVENTORY_RELATIVE_PATH}: ${coerceErrorMessage(error)}`);
+  }
+}
+
+// Updaters repair a staged release from this list, so every entry must be packed as listed.
+if (entrySet.has(PACKAGE_BUNDLED_CONTENT_INVENTORY_RELATIVE_PATH)) {
+  try {
+    const bundled: { path: string; sha256: string }[] = JSON.parse(
+      readTarEntry(PACKAGE_BUNDLED_CONTENT_INVENTORY_RELATIVE_PATH),
+    );
+    for (const file of bundled) {
+      if (
+        !entrySet.has(file.path) ||
+        createHash("sha256")
+          .update(fs.readFileSync(path.join(extractedPackageRoot, file.path)))
+          .digest("hex") !== file.sha256
+      ) {
+        errors.push(
+          `${PACKAGE_BUNDLED_CONTENT_INVENTORY_RELATIVE_PATH} does not match packed ${file.path}`,
+        );
+      }
+    }
+  } catch (error) {
+    errors.push(
+      `unreadable ${PACKAGE_BUNDLED_CONTENT_INVENTORY_RELATIVE_PATH}: ${coerceErrorMessage(error)}`,
+    );
   }
 }
 

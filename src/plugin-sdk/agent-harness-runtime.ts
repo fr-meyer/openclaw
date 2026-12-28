@@ -13,7 +13,7 @@ import type {
   CodexBundleMcpThreadConfig,
   LoadCodexBundleMcpThreadConfigParams,
 } from "../agents/codex-mcp-config.types.js";
-import { resolveActiveEmbeddedRunSessionId } from "../agents/embedded-agent-runner/active-run-projections.js";
+import { log as runnerLog } from "../agents/embedded-agent-runner/logger.js";
 import type {
   EmbeddedRunAttemptParams as CoreEmbeddedRunAttemptParams,
   EmbeddedRunAttemptResult,
@@ -21,11 +21,15 @@ import type {
 import {
   abortAndDrainEmbeddedAgentRun,
   abortEmbeddedAgentRun,
-  clearActiveEmbeddedRun,
-  queueEmbeddedAgentMessageWithOutcome,
-  setActiveEmbeddedRun,
+  detachActiveEmbeddedRun,
+  attachActiveEmbeddedRun,
   type EmbeddedAgentQueueMessageOptions,
 } from "../agents/embedded-agent-runner/runs.js";
+import { queueDetachedEmbeddedAgentMessage } from "../agents/embedded-agent-runner/runs.message-injection.js";
+import {
+  buildDeprecatedSkillWorkshopPromptSection,
+  DEPRECATED_SKILL_WORKSHOP_TOOL_NAME,
+} from "../agents/harness/deprecated-skill-workshop-prompt.js";
 import { runStructuredInput } from "../agents/harness/structured-input-execution.js";
 import {
   compileStructuredInputForm,
@@ -35,21 +39,46 @@ import {
   snapshotStructuredInput,
 } from "../agents/harness/structured-input.js";
 import type { SandboxFsBridge } from "../agents/sandbox/fs-bridge.js";
-import { inferToolMetaFromArgsCore } from "../agents/tool-display.js";
+import { filterToolOperations } from "../agents/tool-operation-policy.js";
 import { createToolPolicyMatcher } from "../agents/tool-policy-match.js";
 import { expandToolGroups } from "../agents/tool-policy-shared.js";
 import {
   buildWatchedSessionsPromptLines,
   prepareWatchedSessionsPrompt,
+  prepareWatchedSessionsPromptAsync,
 } from "../agents/watched-sessions-prompt.js";
 import type { OpenClawConfig } from "../config/types.openclaw.js";
+import { formatErrorMessage as formatError } from "../infra/errors.js";
 import { resolveExecModePolicy } from "../infra/exec-approvals-core.js";
 import { maxAsk, minSecurity } from "../infra/exec-approvals-policy.js";
 import type { ImageContent } from "../llm/types.js";
 import type { PromptImageOrderEntry } from "../media/prompt-image-order.js";
+import { warnPluginSdkDeprecation } from "../plugins/sdk-deprecation.js";
+import {
+  canInjectReplyMessageTarget,
+  captureReplyMessageInjectionTarget,
+} from "../sessions/session-controller.message-injection.js";
+import {
+  resolveActiveReplyOperationForSessionId,
+  resolveActiveSessionRunId as resolveActiveEmbeddedRunSessionId,
+} from "../sessions/session-controller.queries.js";
+import { steerSessionControllerOperation } from "../sessions/session-controller.steer.js";
 
-export { projectAgentActivityItem } from "../agents/agent-activity-presentation.js";
+export type {
+  AgentExecutorBinding,
+  AgentExecutorContext,
+  AgentExecutorController,
+} from "../plugins/agent-executor-controller.types.js";
+export { resolveAgentExecutorController } from "../plugins/agent-executor-controller.js";
+
+export {
+  formatSubagentProgressReference,
+  projectAgentActivityItem,
+} from "../agents/agent-activity-presentation.js";
 export { projectAgentToolActivity } from "../infra/agent-activity-events.js";
+export { prepareAgentRunTerminalReply } from "../agents/agent-run-terminal-reply.js";
+export { createStreamingDirectiveAccumulator } from "../auto-reply/reply/streaming-directives.js";
+export type { StreamingDirectiveAccumulator } from "../auto-reply/reply/streaming-directives.js";
 
 export {
   formatToolProgressOutput,
@@ -63,7 +92,8 @@ export const execPolicy = Object.freeze({ resolveExecModePolicy, minSecurity, ma
  * Renders the Watched Sessions prompt block for plugin-owned harness prompts.
  * Harness runtimes that assemble their own instruction layers (e.g. Codex)
  * must surface the same watched-session facts as the embedded prompt, or the
- * model keeps refusing cross-session questions on those runtimes (openclaw#114797).
+ * model keeps refusing cross-session questions on those runtimes.
+ * @deprecated Await prepareWatchedSessionsHarnessContext with current host authority. Final compatibility day: 2026-12-31. Removal in the first January 2027 stable release.
  */
 export function buildWatchedSessionsHarnessContext(params: {
   config?: OpenClawConfig;
@@ -72,9 +102,26 @@ export function buildWatchedSessionsHarnessContext(params: {
   toolNames: Iterable<string>;
   capabilityToolNames?: Iterable<string>;
 }): string | undefined {
+  warnPluginSdkDeprecation({
+    family: "watched-sessions-sync-harness-context",
+    method: "buildWatchedSessionsHarnessContext",
+    replacement: "await prepareWatchedSessionsHarnessContext() with a host-bound assertCurrent",
+  });
   const lines = buildWatchedSessionsPromptLines(
     prepareWatchedSessionsPrompt({ enabled: true, ...params }),
   );
+  return lines.length > 0 ? lines.join("\n").trimEnd() : undefined;
+}
+
+/** Prepares current watched-session facts through the worker before rendering them. */
+export async function prepareWatchedSessionsHarnessContext(
+  params: Parameters<typeof buildWatchedSessionsHarnessContext>[0] & {
+    assertCurrent: () => void;
+  },
+): Promise<string | undefined> {
+  const prepared = await prepareWatchedSessionsPromptAsync({ enabled: true, ...params });
+  params.assertCurrent();
+  const lines = buildWatchedSessionsPromptLines(prepared);
   return lines.length > 0 ? lines.join("\n").trimEnd() : undefined;
 }
 
@@ -84,6 +131,7 @@ export { projectProgressCardChannelUpdate } from "../session-cards/progress-card
 export {
   isDeliveredMessageToolOnlySourceReplyResult,
   isDeliveredMessagingToolResult,
+  resolveMessageToolSourceReplyFinal,
 } from "../agents/embedded-agent-message-tool-source-reply.js";
 export { formatFastModeAutoProgressText, resolveFastModeForElapsed } from "../shared/fast-mode.js";
 export type { AgentMessage } from "../agents/runtime/index.js";
@@ -91,9 +139,11 @@ export type { FastModeAutoProgressState } from "../shared/fast-mode.js";
 export type {
   AgentHarness,
   AgentHarnessV2,
+  AgentHarnessV3,
   AgentHarnessAuthBindingFingerprintParams,
   AgentHarnessAttemptParams,
   AgentHarnessAttemptParamsV2,
+  AgentHarnessAttemptParamsV3,
   AgentHarnessAttemptResult,
   AgentHarnessCompactParams,
   AgentHarnessCompactResult,
@@ -119,7 +169,10 @@ export type {
   AgentHarnessSupportContext,
 } from "../agents/harness/types.js";
 export {
+  AgentHarnessModelRequestPolicyError,
   AgentHarnessPreflightError,
+  AgentHarnessRuntimeUpdateRequiredError,
+  AgentHarnessSessionCleanupError,
   AgentHarnessSessionSupersededError,
 } from "../agents/harness/errors.js";
 export { projectSettledTurnFinalizationAttemptResult } from "../agents/harness/settled-turn-finalization-result.js";
@@ -131,6 +184,7 @@ export const agentHarnessAttemptTerminal = {
 };
 export { projectAgentHarnessTranscriptMessageForDisplay } from "../agents/harness/transcript-visibility.js";
 export { isOpenClawRuntimeContextCustomMessage } from "../agents/internal-runtime-context.js";
+export { isTranscriptOnlyOpenClawAssistantMessage } from "../shared/transcript-only-openclaw-assistant.js";
 export { restorePreparedUserTurnOperationalMetaForRuntime } from "../sessions/user-turn-transcript.metadata.js";
 export { fingerprintResolvedAuthProfileCredential } from "../agents/execution-auth-binding.js";
 export type {
@@ -142,9 +196,11 @@ export type { AgentHarnessUserInputPromptOptions } from "../agents/harness/user-
 export type { AgentHarnessQuestionGatewayCall } from "../agents/harness/gateway-question-dispatch.js";
 type EmbeddedRunAttemptParamsBase = Omit<
   CoreEmbeddedRunAttemptParams,
+  | "thinkingExplicit"
   | "admittedRunContext"
   | "disableToolSearch"
   | "sessionReadScopeKey"
+  | "blindPrompt"
   | "authoredContextTokenCap"
   | "contextEngineLogicalTurnLease"
   | "onContextEngineTurnCandidate"
@@ -167,6 +223,15 @@ export type EmbeddedRunAttemptParams = EmbeddedRunAttemptParamsBase & {
 export type EmbeddedRunAttemptParamsV2 = EmbeddedRunAttemptParamsBase & {
   hostCapabilities: import("../agents/harness/host-capability-types.js").AgentHarnessHostCapabilities;
 };
+/** V3 preserves native default ownership without changing required V1/V2 levels. */
+export type EmbeddedRunAttemptParamsV3 =
+  | EmbeddedRunAttemptParamsV2
+  | (Omit<EmbeddedRunAttemptParamsV2, "thinkLevel" | "expectedSessionRuntimeOwnership"> & {
+      expectedSessionRuntimeOwnership: NonNullable<
+        EmbeddedRunAttemptParamsV2["expectedSessionRuntimeOwnership"]
+      > & { model: "native"; auth: "native" };
+      thinkLevel?: EmbeddedRunAttemptParamsV2["thinkLevel"];
+    });
 export type { EmbeddedRunAttemptResult };
 export type {
   ContextEngine as HarnessContextEngine,
@@ -181,7 +246,6 @@ export type {
   MessagingToolSend,
   MessagingToolSourceReplyPayload,
 } from "../agents/embedded-agent-messaging.types.js";
-export type { HeartbeatToolResponse } from "../auto-reply/heartbeat-tool-response.js";
 export type { AgentApprovalEventData, AgentEventPayload } from "../infra/agent-events.js";
 export type { ExecApprovalDecision } from "../infra/exec-approvals.js";
 /**
@@ -189,7 +253,8 @@ export type { ExecApprovalDecision } from "../infra/exec-approvals.js";
  * `ask` routes to human approval. Consumers must handle `deny` explicitly:
  * do not run or escalate, and return the rationale and rejection guidance to the
  * agent. The configured exec reviewer maps provider failures, timeouts, and
- * invalid responses to `ask`, and detected reviewer-directed injection to `deny`.
+ * invalid responses to `ask`. The reviewer model is instructed to return `deny`
+ * with high risk if it detects prompt injection aimed at the review.
  */
 export type {
   ExecAutoReviewDecision,
@@ -242,10 +307,6 @@ export {
   selectDefaultNodeFromList,
 } from "../agents/tools/nodes-utils.js";
 export { formatToolAggregate } from "../auto-reply/tool-meta.js";
-export {
-  HEARTBEAT_RESPONSE_TOOL_NAME,
-  normalizeHeartbeatToolResponse,
-} from "../auto-reply/heartbeat-tool-response.js";
 export { isMessagingTool, isMessagingToolSendAction } from "../agents/embedded-agent-messaging.js";
 export {
   projectPluginMessageDeliveryFact,
@@ -257,19 +318,21 @@ export {
   extractMessagingToolSourceReplyPayload,
   isDeliveredMessagingToolSendToCurrentSource,
 } from "../agents/embedded-agent-messaging-extraction.js";
+export { captureToolAuthoredSourceReply } from "../agents/embedded-agent-tool-authored-source-reply.js";
 export {
   extractToolResultMediaArtifact,
   filterToolResultMediaUrls,
 } from "../agents/embedded-agent-tool-media.js";
 export {
   extractToolErrorMessage,
-  sanitizeToolArgs,
   sanitizeToolResult,
 } from "../agents/embedded-agent-tool-results.js";
 export {
   formatToolExecutionErrorMessage,
-  isToolResultError,
   resolveToolExecutionErrorKind,
+} from "../agents/tool-execution-error.js";
+export {
+  isToolResultError,
   resolveToolResultFailureKind,
   type ToolResultFailureKind,
 } from "../agents/tool-result-error.js";
@@ -277,7 +340,7 @@ export { readToolOperatorHint } from "../agents/tool-operator-hint.js";
 export { normalizeUsage } from "../agents/usage.js";
 export { resolveAgentDir, resolveDefaultAgentDir } from "../agents/agent-scope.js";
 export { resolveSessionAgentIds } from "./agent-scope-runtime.js";
-export { resolveModelAuthMode } from "../agents/model-auth.js";
+export { resolveModelAuthMode, resolveModelAuthModeAsync } from "../agents/model-auth.js";
 export { supportsModelTools } from "../agents/model-tool-support.js";
 export { isAgentToolReplaySafe } from "../agents/tool-replay-safety.js";
 export { getChannelAgentToolMeta } from "../agents/channel-tool-metadata.js";
@@ -302,16 +365,26 @@ export const agentHarnessStructuredInput = Object.freeze({
   run: runStructuredInput,
   snapshot: snapshotStructuredInput,
 });
-export {
-  buildSkillWorkshopPromptSection,
-  SKILL_WORKSHOP_TOOL_NAME,
-} from "../agents/skill-workshop-prompt.js";
+export { listToolPromptGuidance } from "../agents/tool-prompt-guidance.js";
+/**
+ * @deprecated Pass the run's callable tool names to listToolPromptGuidance; it includes
+ * this section while `skill_workshop` is callable.
+ */
+export const SKILL_WORKSHOP_TOOL_NAME = DEPRECATED_SKILL_WORKSHOP_TOOL_NAME;
+/**
+ * @deprecated Pass the run's callable tool names to listToolPromptGuidance; it includes
+ * this section while `skill_workshop` is callable.
+ */
+export const buildSkillWorkshopPromptSection = buildDeprecatedSkillWorkshopPromptSection;
 export {
   buildDelegationGuidanceSection,
   resolveMainSessionDelegationMode,
 } from "../agents/delegation-guidance.js";
+export { resolveSubagentCapabilities } from "../agents/subagents/spawn/subagent-capabilities.js";
 export { buildHarnessVisibleReplyGuidance } from "../auto-reply/source-reply-delivery-mode.js";
 export { buildCredentialSafetyPrompt } from "../agents/credential-safety-prompt.js";
+export { buildAgentHarnessBasePrompt } from "../agents/system-prompt-harness-base.js";
+export { compactCatalogForSkillRead } from "../agents/system-prompt-skills.js";
 export { buildUiPresentationPrompt } from "../agents/ui-presentation-prompt.js";
 export { normalizeQuestionTimeoutSeconds } from "../agents/tools/ask-user-tool-normalization.js";
 export { resolveAttemptFsWorkspaceOnly } from "../agents/embedded-agent-runner/run/attempt-prompt-helpers.js";
@@ -329,23 +402,80 @@ export {
 export {
   abortAndDrainEmbeddedAgentRun as abortAndDrainAgentHarnessRun,
   abortEmbeddedAgentRun as abortAgentHarnessRun,
-  clearActiveEmbeddedRun,
   resolveActiveEmbeddedRunSessionId,
-  setActiveEmbeddedRun,
 };
+
+type AgentHarnessActiveRunHandle = Omit<Parameters<typeof attachActiveEmbeddedRun>[1], symbol>;
+
+/** Registers within the host-bound attempt and returns cleanup for this exact native run. */
+export function setActiveEmbeddedRun(
+  sessionId: string,
+  handle: AgentHarnessActiveRunHandle,
+  sessionKey?: string,
+  sessionFile?: string,
+  agentId?: string,
+): ((reason?: string) => void) | undefined {
+  const attachment = attachActiveEmbeddedRun(sessionId, handle, sessionKey, sessionFile, agentId);
+  if (!attachment) {
+    return undefined;
+  }
+  return (reason) =>
+    detachActiveEmbeddedRun(sessionId, handle, sessionKey, sessionFile, reason, attachment);
+}
+
+/** A retained cleanup closes only its captured run, including after a successor registers. */
+export function clearActiveEmbeddedRun(
+  sessionId: string,
+  handle: AgentHarnessActiveRunHandle,
+  sessionKey?: string,
+  sessionFile?: string,
+  reason = "run_completed",
+  cleanup?: ReturnType<typeof setActiveEmbeddedRun>,
+): void {
+  if (cleanup) {
+    cleanup(reason);
+  } else {
+    detachActiveEmbeddedRun(sessionId, handle, sessionKey, sessionFile, reason);
+  }
+}
 
 /**
  * @deprecated Active-run queueing is an internal runtime concern. This legacy
- * boolean API only reports immediate queue eligibility and cannot observe async
- * runtime rejection; runtime-owned delivery paths should use acceptance-aware
- * steering instead of public SDK queueing.
+ * boolean API reports whether the active turn or sessionless native sink could
+ * take input now; it cannot observe the later outcome and never retries a refusal.
  */
 export function queueAgentHarnessMessage(
   sessionId: string,
   text: string,
   options?: EmbeddedAgentQueueMessageOptions,
 ): boolean {
-  return queueEmbeddedAgentMessageWithOutcome(sessionId, text, options).queued;
+  const operation = resolveActiveReplyOperationForSessionId(sessionId);
+  if (!operation) {
+    return queueDetachedEmbeddedAgentMessage(sessionId, text, options);
+  }
+  const target = captureReplyMessageInjectionTarget(operation);
+  if (!target || !canInjectReplyMessageTarget(target, options)) {
+    return false;
+  }
+  void steerSessionControllerOperation({
+    operation,
+    text,
+    options: options ?? { steeringMode: "all" },
+    abortOnUnconfirmedTranscript: false,
+  }).then(
+    (steer) => {
+      if (steer.status === "indeterminate") {
+        runnerLog.warn(
+          `queue message outcome unconfirmed: sessionId=${sessionId}; inspect the conversation before retrying`,
+        );
+      } else if (steer.status !== "accepted") {
+        runnerLog.warn(`queue message not accepted: sessionId=${sessionId} status=${steer.status}`);
+      }
+    },
+    (error: unknown) =>
+      runnerLog.warn(`queue message rejected: sessionId=${sessionId} err=${formatError(error)}`),
+  );
+  return true;
 }
 export { finalizeAgentToolAvailability } from "../agents/agent-tool-availability.js";
 export { disposeRegisteredAgentHarnesses } from "../agents/harness/registry.js";
@@ -367,7 +497,10 @@ export type {
 } from "../agents/codex-mcp-config.types.js";
 export { normalizeProviderToolSchemas } from "../agents/embedded-agent-runner/tool-schema-runtime.js";
 
-/** Detect prompt image references and load them through the same limits used by embedded runs. */
+/**
+ * Detect prompt image references and load them through the same limits used by embedded runs.
+ * With `agentId` and no `localRoots`, a host read uses the session's own media roots.
+ */
 export async function detectAndLoadAgentHarnessPromptImages(params: {
   prompt: string;
   userTurnTranscriptRecorder?: EmbeddedAgentQueueMessageOptions["userTurnTranscriptRecorder"];
@@ -378,6 +511,7 @@ export async function detectAndLoadAgentHarnessPromptImages(params: {
   imageOrder?: PromptImageOrderEntry[];
   media?: import("../media/media-facts.js").MediaFact[];
   config?: import("../config/types.openclaw.js").OpenClawConfig;
+  agentId?: string;
   workspaceOnly?: boolean;
   localRoots?: readonly string[];
   sandbox?: { root: string; bridge: SandboxFsBridge };
@@ -389,12 +523,17 @@ export async function detectAndLoadAgentHarnessPromptImages(params: {
   skippedCount: number;
   failedMediaCount: number;
 }> {
-  const [{ resolveImageSanitizationLimits }, { detectAndLoadPromptImages }, { MAX_IMAGE_BYTES }] =
-    await Promise.all([
-      import("../agents/image-sanitization.js"),
-      import("../agents/embedded-agent-runner/run/images.js"),
-      import("@openclaw/media-core/constants"),
-    ]);
+  const [
+    { resolveImageSanitizationLimits },
+    { detectAndLoadPromptImages },
+    { MAX_IMAGE_BYTES },
+    { sessionMediaLocalRoots },
+  ] = await Promise.all([
+    import("../agents/image-sanitization.js"),
+    import("../agents/embedded-agent-runner/run/images.js"),
+    import("@openclaw/media-core/constants"),
+    import("../media/session-media-local-roots.js"),
+  ]);
 
   return detectAndLoadPromptImages({
     prompt: params.prompt,
@@ -408,9 +547,26 @@ export async function detectAndLoadAgentHarnessPromptImages(params: {
     maxBytes: MAX_IMAGE_BYTES,
     maxDimensionPx: resolveImageSanitizationLimits(params.config).maxDimensionPx,
     workspaceOnly: params.workspaceOnly,
-    localRoots: params.localRoots,
+    localRoots:
+      params.localRoots ??
+      (params.agentId && !params.workspaceOnly
+        ? sessionMediaLocalRoots({
+            cfg: params.config,
+            agentId: params.agentId,
+            sessionWorkspaceDir: params.workspaceDir,
+            sessionOnly: true,
+          })
+        : undefined),
     sandbox: params.sandbox,
   });
+}
+
+/** Load static MCP metadata without connecting transports or discovering tools. */
+export async function loadAgentHarnessMcpConfig(
+  params: Parameters<typeof import("../agents/bundle-mcp-config.js").loadStaticBundleMcpConfig>[0],
+): Promise<ReturnType<typeof import("../agents/bundle-mcp-config.js").loadStaticBundleMcpConfig>> {
+  const { loadStaticBundleMcpConfig } = await import("../agents/bundle-mcp-config.js");
+  return loadStaticBundleMcpConfig(params);
 }
 
 /** Load Codex bundle MCP thread config without forcing the heavy config module into SDK imports. */
@@ -422,6 +578,8 @@ export async function loadCodexBundleMcpThreadConfig(
   return load(params);
 }
 
+export { decodeHeaderEnvPlaceholder } from "../agents/bundle-mcp-adapter.js";
+
 /** Lazily load the strict MCP proxy client with core-owned framing, startup, and shutdown. */
 export const mcpStdioRuntime = Object.freeze({
   async load() {
@@ -430,7 +588,8 @@ export const mcpStdioRuntime = Object.freeze({
   },
 });
 
-export type { McpToolCatalog, SessionMcpRuntime } from "../agents/agent-bundle-mcp-types.js";
+export type { McpToolCatalog } from "../agents/agent-bundle-mcp-catalog.types.js";
+export type { SessionMcpRuntime } from "../agents/agent-bundle-mcp-types.js";
 export { assignSafeServerNames as assignMcpCatalogSafeServerNames } from "../agents/agent-bundle-mcp-names.js";
 
 /**
@@ -454,8 +613,22 @@ export async function prepareHarnessNativeMcpAppPreview(params: {
   }
   const { buildMcpAppCanvasPayload, fetchMcpAppView } =
     await import("../agents/mcp-ui-resource.js");
+  const { prepareMcpAppFormUpload } = await import("../agents/mcp-form-resource-upload.js");
   const view = await fetchMcpAppView({
     runtime: params.runtime,
+    requesterId: params.runtime.appRequester?.profileId,
+    uploadResources:
+      params.agentId && params.runtime.sessionKey
+        ? await prepareMcpAppFormUpload({
+            runtime: params.runtime,
+            serverName: params.serverName,
+            agentId: params.agentId,
+            sessionKey: params.runtime.sessionKey,
+            assertCurrent: () => {
+              params.runtime.assertOwnerCurrent?.();
+            },
+          })
+        : undefined,
     agentId: params.agentId,
     serverName: params.serverName,
     toolName: params.toolName,
@@ -492,8 +665,7 @@ export async function materializeRequesterScopedMcpToolsForHarnessRun(
     >
   >
 > {
-  const shouldLoad = shouldLoadRequesterScopedMcpHarnessRuntime(params);
-  if (!shouldLoad) {
+  if (!shouldLoadRequesterScopedMcpHarnessRuntime(params)) {
     return undefined;
   }
   const { materializeRequesterScopedMcpToolsForHarnessRunCore: materialize } =
@@ -501,8 +673,8 @@ export async function materializeRequesterScopedMcpToolsForHarnessRun(
   return materialize(params);
 }
 
-export { resolveSandboxContext } from "../agents/sandbox.js";
-export type { SandboxContext, SandboxWorkspaceAccess } from "../agents/sandbox.js";
+export { resolveSandboxContext } from "../agents/sandbox/context.js";
+export type { SandboxContext, SandboxWorkspaceAccess } from "../agents/sandbox/types.js";
 export { splitSandboxBindSpec } from "../agents/sandbox/bind-spec.js";
 export {
   hasSandboxBindContainerPathAliases,
@@ -510,10 +682,12 @@ export {
   resolveWritableSandboxBindHostRoots,
 } from "../agents/sandbox/fs-paths.js";
 export {
-  buildBootstrapContextForFiles,
   resolveBootstrapContextForRun,
   resolveBootstrapFilesForRun,
 } from "../agents/bootstrap-files.js";
+export { buildBootstrapContextForFiles } from "../agents/embedded-agent-helpers/bootstrap.js";
+export { prepareAgentWorkspaceContext } from "../agents/harness/workspace-context.js";
+export { buildAgentWorkspaceInstructionSnapshot } from "../agents/harness/workspace-instructions.js";
 export type { EmbeddedContextFile } from "../agents/embedded-agent-helpers/context-file.js";
 export { isSubagentSessionKey } from "../routing/session-key.js";
 export {
@@ -559,11 +733,7 @@ export {
   isActiveHarnessContextEngine,
   runHarnessContextEngineMaintenance,
 } from "../agents/harness/context-engine-lifecycle.js";
-// Plugin-owned (`ownsCompaction`) compaction safety timeout. Exposed on the
-// agent-harness-runtime surface so plugin harnesses such as Codex bound their
-// own `ContextEngine.compact()` calls with the exact same finite, host-resolved
-// timeout the built-in embedded-agent runner uses — one shared implementation, no
-// copy-pasted watchdog.
+// Plugin-owned compaction uses the embedded runner's host-resolved safety timeout.
 export {
   compactWithSafetyTimeout,
   compactContextEngineWithSafetyTimeout,
@@ -572,11 +742,13 @@ export {
 export {
   estimateRenderedLlmBoundaryTokenPressure,
   formatPrePromptPrecheckLog,
-  PREEMPTIVE_OVERFLOW_ERROR_TEXT,
   shouldPreemptivelyCompactBeforePrompt,
   type LlmBoundaryTokenPressure,
   type PreemptiveCompactionDecision,
 } from "../agents/embedded-agent-runner/run/preemptive-compaction.js";
+/** Kept for shipped plugins; the runner no longer raises this precheck error. */
+export const PREEMPTIVE_OVERFLOW_ERROR_TEXT =
+  "Context overflow: prompt too large for the model (precheck).";
 export { resolveContextEngineOwnerPluginId } from "../context-engine/registry.js";
 export {
   runAgentHarnessAfterToolCallHook,
@@ -585,6 +757,7 @@ export {
 export {
   awaitAgentEndSideEffects,
   runAgentEndSideEffects,
+  runAgentEndSideEffectsAsync,
 } from "../agents/harness/agent-end-side-effects.js";
 export { buildEmbeddedForegroundPromptContext } from "../agents/embedded-agent-runner/run/agent-end-context.js";
 export type { EmbeddedForegroundPromptContext } from "../agents/embedded-agent-runner/run/params.js";
@@ -611,13 +784,7 @@ export {
 export type ToolProgressDetailMode = "explain" | "raw";
 
 /** Infer compact display metadata for one tool invocation from its name and arguments. */
-export function inferToolMetaFromArgs(
-  toolName: string,
-  args: unknown,
-  options?: { detailMode?: ToolProgressDetailMode },
-): string | undefined {
-  return inferToolMetaFromArgsCore(toolName, args, options);
-}
+export { inferToolMetaFromArgsCore as inferToolMetaFromArgs } from "../agents/tool-display.js";
 
 /** Inputs used to classify a finished harness turn with little or no visible assistant output. */
 export type AgentHarnessTerminalOutcomeInput = {
@@ -637,9 +804,6 @@ export type AgentHarnessTerminalOutcomeClassification = NonNullable<
  * Classify terminal harness turns that completed without assistant output that
  * should advance fallback. Deliberate silent replies such as NO_REPLY count as
  * intentional output, while whitespace-only text remains fallback-eligible.
- * This is intentionally SDK-level so plugin harness adapters such as Codex
- * preserve the same OpenClaw-owned fallback signals as the built-in OpenClaw path
- * without re-implementing terminal-result policy.
  */
 export function classifyAgentHarnessTerminalOutcome(
   params: AgentHarnessTerminalOutcomeInput,
@@ -647,7 +811,7 @@ export function classifyAgentHarnessTerminalOutcome(
   if (
     !params.turnCompleted ||
     (params.promptError !== undefined && params.promptError !== null) ||
-    hasVisibleAssistantText(params.assistantTexts)
+    params.assistantTexts.some((text) => text.trim().length > 0)
   ) {
     return undefined;
   }
@@ -660,8 +824,8 @@ export function classifyAgentHarnessTerminalOutcome(
   return "empty";
 }
 
-function hasVisibleAssistantText(assistantTexts: readonly string[]): boolean {
-  return assistantTexts.some((text) => text.trim().length > 0);
-}
-
-export const toolPolicy = Object.freeze({ createToolPolicyMatcher, expandToolGroups });
+export const toolPolicy = Object.freeze({
+  createToolPolicyMatcher,
+  expandToolGroups,
+  filterToolOperations,
+});

@@ -1,4 +1,6 @@
 import {
+  createServer as createHttpServer,
+  request as httpRequest,
   ServerResponse,
   type ClientRequest,
   type IncomingHttpHeaders,
@@ -6,7 +8,10 @@ import {
 } from "node:http";
 import { request as httpsRequest, type Agent as HttpsAgent } from "node:https";
 import { PassThrough, Writable, type Readable } from "node:stream";
-import { toForwardableResponseHeaders } from "./response-headers.js";
+import {
+  sanitizeSecretEgressResponseHeaders,
+  toForwardableResponseHeaders,
+} from "./response-headers.js";
 import {
   createSecretEgressBodyTransform,
   SecretEgressSubstitutionError,
@@ -45,7 +50,7 @@ export function sendHttpRefusal(res: ServerResponse, status = 502, body = REFUSA
   res.end(body);
 }
 
-export function handleUpgradeRequest(
+function handleUpgradeRequest(
   handler: RequestHandler,
   request: IncomingMessage,
   head: Buffer,
@@ -107,7 +112,13 @@ export function handleUpgradeRequest(
   handler(request, response, { stream, stopBuffering });
 }
 
-/** Forwards one authorized HTTPS request, retaining ownership across a WebSocket upgrade. */
+export function createRequestServer(handleRequest: RequestHandler) {
+  return createHttpServer(handleRequest).on("upgrade", (request, _socket, head) =>
+    handleUpgradeRequest(handleRequest, request, head),
+  );
+}
+
+/** Forwards one authorized request, retaining ownership across a WebSocket upgrade. */
 type ForwardRequest = {
   request: IncomingMessage;
   response: ServerResponse;
@@ -117,6 +128,7 @@ type ForwardRequest = {
   host: string;
   substituted: boolean;
   upstreamTlsAgent: HttpsAgent;
+  upstreamHttpAgent?: HttpsAgent;
   isActive: () => boolean;
   ownResource: <T extends Readable | Writable>(resource: T) => T;
   releaseResponse: () => void;
@@ -148,15 +160,16 @@ function sendSecretEgressRequest(
   }
   let refused = false;
   let upgraded = false;
+  const secure = target.protocol === "https:";
   const upstream = forward.ownResource(
-    httpsRequest(
+    (secure ? httpsRequest : httpRequest)(
       {
-        hostname: target.hostname,
-        port: target.port || 443,
+        hostname: secure ? target.hostname : host,
+        port: target.port || (secure ? 443 : 80),
         path: `${target.pathname}${target.search}`,
         method: forward.request.method,
         headers,
-        agent: forward.upstreamTlsAgent,
+        agent: secure ? forward.upstreamTlsAgent : (forward.upstreamHttpAgent ?? false),
       },
       (upstreamResponse) => {
         forward.ownResource(upstreamResponse);
@@ -169,12 +182,16 @@ function sendSecretEgressRequest(
         try {
           forward.response.writeHead(
             statusCode,
-            toForwardableResponseHeaders(upstreamResponse.headers),
+            sanitizeSecretEgressResponseHeaders(
+              toForwardableResponseHeaders(upstreamResponse.headers),
+            ),
           );
+          forward.response.flushHeaders();
         } catch {
           // This callback runs outside any caller's try block; a throw here
           // would exit the Gateway. Keep the failure on this one request.
           refused = true;
+          forward.audit({ kind: "refused", host, substituted, reason: "upstream-error" });
           upstreamResponse.destroy();
           // Node may already have marked 1xx/204/304 heads bodyless, so a
           // refusal body cannot be framed reliably; close those instead.
@@ -185,7 +202,25 @@ function sendSecretEgressRequest(
           }
           return;
         }
-        upstreamResponse.pipe(forward.response);
+        // Only pause for backpressure; write completion does not depend on drain.
+        upstreamResponse.on("data", (chunk: Buffer) => {
+          let paused = false;
+          if (
+            !forward.response.write(chunk, (error) => {
+              if (error) {
+                upstreamResponse.destroy();
+                forward.response.destroy();
+              } else if (paused) {
+                upstreamResponse.resume();
+              }
+            })
+          ) {
+            paused = true;
+            upstreamResponse.pause();
+          }
+        });
+        upstreamResponse.once("end", () => forward.response.end());
+        upstreamResponse.resume();
       },
     ),
   );
@@ -273,9 +308,23 @@ function sendSecretEgressRequest(
     const clientSocket = forward.ownResource(forward.request.socket);
     // The handshake is an HTTP request; subsequent bytes are WebSocket frames,
     // not HTTP bodies. Forward them opaquely, including both parsers' head buffers.
+    try {
+      forward.response.writeHead(
+        101,
+        sanitizeSecretEgressResponseHeaders(toForwardableResponseHeaders(response.headers)),
+      );
+    } catch {
+      refused = true;
+      forward.audit({ kind: "refused", host, substituted, reason: "upstream-error" });
+      upstreamSocket.destroy();
+      bodyTransform.destroy();
+      // A failed 101 write can leave the response bodyless or partly committed.
+      // Closing it also releases the buffered upgrade through its close owner.
+      forward.response.destroy();
+      return;
+    }
     forward.response.off("close", onResponseClose);
     upgraded = true;
-    forward.response.writeHead(101, toForwardableResponseHeaders(response.headers));
     forward.response.end();
     forward.response.detachSocket(clientSocket);
     forward.releaseResponse();
@@ -362,13 +411,6 @@ export function createSecretEgressBodyBudget(): (length: number) => (() => void)
   };
 }
 
-function allocateBufferedRequestBody(length: number): Buffer {
-  if (!Number.isSafeInteger(length) || length < 0 || length > MAX_BUFFERED_REQUEST_BODY_BYTES) {
-    throw new RangeError("Invalid buffered request body length");
-  }
-  return Buffer.allocUnsafeSlow(length);
-}
-
 /** Collect original bytes, then authorize/substitute synchronously at the send boundary. */
 export function forwardSecretEgressRequest(
   forward: Omit<ForwardRequest, "target" | "headers" | "substituted"> & {
@@ -395,21 +437,26 @@ export function forwardSecretEgressRequest(
     clearTimeout(timer);
     releaseBudget?.();
   };
-  const refuse = (reason: SecretEgressRefusalReason, status = 502, message = REFUSAL_BODY) => {
-    if (refused) {
-      return;
-    }
+  const cancel = (drainRequest: boolean) => {
     refused = true;
     if (collector) {
       forward.request.unpipe(collector);
       collector.destroy();
     }
-    forward.request.resume();
+    if (drainRequest) {
+      forward.request.resume();
+    }
     if (upstream) {
       upstream.destroy();
     } else {
       release();
     }
+  };
+  const refuse = (reason: SecretEgressRefusalReason, status = 502, message = REFUSAL_BODY) => {
+    if (refused) {
+      return;
+    }
+    cancel(true);
     // An early refusal need not consume the declared body. Close the incoming
     // message after the reply too, so the registration releases that resource.
     forward.response.once("close", () => forward.request.destroy());
@@ -469,18 +516,7 @@ export function forwardSecretEgressRequest(
     return;
   }
   forward.request.once("error", () => forward.response.destroy());
-  forward.response.once("close", () => {
-    refused = true;
-    if (collector) {
-      forward.request.unpipe(collector);
-      collector.destroy();
-    }
-    if (upstream) {
-      upstream.destroy();
-    } else {
-      release();
-    }
-  });
+  forward.response.once("close", () => cancel(false));
   if (!releaseBudget) {
     refuse(
       "upload-capacity",
@@ -492,7 +528,7 @@ export function forwardSecretEgressRequest(
   try {
     // One exact backing store: chunk count, BufferList nodes and shared slabs
     // cannot amplify retained memory. Every byte is initialized before scanning.
-    body = allocateBufferedRequestBody(length);
+    body = Buffer.allocUnsafeSlow(length);
     let received = 0;
     collector = forward.ownResource(
       new Writable({

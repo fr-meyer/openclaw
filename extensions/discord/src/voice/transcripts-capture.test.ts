@@ -2,6 +2,10 @@ import { createDeferred } from "openclaw/plugin-sdk/extension-shared";
 import { setDiscordTranscriptsVoiceManager } from "./transcripts-source.js";
 import { defineDiscordVoiceTests } from "./voice-test-harness.test-support.js";
 
+// Voice join lazily loads the audio budget reader. Load it during collection so
+// cold worker preparation does not consume the first test's deadline.
+await import("openclaw/plugin-sdk/media-understanding-runtime");
+
 defineDiscordVoiceTests(
   ({
     expect,
@@ -11,7 +15,7 @@ defineDiscordVoiceTests(
     joinVoiceChannelMock,
     entersStateMock,
     createAudioPlayerMock,
-    resolveRealtimeBootstrapContextInstructionsMock,
+    resolveRealtimeVoiceAgentContextInstructionsMock,
     createRealtimeVoiceBridgeSessionMock,
     realtimeSessionMock,
     createManager,
@@ -676,9 +680,16 @@ defineDiscordVoiceTests(
         const realtimeReady = createDeferred<undefined>();
         const pending =
           phase === "bootstrap"
-            ? resolveRealtimeBootstrapContextInstructionsMock
+            ? resolveRealtimeVoiceAgentContextInstructionsMock
             : realtimeSessionMock.connect;
-        pending.mockImplementationOnce(() => realtimeReady.promise);
+        if (phase === "bootstrap") {
+          resolveRealtimeVoiceAgentContextInstructionsMock.mockImplementationOnce(async () => {
+            await realtimeReady.promise;
+            return "Agent context: shared voice agent context.";
+          });
+        } else {
+          realtimeSessionMock.connect.mockImplementationOnce(() => realtimeReady.promise);
+        }
 
         const upgrade = manager.join({ guildId: "g1", channelId: "1001" });
 
@@ -706,9 +717,10 @@ defineDiscordVoiceTests(
 
       await startTranscripts(manager, onUtterance, "notes-1");
       const bootstrapReady = createDeferred<undefined>();
-      resolveRealtimeBootstrapContextInstructionsMock.mockImplementationOnce(
-        () => bootstrapReady.promise,
-      );
+      resolveRealtimeVoiceAgentContextInstructionsMock.mockImplementationOnce(async () => {
+        await bootstrapReady.promise;
+        return "Agent context: shared voice agent context.";
+      });
 
       const upgrade = manager.join({ guildId: "g1", channelId: "1001" });
       await Promise.resolve();

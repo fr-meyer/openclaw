@@ -55,7 +55,7 @@ export function withSearchTimings<T>(
   run: () => Promise<T>,
 ): Promise<T> {
   if (!enabled) {
-    return run();
+    return scopes.exit(run);
   }
   const scope: Scope = {
     emit: sink,

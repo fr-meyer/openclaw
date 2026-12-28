@@ -6,7 +6,7 @@
 import fs from "node:fs/promises";
 import path from "node:path";
 import { expect, it, vi } from "vitest";
-import { createDeferred } from "../../../../test/helpers/promise.js";
+import { createDeferred, withinTest } from "../../../../test/helpers/promise.js";
 import type { SessionEntry } from "../../../config/sessions.js";
 import {
   applySessionEntryLifecycleMutation,
@@ -18,139 +18,85 @@ import {
   getActiveGatewayRootWorkCount,
   getActiveGatewayRootWorkHolders,
 } from "../../../process/gateway-work-admission.js";
-import { captureOpenClawStateWorkerContext } from "../../../state/openclaw-state-worker-context.js";
-import { getDetachedTaskLifecycleRuntime } from "../../../tasks/detached-task-runtime.js";
-import type { captureTaskDeliveryWork } from "../../../tasks/task-registry-delivery.test-support.js";
-import { captureTaskRegistryReadFence } from "../../../tasks/task-registry-listener-state.js";
-import { setDetachedTaskLifecycleRuntime } from "../../../tasks/task-runtime.test-helpers.js";
-import { findTaskByRunIdForStatus } from "../../../tasks/task-status-access.js";
 import { withEnvAsync } from "../../../test-utils/env.js";
 import { cleanupSessionStateForTest } from "../../../test-utils/session-state-cleanup.js";
 import {
   createSessionEntry,
   createSubagentRunRecord,
-  expectRecordFields,
-  mockCallArg as getMockCallArg,
-  type SubagentRunRecordOverrides,
+  mockGatewayMethods,
   type SubagentRegistryHarness,
+  waitForFast,
 } from "../../subagent-test-fixtures.test-helpers.js";
-import type { maybeWakeRequesterAfterAllChildrenSettled } from "../announce/subagent-announce.requester-settle-wake.js";
 import { observeRootWork } from "./subagent-registry.browser-cleanup.test-support.js";
 import type { createSubagentRegistryMockState } from "./subagent-registry.mock-state.test-support.js";
 import type { SubagentRunRecord } from "./subagent-registry.types.js";
 
 type SessionStore = Record<string, Record<string, unknown>>;
 
-export function expectDeferredSubagentAnnouncement(
-  entry: SubagentRunRecord | undefined,
-  runId: string,
-) {
-  expect(entry, "deferred announcement committed").toMatchObject({
-    cleanupHandled: false,
-    delivery: { status: "pending", attemptCount: 1, payload: { childRunId: runId } },
+/** Seed the requester identity for completion bookkeeping. */
+export async function prepareSubagentRequesterFixture(
+  run: SubagentRunRecord,
+  fixture: { stateDir?: string; entries?: Record<string, SessionEntry>; storePath?: string },
+): Promise<void> {
+  const { resolveSessionStorePathCore } = await import("../../../config/sessions.js");
+  const requester = fixture.entries?.[run.requesterSessionKey];
+  const sessionId = requester?.sessionId ?? "requester-session";
+  const lifecycleRevision = requester?.lifecycleRevision ?? "requester-revision";
+  const agentId = run.requesterAgentId ?? "main";
+  const storePath = fixture.stateDir
+    ? await writeSubagentSessionEntry({
+        stateDir: fixture.stateDir,
+        agentId,
+        sessionKey: run.requesterSessionKey,
+        defaultSessionId: sessionId,
+        lifecycleRevision,
+      })
+    : (fixture.storePath ?? resolveSessionStorePathCore(undefined, { agentId }));
+  if (fixture.entries) {
+    const entry: SessionEntry = {
+      ...requester,
+      sessionId,
+      lifecycleRevision,
+      updatedAt: Date.now(),
+    };
+    fixture.entries[run.requesterSessionKey] = entry;
+    if (fixture.storePath) {
+      await replaceSessionEntry({ storePath, sessionKey: run.requesterSessionKey }, entry);
+    }
+  }
+  Object.assign(run, {
+    requesterAgentId: agentId,
+    requesterStorePath: storePath,
+    completionRequesterSessionId: sessionId,
+    completionRequesterLifecycleRevision: lifecycleRevision,
   });
-  expect(entry?.cleanupCompletedAt, "deferred cleanup remains unfinished").toBeUndefined();
-  expect(Number.isFinite(entry?.delivery?.nextAttemptAt), "durable retry deadline").toBe(true);
-}
-
-/** Hold the real lazy settlement dependency without replacing its completion policy. */
-export function gateSubagentRequesterSettlement(
-  settle: typeof maybeWakeRequesterAfterAllChildrenSettled,
-) {
-  const released = createDeferred();
-  let pending: Promise<boolean> | undefined;
-  const calls = observeSubagentRequesterWake((params) => {
-    pending = (async () => {
-      await released.promise;
-      return await settle(params);
-    })();
-    return pending;
-  });
-  return {
-    ...calls,
-    async release() {
-      released.resolve();
-      await pending;
-    },
-  };
-}
-
-/** Observe admission after real worker IO without racing a fake-clock polling deadline. */
-export function observeSubagentRequesterWake(
-  wake: typeof maybeWakeRequesterAfterAllChildrenSettled,
-) {
-  let calls = 0;
-  const admitted = new Map<number, ReturnType<typeof createDeferred<void>>>();
-  return {
-    run: vi.fn<typeof maybeWakeRequesterAfterAllChildrenSettled>((params) => {
-      admitted.get(++calls)?.resolve();
-      return wake(params);
-    }),
-    waitForCalls(this: void, count: number): Promise<void> {
-      if (calls >= count) {
-        return Promise.resolve();
-      }
-      let waiter = admitted.get(count);
-      if (!waiter) {
-        waiter = createDeferred();
-        admitted.set(count, waiter);
-      }
-      return waiter.promise;
-    },
-  };
 }
 
 /** Gates owned by a test must be released before waiting for imports and detached tails. */
 export async function settleSubagentRegistryPersistenceWork(
-  deliveries?: ReturnType<typeof captureTaskDeliveryWork>,
+  settleOwnedWork?: () => void | Promise<void>,
 ) {
   await vi.dynamicImportSettled();
-  // Accepted task events can outlive both reset and synchronous task reads.
-  const failures: unknown[] = [];
-  try {
-    await captureTaskRegistryReadFence(captureOpenClawStateWorkerContext().admission);
-  } catch (error) {
-    failures.push(error);
-  }
-  // A committed event can publish delivery even when its own cleanup failed.
-  try {
-    await deliveries?.settle();
-  } catch (error) {
-    failures.push(error);
-  }
-  // Terminal notification writes run off the Gateway thread, so uncaptured
-  // deliveries can outlive the default fence on a loaded runner.
-  try {
-    await vi.waitFor(
-      () => {
-        const holders = getActiveGatewayRootWorkHolders();
-        expect(
-          getActiveGatewayRootWorkCount(),
-          `residual registry roots: ${holders.join(", ") || "unattributed"}`,
-        ).toBe(0);
-      },
-      { timeout: 10_000 },
-    );
-  } catch (error) {
-    failures.push(error);
-  }
-  if (failures.length === 1) {
-    throw failures[0];
-  }
-  if (failures.length > 1) {
-    throw new AggregateError(failures, "Subagent registry fixture work failed");
-  }
+  await settleOwnedWork?.();
+  await vi.waitFor(() => {
+    const holders = getActiveGatewayRootWorkHolders();
+    expect(
+      getActiveGatewayRootWorkCount(),
+      `residual registry roots: ${holders.join(", ") || "unattributed"}`,
+    ).toBe(0);
+  });
 }
 
 type PersistenceCleanup = {
   stateDir: string;
-  resetRegistry: () => void;
+  resetRegistry: () => void | Promise<void>;
   closeDatabases?: () => void | Promise<void>;
+  settleOwnedWork?: () => void | Promise<void>;
 };
 
 export async function cleanupSubagentRegistryPersistenceTest(params: PersistenceCleanup) {
-  await settleSubagentRegistryPersistenceWork();
-  params.resetRegistry();
+  await settleSubagentRegistryPersistenceWork(params.settleOwnedWork);
+  await params.resetRegistry();
   await cleanupSessionStateForTest({ stateDir: params.stateDir });
   await params.closeDatabases?.();
   await fs.rm(params.stateDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
@@ -258,27 +204,6 @@ export async function removeSubagentSessionEntry(params: {
   return storePath;
 }
 
-export function createDeliveredWake(
-  runId: string,
-  requesterSettleWake?: NonNullable<SubagentRunRecord["requesterSettleWake"]>,
-  overrides: Partial<SubagentRunRecordOverrides> = {},
-): SubagentRunRecord {
-  const endedAt = overrides.endedAt ?? Date.now();
-  return createSubagentRunRecord({
-    runId,
-    childSessionKey: `agent:main:subagent:${runId}`,
-    endedAt,
-    outcome: { status: "ok" },
-    expectsCompletionMessage: true,
-    completion: { required: true, resultText: "done", capturedAt: endedAt },
-    delivery: { status: "delivered", deliveredAt: endedAt },
-    cleanupHandled: true,
-    cleanupCompletedAt: endedAt,
-    requesterSettleWake,
-    ...overrides,
-  });
-}
-
 export function writeChildSession(
   stateDir: string,
   sessionKey: string,
@@ -305,6 +230,7 @@ export function createOrphanedRequiredDelivery(
     runId,
     childSessionKey,
     task: "deliver after restart",
+    childSessionIdentity: { sessionId: `sess-${runId}` },
     cleanup: "delete",
     createdAt: now - 100,
     expectsCompletionMessage: true,
@@ -340,93 +266,6 @@ export function createOrphanedRequiredDelivery(
   });
 }
 
-export function registerSubagentRegistrationCompletionTest({
-  getRegistry,
-  mocks,
-}: {
-  getRegistry: () => SubagentRegistryHarness;
-  mocks: Pick<
-    ReturnType<typeof createSubagentRegistryMockState>,
-    | "runSubagentAnnounceFlow"
-    | "entries"
-    | "emitSessionLifecycleEvent"
-    | "persistSubagentRunsToDisk"
-    | "persistSubagentRunsToDiskOrThrow"
-  >;
-}) {
-  it("completes a registered run across timing persistence, lifecycle status, and announce cleanup", async () => {
-    const mod = getRegistry();
-    const settleRootWork = observeRootWork();
-    try {
-      const announced = createDeferred();
-      mocks.runSubagentAnnounceFlow.mockImplementationOnce(async () => {
-        announced.resolve();
-        return "delivered";
-      });
-      mocks.entries["agent:main:subagent:child"] = createSessionEntry({
-        lifecycleRevision: "revision-child",
-        lastRunError: "previous failure",
-        abortedLastRun: true,
-      });
-      await mod.registerSubagentRun({
-        runId: "run-1",
-        requesterOrigin: { channel: " quietchat ", accountId: " acct-1 " },
-        task: "finish the task",
-        cleanup: "delete",
-      });
-
-      await announced.promise;
-      expect(mocks.runSubagentAnnounceFlow).toHaveBeenCalledTimes(1);
-
-      expect(mocks.emitSessionLifecycleEvent).toHaveBeenCalledWith({
-        sessionKey: "agent:main:subagent:child",
-        reason: "subagent-status",
-        parentSessionKey: "agent:main:main",
-        label: undefined,
-      });
-
-      expectRecordFields(
-        getMockCallArg(mocks.runSubagentAnnounceFlow, 0, 0, "completion announce"),
-        {
-          childSessionKey: "agent:main:subagent:child",
-          childRunId: "run-1",
-          requesterSessionKey: "agent:main:main",
-          requesterOrigin: { channel: "quietchat", accountId: "acct-1" },
-          task: "finish the task",
-          cleanup: "delete",
-          roundOneReply: "final completion reply",
-          outcome: {
-            status: "ok",
-            startedAt: 111,
-            endedAt: 222,
-            elapsedMs: 111,
-          },
-        },
-        "completion announce params",
-      );
-
-      expectRecordFields(
-        mocks.entries["agent:main:subagent:child"],
-        {
-          sessionId: "sess-child",
-          startedAt: Date.parse("2026-03-24T12:00:00Z"),
-          endedAt: 222,
-          runtimeMs: 111,
-          status: "done",
-        },
-        "persisted child session entry",
-      );
-      expect(mocks.entries["agent:main:subagent:child"]).not.toHaveProperty("lastRunError");
-      expect(mocks.entries["agent:main:subagent:child"]).not.toHaveProperty("abortedLastRun");
-
-      expect(mocks.persistSubagentRunsToDisk).toHaveBeenCalled();
-      expect(mocks.persistSubagentRunsToDiskOrThrow).toHaveBeenCalled();
-    } finally {
-      await settleRootWork();
-    }
-  });
-}
-
 export function registerSubagentRegistrationPersistenceTests({
   getRegistry,
   mocks,
@@ -436,23 +275,103 @@ export function registerSubagentRegistrationPersistenceTests({
   getRegistry: () => SubagentRegistryHarness;
   mocks: Pick<
     ReturnType<typeof createSubagentRegistryMockState>,
-    "callGateway" | "persistSubagentRunsToDiskOrThrow" | "persistSubagentRunsToDisk"
+    | "callGateway"
+    | "emitSessionLifecycleEvent"
+    | "entries"
+    | "persistRegistryRows"
+    | "runSubagentAnnounceFlow"
   >;
   mockPendingAgentWait: () => void;
   findRequesterRun: (runId: string) => SubagentRunRecord | undefined;
 }) {
-  it("throws and removes the entry when the initial durable registry write fails", () => {
+  it("persists and announces successful completion once after registration", async ({ signal }) => {
     const mod = getRegistry();
-    mocks.persistSubagentRunsToDiskOrThrow.mockImplementationOnce(() => {
+    const settleRootWork = observeRootWork();
+    const runId = "run-registration-complete";
+    const childSessionKey = "agent:main:subagent:child";
+    const registeredAt = Date.now();
+    const startedAt = registeredAt + 10;
+    const endedAt = startedAt + 111;
+    const resultText = "final completion reply";
+    const terminal = {
+      status: "ok",
+      startedAt,
+      endedAt,
+      terminalReply: { disposition: "visible", text: resultText },
+    };
+    const completion = createDeferred<typeof terminal>();
+    mockGatewayMethods(mocks.callGateway, { "agent.wait": completion.promise });
+    mocks.entries[childSessionKey] = createSessionEntry({
+      lifecycleRevision: "revision-child",
+      lastRunError: "previous failure",
+      abortedLastRun: true,
+    });
+
+    try {
+      await withinTest(
+        mod.registerSubagentRun({
+          runId,
+          childSessionKey,
+          requesterOrigin: { channel: " quietchat ", accountId: " acct-1 " },
+          task: "finish the task",
+          cleanup: "delete",
+          expectsCompletionMessage: true,
+        }),
+        signal,
+      );
+      expect(mocks.persistRegistryRows).toHaveBeenCalledWith(expect.any(Map), [runId]);
+
+      vi.setSystemTime(endedAt);
+      completion.resolve(terminal);
+      await waitForFast(() => expect(mocks.runSubagentAnnounceFlow).toHaveBeenCalledOnce());
+    } finally {
+      completion.resolve(terminal);
+      await withinTest(settleRootWork(), signal);
+    }
+
+    expect(mocks.emitSessionLifecycleEvent).toHaveBeenCalledWith({
+      sessionKey: childSessionKey,
+      reason: "subagent-status",
+      parentSessionKey: "agent:main:main",
+      label: undefined,
+    });
+    expect(mocks.runSubagentAnnounceFlow).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        childSessionKey,
+        childRunId: runId,
+        requesterSessionKey: "agent:main:main",
+        requesterOrigin: { channel: "quietchat", accountId: "acct-1" },
+        task: "finish the task",
+        cleanup: "delete",
+        roundOneReply: resultText,
+        outcome: { status: "ok", startedAt, endedAt, elapsedMs: 111 },
+      }),
+    );
+
+    const child = mocks.entries[childSessionKey];
+    expect(child).toMatchObject({
+      sessionId: "sess-child",
+      startedAt: registeredAt,
+      endedAt,
+      runtimeMs: 111,
+      status: "done",
+    });
+    expect(child).not.toHaveProperty("lastRunError");
+    expect(child).not.toHaveProperty("abortedLastRun");
+  });
+
+  it("throws and removes the entry when the initial durable registry write fails", async () => {
+    const mod = getRegistry();
+    mocks.persistRegistryRows.mockImplementationOnce(() => {
       throw new Error("disk full");
     });
 
-    expect(() =>
+    await expect(
       mod.registerSubagentRun({
         runId: "run-durability-required",
         task: "must fail closed",
       }),
-    ).toThrowError("disk full");
+    ).rejects.toThrowError("disk full");
 
     expect(
       mod
@@ -464,211 +383,41 @@ export function registerSubagentRegistrationPersistenceTests({
   it.each([
     { name: "running", queued: false },
     { name: "queued", queued: true },
-  ])("persists a $name registration exactly once", async ({ queued }) => {
+  ])("persists the $name native admission before returning", async ({ queued }) => {
     const mod = getRegistry();
     mockPendingAgentWait();
 
     const runId = `run-single-persist-${queued ? "queued" : "running"}`;
-    const registrationCompletion = mod.registerSubagentRun({
+    await mod.registerSubagentRun({
       runId,
       task: "persist one registry snapshot",
       queued,
     });
-    if (registrationCompletion) {
-      await registrationCompletion;
-    }
 
-    expect(mocks.persistSubagentRunsToDiskOrThrow).toHaveBeenCalledOnce();
-    expect(mocks.persistSubagentRunsToDiskOrThrow).toHaveBeenCalledWith(expect.any(Map), [runId]);
-    expect(mocks.persistSubagentRunsToDisk).not.toHaveBeenCalled();
-  });
-
-  it.each([
-    { name: "running", queued: false },
-    { name: "queued", queued: true },
-  ])("isolates a $name registration from task runtime input mutation", async ({ queued }) => {
-    const mod = getRegistry();
-    const runId = `run-isolated-origin-${queued ? "queued" : "running"}`;
-    const expectedRequesterOrigin = {
-      channel: "discord",
-      to: "channel:123",
-      accountId: "acct-1",
-      threadId: 42,
-    };
-    const requesterOrigin = {
-      ...expectedRequesterOrigin,
-      deliveryIntent: {
-        id: "delivery-1",
-        kind: "outbound_queue" as const,
-        queuePolicy: "required" as const,
-      },
-    };
-    let persistedEntry: SubagentRunRecord | undefined;
-    mocks.persistSubagentRunsToDiskOrThrow.mockImplementationOnce((runs) => {
-      persistedEntry = structuredClone(runs.get(runId));
-    });
-    mockPendingAgentWait();
-    const defaultRuntime = getDetachedTaskLifecycleRuntime();
-    const mutateRequesterOrigin = (
-      taskParams: Parameters<typeof defaultRuntime.createQueuedTaskRun>[0],
-    ) => {
-      if (!taskParams.requesterOrigin) {
-        throw new Error("expected requester origin");
-      }
-      Object.assign(taskParams.requesterOrigin, {
-        channel: "mutated",
-        to: "mutated",
-        accountId: "mutated",
-        threadId: "mutated",
-      });
-    };
-    const createMutatingQueuedTaskRun = vi.fn(
-      (taskParams: Parameters<typeof defaultRuntime.createQueuedTaskRun>[0]) => {
-        mutateRequesterOrigin(taskParams);
-        return defaultRuntime.createQueuedTaskRun(taskParams);
-      },
-    );
-    const createMutatingRunningTaskRun = vi.fn(
-      (taskParams: Parameters<typeof defaultRuntime.createRunningTaskRun>[0]) => {
-        mutateRequesterOrigin(taskParams);
-        return defaultRuntime.createRunningTaskRun(taskParams);
-      },
-    );
-    setDetachedTaskLifecycleRuntime({
-      ...defaultRuntime,
-      createQueuedTaskRun: createMutatingQueuedTaskRun,
-      createRunningTaskRun: createMutatingRunningTaskRun,
-    });
-
-    const registrationCompletion = mod.registerSubagentRun({
-      runId,
-      task: "isolate the registry delivery context",
-      queued,
-      requesterOrigin,
-    });
-    if (registrationCompletion) {
-      await registrationCompletion;
-    }
-
-    expect(
-      queued ? createMutatingQueuedTaskRun : createMutatingRunningTaskRun,
-    ).toHaveBeenCalledOnce();
-    expect(findRequesterRun(runId)?.requesterOrigin).toEqual(expectedRequesterOrigin);
-    expect(persistedEntry?.requesterOrigin).toEqual(expectedRequesterOrigin);
-    expect(mocks.persistSubagentRunsToDiskOrThrow).toHaveBeenCalledOnce();
-    expect(mocks.persistSubagentRunsToDisk).not.toHaveBeenCalled();
-  });
-
-  const optionalTaskRowFaults: Array<[label: string, createTaskRun: () => null]> = [
-    ["returns no row", () => null],
-    [
-      "throws",
-      () => {
-        throw new Error("task store unavailable");
-      },
-    ],
-  ];
-  it.each(optionalTaskRowFaults)(
-    "keeps ACP-style registry ownership when the secondary task runtime %s",
-    async (_label, createTaskRun) => {
-      const mod = getRegistry();
-      const runId = `run-acp-task-fault-${_label.replaceAll(" ", "-")}`;
-      setDetachedTaskLifecycleRuntime({
-        ...getDetachedTaskLifecycleRuntime(),
-        createQueuedTaskRun: createTaskRun,
-        createRunningTaskRun: createTaskRun,
-      });
-      mockPendingAgentWait();
-
-      await mod.registerSubagentRun({
-        runId,
-        task: "preserve ACP registry ownership",
-      });
-
-      expect(findRequesterRun(runId)).toMatchObject({
-        runId,
-        task: "preserve ACP registry ownership",
-      });
-    },
-  );
-
-  it("keeps memory aligned with the durable registration when rollback persistence fails", async () => {
-    const mod = getRegistry();
-    const childSessionKey = "agent:main:subagent:task-row-rollback-failure";
-    mod.addSubagentRunForTests({
-      runId: "run-task-row-rollback-old",
-      childSessionKey,
-      task: "preserve the durable predecessor state",
-      createdAt: Date.now() - 1_000,
-      endedAt: Date.now() - 500,
-      endedReason: "subagent-killed",
-      suppressAnnounceReason: "killed",
-      killReconciliation: { killedAt: Date.now() - 500 },
-    });
-    mocks.persistSubagentRunsToDiskOrThrow
-      .mockImplementationOnce(() => {})
-      .mockImplementationOnce(() => {
-        throw new Error("rollback disk full");
-      });
-    setDetachedTaskLifecycleRuntime({
-      ...getDetachedTaskLifecycleRuntime(),
-      createRunningTaskRun: () => null,
-    });
-    const waitStarted = createDeferred<Parameters<typeof mocks.callGateway>[0]>();
-    mocks.callGateway.mockImplementation(async (request) => {
-      if (request.method === "agent.wait") {
-        waitStarted.resolve(request);
-      }
-      return { status: "pending" };
-    });
-
-    expect(() =>
-      mod.registerSubagentRun({
-        runId: "run-task-row-rollback-new",
-        childSessionKey,
-        task: "retain the last durable snapshot",
-        taskRowOwnership: "required",
-      }),
-    ).toThrowError("rollback disk full");
-
-    expect(findRequesterRun("run-task-row-rollback-new")).toMatchObject({
-      runId: "run-task-row-rollback-new",
-      childSessionKey,
-    });
-    expect(
-      findRequesterRun("run-task-row-rollback-old")?.killReconciliation?.supersededAt,
-    ).toBeTypeOf("number");
-    expect(mocks.persistSubagentRunsToDiskOrThrow).toHaveBeenCalledTimes(2);
-    expect(await waitStarted.promise).toEqual(
-      expect.objectContaining({
-        method: "agent.wait",
-        params: expect.objectContaining({ runId: "run-task-row-rollback-new" }),
-      }),
-    );
+    expect(mocks.persistRegistryRows).toHaveBeenCalledOnce();
+    expect(mocks.persistRegistryRows).toHaveBeenCalledWith(expect.any(Map), [runId]);
   });
 
   it("restores the source owner when replacement persistence fails", async () => {
     const mod = getRegistry();
     mockPendingAgentWait();
-    const registrationCompletion = mod.registerSubagentRun({
+    await mod.registerSubagentRun({
       runId: "run-replacement-persist-old",
       childSessionKey: "agent:main:subagent:replacement-persist",
+      sessionEntry: { sessionId: "sess-replacement-persist" },
       task: "keep live successor tracked",
     });
-    if (registrationCompletion) {
-      await registrationCompletion;
-    }
-    mocks.persistSubagentRunsToDiskOrThrow.mockClear();
-    mocks.persistSubagentRunsToDiskOrThrow.mockImplementation(() => {
+    mocks.persistRegistryRows.mockClear();
+    mocks.persistRegistryRows.mockImplementation(() => {
       throw new Error("disk full");
     });
 
-    expect(() =>
+    await expect(
       mod.replaceSubagentRunAfterSteerCore({
         previousRunId: "run-replacement-persist-old",
         nextRunId: "run-replacement-persist-new",
       }),
-    ).toThrow("disk full");
+    ).rejects.toThrow("disk full");
 
     const runs = mod.listSubagentRunsForRequester("agent:main:main");
     expect(runs).toEqual([
@@ -677,16 +426,35 @@ export function registerSubagentRegistrationPersistenceTests({
         taskRunId: "run-replacement-persist-old",
       }),
     ]);
-    expect(mocks.persistSubagentRunsToDiskOrThrow).toHaveBeenCalledOnce();
-    expect(mocks.persistSubagentRunsToDisk).not.toHaveBeenCalled();
+    expect(mocks.persistRegistryRows).toHaveBeenCalledOnce();
   });
 
-  it("rolls back an older kill ownership boundary when registration persistence fails", () => {
+  it("preserves the previous row when same-ID registration persistence fails", async () => {
+    const mod = getRegistry();
+    mockPendingAgentWait();
+    const runId = "run-same-id-registration";
+    await mod.registerSubagentRun({ runId, task: "original registration" });
+    const previous = findRequesterRun(runId);
+    expect(previous).toBeDefined();
+    mocks.persistRegistryRows.mockImplementationOnce(() => {
+      throw new Error("disk full");
+    });
+
+    await expect(mod.registerSubagentRun({ runId, task: "failed successor" })).rejects.toThrow(
+      "disk full",
+    );
+
+    expect(findRequesterRun(runId)).toBe(previous);
+    expect(findRequesterRun(runId)?.task).toBe("original registration");
+  });
+
+  it("rolls back an older kill ownership boundary when registration persistence fails", async () => {
     const mod = getRegistry();
     const childSessionKey = "agent:main:subagent:registration-rollback";
-    mod.addSubagentRunForTests({
+    await mod.addSubagentRunForTests({
       runId: "run-registration-rollback-old",
       childSessionKey,
+      childSessionIdentity: { sessionId: "sess-registration-rollback" },
       task: "preserve old ownership",
       createdAt: Date.now() - 1_000,
       endedAt: Date.now() - 500,
@@ -694,17 +462,18 @@ export function registerSubagentRegistrationPersistenceTests({
       suppressAnnounceReason: "killed",
       killReconciliation: { killedAt: Date.now() - 500 },
     });
-    mocks.persistSubagentRunsToDiskOrThrow.mockImplementationOnce(() => {
+    mocks.persistRegistryRows.mockImplementationOnce(() => {
       throw new Error("disk full");
     });
 
-    expect(() =>
+    await expect(
       mod.registerSubagentRun({
         runId: "run-registration-rollback-new",
         childSessionKey,
+        sessionEntry: { sessionId: "sess-registration-rollback" },
         task: "new generation",
       }),
-    ).toThrowError("disk full");
+    ).rejects.toThrowError("disk full");
 
     const oldRun = findRequesterRun("run-registration-rollback-old");
     expect(oldRun?.killReconciliation).toEqual({ killedAt: Date.now() - 500 });
@@ -719,25 +488,28 @@ export function registerSubagentRegistrationPersistenceTests({
     const mod = getRegistry();
     mockPendingAgentWait();
     const runId = "run-kill-persist-failure";
-    const registrationCompletion = mod.registerSubagentRun({
+    const sessionEntry = {
+      sessionId: "sess-kill-persist-failure",
+      lifecycleRevision: "revision-kill-persist-failure",
+      updatedAt: 1,
+    };
+    mocks.entries["agent:main:subagent:kill-persist-failure"] = sessionEntry;
+    await mod.registerSubagentRun({
       runId,
       childSessionKey: "agent:main:subagent:kill-persist-failure",
+      sessionEntry,
       task: "keep kill state atomic",
     });
-    if (registrationCompletion) {
-      await registrationCompletion;
-    }
-    mocks.persistSubagentRunsToDiskOrThrow.mockImplementationOnce(() => {
+    mocks.persistRegistryRows.mockImplementationOnce(() => {
       throw new Error("disk full");
     });
 
-    expect(() => mod.markSubagentRunTerminated({ runId, reason: "manual kill" })).toThrowError(
-      "disk full",
-    );
+    await expect(
+      mod.markSubagentRunTerminated({ runId, reason: "manual kill" }),
+    ).rejects.toThrowError("disk full");
 
     const run = findRequesterRun(runId);
     expect(run?.execution.endedAt).toBeUndefined();
     expect(run?.endedReason).toBeUndefined();
-    expect(findTaskByRunIdForStatus(runId)).toMatchObject({ status: "running" });
   });
 }

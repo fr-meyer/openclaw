@@ -2,13 +2,13 @@ import type { AgentRunTerminalDeliverySnapshot } from "../../agents/agent-run-te
 import type { AgentRunTerminalOutcome } from "../../agents/agent-run-terminal-outcome.js";
 import type { AgentRunTerminalReceipt } from "../../agents/agent-run-terminal-receipt.js";
 import type { AgentRunTerminalReplySnapshot } from "../../agents/agent-run-terminal-reply.types.js";
-import type { ChatAbortControllerEntry } from "../chat-abort.js";
+import type { ModelOutputDeltaKind } from "../../agents/model-run-output-observers.js";
+import type { RpcSourceRef } from "../../sessions/session-controller.rpc-sources.js";
 import type {
   GatewayClient,
   GatewayRequestContext,
   RespondFn,
 } from "../server-methods/shared-types.js";
-import type { AgentTurnExecutionOwner } from "./execution-settlement.types.js";
 
 export type AgentTurnFrame = readonly [
   ok: Parameters<RespondFn>[0],
@@ -16,28 +16,27 @@ export type AgentTurnFrame = readonly [
   error: Parameters<RespondFn>[2],
 ];
 
-type AgentTurnAcceptance = AgentTurnFrame;
-type AgentTurnFinal = AgentTurnFrame;
-
 export type AgentTurnIo = {
-  emitAcceptance: (acceptance: AgentTurnAcceptance, meta?: Parameters<RespondFn>[3]) => void;
-  /** Publishes live producer observation before fresh acceptance. */
-  emitExecutionOwner?: (owner: AgentTurnExecutionOwner) => void;
+  emitAcceptance: (acceptance: AgentTurnFrame, meta?: Parameters<RespondFn>[3]) => void;
   /** Publishes the exact controller before asynchronous runtime preparation. */
-  emitStartOwner?: (runId: string, entry: ChatAbortControllerEntry) => void;
+  emitStartOwner?: (runId: string, entry: RpcSourceRef) => void;
   /** Internal lifecycle observer; public transports do not expose this callback. */
   emitExecutionStarted?: () => void;
-  emitFinal: (final: AgentTurnFinal, meta?: Parameters<RespondFn>[3]) => void;
+  emitModelOutput?: (kind: ModelOutputDeltaKind) => void;
+  emitFinal: (final: AgentTurnFrame, meta?: Parameters<RespondFn>[3]) => void;
 };
 
 export type AgentTurnPrincipal = Pick<
   GatewayClient,
   | "authenticatedUserId"
   | "authenticatedUserProfile"
+  | "authPolicy"
   | "connId"
   | "connect"
   | "internal"
   | "isDeviceTokenAuth"
+  | "usesSharedGatewayAuth"
+  | "sharedGatewaySessionGeneration"
 >;
 
 export type AgentTurnContext = Pick<
@@ -47,8 +46,6 @@ export type AgentTurnContext = Pick<
   | "broadcast"
   | "broadcastToConnIds"
   | "cancelRunBoundApprovals"
-  | "chatAbortControllers"
-  | "chatQueuedTurns"
   | "chatRunState"
   | "dedupe"
   | "deps"
@@ -56,6 +53,7 @@ export type AgentTurnContext = Pick<
   | "getSessionEventSubscriberConnIds"
   | "loadGatewayModelCatalog"
   | "loadGatewayModelCatalogSnapshot"
+  | "loadReplyDispatchRuntime"
   | "logGateway"
   | "nodeSendToSession"
   | "removeChatRun"
@@ -65,19 +63,13 @@ export type AgentTurnContext = Pick<
   | "validateAgentRuntimeApprovalAuthority"
 >;
 
-export type AgentJobTerminalSnapshot = {
-  status: "ok" | "error" | "timeout";
-  startedAt?: number;
-  endedAt?: number;
-  error?: string;
-  stopReason?: string;
-  livenessState?: string;
+export type AgentJobTerminalSnapshot = Omit<AgentRunTerminalOutcome, "reason"> & {
   yielded?: boolean;
   pendingError?: boolean;
-  timeoutPhase?: AgentRunTerminalOutcome["timeoutPhase"];
-  providerStarted?: boolean;
   terminalDelivery?: AgentRunTerminalDeliverySnapshot;
   terminalReceipt?: AgentRunTerminalReceipt;
+  /** Final payloads of an `ok` run, from its published result; agent.wait returns them. */
+  payloads?: unknown[];
   terminalReply?: AgentRunTerminalReplySnapshot;
 };
 

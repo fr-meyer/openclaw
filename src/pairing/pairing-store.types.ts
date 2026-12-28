@@ -1,4 +1,3 @@
-// Shared type contracts for pairing challenge and channel binding records.
 import type { ChannelId } from "../channels/plugins/channel-id.types.js";
 import type { ChannelPairingAdapter } from "../channels/plugins/pairing.types.js";
 
@@ -30,6 +29,12 @@ export type RemoveChannelAllowFromStoreEntryForAccount = (params: {
   pairingAdapter?: ChannelPairingAdapter;
 }) => Promise<{ changed: boolean; allowFrom: string[] }>;
 
+export type PairingRequestUpsertResult = {
+  code: string;
+  created: boolean;
+  refused?: "queue-full";
+};
+
 /** Creates or reuses a pending pairing request for one channel account. */
 export type UpsertChannelPairingRequestForAccount = (params: {
   channel: PairingChannel;
@@ -38,4 +43,4 @@ export type UpsertChannelPairingRequestForAccount = (params: {
   meta?: Record<string, string | undefined | null>;
   env?: NodeJS.ProcessEnv;
   pairingAdapter?: ChannelPairingAdapter;
-}) => Promise<{ code: string; created: boolean }>;
+}) => Promise<PairingRequestUpsertResult>;

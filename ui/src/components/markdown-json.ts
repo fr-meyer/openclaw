@@ -1,8 +1,8 @@
 import { createScanner, parseTree, type Node, type ParseError } from "jsonc-parser";
+import { escapeHtml } from "../../../src/shared/html-escape.js";
 import { t } from "../i18n/index.ts";
 import { registerCodeBlocksEnglish } from "../i18n/locales/en-code-blocks.ts";
 import { MARKDOWN_PARSE_LIMIT } from "./markdown-render-options.ts";
-import { escapeMarkdownHtml } from "./markdown-text.ts";
 
 registerCodeBlocksEnglish();
 
@@ -13,9 +13,9 @@ const MAX_JSON_TOKENS = 4_000;
 
 export type MarkdownJson = { text: string; root?: Node };
 
-export function parseMarkdownJson(text: string): MarkdownJson | null {
+export function parseMarkdownJson(text: string, language = ""): MarkdownJson | null {
   // Above the shared parse limit the message renderer already keeps all text literal.
-  if (text.length > MARKDOWN_PARSE_LIMIT) {
+  if (text.length > MARKDOWN_PARSE_LIMIT || (language && language.toLowerCase() !== "json")) {
     return null;
   }
   const trimmed = text.trim();
@@ -56,30 +56,27 @@ export function parseMarkdownJson(text: string): MarkdownJson | null {
   return root && errors.length === 0 ? { text, root } : null;
 }
 
-export function renderMarkdownJsonTree({ text, root }: MarkdownJson): string {
+export function renderMarkdownJsonTree(
+  { text, root }: MarkdownJson,
+  format: "html" | "text" = "html",
+): string {
   if (!root) {
-    return "";
+    return format === "text" ? text : "";
   }
-  const literal = (node: Node) =>
-    escapeMarkdownHtml(text.slice(node.offset, node.offset + node.length));
+  const literal = (node: Node, className: string) => {
+    const source = text.slice(node.offset, node.offset + node.length);
+    return format === "text" ? source : `<span class="${className}">${escapeHtml(source)}</span>`;
+  };
   const renderNode = (node: Node, depth: number, prefix = "", suffix = ""): string => {
     const children = node.children ?? [];
     const type = node.type;
     const array = type === "array";
     if ((type !== "object" && !array) || children.length === 0) {
       const tone = type === "string" || type === "null" ? type : "literal";
-      return `${prefix}<span class="code-block-json-value--${tone}">${literal(node)}</span>${suffix}`;
+      return prefix + literal(node, `code-block-json-value--${tone}`) + suffix;
     }
     const opening = array ? "[" : "{";
     const closing = array ? "]" : "}";
-    const summary = t(
-      array
-        ? children.length === 1
-          ? "chat.codeBlock.jsonArrayItem"
-          : "chat.codeBlock.jsonArrayItems"
-        : "chat.codeBlock.jsonObjectKeys",
-      { count: String(children.length) },
-    );
     const rows = children
       .map((child, index) => {
         const property = child.type === "property";
@@ -89,15 +86,30 @@ export function renderMarkdownJsonTree({ text, root }: MarkdownJson): string {
         if (!value) {
           return "";
         }
-        const label = key ? `<span class="code-block-json-key">${literal(key)}</span>: ` : "";
-        return `<div class="code-block-json-row">${renderNode(value, depth + 1, label, index + 1 < children.length ? "," : "")}</div>`;
+        const label = key ? `${literal(key, "code-block-json-key")}: ` : "";
+        const row = renderNode(value, depth + 1, label, index + 1 < children.length ? "," : "");
+        return format === "text" ? row : `<div class="code-block-json-row">${row}</div>`;
       })
-      .join("");
-    return `<details class="code-block-json-node"${depth < 2 ? " open" : ""}><summary>${prefix}<span class="code-block-json-node-opening">${opening}</span><span class="code-block-json-node-summary">${escapeMarkdownHtml(summary)}${suffix}</span></summary><div class="code-block-json-children">${rows}</div><span class="code-block-json-bracket">${closing}${suffix}</span></details>`;
+      .join(format === "text" ? "\n" : "");
+    if (format === "text") {
+      return `${prefix}${opening}\n${rows}\n${closing}${suffix}`;
+    }
+    const summary = t(
+      array
+        ? children.length === 1
+          ? "chat.codeBlock.jsonArrayItem"
+          : "chat.codeBlock.jsonArrayItems"
+        : "chat.codeBlock.jsonObjectKeys",
+      { count: String(children.length) },
+    );
+    return `<details class="code-block-json-node"${depth < 2 ? " open" : ""}><summary>${prefix}<span class="code-block-json-node-opening">${opening}</span><span class="code-block-json-node-summary">${escapeHtml(summary)}${suffix}</span></summary><div class="code-block-json-children">${rows}</div><span class="code-block-json-bracket">${closing}${suffix}</span></details>`;
   };
-  return `<div class="code-block-json-tree" data-markdown-key="json-tree">${renderNode(root, 0)}</div>`;
+  const tree = renderNode(root, 0);
+  return format === "text"
+    ? tree
+    : `<div class="code-block-json-tree" data-markdown-key="json-tree">${tree}</div>`;
 }
 
 export function renderMarkdownJsonModes(): string {
-  return `<div class="code-block-json-modes" data-markdown-key="json-modes" role="group" aria-label="${escapeMarkdownHtml(t("chat.codeBlock.jsonView"))}">${(["tree", "raw"] as const).map((mode) => `<button type="button" class="code-block-json-mode" data-json-mode="${mode}" aria-pressed="${mode === "tree"}">${escapeMarkdownHtml(t(mode === "tree" ? "chat.codeBlock.jsonTree" : "chat.codeBlock.jsonRaw"))}</button>`).join("")}</div>`;
+  return `<div class="code-block-json-modes" data-markdown-key="json-modes" role="group" aria-label="${escapeHtml(t("chat.codeBlock.jsonView"))}">${(["tree", "raw"] as const).map((mode) => `<button type="button" class="code-block-json-mode" data-json-mode="${mode}" aria-pressed="${mode === "tree"}">${escapeHtml(t(mode === "tree" ? "chat.codeBlock.jsonTree" : "chat.codeBlock.jsonRaw"))}</button>`).join("")}</div>`;
 }

@@ -1,35 +1,23 @@
 import { AsyncLocalStorage } from "node:async_hooks";
-import type { SessionTranscriptContextVersion } from "../../config/sessions/session-accessor.sqlite-contract.js";
 import type {
-  SessionTranscriptRuntimeTarget,
-  SessionTranscriptWriteScope,
-} from "../../config/sessions/session-accessor.types.js";
+  CommittedCompactionAppend,
+  PreparedCompactionAppend,
+} from "../../config/sessions/session-compaction-persistence.types.js";
 import { resolveGlobalSingleton } from "../../shared/global-singleton.js";
+import { generateSessionEntryId } from "./session-manager-id.js";
 import type { CompactionEntry } from "./session-manager-types.js";
-
-/** Prepared data only; the original runtime owner still authorizes the commit. */
-export type PreparedCompactionAppend = {
-  scope: SessionTranscriptRuntimeTarget &
-    Pick<SessionTranscriptWriteScope, "expectedLifecycleRevision" | "expectedWriterRunId">;
-  event: CompactionEntry;
-  appendIntent?: "active-branch";
-  expectedMutationAt?: number | null;
-  initializeEntry?: boolean;
-};
-
-export type CommittedCompactionAppend = {
-  result: CompactionEntry;
-  before: SessionTranscriptContextVersion;
-  after: SessionTranscriptContextVersion;
-};
 
 export type CompactionAppendPersistence = (
   prepared: PreparedCompactionAppend,
 ) => CommittedCompactionAppend;
 
-type CompactionInvocation = {
+export type CompactionAppendPersistenceAsync = (
+  prepared: PreparedCompactionAppend,
+) => Promise<CommittedCompactionAppend>;
+
+type CompactionInvocation<Persist = CompactionAppendPersistence> = {
   manager: object;
-  persist: CompactionAppendPersistence;
+  persist: Persist;
   active: boolean;
 };
 
@@ -61,4 +49,60 @@ export function getSessionCompactionPersistence(
 ): CompactionAppendPersistence | undefined {
   const current = invocation.getStore();
   return current?.active && current.manager === manager ? current.persist : undefined;
+}
+
+const asyncInvocation = resolveGlobalSingleton(
+  Symbol.for("openclaw.sessionCompactionPersistenceAsync"),
+  () => new AsyncLocalStorage<CompactionInvocation<CompactionAppendPersistenceAsync>>(),
+);
+
+/** Retain accounting authority until this exact manager's awaited append settles. */
+export async function withSessionCompactionPersistenceAsync(
+  manager: object,
+  persist: CompactionAppendPersistenceAsync | undefined,
+  append: () => Promise<string>,
+): Promise<string> {
+  if (!persist) {
+    return await append();
+  }
+  const current = { manager, persist, active: true };
+  try {
+    return await asyncInvocation.run(current, append);
+  } finally {
+    current.active = false;
+  }
+}
+
+export function getSessionCompactionPersistenceAsync(
+  manager: object,
+): CompactionAppendPersistenceAsync | undefined {
+  const current = asyncInvocation.getStore();
+  return current?.active && current.manager === manager ? current.persist : undefined;
+}
+
+/** Both public manager append and transcript-view commit use this canonical envelope. */
+export function createSessionCompactionEntry(
+  parentId: string | null,
+  summary: string,
+  firstKeptEntryId: string,
+  tokensBefore: number,
+  details?: unknown,
+  fromHook?: boolean,
+  metadata?: CompactionEntry["__openclaw"],
+  tokensAfter?: number,
+  id = generateSessionEntryId(),
+): CompactionEntry {
+  return {
+    type: "compaction",
+    id,
+    parentId,
+    timestamp: new Date().toISOString(),
+    summary,
+    firstKeptEntryId,
+    tokensBefore,
+    details,
+    fromHook,
+    ...(tokensAfter !== undefined ? { tokensAfter } : {}),
+    ...(metadata?.runId || metadata?.itemId ? { __openclaw: metadata } : {}),
+  };
 }

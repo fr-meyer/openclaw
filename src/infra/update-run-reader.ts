@@ -1,28 +1,27 @@
-import type { DatabaseSync } from "node:sqlite";
+import fs from "node:fs";
+import { getOpenClawDatabaseMaintenanceScope } from "../state/openclaw-state-db-async-lifecycle.js";
 import type {
   OpenClawStateDatabaseOptions,
   OpenClawStateSchemaReadAdmission,
 } from "../state/openclaw-state-db-contract.js";
+import { createOpenClawStateCurrentWarmReader } from "../state/openclaw-state-db-current-reader.js";
+import { isStatePostgres } from "../state/openclaw-state-db-engine.js";
 import {
-  withExistingOpenClawStateDatabaseArtifactPreservingReadOnly,
-  withExistingOpenClawStateDatabaseArtifactPreservingReadOnlyAsync,
   executeExistingOpenClawStateRead,
   withArtifactPreservingStateReads,
   readCurrentOpenClawStateDatabaseContentVersion,
+  resolveOpenClawStateReadPath,
 } from "../state/openclaw-state-db-readonly.js";
 import { tableExists } from "../state/openclaw-state-db-schema-helpers.js";
 import type { DB } from "../state/openclaw-state-db.generated.js";
-import {
-  executeSqliteQuerySync,
-  getNodeSqliteKysely,
-  iterateSqliteQuerySync,
-} from "./kysely-sync.js";
-import { inspectUpdateRunAbandonment } from "./update-run-activity.js";
+import { allowsMaintenanceLiveAuthorityReads } from "../state/openclaw-state-maintenance-context.js";
+import type { OpenClawStateReadOptions } from "../state/openclaw-state-read.types.js";
+import { getNodeSqliteKysely, iterateSqliteQuerySync } from "./kysely-sync.js";
+import { hasVerifiedLiveSqliteOwner } from "./sqlite-live-owner.js";
+import { withUpdateRunRead } from "./update-run-read-admission.js";
 import {
   decodeRun,
-  hasStoredUpdateRecovery,
   readActiveUpdateRun,
-  readLatestUpdateRun,
   readUpdateRunRecord,
   readUpdateRuns,
   type UpdateRunListInput,
@@ -32,13 +31,12 @@ import {
   type UpdateFetchFailure,
   type UpdateRunRecord,
 } from "./update-run-record.js";
-import { ABANDONED_UPDATE_RUN_MS } from "./update-run-timeouts.js";
 
 export function getUpdateRun(
   runId: string,
   options: OpenClawStateDatabaseOptions = {},
 ): UpdateRunRecord | undefined {
-  return withExistingOpenClawStateDatabaseArtifactPreservingReadOnly(
+  return withUpdateRunRead(
     ({ db }) => (tableExists(db, "update_runs") ? readUpdateRunRecord(db, runId) : undefined),
     options,
   );
@@ -47,10 +45,7 @@ export function getUpdateRun(
 export function findActiveUpdateRun(
   options: OpenClawStateDatabaseOptions = {},
 ): UpdateRunRecord | undefined {
-  return withExistingOpenClawStateDatabaseArtifactPreservingReadOnly(
-    ({ db }) => readActiveUpdateRun(db),
-    options,
-  );
+  return withUpdateRunRead(({ db }) => readActiveUpdateRun(db), options);
 }
 
 /** Previews and acknowledged abandonment cannot replace failure or completion evidence. */
@@ -59,7 +54,7 @@ export function readUpdateRunResolutionHistory(options: OpenClawStateDatabaseOpt
   outcome?: UpdateRunRecord;
 } {
   return (
-    withExistingOpenClawStateDatabaseArtifactPreservingReadOnly(({ db }) => {
+    withUpdateRunRead(({ db }) => {
       if (!tableExists(db, "update_runs")) {
         return {};
       }
@@ -87,25 +82,45 @@ export async function getUpdateRunAsync(
   runId: string,
   options: OpenClawStateDatabaseOptions = {},
 ): Promise<UpdateRunRecord | undefined> {
-  const reply = await withArtifactPreservingStateReads(() =>
-    executeExistingOpenClawStateRead(options, { type: "updateRuns.get", runId }),
+  return await withArtifactPreservingStateReads(() =>
+    readUpdateRunAsync(runId, options, { preferIndependentWarmRead: true }),
+  );
+}
+
+/** The active updater already writes this ledger, so SQLite sidecars need no private copy.
+ * Canonical state closure drains the retained worker before database replacement.
+ */
+export function getUpdateRunForProgressAsync(
+  runId: string,
+  options: OpenClawStateDatabaseOptions = {},
+  signal?: AbortSignal,
+): Promise<UpdateRunRecord | undefined> {
+  return readUpdateRunAsync(runId, options, { live: true, signal });
+}
+
+async function readUpdateRunAsync(
+  runId: string,
+  options: OpenClawStateDatabaseOptions,
+  readOptions: OpenClawStateReadOptions,
+): Promise<UpdateRunRecord | undefined> {
+  const reply = await executeExistingOpenClawStateRead(
+    options,
+    { type: "updateRuns.get", runId },
+    readOptions,
   );
   if (!reply) {
     return undefined;
-  }
-  if (!reply.ok || reply.type !== "updateRuns.get") {
-    throw new Error("Unexpected update run lookup result");
   }
   return reply.run;
 }
 
 export function listUpdateRuns(
   input: UpdateRunListInput = {},
-  options: OpenClawStateDatabaseOptions = {},
+  options: OpenClawStateDatabaseOptions & { allowNativeRead?: true } = {},
   openStateSchemaReadAdmission?: OpenClawStateSchemaReadAdmission,
 ): UpdateRunRecord[] {
   return (
-    withExistingOpenClawStateDatabaseArtifactPreservingReadOnly(
+    withUpdateRunRead(
       ({ db }) => readUpdateRuns(db, input),
       options,
       openStateSchemaReadAdmission,
@@ -113,59 +128,110 @@ export function listUpdateRuns(
   );
 }
 
-/** Reuse decoded rows only after a fresh observation of every authoritative source byte.
+/** Read current rows on an independent warm owner, natively once Doctor admitted live
+ * reads or a verified live owner holds the WAL family, else preserve every source byte.
+ * Admission runs on every native service query: a live writer must never force a copy.
  * The caller still evaluates admission on every invocation; no grant is cached.
- * This closure owns only rows, never a native handle, child, or temporary snapshot.
  */
 export function createUpdateRunAdmissionReader(
   input: UpdateRunListInput,
   options: OpenClawStateDatabaseOptions,
   openStateSchemaReadAdmission: OpenClawStateSchemaReadAdmission,
 ): () => UpdateRunRecord[] {
-  const query = { ...input };
+  const readWarm = createOpenClawStateCurrentWarmReader(
+    ({ db }) => readUpdateRuns(db, input),
+    options,
+    openStateSchemaReadAdmission,
+  );
   let previous: { version: string; runs: UpdateRunRecord[] } | undefined;
   return () => {
+    // PostgreSQL ledger writes do not change the SQLite anchor's content fingerprint.
+    if (isStatePostgres()) {
+      previous = undefined;
+      return listUpdateRuns(input, options, openStateSchemaReadAdmission);
+    }
+    const warm = readWarm();
+    if (warm.available) {
+      previous = undefined;
+      return warm.value;
+    }
+    const pathname = resolveOpenClawStateReadPath(options);
+    const scope = getOpenClawDatabaseMaintenanceScope();
+    if (
+      (scope && allowsMaintenanceLiveAuthorityReads(scope, pathname)) ||
+      (fs.existsSync(`${pathname}-wal`) &&
+        fs.existsSync(`${pathname}-shm`) &&
+        hasVerifiedLiveSqliteOwner(pathname, { unknownOwner: "return-false" }))
+    ) {
+      previous = undefined;
+      return listUpdateRuns(
+        input,
+        { ...options, allowNativeRead: true },
+        openStateSchemaReadAdmission,
+      );
+    }
     const version = readCurrentOpenClawStateDatabaseContentVersion(options);
     if (version !== undefined && previous?.version === version) {
-      return structuredClone(previous.runs);
+      return previous.runs;
     }
     previous = undefined;
-    const runs = listUpdateRuns(query, options, openStateSchemaReadAdmission);
+    const runs = listUpdateRuns(input, options, openStateSchemaReadAdmission);
     if (
       version !== undefined &&
       version === readCurrentOpenClawStateDatabaseContentVersion(options)
     ) {
-      previous = { version, runs: structuredClone(runs) };
+      previous = { version, runs };
     }
     return runs;
   };
 }
 
-/** The fixed two-row status projection reuses the live owner; cold reads prepare one snapshot. */
+/** Keep the fixed status projection in one read-worker snapshot. */
 export async function getUpdateRunStatusAsync(
   options: OpenClawStateDatabaseOptions = {},
 ): Promise<{ activeRun?: UpdateRunRecord; lastRun?: UpdateRunRecord }> {
-  return (
-    (await withExistingOpenClawStateDatabaseArtifactPreservingReadOnlyAsync(
-      ({ db }) => ({ activeRun: readActiveUpdateRun(db), lastRun: readLatestUpdateRun(db) }),
-      options,
-    )) ?? {}
+  return readUpdateRunStatusAsync("updateRuns.status", options);
+}
+
+export async function getUpdateRunHistoryStatusAsync(
+  options: OpenClawStateDatabaseOptions = {},
+  readOptions: Pick<OpenClawStateReadOptions, "current"> = {},
+): Promise<{
+  activeRun?: UpdateRunRecord;
+  lastRun?: UpdateRunRecord;
+  expiredRun?: UpdateRunRecord;
+}> {
+  return readUpdateRunStatusAsync("updateRuns.historyStatus", options, readOptions);
+}
+
+async function readUpdateRunStatusAsync(
+  type: "updateRuns.status" | "updateRuns.historyStatus",
+  options: OpenClawStateDatabaseOptions,
+  readOptions: Pick<OpenClawStateReadOptions, "current"> = {},
+) {
+  const reply = await executeExistingOpenClawStateRead(
+    options,
+    { type },
+    { ...readOptions, preferIndependentWarmRead: true },
   );
+  return reply?.status ?? {};
 }
 
 /** Doctor retains its maintenance owner while the worker reads the private snapshot. */
 export async function listUpdateRunsAsync(
   input: UpdateRunListInput = {},
   options: OpenClawStateDatabaseOptions = {},
+  readOptions: Pick<OpenClawStateReadOptions, "current"> = {},
 ): Promise<UpdateRunRecord[]> {
   const reply = await withArtifactPreservingStateReads(() =>
-    executeExistingOpenClawStateRead(options, { type: "updateRuns.list", input: { ...input } }),
+    executeExistingOpenClawStateRead(
+      options,
+      { type: "updateRuns.list", input: { ...input } },
+      { ...readOptions, preferIndependentWarmRead: true },
+    ),
   );
   if (!reply) {
     return [];
-  }
-  if (!reply.ok || reply.type !== "updateRuns.list") {
-    throw new Error("Unexpected update run list result");
   }
   return reply.runs;
 }
@@ -174,7 +240,7 @@ export async function listUpdateRunsAsync(
 export function getLatestUpdateFetchFailure(
   options: OpenClawStateDatabaseOptions = {},
 ): UpdateFetchFailure | undefined {
-  return withExistingOpenClawStateDatabaseArtifactPreservingReadOnly(({ db }) => {
+  return withUpdateRunRead(({ db }) => {
     if (!tableExists(db, "update_runs")) {
       return undefined;
     }
@@ -233,50 +299,4 @@ export function getLatestUpdateFetchFailure(
     }
     return latestFailure;
   }, options);
-}
-
-export type UpdateRunReconciliationInput = {
-  explicit?: boolean;
-  runIds?: readonly string[];
-  requireAllActive?: boolean;
-  legacyOnly?: boolean;
-};
-export type UpdateRunReconciliationCandidate = {
-  record: UpdateRunRecord;
-  rule: string | undefined;
-};
-
-export function inspectUpdateRunReconciliation(
-  db: DatabaseSync,
-  record: UpdateRunRecord,
-  input: UpdateRunReconciliationInput,
-): UpdateRunReconciliationCandidate {
-  return {
-    record,
-    rule: hasStoredUpdateRecovery(db, record.runId)
-      ? undefined
-      : inspectUpdateRunAbandonment(record, input),
-  };
-}
-
-export function readUpdateRunReconciliationCandidates(
-  db: DatabaseSync,
-  input: UpdateRunReconciliationInput,
-): UpdateRunReconciliationCandidate[] {
-  if (!tableExists(db, "update_runs")) {
-    return [];
-  }
-  let query = getNodeSqliteKysely<Pick<DB, "update_runs">>(db)
-    .selectFrom("update_runs")
-    .selectAll()
-    .where("status", "=", "running");
-  if (!input.explicit) {
-    query = query.where("updated_at_ms", "<", Date.now() - ABANDONED_UPDATE_RUN_MS);
-  }
-  if (input.runIds) {
-    query = query.where("run_id", "in", [...input.runIds]);
-  }
-  return executeSqliteQuerySync(db, query.orderBy("run_id")).rows.map((row) =>
-    inspectUpdateRunReconciliation(db, decodeRun(row), input),
-  );
 }

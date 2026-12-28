@@ -43,10 +43,10 @@ export function logSqliteReclamationWorkerOutcome(params: {
   const superseded = params.failure instanceof SqliteReclamationInputsChangedError;
   const level = superseded && !slow ? "debug" : "warn";
   log[level](
-    superseded
-      ? "SQLite reclamation Worker superseded by newer inputs"
-      : slow
-        ? "slow SQLite reclamation Worker operation"
+    slow
+      ? "slow SQLite reclamation Worker operation"
+      : superseded
+        ? "SQLite reclamation Worker superseded by newer inputs"
         : "SQLite reclamation Worker failed",
     {
       pid: process.pid,

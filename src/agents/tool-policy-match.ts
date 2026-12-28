@@ -1,10 +1,10 @@
+import { TOOL_NAME_SEPARATOR } from "./agent-bundle-mcp-names.js";
+import { compileGlobPatterns, matchesAnyGlobPattern } from "./glob-pattern.js";
+import type { SandboxToolPolicy } from "./sandbox/types.js";
 /**
  * Runtime matcher for sandbox tool policies. Deny patterns always win, then
  * an empty allow list means "allow everything not denied".
  */
-import { TOOL_NAME_SEPARATOR } from "./agent-bundle-mcp-names.js";
-import { compileGlobPatterns, matchesAnyGlobPattern } from "./glob-pattern.js";
-import type { SandboxToolPolicy } from "./sandbox/types.js";
 import {
   expandToolGroups,
   normalizeToolPolicyName,
@@ -55,13 +55,30 @@ export function createToolPolicyMatcher(
   });
   return (name: string) => {
     const normalized = normalizeToolPolicyName(name);
-    if (matchesAnyGlobPattern(normalized, deny)) {
+    // Shipped wildcard policies (for example tool_*) also govern the renamed dispatcher.
+    const legacyDispatcher = normalized === "dispatch_action";
+    if (
+      matchesAnyGlobPattern(normalized, deny) ||
+      (legacyDispatcher && matchesAnyGlobPattern("tool_call", deny))
+    ) {
       return false;
     }
     if (allow.length === 0) {
       return true;
     }
-    if (matchesAnyGlobPattern(normalized, allow)) {
+    if (
+      matchesAnyGlobPattern(normalized, allow) ||
+      (legacyDispatcher && matchesAnyGlobPattern("tool_call", allow))
+    ) {
+      return true;
+    }
+    // Code Mode shipped whole skill reads under the ordinary read grant.
+    // The separately named tool keeps that grant; explicit denials still win.
+    if (
+      normalized === "skills_read" &&
+      matchesAnyGlobPattern("read", allow) &&
+      !matchesAnyGlobPattern("read", deny)
+    ) {
       return true;
     }
     // Runtime policy historically treats `write` as covering `apply_patch`.
@@ -69,7 +86,8 @@ export function createToolPolicyMatcher(
     if (
       writeAllowsApplyPatch &&
       normalized === "apply_patch" &&
-      matchesAnyGlobPattern("write", allow)
+      matchesAnyGlobPattern("write", allow) &&
+      !matchesAnyGlobPattern("write", deny)
     ) {
       return true;
     }
@@ -77,18 +95,17 @@ export function createToolPolicyMatcher(
   };
 }
 
-/** Return whether one tool name is allowed by a single sandbox policy. */
 export function isToolAllowedByPolicyName(name: string, policy?: SandboxToolPolicy): boolean {
-  if (!policy) {
-    return true;
-  }
   return createToolPolicyMatcher(policy)(name);
 }
 
 /** Runtime caps deny empty lists and preserve every independently merged restriction. */
-export function createRuntimeToolMatcher(toolsAllow?: string[], writeAllowsApplyPatch = true) {
+export function createRuntimeToolMatcher(
+  toolsAllow?: readonly string[],
+  writeAllowsApplyPatch = true,
+) {
   const matchers = (
-    toolsAllow === undefined ? [] : (readToolAllowlistIntersection(toolsAllow) ?? [toolsAllow])
+    toolsAllow === undefined ? [] : (readToolAllowlistIntersection(toolsAllow) ?? [[...toolsAllow]])
   ).map((allow) =>
     allow.length > 0 ? createToolPolicyMatcher({ allow }, writeAllowsApplyPatch) : () => false,
   );
@@ -96,30 +113,9 @@ export function createRuntimeToolMatcher(toolsAllow?: string[], writeAllowsApply
 }
 
 export function isRuntimeToolAllowed(name: string, toolsAllow?: readonly string[]): boolean {
-  return (
-    toolsAllow === undefined ||
-    (readToolAllowlistIntersection(toolsAllow) ?? [[...toolsAllow]]).every(
-      (allow) => allow.length > 0 && isToolAllowedByPolicyName(name, { allow }),
-    )
-  );
+  return createRuntimeToolMatcher(toolsAllow)(name);
 }
 
-/** Filter runtime tools by policy without rebuilding its patterns for each tool. */
-export function filterToolsByPolicy<TTool extends { name: string }>(
-  tools: TTool[],
-  policy?: SandboxToolPolicy,
-): TTool[] {
-  if (!policy) {
-    return tools;
-  }
-  if (tools.length === 0) {
-    return [];
-  }
-  const matches = createToolPolicyMatcher(policy);
-  return tools.filter((tool) => matches(tool.name));
-}
-
-/** Return whether one tool name is allowed by every active sandbox policy. */
 export function isToolAllowedByPolicies(
   name: string,
   policies: Array<SandboxToolPolicy | undefined>,

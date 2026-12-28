@@ -1,12 +1,28 @@
-// Shared rendering context for the standard and full status reports.
-import type { RenderTableOptions, TableColumn } from "../../../packages/terminal-core/src/table.js";
+import { renderTable, type TableColumn } from "../../../packages/terminal-core/src/table.js";
+import type { HealthSummary } from "../../gateway/health/types.js";
+import { formatDeliveryQueueHealthLine, formatDeliveryQueueHistoryLine } from "../health-format.js";
+import { redactStatusSecrets } from "../status-redaction.js";
 
 type StatusReportContext = {
   lines: string[];
   heading: (text: string) => string;
   width: number;
-  renderTable: (input: RenderTableOptions) => string;
 };
+
+export function appendStatusDeliveryHealth(
+  health: HealthSummary,
+  emitCheck: (label: string, status: "warn") => void,
+  emitDetail: (text: string) => void,
+) {
+  const warning = formatDeliveryQueueHealthLine(health);
+  if (warning) {
+    emitCheck(redactStatusSecrets(warning), "warn");
+  }
+  const history = formatDeliveryQueueHistoryLine(health);
+  if (history) {
+    emitDetail(redactStatusSecrets(history));
+  }
+}
 
 /** Keeps section spacing in one rendering owner. */
 export function appendStatusReportHeading(context: StatusReportContext, title: string) {
@@ -33,7 +49,7 @@ export function appendStatusReportTable(
   trailer?: string | null,
 ) {
   appendStatusReportHeading(context, title);
-  context.lines.push(context.renderTable({ width: context.width, columns, rows }).trimEnd());
+  context.lines.push(renderTable({ width: context.width, columns, rows }).trimEnd());
   if (trailer) {
     context.lines.push(trailer);
   }

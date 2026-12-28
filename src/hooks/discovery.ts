@@ -1,14 +1,15 @@
-// Hook metadata discovery shared by runtime loading and plugin inspection.
 import fs from "node:fs";
 import path from "node:path";
+import { formatErrorStackWithMessage } from "@openclaw/normalization-core/error-coercion";
 import { safeParseJson } from "@openclaw/normalization-core/json-coercion";
 import { asOptionalObjectRecord } from "@openclaw/normalization-core/record-coerce";
 import { normalizeTrimmedStringList } from "@openclaw/normalization-core/string-normalization";
 import { parseFrontmatterBlockResult } from "../../packages/markdown-core/src/frontmatter.js";
 import { MANIFEST_KEY } from "../compat/legacy-names.js";
 import { openRootFileSync, readFileDescriptorBoundedSync } from "../infra/boundary-file-read.js";
+import { INSTALL_TRANSACTION_DIR_PREFIX } from "../infra/install-safe-path.js";
 import { isPathInsideWithRealpath } from "../security/scan-paths.js";
-import { resolveHookInvocationPolicy, resolveHookManifestMetadata } from "./frontmatter.js";
+import { resolveHookManifestMetadata } from "./frontmatter.js";
 import type { Hook, HookEntry, HookSource } from "./types.js";
 
 // Hook descriptors are small metadata. Bounding the pinned descriptor read also
@@ -85,11 +86,14 @@ function loadHookFromDir(
     let handlerPath: string | undefined;
     for (const candidate of handlerCandidates) {
       const candidatePath = path.join(params.hookDir, candidate);
-      const safeCandidatePath = resolveRootFilePath({
-        absolutePath: candidatePath,
-        rootPath: params.hookDir,
-        boundaryLabel: "hook directory",
-      });
+      const safeCandidatePath = withOpenedRootFileSync(
+        {
+          absolutePath: candidatePath,
+          rootPath: params.hookDir,
+          boundaryLabel: "hook directory",
+        },
+        (opened) => opened.path,
+      );
       if (safeCandidatePath) {
         handlerPath = safeCandidatePath;
         break;
@@ -120,10 +124,9 @@ function loadHookFromDir(
       frontmatter,
       invalidMetadata: issues.length > 0,
       metadata: resolveHookManifestMetadata(frontmatter),
-      invocation: resolveHookInvocationPolicy(frontmatter),
     };
   } catch (err) {
-    const message = err instanceof Error ? (err.stack ?? err.message) : String(err);
+    const message = err instanceof Error ? formatErrorStackWithMessage(err) : String(err);
     warn?.(`Failed to load hook from ${params.hookDir}: ${message}`);
     return null;
   }
@@ -184,7 +187,7 @@ export function loadHookEntriesFromDir(
   return (
     rootHooks ??
     fs.readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
-      if (!entry.isDirectory()) {
+      if (!entry.isDirectory() || entry.name.startsWith(INSTALL_TRANSACTION_DIR_PREFIX)) {
         return [];
       }
       return (
@@ -206,6 +209,10 @@ function readRootFileUtf8(
       if (err instanceof RangeError) {
         warn?.(
           `Ignoring oversized hook metadata ${params.absolutePath}: file exceeds the ${params.maxBytes}-byte limit`,
+        );
+      } else {
+        warn?.(
+          `Failed to read hook metadata ${params.absolutePath}; check file permissions and disk health.`,
         );
       }
       return null;
@@ -237,12 +244,4 @@ function withOpenedRootFileSync<T>(
   } finally {
     fs.closeSync(opened.fd);
   }
-}
-
-function resolveRootFilePath(params: {
-  absolutePath: string;
-  rootPath: string;
-  boundaryLabel: string;
-}): string | null {
-  return withOpenedRootFileSync(params, (opened) => opened.path);
 }

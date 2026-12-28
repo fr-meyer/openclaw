@@ -8,34 +8,31 @@ const McpOAuthClientMetadataUrlSchema = z
   .string()
   .url()
   .refine((value) => {
-    const url = new URL(value);
-    return isHttpsUrl(url) && url.pathname !== "/";
+    const url = URL.parse(value);
+    return url !== null && isHttpsUrl(url) && url.pathname !== "/";
   }, "Expected https:// URL with a non-root pathname");
+
+function createMcpSensitiveRecordSchema() {
+  return z
+    .record(
+      z.string(),
+      z.union([z.string().register(sensitive), z.number(), z.boolean()]).register(sensitive),
+    )
+    .optional();
+}
 
 export const McpServerSchema = z
   .object({
     enabled: z.boolean().optional(),
     command: z.string().optional(),
     args: z.array(z.string()).optional(),
-    env: z
-      .record(
-        z.string(),
-        z.union([z.string().register(sensitive), z.number(), z.boolean()]).register(sensitive),
-      )
-      .optional(),
+    env: createMcpSensitiveRecordSchema(),
     cwd: z.string().optional(),
-    /** Explicitly grant this local server the selected agent's managed GitHub identity. */
-    githubIdentity: z.literal("managed").optional(),
     url: HttpUrlSchema.optional(),
     transport: z
       .union([z.literal("stdio"), z.literal("sse"), z.literal("streamable-http")])
       .optional(),
-    headers: z
-      .record(
-        z.string(),
-        z.union([z.string().register(sensitive), z.number(), z.boolean()]).register(sensitive),
-      )
-      .optional(),
+    headers: createMcpSensitiveRecordSchema(),
     connectionTimeoutMs: z.number().finite().positive().optional(),
     requestTimeoutMs: z.number().finite().positive().optional(),
     supportsParallelToolCalls: z.boolean().optional(),
@@ -74,18 +71,6 @@ export const McpServerSchema = z
       .optional(),
   })
   .superRefine((data, ctx) => {
-    if (
-      data.githubIdentity &&
-      (!data.command?.trim() ||
-        (data.transport !== undefined && data.transport !== "stdio") ||
-        data.url)
-    ) {
-      ctx.addIssue({
-        code: z.ZodIssueCode.custom,
-        path: ["githubIdentity"],
-        message: 'githubIdentity "managed" requires a local stdio command without a URL',
-      });
-    }
     // This schema is .catchall(z.unknown()) (open-world server options), so
     // unknown keys survive into this refine; retired aliases are rejected here.
     for (const key of [
@@ -113,12 +98,19 @@ export const McpServerSchema = z
         message: 'Unrecognized key: "default_tools_approval_mode"',
       });
     }
+    if (Object.hasOwn(data, "githubIdentity")) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["githubIdentity"],
+        message: "This release cannot bind a managed GitHub identity to an MCP server.",
+      });
+    }
     if (Object.hasOwn(data, "disabled")) {
       const disabled = Reflect.get(data, "disabled") as unknown;
       const replacement =
         typeof disabled === "boolean"
           ? `"enabled: ${!disabled}" instead, then run "openclaw doctor --fix" to migrate existing config`
-          : 'the canonical "enabled" boolean instead';
+          : 'the "enabled" boolean instead';
       ctx.addIssue({
         code: z.ZodIssueCode.custom,
         message: `unsupported key "disabled"; use ${replacement}`,

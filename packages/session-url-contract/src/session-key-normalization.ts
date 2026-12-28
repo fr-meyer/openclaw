@@ -5,10 +5,18 @@ import {
 } from "@openclaw/normalization-core/string-coerce";
 import { parseAgentSessionKeyParts, type ParsedAgentSessionKey } from "./session-key.js";
 
-// Signal group IDs (#82853) preserve one colon-free segment.
+// Signal group IDs preserve one colon-free segment.
 const SIGNAL_GROUP_ID_PATTERN = /(^|:)signal:group:([^:]+)/gi;
-// Matrix room/event IDs (#75670) preserve the tail, including nested ownership wrappers.
+// Matrix room/event IDs preserve the tail, including nested ownership wrappers.
 const MATRIX_ROOM_KEY_PATTERN = /^(?:(?:agent:[^:]*:)+:*)?matrix:(?:channel|group):/i;
+// A shared DM parent can be a named main key (including persisted custom keys).
+// Explicit channel routes must still match Matrix before preserving the $ event.
+const MATRIX_DM_THREAD_KEY_PATTERN =
+  /^(?:agent:[^:]+:)*(?:[^:]+|(?:matrix:(?:[^:]+:)?)?direct:.+):thread:(\$.+)$/i;
+
+export function matrixDmThreadEventId(sessionKey: string): string | undefined {
+  return MATRIX_DM_THREAD_KEY_PATTERN.exec(sessionKey)?.[1];
+}
 
 function casePreservingPeerSpan(
   channel: string | undefined | null,
@@ -29,6 +37,9 @@ export function requiresFoldedSessionKeyAliasProof(sessionKey: string | undefine
   const raw = normalizeOptionalString(sessionKey);
   if (!raw) {
     return false;
+  }
+  if (matrixDmThreadEventId(raw)) {
+    return true;
   }
   const parts = raw.split(":");
   let bodyStartIndex = 0;
@@ -68,12 +79,6 @@ const NORMALIZED_SESSION_KEY_CACHE_MAX_ENTRIES = 2048;
 const NORMALIZED_SESSION_KEY_CACHE_MAX_LENGTH = 4096;
 const normalizedSessionKeyCache = new Map<string, string>();
 
-function readNormalizedSessionKeyCache(raw: string): string | undefined {
-  return raw.length <= NORMALIZED_SESSION_KEY_CACHE_MAX_LENGTH
-    ? normalizedSessionKeyCache.get(raw)
-    : undefined;
-}
-
 function writeNormalizedSessionKeyCache(raw: string, normalized: string): void {
   if (raw.length > NORMALIZED_SESSION_KEY_CACHE_MAX_LENGTH) {
     return;
@@ -92,9 +97,9 @@ function collectCasePreservedSpans(raw: string): PreservedSpan[] {
   const spans: PreservedSpan[] = [];
   // matchAll clones the global matcher, so separate keys never share a cursor.
   for (const match of raw.matchAll(SIGNAL_GROUP_ID_PATTERN)) {
-    const matched = match[0] ?? "";
+    const matched = match[0];
     const segment = match[2] ?? "";
-    const segStart = (match.index ?? 0) + matched.length - segment.length;
+    const segStart = match.index + matched.length - segment.length;
     // Segment spans match the legacy peerId.trim() behavior exactly.
     spans.push({ start: segStart, end: segStart + segment.length, trim: true });
   }
@@ -127,11 +132,17 @@ export function normalizeSessionKeyPreservingOpaquePeerIds(
   if (!raw) {
     return "";
   }
-  const cached = readNormalizedSessionKeyCache(raw);
+  const cached = normalizedSessionKeyCache.get(raw);
   if (cached !== undefined) {
     return cached;
   }
   const folded = raw.toLowerCase();
+  if (folded.includes(":thread:$")) {
+    const eventId = matrixDmThreadEventId(raw);
+    if (eventId) {
+      return raw.slice(0, -eventId.length).toLowerCase() + eventId;
+    }
+  }
   // Ordinary inventory keys are cheap to fold and would churn the bounded
   // opaque-key cache, repeatedly scanning deleted Map entries during eviction.
   if (!folded.includes("signal:") && !folded.includes("matrix:")) {

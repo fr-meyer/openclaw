@@ -8,6 +8,7 @@ import {
   withGatewayServiceUpdateAuthority,
 } from "./service-update-authority.js";
 import { withSystemdDefinitionMutation } from "./systemd-definition-mutation.js";
+import { nativeExit } from "./systemd-exec.test-support.js";
 import { installSystemdService, stageSystemdService } from "./systemd-install.js";
 
 const native = vi.hoisted(() => ({
@@ -55,13 +56,20 @@ async function createInstallFixture() {
     await fs.mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
     await fs.writeFile(file, contents, { mode: 0o600 });
   }
-  return { env, unit, environment, originals };
+  const installArgs = {
+    env,
+    stdout: new PassThrough(),
+    programArguments: ["/usr/bin/node", "/prefix-b/openclaw/dist/index.js", "gateway"],
+    environment: { SERVICE_VALUE: "candidate" },
+    environmentValueSources: { SERVICE_VALUE: "file" as const },
+  };
+  return { env, unit, environment, originals, installArgs };
 }
 
 it.each([false, true])(
   "retains generated input referenced by a concurrent unit edit (replacement=%s)",
   async (replacement) => {
-    const { env, unit, environment } = await createInstallFixture();
+    const { unit, environment, installArgs } = await createInstallFixture();
     await fs.rm(environment);
     const rename = fs.rename.bind(fs);
     let edited = false;
@@ -78,25 +86,41 @@ it.each([false, true])(
       }
     });
 
-    await expect(
-      stageSystemdService({
-        env,
-        stdout: new PassThrough(),
-        programArguments: ["/usr/bin/node", "/prefix-b/openclaw/dist/index.js", "gateway"],
-        environment: { SERVICE_VALUE: "candidate" },
-        environmentValueSources: { SERVICE_VALUE: "file" },
-      }),
-    ).rejects.toThrow("changed during publication");
+    await expect(stageSystemdService(installArgs)).rejects.toThrow(
+      "Service files changed during installation",
+    );
     expect(await fs.readFile(unit, "utf8")).toContain("# concurrent edit");
     expect(await fs.readFile(unit, "utf8")).toContain(environment);
     expect(await fs.readFile(environment, "utf8")).toContain("SERVICE_VALUE=candidate");
   },
 );
 
+it("activates a repaired unit once when its previous executable exhausted the start limit", async () => {
+  const { installArgs, unit } = await createInstallFixture();
+  let limited = true;
+  let starts = 0;
+  native.active.mockResolvedValue({ ok: true, value: false });
+  native.exec.mockImplementation(async (_env, args) => {
+    if (args[0] === "reset-failed" && args[1] === path.basename(unit)) {
+      limited = false;
+    }
+    if (args[0] === "restart") {
+      starts++;
+      if (limited) {
+        return nativeExit("", "Start request repeated too quickly.", 1);
+      }
+    }
+    return nativeExit(args[0] === "is-enabled" ? "enabled" : "");
+  });
+  await installSystemdService(installArgs);
+  expect(starts).toBe(1);
+  expect(await fs.readFile(unit, "utf8")).toContain("/prefix-b/");
+});
+
 it.each(["success", "failure", "interruption"] as const)(
   "keeps cached candidate inputs until rollback reload confirms restoration (%s)",
   async (reload) => {
-    const { env, unit, environment, originals } = await createInstallFixture();
+    const { unit, environment, originals, installArgs } = await createInstallFixture();
     await fs.rm(environment);
     let cachedUnit = originals.get(unit)!;
     let activationFailed = false;
@@ -130,20 +154,11 @@ it.each(["success", "failure", "interruption"] as const)(
         activationFailed = true;
         return { code: 1, termination: "exit", stdout: "", stderr: "candidate failed" };
       }
-      return {
-        code: 0,
-        termination: "exit",
-        stdout: args[0] === "is-enabled" ? "enabled" : "",
-        stderr: "",
-      };
+      return nativeExit(args[0] === "is-enabled" ? "enabled" : "");
     });
     const installation = installSystemdService({
-      env,
-      stdout: new PassThrough(),
+      ...installArgs,
       warn: (message) => warnings.push(message),
-      programArguments: ["/usr/bin/node", "/prefix-b/openclaw/dist/index.js", "gateway"],
-      environment: { SERVICE_VALUE: "candidate" },
-      environmentValueSources: { SERVICE_VALUE: "file" },
     });
     await expect(installation).rejects.toThrow("candidate failed");
     expect(await fs.readFile(unit, "utf8")).toBe(originals.get(unit));
@@ -173,12 +188,7 @@ it("retries a failed rollback reload before retiring retained generated inputs",
     async (mutation) => {
       await mutation.publish(environment, "SERVICE_VALUE=candidate\n", 0o600);
       await mutation.publish(unit, `[Service]\nEnvironmentFile=${environment}\n`, 0o600);
-      native.exec.mockResolvedValueOnce({
-        code: 1,
-        termination: "exit",
-        stdout: "",
-        stderr: "reload failed",
-      });
+      native.exec.mockResolvedValueOnce(nativeExit("", "reload failed", 1));
       await expect(mutation.restoreAll()).rejects.toThrow("reload was not confirmed");
       expect(await fs.readFile(unit, "utf8")).toBe(originals.get(unit));
       expect(await fs.readFile(environment, "utf8")).toContain("SERVICE_VALUE=candidate");
@@ -204,7 +214,7 @@ it.each([
   { enabled: "enabled", running: true, failure: "definition-read" },
   { enabled: "enabled", running: true, failure: "policy-read" },
 ])("preserves the previous prefix and native policy after $failure ($enabled)", async (prior) => {
-  const { env, unit, originals } = await createInstallFixture();
+  const { unit, originals, installArgs } = await createInstallFixture();
   let enabled = prior.enabled;
   let running = prior.running;
   let failed = false;
@@ -258,14 +268,7 @@ it.each([
         throw new Error("Doctor custody revoked during service preparation");
       }
     },
-    () =>
-      installSystemdService({
-        env,
-        stdout: new PassThrough(),
-        programArguments: ["/usr/bin/node", "/prefix-b/openclaw/dist/index.js", "gateway"],
-        environment: { SERVICE_VALUE: "candidate" },
-        environmentValueSources: { SERVICE_VALUE: "file" },
-      }),
+    () => installSystemdService(installArgs),
     { updateOwned: false, assertRecoveryCurrent: () => {} },
   );
   if (prior.failure === "activation") {
@@ -287,7 +290,7 @@ it.each([
 it.each(["publication", "activation"])(
   "leaves %s interruption recovery to the definition transaction",
   async (failure) => {
-    const { env, unit, environment, originals } = await createInstallFixture();
+    const { unit, environment, originals, installArgs } = await createInstallFixture();
     let current = true;
     const revoke = () => {
       current = false;
@@ -311,11 +314,7 @@ it.each(["publication", "activation"])(
       },
       () =>
         installSystemdService({
-          env,
-          stdout: new PassThrough(),
-          programArguments: ["/usr/bin/node", "/prefix-b/openclaw/dist/index.js", "gateway"],
-          environment: { SERVICE_VALUE: "candidate" },
-          environmentValueSources: { SERVICE_VALUE: "file" },
+          ...installArgs,
           definitionTransaction: {
             assertCurrent: assertGatewayServiceUpdateCurrent,
             beforeWrite: check,
@@ -341,7 +340,41 @@ it.each(["publication", "activation"])(
     expect(await fs.readFile(environment, "utf8")).toContain("SERVICE_VALUE=candidate");
     expect(await fs.readFile(`${unit}.bak`, "utf8")).toBe(originals.get(unit));
     expect(native.exec.mock.calls.map(([, args]) => args[0])).toEqual(
-      failure === "publication" ? [] : ["daemon-reload", "enable", "restart"],
+      failure === "publication" ? [] : ["daemon-reload", "enable", "reset-failed", "restart"],
     );
+  },
+);
+
+it.each([
+  ["stops the replacement", "exit", ["stop", "recovery hook", "start"]],
+  ["cannot stop the replacement", "stop-fails", ["stop"]],
+] as const)(
+  "runs the caller's recovery hook only when rollback %s, before the previous unit starts",
+  async (_name, rollback, expected) => {
+    const { installArgs } = await createInstallFixture();
+    const events: string[] = [];
+    native.active.mockResolvedValue({ ok: true, value: true });
+    native.exec.mockImplementation(async (_env, args) => {
+      if (args[0] === "restart") {
+        return { code: 1, termination: "exit", stdout: "", stderr: "candidate failed" };
+      }
+      if (args[0] === "stop" || args[0] === "start") {
+        events.push(args[0]);
+        if (args[0] === "stop" && rollback === "stop-fails") {
+          return { code: 1, termination: "exit", stdout: "", stderr: "stop timed out" };
+        }
+      }
+      return nativeExit(args[0] === "is-enabled" ? "enabled" : "");
+    });
+
+    await expect(
+      installSystemdService({
+        ...installArgs,
+        beforeRecovery: async () => {
+          events.push("recovery hook");
+        },
+      }),
+    ).rejects.toThrow("candidate failed");
+    expect(events).toEqual(expected);
   },
 );

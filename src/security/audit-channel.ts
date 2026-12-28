@@ -1,9 +1,8 @@
 import { asNullableRecord } from "@openclaw/normalization-core/record-coerce";
 import { normalizeLowercaseStringOrEmpty } from "@openclaw/normalization-core/string-coerce";
-// Audits channel configuration for exposure, auth, and trust risks.
 import { uniqueStrings } from "@openclaw/normalization-core/string-normalization";
 import { AgentSelectionRequiredError } from "../agents/agent-scope-config.js";
-import { resolveChannelAccount } from "../channels/account-resolution.js";
+import { resolveChannelAccount, resolvePluginDmPolicy } from "../channels/account-resolution.js";
 import {
   hasConfiguredUnavailableCredentialStatus,
   hasResolvedCredentialValue,
@@ -11,7 +10,7 @@ import {
 import { parseAccessGroupAllowFromEntry } from "../channels/allow-from.js";
 import { resolveDmAllowAuditState } from "../channels/message-access/dm-allow-state.js";
 import { resolveChannelDefaultAccountId } from "../channels/plugins/helpers.js";
-import type { ChannelPlugin } from "../channels/plugins/types.plugin.js";
+import type { AnyChannelPlugin as ChannelPlugin } from "../channels/plugins/types.plugin.js";
 import type { ChannelId } from "../channels/plugins/types.public.js";
 import { inspectReadOnlyChannelAccount } from "../channels/read-only-account-inspect.js";
 import { isDangerousNameMatchingEnabled } from "../config/dangerous-name-matching.js";
@@ -24,6 +23,9 @@ import {
   type ResolvedAgentRoute,
 } from "../routing/resolve-route.js";
 import { parseSessionDeliveryRoute, resolveLinkedDirectPeerId } from "../routing/session-key.js";
+import { dedupeByKey } from "../shared/dedupe-by-key.js";
+import type { OpenInboundPolicy } from "./audit-open-inbound.js";
+import { collectMutableToolsBySenderFindings } from "./audit-tools-by-sender.js";
 import type { SecurityAuditFinding } from "./audit.types.js";
 
 type DmPrincipalRoute = {
@@ -31,26 +33,6 @@ type DmPrincipalRoute = {
   logicalPrincipalKey: string;
   bucketKey: string;
 };
-
-function dedupeFindings(findings: SecurityAuditFinding[]): SecurityAuditFinding[] {
-  const seen = new Set<string>();
-  const out: SecurityAuditFinding[] = [];
-  for (const finding of findings) {
-    const key = [
-      finding.checkId,
-      finding.severity,
-      finding.title,
-      finding.detail ?? "",
-      finding.remediation ?? "",
-    ].join("\n");
-    if (seen.has(key)) {
-      continue;
-    }
-    seen.add(key);
-    out.push(finding);
-  }
-  return out;
-}
 
 function hasExplicitProviderAccountConfig(
   cfg: OpenClawConfig,
@@ -68,24 +50,14 @@ function hasExplicitProviderAccountConfig(
   return Object.hasOwn(accounts, accountId);
 }
 
-function formatChannelAccountNote(params: {
-  orderedAccountIds: string[];
-  hasExplicitAccountPath: boolean;
-  accountId: string;
-}): string {
-  return params.orderedAccountIds.length > 1 || params.hasExplicitAccountPath
-    ? ` (account: ${params.accountId})`
-    : "";
-}
-
-/** Collect channel-specific security findings across active channel plugins/accounts. */
-export async function collectChannelSecurityFindingsCore(params: {
+export async function collectChannelSecurityAuditCore(params: {
   cfg: OpenClawConfig;
   sourceConfig?: OpenClawConfig;
   plugins: ChannelPlugin[];
   mode?: "audit" | "doctor";
-}): Promise<SecurityAuditFinding[]> {
+}): Promise<{ findings: SecurityAuditFinding[]; openInboundPolicies: OpenInboundPolicy[] }> {
   const findings: SecurityAuditFinding[] = [];
+  const openInboundPolicies: OpenInboundPolicy[] = [];
   const principalRoutes: DmPrincipalRoute[] = [];
   const sourceConfig = params.sourceConfig ?? params.cfg;
   const includeAuditOnly = params.mode !== "doctor";
@@ -187,49 +159,34 @@ export async function collectChannelSecurityFindingsCore(params: {
     const account = useSourceUnavailableAccount ? sourceInspectedAccount : resolvedAccount;
     const selectedInspection = useSourceUnavailableAccount ? sourceInspection : resolvedInspection;
     const accountRecord = asNullableRecord(account);
-    let enabled =
-      typeof selectedInspection?.enabled === "boolean"
-        ? selectedInspection.enabled
-        : typeof accountRecord?.enabled === "boolean"
-          ? accountRecord.enabled
-          : true;
-    if (
-      typeof selectedInspection?.enabled !== "boolean" &&
-      typeof accountRecord?.enabled !== "boolean" &&
-      plugin.config.isEnabled
-    ) {
+    const accountFlags = { enabled: true, configured: true };
+    // Preserve synchronous enabled evaluation and await only the configured hook.
+    for (const field of ["enabled", "configured"] as const) {
+      const inspected = selectedInspection?.[field];
+      if (typeof inspected === "boolean") {
+        accountFlags[field] = inspected;
+        continue;
+      }
+      const stored = accountRecord?.[field];
+      if (typeof stored === "boolean") {
+        accountFlags[field] = stored;
+        continue;
+      }
       try {
-        enabled = plugin.config.isEnabled(account, params.cfg);
+        if (field === "enabled" && plugin.config.isEnabled) {
+          accountFlags.enabled = plugin.config.isEnabled(account, params.cfg);
+        } else if (field === "configured" && plugin.config.isConfigured) {
+          accountFlags.configured = await plugin.config.isConfigured(account, params.cfg);
+        }
       } catch (error) {
-        enabled = false;
+        accountFlags[field] = false;
         diagnostics.push(
-          `${plugin.id}:${accountId}: failed to evaluate enabled state (${formatErrorMessage(error)}).`,
+          `${plugin.id}:${accountId}: failed to evaluate ${field} state (${formatErrorMessage(error)}).`,
         );
       }
     }
 
-    let configured =
-      typeof selectedInspection?.configured === "boolean"
-        ? selectedInspection.configured
-        : typeof accountRecord?.configured === "boolean"
-          ? accountRecord.configured
-          : true;
-    if (
-      typeof selectedInspection?.configured !== "boolean" &&
-      typeof accountRecord?.configured !== "boolean" &&
-      plugin.config.isConfigured
-    ) {
-      try {
-        configured = await plugin.config.isConfigured(account, params.cfg);
-      } catch (error) {
-        configured = false;
-        diagnostics.push(
-          `${plugin.id}:${accountId}: failed to evaluate configured state (${formatErrorMessage(error)}).`,
-        );
-      }
-    }
-
-    return { account, enabled, configured, diagnostics };
+    return { account, ...accountFlags, diagnostics };
   };
 
   const warnDmPolicy = async (input: {
@@ -262,7 +219,7 @@ export async function collectChannelSecurityFindingsCore(params: {
         severity: "critical",
         title: `${input.label} DMs are open`,
         detail: `${policyPath}="open" allows anyone to DM the bot.`,
-        remediation: `Use pairing/allowlist; if you really need open DMs, ensure ${allowFromKey} includes "*".`,
+        remediation: `Use pairing/allowlist; if you really need open DMs, check that ${allowFromKey} includes "*".`,
       });
       if (!hasWildcard) {
         findings.push({
@@ -325,29 +282,51 @@ export async function collectChannelSecurityFindingsCore(params: {
           title: `[secrets] ${plugin.meta.label ?? plugin.id} account could not be fully resolved`,
           detail: diagnostic,
           remediation:
-            "Ensure referenced secrets are available in this shell or run with a running gateway snapshot so security audit can inspect the full channel configuration.",
+            "Make the referenced secrets available in this shell or run with a running gateway snapshot so security audit can inspect the full channel configuration.",
         });
       }
-      if (!enabled) {
-        continue;
-      }
-      if (!configured) {
+      if (!enabled || !configured) {
         continue;
       }
 
-      const accountNote = formatChannelAccountNote({
-        orderedAccountIds,
-        hasExplicitAccountPath,
-        accountId,
-      });
-      const accountConfig = (account as { config?: Record<string, unknown> } | null | undefined)
-        ?.config;
-      const dmPolicy = plugin.security.resolveDmPolicy?.({
+      const accountNote =
+        orderedAccountIds.length > 1 || hasExplicitAccountPath ? ` (account: ${accountId})` : "";
+      const accountPath = hasExplicitAccountPath
+        ? `channels.${plugin.id}.accounts.${accountId}`
+        : `channels.${plugin.id}`;
+      const openGroup = includeAuditOnly
+        ? plugin.security.resolveOpenGroupAccess?.({ cfg: params.cfg, accountId, account })
+        : null;
+      if (openGroup) {
+        openInboundPolicies.push({ path: accountPath, kind: "group", resolved: true });
+        findings.push({
+          checkId: `channels.${plugin.id}.group.open`,
+          severity: "warn",
+          title: `${plugin.meta.label ?? plugin.id} group sender access is open${accountNote}`,
+          detail: `${accountPath}: ${openGroup.detail}`,
+          remediation: openGroup.remediation,
+        });
+      }
+      const accountConfig =
+        (account as { config?: Record<string, unknown> } | null | undefined)?.config ??
+        asNullableRecord(account);
+      const dmPolicy = await resolvePluginDmPolicy({
+        plugin,
         cfg: params.cfg,
         accountId,
         account,
       });
       const nameMatchingEnabled = isDangerousNameMatchingEnabled(accountConfig);
+      findings.push(
+        ...collectMutableToolsBySenderFindings({
+          value: accountConfig,
+          path: hasExplicitAccountPath
+            ? `channels.${plugin.id}.accounts.${accountId}`
+            : `channels.${plugin.id}`,
+          checkId: `channels.${plugin.id}.toolsBySender.mutable_entries`,
+          title: `${plugin.meta.label ?? plugin.id} toolsBySender uses mutable sender keys${accountNote}`,
+        }),
+      );
       const configuredEntries = (dmPolicy?.allowFrom ?? [])
         .map(String)
         .filter((raw) => raw.trim() !== "*");
@@ -517,8 +496,7 @@ export async function collectChannelSecurityFindingsCore(params: {
             findings.push(warning);
             continue;
           }
-          const message = warning;
-          const trimmed = message.trim();
+          const trimmed = warning.trim();
           if (!trimmed) {
             continue;
           }
@@ -598,5 +576,22 @@ export async function collectChannelSecurityFindingsCore(params: {
     });
   }
 
-  return dedupeFindings(findings);
+  return {
+    findings: dedupeByKey(findings, (finding) =>
+      [
+        finding.checkId,
+        finding.severity,
+        finding.title,
+        finding.detail ?? "",
+        finding.remediation ?? "",
+      ].join("\n"),
+    ),
+    openInboundPolicies,
+  };
+}
+
+export async function collectChannelSecurityFindingsCore(
+  params: Parameters<typeof collectChannelSecurityAuditCore>[0],
+): Promise<SecurityAuditFinding[]> {
+  return (await collectChannelSecurityAuditCore(params)).findings;
 }

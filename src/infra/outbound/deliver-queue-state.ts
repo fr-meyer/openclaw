@@ -10,12 +10,13 @@ import { formatErrorMessage } from "../errors.js";
 import { OutboundHandoffRejectedError } from "./deliver-handoff.js";
 import {
   OutboundDeliveryError,
+  OutboundDeliveryQueueStartError,
   type OutboundDeliveryQueuePolicy,
   type OutboundPayloadDeliveryOutcome,
   type PlatformMessageNotDispatchedError,
   type PlatformSendRoute,
 } from "./deliver-types.js";
-import { rejectDurableDelivery, type ConversationDeliveryTarget } from "./delivery-completion.js";
+import { settleDurableDelivery, type ConversationDeliveryTarget } from "./delivery-completion.js";
 import { retireUnsentDelivery } from "./delivery-queue-ack.js";
 import { collectEntrySpoolPaths, releaseSpoolArtifacts } from "./delivery-queue-media-spool.js";
 import {
@@ -31,7 +32,7 @@ import {
   stageDeliveryFailureSettlement,
 } from "./delivery-queue-storage.js";
 import type { DeliveryFailureSettlement, QueuedDelivery } from "./delivery-queue-types.js";
-import { acceptedPreparedOutboundEntries } from "./prepared-batch.js";
+import { preparedOutboundPayloads } from "./prepared-batch.js";
 
 const log = createSubsystemLogger("outbound/deliver");
 
@@ -61,6 +62,8 @@ export function createQueuedDeliveryOwner(
     queueId: params.queueId,
     stateDir: context?.stateDir ?? params.stateDir,
     claimId: params.expectedPlatformSendAttemptId,
+    // Lease cancellation fences unsent work; a concrete receipt retires this
+    // local gate while canonical settlement continues to check the exact claim.
     signal: params.signal,
     get custody() {
       return custody;
@@ -123,19 +126,27 @@ export function createQueuedDeliveryOwner(
       custody = "released";
       return true;
     },
-    fail(record: QueuedDeliveryFailureRecorder, error: string): Promise<void> {
+    fail(
+      record: QueuedDeliveryFailureRecorder,
+      error: string,
+      ambiguousTransportError?: true,
+    ): Promise<void> {
       owner.signal?.throwIfAborted();
       // Internal transitions retain captured state; caller-supplied recorders keep their public arguments.
-      const recordInState =
-        record === failDelivery
-          ? failDelivery
-          : record === failDeliveryAfterPlatformSend
-            ? failDeliveryAfterPlatformSend
-            : record === failDeliveryBeforePlatformSend
-              ? failDeliveryBeforePlatformSend
-              : undefined;
+      const recordInState = [
+        failDelivery,
+        failDeliveryAfterPlatformSend,
+        failDeliveryBeforePlatformSend,
+      ].find((candidate) => candidate === record);
       return recordInState
-        ? recordInState(owner.queueId, error, owner.stateDir, owner.claimId, context)
+        ? recordInState(
+            owner.queueId,
+            error,
+            owner.stateDir,
+            owner.claimId,
+            context,
+            ambiguousTransportError,
+          )
         : record(owner.queueId, error, owner.stateDir, owner.claimId);
     },
     async retire(): Promise<void> {
@@ -232,16 +243,16 @@ export async function rejectQueuedDelivery(
     // The exact claim is now durably unsendable. Recovery resumes only this
     // idempotent completion projection if projection or terminal cleanup fails.
     if (entry.deliveryCompletion) {
-      await rejectDurableDelivery(
+      await settleDurableDelivery(
         entry.deliveryCompletion,
-        rejection.message,
+        { rejectionError: rejection.message },
         owner.stateDir,
         params.deliveryQueueStateContext,
         params.conversationDeliveryTarget,
       );
     }
     const spoolPaths = collectEntrySpoolPaths(
-      acceptedPreparedOutboundEntries(entry.preparedBatch).map((prepared) => prepared.payload),
+      preparedOutboundPayloads(entry.preparedBatch),
       owner.stateDir,
     );
     if (!(await owner.finalizeFailure(entry))) {
@@ -268,18 +279,17 @@ export async function persistQueuedPreSendState(
   const { owner } = params;
   owner.signal?.throwIfAborted();
   try {
-    const route = { replyToId: params.route.replyToId ?? null };
     await markDeliveryPlatformSendAttemptStarted(
       owner.queueId,
       owner.stateDir,
-      route,
+      { replyToId: params.route.replyToId ?? null },
       owner.claimId || undefined,
       context,
     );
     return "marked";
   } catch (markErr: unknown) {
     if (params.queuePolicy === "required") {
-      throw markErr;
+      throw new OutboundDeliveryQueueStartError(formatErrorMessage(markErr), { cause: markErr });
     }
     log.warn(
       `failed to mark queued delivery ${owner.queueId} as platform-send-attempt-started; removing replay intent before best-effort send: ${formatErrorMessage(markErr)}`,
@@ -307,6 +317,7 @@ export async function persistQueuedPostSendState(
     await markDeliveryPlatformOutcomeUnknown(owner.queueId, owner.stateDir, owner.claimId, context);
     return "marked";
   } catch (markErr: unknown) {
+    params.onPostSendMarkerError?.(markErr);
     if (params.preserveBatch) {
       // A bounded batch may still contain identityless later payloads. Its
       // intermediate state must never become a premature success receipt.
@@ -316,7 +327,6 @@ export async function persistQueuedPostSendState(
       );
       return "failed";
     }
-    params.onPostSendMarkerError?.(markErr);
     log.warn(
       `failed to mark queued delivery ${owner.queueId} as platform-outcome-unknown; falling back to direct ack (${params.queuePolicy}): ${formatErrorMessage(markErr)}`,
     );

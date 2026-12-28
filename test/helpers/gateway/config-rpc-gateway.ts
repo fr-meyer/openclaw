@@ -1,39 +1,31 @@
 import fs from "node:fs/promises";
 import path from "node:path";
-import chokidar from "chokidar";
-import { afterAll, afterEach, beforeAll, beforeEach, expect, vi } from "vitest";
+import { isRecord } from "@openclaw/normalization-core/record-coerce";
+import { afterAll, afterEach, beforeAll, beforeEach, expect, vi, type TestContext } from "vitest";
 import { resolveDefaultAgentDir } from "../../../src/agents/agent-scope.js";
-import { prepareHostConfigSnapshot } from "../../../src/config/io.snapshot-preparation.js";
+import * as configFileSource from "../../../src/config/source-file.js";
 import { GatewayClient, GatewayClientRequestError } from "../../../src/gateway/client.js";
 import { invalidateConfigGetResponseCache } from "../../../src/gateway/config-get-response.js";
 import { pruneStaleControlPlaneBuckets } from "../../../src/gateway/control-plane-rate-limit.js";
 import { configRawPayload } from "../../../src/gateway/server.config-patch.test-support.js";
 import { startGatewayServer } from "../../../src/gateway/server.js";
-import {
-  createDiagnosticsTimelineSpanId,
-  emitDiagnosticsTimelineEvent,
-  measureDiagnosticsTimelineSpan,
-  nextDiagnosticsTimelineObservationGeneration,
-} from "../../../src/infra/diagnostics-timeline.js";
 import { resetGatewayRestartStateForInProcessRestart } from "../../../src/infra/restart.js";
-import { resetLogger, setLoggerOverride } from "../../../src/logging/logger.js";
+import { readConfiguredParsedLogTail } from "../../../src/logging/log-tail.js";
+import { flushLogger, resetLogger, setLoggerOverride } from "../../../src/logging/logger.js";
 import { clearPluginMetadataLifecycleCaches } from "../../../src/plugins/plugin-metadata-lifecycle.js";
 import { createDeferredCore } from "../../../src/shared/deferred.js";
 import { deleteTestEnvValue } from "../../../src/test-utils/env.js";
 import { createOpenClawTestState } from "../../../src/test-utils/openclaw-test-state.js";
 import { getFreePort } from "../../../src/test-utils/ports.js";
 import { withTestTimeout } from "../promise.js";
-import { recordQaGatewayPhase, runQaGatewayFixture } from "../qa-gateway-cleanup.js";
+import { runQaGatewayFixture } from "../qa-gateway-cleanup.js";
 
 const GATEWAY_TOKEN = "config-rpc-synthetic-token";
 
 let state: Awaited<ReturnType<typeof createOpenClawTestState>>;
 let server: Awaited<ReturnType<typeof startGatewayServer>> | undefined;
 let client: GatewayClient | undefined;
-let observationGeneration = 0;
-const observedServerGenerations = new WeakMap<object, number>();
 const hotReloadRecovery = vi.fn(() => ({ status: "emitted" as const }));
-const unarmedConfigWatchers: ReturnType<typeof chokidar.watch>[] = [];
 
 type ConfigRpcGatewayOptions = {
   configRelativePath?: string;
@@ -52,21 +44,42 @@ export async function rpcReq<T extends Record<string, unknown>>(
   gatewayClient: GatewayClient,
   method: string,
   params?: unknown,
-  timeoutMs = 10_000,
+  requestLimit: number | { signal: AbortSignal } = 10_000,
 ): Promise<{
   ok: boolean;
   payload?: T;
   error?: { message?: string; code?: string; details?: unknown };
 }> {
+  const options =
+    typeof requestLimit === "number"
+      ? { timeoutMs: requestLimit }
+      : { timeoutMs: null, signal: requestLimit.signal };
   try {
-    return { ok: true, payload: await gatewayClient.request<T>(method, params, { timeoutMs }) };
+    return { ok: true, payload: await gatewayClient.request<T>(method, params, options) };
   } catch (error) {
     if (!(error instanceof GatewayClientRequestError)) {
       throw error;
     }
+    let message = error.message;
+    if (isRecord(error.details) && Object.hasOwn(error.details, "persistedConfig")) {
+      try {
+        await flushLogger();
+        const tail = await readConfiguredParsedLogTail({
+          limit: 8,
+          maxBytes: 64 * 1024,
+          filter: ({ subsystem }) => subsystem === "gateway/reload",
+        });
+        if (tail.lines.length > 0) {
+          message += `\nRecent Gateway reload diagnostics:\n${tail.lines.map((line) => line.message).join("\n")}`;
+        }
+      } catch {
+        // Diagnostic I/O must not replace the config operation's original failure.
+        message += "\nRecent Gateway reload diagnostics could not be read.";
+      }
+    }
     return {
       ok: false,
-      error: { message: error.message, code: error.code, details: error.details },
+      error: { message, code: error.code, details: error.details },
     };
   }
 }
@@ -80,17 +93,15 @@ export function requireConfigObject(value: unknown, label: string): Record<strin
 
 async function startConfigRpcGateway(
   { configRelativePath, watchConfigFiles = true }: ConfigRpcGatewayOptions = {},
-  hook = "beforeEach",
+  recordPhase?: (phase: string) => void,
 ) {
-  const generation = nextDiagnosticsTimelineObservationGeneration();
-  observationGeneration = generation;
-  recordQaGatewayPhase(hook, "config-rpc.start", "begin");
-  recordQaGatewayPhase(hook, "config-rpc.state", "begin");
+  recordPhase?.("state.create");
   state = await createOpenClawTestState({
     label: "config-rpc",
     env: {
       OPENCLAW_GATEWAY_TOKEN: undefined,
       OPENCLAW_GATEWAY_PASSWORD: undefined,
+      OPENCLAW_LOG_LEVEL: undefined,
       OPENCLAW_TEST_MINIMAL_GATEWAY: "0",
       OPENCLAW_SKIP_BROWSER_CONTROL_SERVER: "1",
       OPENCLAW_SKIP_CANVAS_HOST: "1",
@@ -104,62 +115,47 @@ async function startConfigRpcGateway(
       OPENCLAW_BUNDLED_PLUGINS_DIR: path.resolve(import.meta.dirname, "../../../dist/extensions"),
     },
   });
-  recordQaGatewayPhase(hook, "config-rpc.state", "complete");
-  setLoggerOverride({ level: "silent", consoleLevel: "silent" });
+  setLoggerOverride({
+    file: state.path("gateway.log"),
+    level: "info",
+    consoleLevel: "silent",
+  });
   const config = { agents: { entries: { main: {} } } };
   const configPath = configRelativePath ? state.statePath(configRelativePath) : state.configPath;
-  recordQaGatewayPhase(hook, "config-rpc.config-write", "begin");
+  recordPhase?.("config.write");
   if (configRelativePath) {
     await writeJsonFile(configPath, config);
     process.env.OPENCLAW_CONFIG_PATH = configPath;
   } else {
     await state.writeConfig(config);
   }
-  recordQaGatewayPhase(hook, "config-rpc.config-write", "complete");
   if (!watchConfigFiles) {
-    const watch = chokidar.watch;
-    vi.spyOn(chokidar, "watch").mockImplementation((paths, options) => {
-      if ((Array.isArray(paths) ? paths : [paths]).includes(configPath)) {
-        // Keep managed writes and the real read cache active without independent file notifications.
-        const watcher = new chokidar.FSWatcher(options);
-        unarmedConfigWatchers.push(watcher);
-        return watcher;
+    const createConfigFileAdapter = configFileSource.createConfigFileAdapter;
+    vi.spyOn(configFileSource, "createConfigFileAdapter").mockImplementation((options) => {
+      if (options.path !== configPath) {
+        return createConfigFileAdapter(options);
       }
-      return watch(paths, options);
+      // Managed writes and the real read cache remain active without independent notifications.
+      return {
+        start: async () => {},
+        whenSettled: async () => {},
+        observePaths: async () => {},
+        acceptPaths: async () => {},
+        stop: async () => {},
+        status: () => "active" as const,
+      };
     });
   }
   hotReloadRecovery.mockClear();
-  recordQaGatewayPhase(hook, "config-rpc.port", "begin");
+  recordPhase?.("port.allocate");
   const port = await getFreePort();
-  recordQaGatewayPhase(hook, "config-rpc.port", "complete");
-  recordQaGatewayPhase(hook, "config-rpc.server-start", "begin");
-  const startServer = () =>
-    startGatewayServer(port, {
-      auth: { mode: "token", token: GATEWAY_TOKEN },
-      prepareConfigSnapshot: prepareHostConfigSnapshot,
-      controlUiEnabled: false,
-      hotReloadRecovery,
-    });
-  server = await (generation > 0
-    ? measureDiagnosticsTimelineSpan("config-rpc.server-start", startServer, {
-        attributes: { fixtureGeneration: generation },
-        omitErrorMessage: true,
-      })
-    : startServer());
-  if (generation > 0) {
-    try {
-      observedServerGenerations.set(server, generation);
-      emitDiagnosticsTimelineEvent({
-        type: "mark",
-        name: "config-rpc.handle-published",
-        spanId: createDiagnosticsTimelineSpanId(),
-        attributes: { fixtureGeneration: generation, targetGeneration: generation },
-      });
-    } catch {
-      // Handle correlation is optional; do not replace the acquired server or its result.
-    }
-  }
-  recordQaGatewayPhase(hook, "config-rpc.server-start", "complete");
+  recordPhase?.("server.start");
+  server = await startGatewayServer(port, {
+    auth: { mode: "token", token: GATEWAY_TOKEN },
+    controlUiEnabled: false,
+    hotReloadRecovery,
+  });
+  recordPhase?.("client.create");
   const connected = createDeferredCore();
   client = new GatewayClient({
     url: `ws://127.0.0.1:${port}`,
@@ -180,58 +176,61 @@ async function startConfigRpcGateway(
     onClose: (code, reason) => connected.reject(new Error(`closed ${code}: ${reason}`)),
   });
   client.start();
-  recordQaGatewayPhase(hook, "config-rpc.connect", "begin");
+  recordPhase?.("client.connect");
   await withTestTimeout(connected.promise, 10_000, "gateway connect timeout");
-  recordQaGatewayPhase(hook, "config-rpc.connect", "complete");
-  recordQaGatewayPhase(hook, "config-rpc.startup-settled", "begin");
+  recordPhase?.("server.startupSettled");
   await server.startupSettled;
-  recordQaGatewayPhase(hook, "config-rpc.startup-settled", "complete");
-  recordQaGatewayPhase(hook, "config-rpc.start", "complete");
+  recordPhase?.("complete");
 }
 
-async function stopConfigRpcGateway(hook = "afterEach") {
-  const generation = observationGeneration;
-  recordQaGatewayPhase(hook, "config-rpc.stop", "begin");
+async function stopConfigRpcGateway(recordPhase?: (phase: string) => void) {
   // This fixture has no run loop. Retire direct RPC restart timers before
   // teardown and after its owners drain so they cannot reach the next case.
   await runQaGatewayFixture(
-    async () => resetGatewayRestartStateForInProcessRestart(),
     async () => {
-      recordQaGatewayPhase(hook, "config-rpc.client-stop", "begin");
+      recordPhase?.("restart.before");
+      return resetGatewayRestartStateForInProcessRestart();
+    },
+    async () => {
+      recordPhase?.("client.stopAndWait");
       await client?.stopAndWait();
-      recordQaGatewayPhase(hook, "config-rpc.client-stop", "complete");
       client = undefined;
     },
     async () => {
-      recordQaGatewayPhase(hook, "config-rpc.server-close", "begin");
-      const closingServer = server;
-      if (generation > 0) {
-        const targetGeneration = closingServer
-          ? (observedServerGenerations.get(closingServer) ?? 0)
-          : 0;
-        await measureDiagnosticsTimelineSpan(
-          "config-rpc.server-close",
-          () => closingServer?.close(),
-          {
-            attributes: { fixtureGeneration: generation, targetGeneration },
-            omitErrorMessage: true,
-          },
-        );
-      } else {
-        await closingServer?.close();
-      }
-      recordQaGatewayPhase(hook, "config-rpc.server-close", "complete");
+      recordPhase?.("server.close");
+      await server?.close();
       server = undefined;
     },
-    () => Promise.all(unarmedConfigWatchers.splice(0).map((watcher) => watcher.close())),
-    () => resetGatewayRestartStateForInProcessRestart(),
-    () => state?.cleanup(),
-    () => resetLogger(),
-    () => clearPluginMetadataLifecycleCaches(),
-    () => vi.restoreAllMocks(),
-    () => expect(hotReloadRecovery).not.toHaveBeenCalled(),
+    () => {
+      recordPhase?.("restart.after");
+      return resetGatewayRestartStateForInProcessRestart();
+    },
+    () => {
+      recordPhase?.("logger.flush");
+      return flushLogger();
+    },
+    () => {
+      recordPhase?.("state.cleanup");
+      return state?.cleanup();
+    },
+    () => {
+      recordPhase?.("logger.reset");
+      return resetLogger();
+    },
+    () => {
+      recordPhase?.("metadata.clearCaches");
+      return clearPluginMetadataLifecycleCaches();
+    },
+    () => {
+      recordPhase?.("mocks.restore");
+      return vi.restoreAllMocks();
+    },
+    () => {
+      recordPhase?.("recovery.assert");
+      return expect(hotReloadRecovery).not.toHaveBeenCalled();
+    },
   );
-  recordQaGatewayPhase(hook, "config-rpc.stop", "complete");
+  recordPhase?.("complete");
 }
 
 export async function resetTempDir(name: string): Promise<string> {
@@ -267,7 +266,7 @@ export async function sendConfigSet(
   return await rpcReq(requireClient(), "config.set", params, timeoutMs);
 }
 
-export async function getCurrentConfigObject() {
+export async function getCurrentConfigObject(signal?: AbortSignal) {
   const current = await rpcReq<{
     raw?: string | null;
     valid?: boolean;
@@ -275,7 +274,7 @@ export async function getCurrentConfigObject() {
     path?: string;
     config?: Record<string, unknown>;
     sourceConfig?: Record<string, unknown>;
-  }>(requireClient(), "config.get", {});
+  }>(requireClient(), "config.get", {}, signal && { signal });
   expect(current.ok).toBe(true);
   expect(typeof current.payload?.hash).toBe("string");
   expect(typeof current.payload?.path).toBe("string");
@@ -320,59 +319,84 @@ export async function writeUnresolvedAuthProfileTokenRef(missingEnvVar: string) 
 }
 
 export function installConfigWriteGatewayHooks(options: ConfigRpcGatewayOptions = {}) {
-  beforeEach(() => startConfigRpcGateway(options));
+  const phasesByTask = new WeakMap<TestContext["task"], { setup: string; teardown: string }>();
+  beforeEach((context) => {
+    const phases = { setup: "not-started", teardown: "not-started" };
+    phasesByTask.set(context.task, phases);
+    context.onTestFailed(() => {
+      console.error(
+        "[config-rpc-hook-phase]",
+        JSON.stringify({ test: context.task.name, ...phases }),
+      );
+    });
+    return startConfigRpcGateway(options, (phase) => {
+      phases.setup = phase;
+    });
+  });
   beforeEach(() => {
     pruneStaleControlPlaneBuckets(Number.MAX_SAFE_INTEGER);
   });
-  afterEach(() => stopConfigRpcGateway("afterEach"));
+  afterEach((context) => {
+    const phases = phasesByTask.get(context.task);
+    return stopConfigRpcGateway((phase) => {
+      if (phases) {
+        phases.teardown = phase;
+      }
+    });
+  });
 }
 
 export function installSharedConfigWriteGatewayHooks({
-  configRelativePath,
   fixturePaths = [],
-}: {
-  configRelativePath?: string;
+  restoreApplyTimeoutMs,
+  ...options
+}: ConfigRpcGatewayOptions & {
   fixturePaths?: string[];
+  restoreApplyTimeoutMs?: number;
 } = {}) {
-  let original: Awaited<ReturnType<typeof getCurrentConfigObject>>;
-  beforeAll(async () => {
-    await startConfigRpcGateway({ configRelativePath }, "beforeAll");
-    original = await getCurrentConfigObject();
-  });
-  beforeEach(() => {
+  let original: Awaited<ReturnType<typeof getCurrentConfigObject>> | undefined;
+  beforeAll(() => startConfigRpcGateway(options));
+  beforeEach(async ({ signal }) => {
+    original ??= await getCurrentConfigObject(signal);
     pruneStaleControlPlaneBuckets(Number.MAX_SAFE_INTEGER);
     hotReloadRecovery.mockClear();
   });
-  afterEach(() =>
-    runQaGatewayFixture(
+  afterEach(() => {
+    const snapshot = original;
+    return runQaGatewayFixture(
       async () => resetGatewayRestartStateForInProcessRestart(),
       () => vi.restoreAllMocks(),
       async () => {
+        if (!snapshot) {
+          return;
+        }
         // Reset fixture data, then join the real reload owner before the next case.
         // config.set only acknowledges persistence; config.apply also joins application.
-        await restoreConfigFileForTest(original);
+        await restoreConfigFileForTest(snapshot);
         invalidateConfigGetResponseCache();
         const restored = await sendConfigApply(
-          configRawPayload(original.config, await getConfigHash()),
+          configRawPayload(snapshot.config, await getConfigHash()),
+          restoreApplyTimeoutMs,
         );
         expect(restored.ok, restored.error?.message).toBe(true);
       },
       () =>
+        snapshot &&
         Promise.all(
           fixturePaths.map((name) =>
-            fs.rm(path.join(path.dirname(original.path), name), { recursive: true, force: true }),
+            fs.rm(path.join(path.dirname(snapshot.path), name), { recursive: true, force: true }),
           ),
         ),
       () => resetGatewayRestartStateForInProcessRestart(),
       () => expect(hotReloadRecovery).not.toHaveBeenCalled(),
-    ),
-  );
-  afterAll(() => stopConfigRpcGateway("afterAll"));
+    );
+  });
+  afterAll(() => stopConfigRpcGateway());
 }
 
 export function installReadOnlyConfigGatewayHooks() {
   // Authored fixtures exercise RPC reads/rejections without asynchronous file reloads.
-  beforeAll(() => startConfigRpcGateway({ watchConfigFiles: false }, "beforeAll"));
+  beforeAll(() => startConfigRpcGateway({ watchConfigFiles: false }));
   beforeEach(() => {
     resetGatewayRestartStateForInProcessRestart();
     pruneStaleControlPlaneBuckets(Number.MAX_SAFE_INTEGER);
@@ -385,7 +409,7 @@ export function installReadOnlyConfigGatewayHooks() {
       () => expect(hotReloadRecovery).not.toHaveBeenCalled(),
     ),
   );
-  afterAll(() => stopConfigRpcGateway("afterAll"));
+  afterAll(() => stopConfigRpcGateway());
 }
 
 export function configRpcWorkspacePath(name: string) {

@@ -10,20 +10,25 @@ import {
   lstatSync,
   realpathSync,
   readFileSync,
-  readdirSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { isMainThread, parentPort, Worker, workerData } from "node:worker_threads";
+import { Worker } from "node:worker_threads";
 import { parsePkgAndParentSelector, type PackageSelector } from "@pnpm/parse-overrides";
 import pMap from "p-map";
 import semver from "semver";
+import { listSync as listTar } from "tar/raw";
 import { parse as parseYaml } from "yaml";
 import { isRecord } from "../packages/normalization-core/src/record-coerce.ts";
+import { resolveRuntimeToolingEntrypointUrl } from "../src/infra/runtime-process-manifest.ts";
 import { listChangedPathsFromGit, listStagedChangedPaths } from "./changed-lanes.mts";
+import {
+  listManagedNpmLockPackageDirs as listManagedPackageDirs,
+  npmLockPackageDirsForChangedPaths as selectChangedPackageDirs,
+} from "./lib/npm-lock-package-selection.mjs";
 import { pnpmLockfileDocuments, resolveSnapshot } from "./lib/pnpm-lockfile-documents.mjs";
 import { resolveNpmRunner, type NpmRunnerParams } from "./npm-runner.mts";
 
@@ -43,6 +48,24 @@ export type NpmLocalPackageArtifact = {
   integrity: string;
 };
 
+const APPROVED_NPM_ARCHIVE = Object.freeze({
+  name: "npm",
+  version: "12.2.3",
+  spec: "file:./vendor/npm/npm-12.2.3-local-ghsa-g3hv-75wg-m249.tgz",
+  integrity:
+    "sha512-wwVl/dSkcAxwqEyvl+m0PW8cRW9+kP2kW5iUpHpOoReWztJsvMI0tyW22dkvt8YcnJgJgss1hshdOcNVngTX9Q==",
+  sha256: "011eae277f98de740a9601ccc5da1230e70ab48a474763487410d815d231b25d",
+});
+const APPROVED_NPM_RESOLUTION = APPROVED_NPM_ARCHIVE.spec.replace(/^file:\.\//u, "file:");
+const APPROVED_NPM_PACKAGE_KEY = `npm@${APPROVED_NPM_RESOLUTION}`;
+const approvedNpmLockPackages = new WeakSet<UnknownRecord>();
+const verifiedLocalPackageArtifacts = new WeakSet<NpmLocalPackageArtifact[]>();
+
+type LocalArtifactPolicyContext = {
+  localPackageArtifacts: NpmLocalPackageArtifact[];
+  effectiveOverrides: OverrideMap;
+};
+
 type NpmLockOptions = {
   localPackageArtifacts?: NpmLocalPackageArtifact[];
   env?: NodeJS.ProcessEnv;
@@ -59,7 +82,9 @@ const NPM_LOCK_COMMAND_TIMEOUT_MS = 10 * 60 * 1000;
 const NPM_LOCK_COMMAND_MAX_BUFFER_BYTES = 64 * 1024 * 1024;
 const NPM_LOCK_DEFAULT_JOBS = 4;
 const NPM_LOCK_MAX_JOBS = 16;
-const NPM_LOCK_WORKER_KIND = "openclaw-npm-lock-package";
+// Observed nested-override locks settle after one reload; a lock still changing after
+// this many reloads is oscillating and must fail instead of shipping an unstable lock.
+const NPM_LOCK_MAX_RELOAD_PASSES = 3;
 
 function usage() {
   return [
@@ -69,21 +94,8 @@ function usage() {
 }
 
 function normalizeOverrideValue(value: unknown): unknown {
-  if (value === null || value === undefined) {
-    return value;
-  }
-  if (Array.isArray(value)) {
-    return value.map((item) => normalizeOverrideValue(item));
-  }
-  if (typeof value === "object") {
-    return Object.fromEntries(
-      Object.entries(value).map(([key, nestedValue]) => [key, normalizeOverrideValue(nestedValue)]),
-    );
-  }
-  if (typeof value === "string") {
-    return value;
-  }
   if (
+    typeof value === "string" ||
     typeof value === "number" ||
     typeof value === "boolean" ||
     typeof value === "bigint" ||
@@ -92,7 +104,14 @@ function normalizeOverrideValue(value: unknown): unknown {
   ) {
     return String(value);
   }
-  return value;
+  if (value === null || value === undefined) {
+    return value;
+  }
+  return Array.isArray(value)
+    ? value.map((item) => normalizeOverrideValue(item))
+    : Object.fromEntries(
+        Object.entries(value).map(([key, nested]) => [key, normalizeOverrideValue(nested)]),
+      );
 }
 
 function formatPnpmPackageSelector(selector: PackageSelector): string {
@@ -195,42 +214,36 @@ function parsePnpmPackageKey(packageKey: unknown) {
   return { name, version };
 }
 
-function readPnpmLockPackages() {
-  const lockfile = readPnpmLock();
+function pnpmPackageKeys(packageKey: string, metadata: unknown) {
+  const parsed = parsePnpmPackageKey(packageKey);
+  if (!parsed) {
+    return [];
+  }
+  return [
+    parsed.version,
+    ...(isRecord(metadata) && typeof metadata.version === "string" ? [metadata.version] : []),
+  ].map((version) => `${parsed.name}@${version}`);
+}
+
+function readPnpmLockPackages(lockfile = readPnpmLock()) {
   const packages = recordAt(lockfile, "packages");
   if (!packages) {
     throw new Error("pnpm-lock.yaml is missing package resolution data.");
   }
-  const lockPackages = new Set<string>();
-  for (const [packageKey, metadata] of Object.entries(packages)) {
-    const parsed = parsePnpmPackageKey(packageKey);
-    if (!parsed) {
-      continue;
-    }
-    lockPackages.add(`${parsed.name}@${parsed.version}`);
-    if (isRecord(metadata) && typeof metadata.version === "string") {
-      lockPackages.add(`${parsed.name}@${metadata.version}`);
-    }
-  }
-  return lockPackages;
+  return new Set(
+    Object.entries(packages).flatMap(([key, metadata]) => pnpmPackageKeys(key, metadata)),
+  );
 }
 
-function readPnpmLockPackageIntegrities() {
-  const lockfile = readPnpmLock();
+function readPnpmLockPackageIntegrities(lockfile = readPnpmLock()) {
   const packages = recordAt(lockfile, "packages") ?? {};
   const integrities = new Map<string, Set<string>>();
   for (const [packageKey, metadata] of Object.entries(packages)) {
-    const parsed = parsePnpmPackageKey(packageKey);
     const integrity = recordAt(metadata, "resolution")?.integrity;
-    if (!parsed || typeof integrity !== "string") {
+    if (typeof integrity !== "string") {
       continue;
     }
-    const versions = new Set([parsed.version]);
-    if (isRecord(metadata) && typeof metadata.version === "string") {
-      versions.add(metadata.version);
-    }
-    for (const version of versions) {
-      const key = `${parsed.name}@${version}`;
+    for (const key of pnpmPackageKeys(packageKey, metadata)) {
       const values = integrities.get(key) ?? new Set();
       values.add(integrity);
       integrities.set(key, values);
@@ -310,7 +323,7 @@ function addNestedOverride(
 ): void {
   const nested = overrides[parentSelector] ?? {};
   const existing = nested[dependencyName];
-  if (existing !== undefined && JSON.stringify(existing) !== JSON.stringify(version)) {
+  if (existing !== undefined && existing !== version) {
     const parentConflicts = conflicts.get(parentSelector) ?? new Set();
     parentConflicts.add(dependencyName);
     conflicts.set(parentSelector, parentConflicts);
@@ -320,25 +333,51 @@ function addNestedOverride(
   overrides[parentSelector] = nested;
 }
 
+function scopedOverrideChildrenForVersion(
+  overrides: OverrideMap,
+  packageName: string,
+  version: string,
+) {
+  let children: OverrideMap = {};
+  for (const [selector, candidate] of Object.entries(overrides)) {
+    const parsed = parsePnpmPackageKey(selector);
+    if (
+      parsed?.name !== packageName ||
+      !isRecord(candidate) ||
+      !semver.satisfies(version, parsed.version, { includePrerelease: true })
+    ) {
+      continue;
+    }
+    children = mergeOverrides(children, candidate, {}) ?? children;
+  }
+  return Object.keys(children).length > 0 ? children : undefined;
+}
+
 function expandScopedOverrideValue(
   overrides: OverrideMap,
   dependencyName: string,
-  version: string,
+  spec: string,
   seen = new Set<string>(),
 ): unknown {
+  // Select children by the replacement version, but keep the full npm alias as the self pin.
+  const version = exactVersionFromOverrideSpec(spec) ?? spec;
   const childSelector = `${dependencyName}@${version}`;
   if (seen.has(childSelector)) {
-    return version;
+    return spec;
   }
-  const childOverrides = overrides[childSelector];
-  if (!isRecord(childOverrides)) {
-    return version;
+  const childOverrides = scopedOverrideChildrenForVersion(overrides, dependencyName, version);
+  if (!childOverrides) {
+    return spec;
+  }
+  if (version !== spec && Object.hasOwn(childOverrides, ".")) {
+    // A matching self pin must agree with the alias before it can be merged.
+    mergeOverrideEntry(childOverrides, ".", spec);
   }
   const childSeen = new Set(seen);
   childSeen.add(childSelector);
   return Object.fromEntries(
     [
-      [".", version],
+      [".", spec],
       ...Object.entries(childOverrides).map<[string, unknown]>(([nestedName, nestedVersion]) => [
         nestedName,
         typeof nestedVersion === "string"
@@ -353,12 +392,14 @@ function expandScopedOverrideChildren(overrides: OverrideMap): OverrideMap {
   return Object.fromEntries(
     Object.entries(overrides)
       .map<[string, unknown]>(([parentSelector, nestedOverrides]) => {
+        const parentName = parsePnpmPackageKey(parentSelector)?.name ?? parentSelector;
         if (isRecord(nestedOverrides)) {
           const parentVersion = exactVersionFromOverrideSpec(nestedOverrides["."]);
-          const pinnedChildren = parentVersion && overrides[`${parentSelector}@${parentVersion}`];
+          const pinnedChildren =
+            parentVersion && scopedOverrideChildrenForVersion(overrides, parentName, parentVersion);
           // npm uses the first matching parent rule, so object-form pins must
           // carry the same locked children as scalar pins before shadowing it.
-          const children = isRecord(pinnedChildren)
+          const children = pinnedChildren
             ? (mergeOverrides(nestedOverrides, pinnedChildren, {}) ?? nestedOverrides)
             : nestedOverrides;
           return [
@@ -379,10 +420,13 @@ function expandScopedOverrideChildren(overrides: OverrideMap): OverrideMap {
           return [parentSelector, nestedOverrides];
         }
         const exactVersion = exactVersionFromOverrideSpec(nestedOverrides);
-        if (exactVersion === null || !isRecord(overrides[`${parentSelector}@${exactVersion}`])) {
+        if (
+          exactVersion === null ||
+          !scopedOverrideChildrenForVersion(overrides, parentName, exactVersion)
+        ) {
           return [parentSelector, nestedOverrides];
         }
-        return [parentSelector, expandScopedOverrideValue(overrides, parentSelector, exactVersion)];
+        return [parentSelector, expandScopedOverrideValue(overrides, parentName, nestedOverrides)];
       })
       .toSorted(([left], [right]) => left.localeCompare(right)),
   );
@@ -491,16 +535,12 @@ function mergeOverrideEntry(merged: OverrideMap, name: string, spec: unknown): v
     typeof spec === "string" &&
     exactOverrideVersionsMatch(current, spec)
   ) {
-    merged[name] = preferredExactOverrideRootSpec(current, spec);
+    merged[name] = spec.startsWith("npm:") ? spec : current;
     return;
   }
   if (JSON.stringify(current) !== JSON.stringify(spec)) {
     throw new Error(`package.json overrides.${name} conflicts with pnpm lock policy for ${name}`);
   }
-}
-
-function preferredExactOverrideRootSpec(current: string, incoming: string) {
-  return incoming.startsWith("npm:") ? incoming : current;
 }
 
 function exactOverrideVersionsMatch(left: string, right: string) {
@@ -544,7 +584,6 @@ function runtimePnpmLock(
   packageJson: UnknownRecord,
   packageDir: string,
   localPackageArtifacts: NpmLocalPackageArtifact[],
-  workspaceOverrides: OverrideMap,
 ) {
   const packages = recordAt(lockfile, "packages") ?? {};
   const snapshots = recordAt(lockfile, "snapshots") ?? {};
@@ -582,7 +621,7 @@ function runtimePnpmLock(
       return;
     }
     visitedManifests.add(manifestDir);
-    const normalized = packageJsonForNpmLock(manifest, workspaceOverrides);
+    const normalized = packageJsonForNpmLock(manifest, {});
     for (const field of fields) {
       for (const [name, spec] of Object.entries(recordAt(normalized, field) ?? {})) {
         if (
@@ -596,7 +635,26 @@ function runtimePnpmLock(
             ? localPackageArtifacts.find((entry) => entry.name === name)
             : undefined;
         if (artifact) {
-          addPackage(`${artifact.name}@${artifact.version}`);
+          if (artifact === APPROVED_NPM_ARCHIVE) {
+            addPackage(APPROVED_NPM_PACKAGE_KEY);
+          } else {
+            const locator = artifact.spec.replace(/^file:\.\//u, "file:");
+            const fileKey = `${artifact.name}@${locator}`;
+            if (fileKey in packages) {
+              const metadata = recordAt(packages, fileKey);
+              const resolution = recordAt(metadata, "resolution");
+              if (
+                metadata?.version !== artifact.version ||
+                resolution?.tarball !== locator ||
+                resolution.integrity !== artifact.integrity
+              ) {
+                throw new Error(`pnpm lock differs from local package artifact: ${artifact.name}`);
+              }
+              addPackage(fileKey);
+            } else {
+              addPackage(`${artifact.name}@${artifact.version}`);
+            }
+          }
           continue;
         }
         if (typeof spec === "string" && spec.startsWith("file:")) {
@@ -659,18 +717,77 @@ function readNpmLockOverrides(
   packageJson: UnknownRecord,
   packageDir: string,
   localPackageArtifacts: NpmLocalPackageArtifact[] = [],
+  lockfile = readPnpmLock(),
 ) {
-  const lockfile = readPnpmLock();
-  const workspaceOverrides = readWorkspaceOverrides();
+  return resolveNpmLockPolicies(packageJson, packageDir, localPackageArtifacts, lockfile)
+    .installOverrides;
+}
+
+function resolveNpmLockPolicies(
+  packageJson: UnknownRecord,
+  packageDir: string,
+  localPackageArtifacts: NpmLocalPackageArtifact[] = [],
+  lockfile = readPnpmLock(),
+) {
   // npm can merge sibling override contexts at their common ancestor. Unrelated
   // workspace versions must not turn an exact runtime pin into nested-only rules.
-  const plan = resolvePnpmLockOverridePlan(
-    runtimePnpmLock(lockfile, packageJson, packageDir, localPackageArtifacts, workspaceOverrides),
+  const runtimeLockfile = runtimePnpmLock(lockfile, packageJson, packageDir, localPackageArtifacts);
+  const plan = resolvePnpmLockOverridePlan(runtimeLockfile);
+  const workspaceOverrides = readWorkspaceOverrides();
+  const directDependencyNames = new Set(
+    ["dependencies", "optionalDependencies", "peerDependencies"].flatMap((field) =>
+      Object.keys(recordAt(packageJson, field) ?? {}),
+    ),
   );
-  const plannedOverrides =
-    mergeOverrides(plan.versionOverrides, plan.scopedVersionOverrides, {}) ?? {};
+  const pinnedVersions = new Map(Object.entries(plan.versionOverrides));
+  const runtimeVersions = collectPnpmLockPackageVersions(runtimeLockfile);
+  for (const [name, current] of Object.entries(workspaceOverrides)) {
+    if (pinnedVersions.has(name) || directDependencyNames.has(name)) {
+      continue;
+    }
+    const rootSpec = isRecord(current) ? current["."] : current;
+    const range = versionRangeFromOverrideSpec(rootSpec);
+    if (!range) {
+      continue;
+    }
+    const matchingVersions = new Set(
+      [...(runtimeVersions.get(name) ?? [])].filter((version) =>
+        semver.satisfies(version, range, { includePrerelease: true }),
+      ),
+    );
+    const version = pnpmLockOverrideVersionForVersions(matchingVersions);
+    if (version) {
+      pinnedVersions.set(name, version);
+    }
+  }
+  for (const [name, version] of pinnedVersions) {
+    if (directDependencyNames.has(name)) {
+      continue;
+    }
+    const current = workspaceOverrides[name];
+    const rootSpec = isRecord(current) ? current["."] : current;
+    const range = versionRangeFromOverrideSpec(rootSpec);
+    if (!range || !semver.satisfies(version, range, { includePrerelease: true })) {
+      continue;
+    }
+    const alias = typeof rootSpec === "string" ? parseNpmAliasOverrideSpec(rootSpec) : null;
+    const pinned = alias ? `npm:${alias.name}@${version}` : version;
+    workspaceOverrides[name] = isRecord(current) ? { ...current, ".": pinned } : pinned;
+  }
+  const versionOverrides = Object.fromEntries(
+    Object.entries(plan.versionOverrides).filter(([name]) => {
+      const spec = workspaceOverrides[name];
+      // Explicit workspace roots own the default; their scoped rules own forks.
+      return (isRecord(spec) ? spec["."] : spec) === undefined;
+    }),
+  );
+  const plannedOverrides = mergeOverrides(versionOverrides, plan.scopedVersionOverrides, {}) ?? {};
+  // Use the same resolved workspace parent for npm placement and for validation.
+  // Snapshot before merging lock-only placement hints, which may mutate nested
+  // objects and must never grant an exception to a workspace rule.
+  const enforcedOverrides = expandScopedOverrideChildren(structuredClone(workspaceOverrides));
   const mergedOverrides = mergeOverrides(undefined, workspaceOverrides, plannedOverrides) ?? {};
-  return expandScopedOverrideChildren(mergedOverrides);
+  return { installOverrides: expandScopedOverrideChildren(mergedOverrides), enforcedOverrides };
 }
 
 export function packageRuntimeDependencyField(packageJson: UnknownRecord, name: string) {
@@ -686,29 +803,6 @@ function artifactMatchesOwnOverride(artifact: NpmLocalPackageArtifact, spec: unk
     spec === "*" ||
     (typeof spec === "string" && semver.satisfies(artifact.version, spec))
   );
-}
-
-function exactRuntimeDependencySpec(name: string, spec: unknown, overrides: OverrideMap) {
-  if (typeof spec !== "string" || !semver.valid(spec)) {
-    return spec;
-  }
-  for (const [selector, value] of Object.entries(overrides)) {
-    const parsed = parsePnpmPackageKey(selector);
-    if (
-      selector !== name &&
-      (!parsed ||
-        parsed.name !== name ||
-        !semver.validRange(parsed.version) ||
-        !semver.satisfies(spec, parsed.version))
-    ) {
-      continue;
-    }
-    const ownSpec = isRecord(value) ? value["."] : value;
-    // Only project an explicit exact policy into the transient npm manifest.
-    // Ranges, aliases, file/workspace references and child-only rules keep their contracts.
-    return typeof ownSpec === "string" && semver.valid(ownSpec) ? ownSpec : spec;
-  }
-  return spec;
 }
 
 function packageJsonForNpmLock(
@@ -763,20 +857,6 @@ function packageJsonForNpmLock(
     }
   }
   const overrides = mergeOverrides(packageOverrides, policyOverrides, {}) ?? {};
-  // pnpm applies workspace overrides before resolving exact direct pins. Mirror
-  // that effective pin for graph selection and npm's direct-dependency override check.
-  // Published manifests stay untouched; final lock membership/integrity checks still apply.
-  for (const field of ["dependencies", "optionalDependencies", "peerDependencies"]) {
-    const dependencies = recordAt(normalized, field);
-    if (dependencies) {
-      normalized[field] = Object.fromEntries(
-        Object.entries(dependencies).map(([name, spec]) => [
-          name,
-          exactRuntimeDependencySpec(name, spec, overrides),
-        ]),
-      );
-    }
-  }
   for (const artifact of localPackageArtifacts) {
     const selector = `${artifact.name}@${artifact.version}`;
     const current =
@@ -842,6 +922,80 @@ function validateLocalPackageArtifacts(packageDir: string, artifacts: NpmLocalPa
       throw new Error(`local package artifact integrity mismatch: ${artifact.name}`);
     }
   }
+  const verified = artifacts.map((artifact) =>
+    artifact === APPROVED_NPM_ARCHIVE ? artifact : Object.freeze({ ...artifact }),
+  );
+  Object.freeze(verified);
+  verifiedLocalPackageArtifacts.add(verified);
+  return verified;
+}
+
+function selectApprovedNpmArchive(
+  packageDir: string,
+  packageJson: UnknownRecord,
+  pnpmLock: unknown,
+): boolean {
+  if (recordAt(packageJson, "dependencies")?.npm !== APPROVED_NPM_ARCHIVE.spec) {
+    return false;
+  }
+  const root = recordAt(recordAt(pnpmLock, "importers"), ".");
+  const dependency = recordAt(recordAt(root, "dependencies"), "npm");
+  const entry = recordAt(recordAt(pnpmLock, "packages"), APPROVED_NPM_PACKAGE_KEY);
+  const resolution = recordAt(entry, "resolution");
+  if (
+    path.resolve(packageDir) !== ROOT_DIR ||
+    packageJson.name !== "openclaw" ||
+    dependency?.specifier !== APPROVED_NPM_ARCHIVE.spec ||
+    dependency.version !== APPROVED_NPM_RESOLUTION ||
+    entry?.version !== APPROVED_NPM_ARCHIVE.version ||
+    resolution?.tarball !== APPROVED_NPM_RESOLUTION ||
+    resolution.integrity !== APPROVED_NPM_ARCHIVE.integrity ||
+    !recordAt(recordAt(pnpmLock, "snapshots"), APPROVED_NPM_PACKAGE_KEY)
+  ) {
+    throw new Error("pnpm lock differs from the approved local npm archive");
+  }
+  return true;
+}
+
+function readStagedApprovedNpmArchive(tempDir: string): Buffer {
+  const relative = APPROVED_NPM_ARCHIVE.spec.slice("file:./".length);
+  const target = path.join(tempDir, relative);
+  if (
+    !lstatSync(target).isFile() ||
+    realpathSync(target) !== path.join(realpathSync(tempDir), relative)
+  ) {
+    throw new Error("approved local npm archive is absent from the private staging tree");
+  }
+  const bytes = readFileSync(target);
+  const sha512 = `sha512-${createHash("sha512").update(bytes).digest("base64")}`;
+  if (
+    sha512 !== APPROVED_NPM_ARCHIVE.integrity ||
+    createHash("sha256").update(bytes).digest("hex") !== APPROVED_NPM_ARCHIVE.sha256
+  ) {
+    throw new Error("staged local npm archive does not match the approved bytes");
+  }
+  return bytes;
+}
+
+function bindApprovedNpmArchiveLock(lockfile: unknown, approvedNpmArchive: Buffer | undefined) {
+  if (!approvedNpmArchive) {
+    return;
+  }
+  const packages = recordAt(lockfile, "packages");
+  const npm = recordAt(packages, "node_modules/npm");
+  if (
+    !packages ||
+    !npm ||
+    (npm.name !== undefined && npm.name !== APPROVED_NPM_ARCHIVE.name) ||
+    npm.link === true ||
+    npm.version !== APPROVED_NPM_ARCHIVE.version ||
+    npm.integrity !== APPROVED_NPM_ARCHIVE.integrity ||
+    npm.resolved !== APPROVED_NPM_RESOLUTION ||
+    recordAt(recordAt(packages, ""), "dependencies")?.npm !== APPROVED_NPM_ARCHIVE.spec
+  ) {
+    throw new Error("npm lock differs from the approved local npm archive");
+  }
+  approvedNpmLockPackages.add(packages);
 }
 
 function resolveLocalFileDependency(packageDir: string, manifestDir: string, spec: string) {
@@ -891,21 +1045,6 @@ function copyLocalFileDependencies(
 }
 
 /**
- * Resolves the npm command invocation used by npm-lock generation.
- * @internal Directly tested script implementation detail.
- */
-export function createNpmLockCommand(args: string[], options: NpmLockCommandOptions = {}) {
-  return resolveNpmRunner({
-    comSpec: options.comSpec,
-    env: options.env,
-    execPath: options.execPath,
-    existsSync: options.existsSync,
-    npmArgs: args,
-    platform: options.platform,
-  });
-}
-
-/**
  * Reads a positive integer env override for npm-lock subprocess limits.
  * @internal Directly tested script implementation detail.
  */
@@ -952,6 +1091,17 @@ export function createNpmLockExecOptions(
     ),
     windowsVerbatimArguments: invocation.windowsVerbatimArguments,
   };
+}
+
+export function createNpmLockCommand(args: string[], options: NpmLockCommandOptions = {}) {
+  return resolveNpmRunner({
+    comSpec: options.comSpec,
+    env: options.env,
+    execPath: options.execPath,
+    existsSync: options.existsSync,
+    npmArgs: args,
+    platform: options.platform,
+  });
 }
 
 function runNpm(args: string[], cwd: string, env: NodeJS.ProcessEnv = process.env) {
@@ -1060,58 +1210,35 @@ function exactVersionFromOverrideSpec(spec: unknown) {
   return EXACT_VERSION_PATTERN.test(version) ? version : null;
 }
 
-type ExactOverrideRule = {
-  selector: string;
-  name: string;
-  range: string;
-  spec: unknown;
-  children: ExactOverrideRule[];
-  parent: ExactOverrideRule | undefined;
-};
-
-function exactOverrideRulesFromOverrides(
-  overrides: unknown,
-  parent?: ExactOverrideRule,
-): ExactOverrideRule[] {
-  return Object.entries(normalizeOverrides(overrides))
-    .filter(([selector]) => selector !== ".")
-    .map(([selector, spec]) => {
-      const parsed = parsePnpmPackageKey(selector);
-      const rule: ExactOverrideRule = {
-        selector,
-        name: parsed?.name ?? selector,
-        range: parsed?.version ?? "*",
-        spec: isRecord(spec) ? spec["."] : spec,
-        children: [],
-        parent,
-      };
-      rule.children = isRecord(spec) ? exactOverrideRulesFromOverrides(spec, rule) : [];
-      return rule;
-    });
+function exactOverrideRulesFromOverrides(overrides: unknown) {
+  return Object.fromEntries(
+    Object.entries(normalizeOverrides(overrides)).flatMap<[string, string]>(([name, spec]) => {
+      const version = exactVersionFromOverrideSpec(spec);
+      return version === null ? [] : [[name, version]];
+    }),
+  );
 }
 
-function overrideRuleMatchesPackage(rule: ExactOverrideRule, name: string, metadata: unknown) {
-  if (rule.name !== name) {
-    return false;
+function versionRangeFromOverrideSpec(spec: unknown) {
+  if (typeof spec !== "string" || !spec.trim()) {
+    return null;
   }
-  if (rule.range === "*") {
-    return true;
+  const alias = parseNpmAliasOverrideSpec(spec);
+  if (spec.startsWith("npm:") && (!alias || !isOverridePackageName(alias.name))) {
+    return null;
   }
-  if (
-    !isRecord(metadata) ||
-    typeof metadata.version !== "string" ||
-    !semver.valid(metadata.version)
-  ) {
-    return false;
-  }
-  // A selected parent can already carry its replacement version, outside the
-  // original selector range. Match the key or value as npm does for lock nodes.
-  const version = metadata.version;
-  return [rule.range, exactVersionFromOverrideSpec(rule.spec) ?? rule.spec].some(
-    (range) =>
-      typeof range === "string" &&
-      semver.validRange(range) !== null &&
-      semver.satisfies(version, range),
+  const range = alias ? spec.slice(spec.lastIndexOf("@") + 1) : spec;
+  return range.trim() !== "" && semver.validRange(range) !== null ? range : null;
+}
+
+function validationOverrideRulesFromOverrides(overrides: unknown) {
+  const normalized = normalizeOverrides(overrides);
+  validateOverridePolicy(normalized);
+  return Object.fromEntries(
+    Object.entries(normalized).flatMap<[string, string]>(([name, spec]) => {
+      const value = isRecord(spec) ? spec["."] : spec;
+      return parsePnpmPackageKey(name) === null && typeof value === "string" ? [[name, value]] : [];
+    }),
   );
 }
 
@@ -1144,15 +1271,79 @@ function parseLockPackagePath(lockPath: unknown) {
 
 type OverrideViolation = {
   actualVersion: string;
-  expectedVersion: string;
+  actualPackageName: string;
+  expectedPackageName?: string;
+  expectedSpec: string;
   packageName: string;
   packagePath: Array<{ name: string; path: string }>;
   path: string;
 };
 
+// Trusted release tooling validates frozen targets as well as current main. Keep each
+// reviewed npm tarball exact here until no supported frozen target can reference it.
+const NPM_BUNDLE_EXCEPTIONS_THROUGH_12_2_0 = new Map([
+  ["node_modules/npm/node_modules/minimatch", "10.2.5"],
+  ["node_modules/npm/node_modules/brace-expansion", "5.0.9"],
+  ["node_modules/npm/node_modules/ip-address", "10.5.0"],
+]);
+const NPM_BUNDLED_DEPENDENCY_POLICIES = new Map<
+  string,
+  { allowMissingBundleMarker: boolean; exceptions: Map<string, string> }
+>([
+  ["11.20.0", { allowMissingBundleMarker: true, exceptions: NPM_BUNDLE_EXCEPTIONS_THROUGH_12_2_0 }],
+  ["12.1.0", { allowMissingBundleMarker: false, exceptions: NPM_BUNDLE_EXCEPTIONS_THROUGH_12_2_0 }],
+  ["12.2.0", { allowMissingBundleMarker: false, exceptions: NPM_BUNDLE_EXCEPTIONS_THROUGH_12_2_0 }],
+  // npm 12.2.1 bundles brace-expansion 5.0.12, satisfying the workspace override, and
+  // ip-address 10.7.2, which is newer than 12.2.0's bundle but still below the override.
+  [
+    "12.2.1",
+    {
+      allowMissingBundleMarker: false,
+      exceptions: new Map([
+        ["node_modules/npm/node_modules/minimatch", "10.2.5"],
+        ["node_modules/npm/node_modules/ip-address", "10.7.2"],
+        // npm ships its own tar; the generated lock records npm's bundle, not a
+        // dependency OpenClaw publishes, so the workspace tar override cannot apply.
+        ["node_modules/npm/node_modules/tar", "7.5.22"],
+      ]),
+    },
+  ],
+]);
+
+const APPROVED_LOCAL_NPM_BUNDLE_POLICY = {
+  allowMissingBundleMarker: false,
+  exceptions: new Map([
+    ["node_modules/npm/node_modules/minimatch", "10.2.5"],
+    ["node_modules/npm/node_modules/glob", "13.0.6"],
+    ["node_modules/npm/node_modules/ip-address", "10.7.5"],
+    ["node_modules/npm/node_modules/tar", "7.5.22"],
+  ]),
+};
+
+function isApprovedNpmBundledDependency(packages: UnknownRecord, lockPath: string) {
+  const npm = recordAt(packages, "node_modules/npm");
+  const npmVersion = typeof npm?.version === "string" ? npm.version : undefined;
+  let policy = npmVersion ? NPM_BUNDLED_DEPENDENCY_POLICIES.get(npmVersion) : undefined;
+  if (approvedNpmLockPackages.has(packages)) {
+    policy = APPROVED_LOCAL_NPM_BUNDLE_POLICY;
+  }
+  const expectedVersion = policy?.exceptions.get(lockPath);
+  const dependency = recordAt(packages, lockPath);
+  return (
+    expectedVersion !== undefined &&
+    npm !== undefined &&
+    (npm.name === undefined || npm.name === "npm") &&
+    dependency !== undefined &&
+    (dependency.inBundle === true ||
+      (policy?.allowMissingBundleMarker === true && dependency.inBundle === undefined)) &&
+    dependency.version === expectedVersion &&
+    (dependency.name === undefined || dependency.name === lockPath.split("/").at(-1))
+  );
+}
+
 function collectOverrideViolations(
   lockfile: unknown,
-  overrideRules: ExactOverrideRule[],
+  overrideRules: Record<string, string>,
 ): OverrideViolation[] {
   const packages = recordAt(lockfile, "packages");
   if (!packages) {
@@ -1160,74 +1351,419 @@ function collectOverrideViolations(
   }
   const violations: OverrideViolation[] = [];
   for (const [lockPath, metadata] of Object.entries(packages)) {
+    if (isApprovedNpmBundledDependency(packages, lockPath)) {
+      continue;
+    }
     const packagePath = parseLockPackagePath(lockPath);
     const packageName = packagePath.at(-1)?.name;
     if (!packageName) {
       continue;
     }
-    let contexts = [overrideRules];
-    let selectedRule: ExactOverrideRule | undefined;
-    for (const entry of packagePath) {
-      // Child policies precede inherited policies, but sibling selectors keep
-      // npm's first-match order. Unmatched ancestors retain the active context.
-      const seenSelectors = new Set<string>();
-      selectedRule = contexts.flat().find((rule) => {
-        if (seenSelectors.has(rule.selector)) {
-          return false;
-        }
-        seenSelectors.add(rule.selector);
-        return overrideRuleMatchesPackage(rule, entry.name, packages[entry.path]);
-      });
-      if (selectedRule) {
-        // A matched inherited rule leaves the previous descendant scope. Rebuild
-        // from declaration ancestry, not the history of physical-path matches.
-        contexts = [];
-        for (let rule: ExactOverrideRule | undefined = selectedRule; rule; rule = rule.parent) {
-          contexts.push([...rule.children, rule]);
-        }
-        contexts.push(overrideRules);
-      }
-    }
-    const expectedVersion = exactVersionFromOverrideSpec(selectedRule?.spec);
+    const overrideSpec = overrideRules[packageName];
+    const expectedSpec = versionRangeFromOverrideSpec(overrideSpec);
+    const expectedPackageName = overrideSpec
+      ? parseNpmAliasOverrideSpec(overrideSpec)?.name
+      : undefined;
     const actualVersion =
       isRecord(metadata) && typeof metadata.version === "string" ? metadata.version : undefined;
-    if (!expectedVersion || actualVersion === expectedVersion) {
+    const actualPackageName =
+      isRecord(metadata) && typeof metadata.name === "string" ? metadata.name : packageName;
+    if (
+      !expectedSpec ||
+      (actualVersion !== undefined &&
+        semver.satisfies(actualVersion, expectedSpec, { includePrerelease: true }) &&
+        (!expectedPackageName || actualPackageName === expectedPackageName))
+    ) {
       continue;
     }
     violations.push({
       path: lockPath,
       packageName,
       actualVersion: actualVersion ?? "<missing>",
-      expectedVersion,
+      actualPackageName,
+      expectedPackageName,
+      expectedSpec,
       packagePath,
     });
   }
   return violations;
 }
 
+function resolveLockDependencyPath(
+  packages: UnknownRecord,
+  parentPath: string,
+  dependencyName: string,
+) {
+  const parentPackages = parseLockPackagePath(parentPath);
+  for (let depth = parentPackages.length; depth >= 0; depth -= 1) {
+    const ancestorPath = depth === 0 ? "" : parentPackages[depth - 1]?.path;
+    const candidate = ancestorPath
+      ? `${ancestorPath}/node_modules/${dependencyName}`
+      : `node_modules/${dependencyName}`;
+    if (packages[candidate] !== undefined) {
+      return candidate;
+    }
+  }
+  return null;
+}
+
+function requestedSpecMatchesSelector(requestedSpec: string, selectorRange: string) {
+  if (selectorRange === "*") {
+    return true;
+  }
+  const alias = parseNpmAliasOverrideSpec(requestedSpec);
+  const versionSpec = alias
+    ? requestedSpec.slice(requestedSpec.lastIndexOf("@") + 1)
+    : requestedSpec;
+  const marker = "#semver:";
+  const markerIndex = versionSpec.indexOf(marker);
+  const range = markerIndex < 0 ? versionSpec : versionSpec.slice(markerIndex + marker.length);
+  if (semver.validRange(range) === null) {
+    // Do not silently exempt an edge whose qualified policy cannot be established.
+    throw new Error(`unsupported incoming npm override edge: ${requestedSpec}`);
+  }
+  return semver.intersects(range, selectorRange, { includePrerelease: true });
+}
+
+function matchOverridePolicy(
+  packageName: string,
+  installedVersion: string | undefined,
+  requestedSpec: string | undefined,
+  policies: OverrideMap[],
+) {
+  for (const policy of policies) {
+    for (const [selector, spec] of Object.entries(policy)) {
+      if (selector === ".") {
+        continue;
+      }
+      const parsed = parsePnpmPackageKey(selector);
+      const targetOverride = isRecord(spec) ? (spec["."] ?? parsed?.version) : spec;
+      const targetSpec = versionRangeFromOverrideSpec(targetOverride);
+      const matches = parsed
+        ? parsed.name === packageName &&
+          (requestedSpec !== undefined
+            ? requestedSpecMatchesSelector(requestedSpec, parsed.version)
+            : installedVersion !== undefined &&
+              ((targetSpec !== null &&
+                semver.satisfies(installedVersion, targetSpec, { includePrerelease: true })) ||
+                semver.satisfies(installedVersion, parsed.version, { includePrerelease: true })))
+        : selector === packageName;
+      if (!matches) {
+        continue;
+      }
+      // The first incoming-applicable selector owns this child scope. Neither
+      // installed-version siblings nor farther shadowed selectors add children.
+      const nestedPolicies = isRecord(spec) && !policies.includes(spec) ? [spec] : [];
+      // Only an explicit self replacement changes an incoming alias's identity.
+      // A bare wildcard or selector-only child scope preserves its incoming target.
+      const replacementSpec = isRecord(spec) ? spec["."] : spec;
+      const replacementPackageName =
+        typeof replacementSpec === "string" && replacementSpec !== "*"
+          ? (parseNpmAliasOverrideSpec(replacementSpec)?.name ??
+            (parseNpmAliasOverrideSpec(requestedSpec ?? "") ? packageName : undefined))
+          : undefined;
+      return {
+        expectedPackageName: replacementPackageName,
+        expectedSpec: targetSpec,
+        policies: [...nestedPolicies, ...policies],
+      };
+    }
+  }
+  return { expectedPackageName: undefined, expectedSpec: null, policies };
+}
+
+function isOverridePackageName(name: string) {
+  return /^(?:@[a-z0-9._~-]+\/)?[a-z0-9._~-]+$/iu.test(name);
+}
+
+function validateOverridePolicy(
+  policy: OverrideMap,
+  allowSelf = false,
+  ancestors = new Set<OverrideMap>(),
+) {
+  if (ancestors.size > 100 || ancestors.has(policy)) {
+    throw new Error("unsupported cyclic or excessively nested npm override policy");
+  }
+  ancestors.add(policy);
+  for (const [selector, spec] of Object.entries(policy)) {
+    if (selector !== ".") {
+      const parsed = parsePnpmPackageKey(selector);
+      if (
+        !isOverridePackageName(parsed?.name ?? selector) ||
+        (parsed &&
+          (selector !== parsed.name + "@" + parsed.version ||
+            semver.validRange(parsed.version) === null))
+      ) {
+        throw new Error(`invalid npm override selector: ${selector}`);
+      }
+    } else if (!allowSelf) {
+      throw new Error("npm override self policy requires a parent selector");
+    }
+    if (selector !== "." && isRecord(spec)) {
+      validateOverridePolicy(spec, true, ancestors);
+    } else if (versionRangeFromOverrideSpec(spec) === null) {
+      throw new Error(`unsupported npm override policy for ${selector}`);
+    }
+  }
+  ancestors.delete(policy);
+}
+
+function localArtifactOverridePolicies(context?: LocalArtifactPolicyContext) {
+  const policies = new Map<string, { artifact: NpmLocalPackageArtifact; policy: OverrideMap }>();
+  if (!context) {
+    return policies;
+  }
+  if (!verifiedLocalPackageArtifacts.has(context.localPackageArtifacts)) {
+    throw new Error("unverified local package artifact policy binding");
+  }
+  for (const artifact of context.localPackageArtifacts) {
+    const selector = `${artifact.name}@${artifact.version}`;
+    const effective = recordAt(context.effectiveOverrides, selector);
+    if (effective?.["."] !== `$${artifact.name}`) {
+      throw new Error(`missing effective local package artifact policy: ${artifact.name}`);
+    }
+    // Only the direct occurrence inherits the child rules already chosen by manifest normalization.
+    const policy = { ...effective, ".": artifact.version };
+    validateOverridePolicy(policy, true);
+    policies.set(artifact.name, { artifact, policy });
+  }
+  return policies;
+}
+
+function collectUnallowedOverrideViolations(
+  lockfile: unknown,
+  overrideRules: Record<string, string>,
+  overrides: OverrideMap,
+  artifactContext?: LocalArtifactPolicyContext,
+) {
+  const artifactPolicies = localArtifactOverridePolicies(artifactContext);
+  const packages = recordAt(lockfile, "packages");
+  const broadViolations = collectOverrideViolations(lockfile, overrideRules);
+  if (!packages) {
+    return [];
+  }
+
+  const findings = new Map<
+    string,
+    { shrinkwrapSources: Set<string>; violation: OverrideViolation }
+  >();
+  const reachedPaths = new Set<string>();
+  const policyIds = new Map<OverrideMap, number>();
+  const policyId = (policy: OverrideMap) => {
+    const existing = policyIds.get(policy);
+    if (existing !== undefined) {
+      return existing;
+    }
+    const id = policyIds.size;
+    policyIds.set(policy, id);
+    return id;
+  };
+  const pending = [
+    { path: "", policies: [overrides], shrinkwrapSource: undefined as string | undefined },
+  ];
+  const visited = new Set<string>();
+
+  while (pending.length > 0) {
+    const current = pending.pop();
+    if (!current) {
+      break;
+    }
+    const stateKey = `${current.path}\0${current.policies.map(policyId).join(",")}\0${current.shrinkwrapSource ?? ""}`;
+    if (visited.has(stateKey)) {
+      continue;
+    }
+    if (visited.size >= 100_000) {
+      throw new Error("npm override policy traversal exceeds finite state limit");
+    }
+    visited.add(stateKey);
+    const metadata = packages[current.path];
+    if (!isRecord(metadata)) {
+      continue;
+    }
+    const shrinkwrapSource =
+      metadata.hasShrinkwrap === true ? current.path : current.shrinkwrapSource;
+    const dependencySpecs = new Map<string, string>();
+    // Arborist loads these in precedence order; each later edge replaces the earlier one.
+    for (const dependencySet of [
+      recordAt(metadata, "peerDependencies"),
+      recordAt(metadata, "dependencies"),
+      recordAt(metadata, "optionalDependencies"),
+    ]) {
+      for (const [dependencyName, requestedSpec] of Object.entries(dependencySet ?? {})) {
+        if (typeof requestedSpec !== "string") {
+          throw new Error(`invalid npm lock dependency edge: ${current.path} -> ${dependencyName}`);
+        }
+        dependencySpecs.set(dependencyName, requestedSpec);
+      }
+    }
+    for (const [dependencyName, requestedSpec] of dependencySpecs) {
+      const dependencyPath = resolveLockDependencyPath(packages, current.path, dependencyName);
+      if (!dependencyPath) {
+        continue;
+      }
+      const dependencyMetadata = packages[dependencyPath];
+      const installedVersion =
+        isRecord(dependencyMetadata) && typeof dependencyMetadata.version === "string"
+          ? dependencyMetadata.version
+          : undefined;
+      const installedPackageName =
+        isRecord(dependencyMetadata) && typeof dependencyMetadata.name === "string"
+          ? dependencyMetadata.name
+          : dependencyName;
+      const binding = artifactPolicies.get(dependencyName);
+      const directArtifact =
+        current.path === "" && dependencyPath === `node_modules/${dependencyName}`
+          ? binding
+          : undefined;
+      if (binding && requestedSpec === binding.artifact.spec && !directArtifact) {
+        throw new Error(`unsupported incoming npm override edge: ${requestedSpec}`);
+      }
+      if (
+        directArtifact &&
+        (requestedSpec !== directArtifact.artifact.spec ||
+          installedPackageName !== directArtifact.artifact.name ||
+          installedVersion !== directArtifact.artifact.version ||
+          !isRecord(dependencyMetadata) ||
+          dependencyMetadata.link === true ||
+          dependencyMetadata.integrity !== directArtifact.artifact.integrity ||
+          dependencyMetadata.resolved !==
+            directArtifact.artifact.spec.replace(/^file:\.\//u, "file:"))
+      ) {
+        throw new Error(`npm lock differs from local package artifact: ${dependencyName}`);
+      }
+      const matched = directArtifact
+        ? {
+            expectedPackageName: directArtifact.artifact.name,
+            expectedSpec: directArtifact.artifact.version,
+            policies: [directArtifact.policy, ...current.policies],
+          }
+        : matchOverridePolicy(dependencyName, installedVersion, requestedSpec, current.policies);
+      const matches = [matched];
+      let childPolicies = matched.policies;
+      // Edge rules use the physical install name. A validated alias target may
+      // separately own an actual-name child scope, selected once in scope order.
+      const incomingAlias = parseNpmAliasOverrideSpec(requestedSpec ?? "");
+      const actualName = matched.expectedPackageName ?? incomingAlias?.name;
+      const actualSpec = matched.expectedPackageName
+        ? matched.expectedSpec
+        : versionRangeFromOverrideSpec(requestedSpec);
+      if (incomingAlias && matched.expectedPackageName === undefined && actualSpec !== null) {
+        matches.push({
+          expectedPackageName: incomingAlias.name,
+          expectedSpec: actualSpec,
+          policies: childPolicies,
+        });
+      }
+      if (
+        actualName &&
+        installedPackageName === actualName &&
+        actualName !== dependencyName &&
+        actualSpec !== null &&
+        installedVersion !== undefined &&
+        semver.satisfies(installedVersion, actualSpec, { includePrerelease: true })
+      ) {
+        // The actual node owns by its identity/version, not by the alias's wider
+        // incoming range. Select one applicable rule, never all actual-name siblings.
+        const owned = matchOverridePolicy(
+          actualName,
+          installedVersion,
+          installedVersion,
+          childPolicies,
+        );
+        // The incoming alias already fixes its target identity/version. Actual-name
+        // rules own child scopes, not a second self replacement of that alias.
+        childPolicies = owned.policies;
+      }
+      reachedPaths.add(dependencyPath);
+      for (const match of matches) {
+        if (
+          match.expectedSpec &&
+          !isApprovedNpmBundledDependency(packages, dependencyPath) &&
+          (installedVersion === undefined ||
+            !semver.satisfies(installedVersion, match.expectedSpec, {
+              includePrerelease: true,
+            }) ||
+            (match.expectedPackageName !== undefined &&
+              installedPackageName !== match.expectedPackageName))
+        ) {
+          const key = `${dependencyPath}\0${match.expectedPackageName ?? ""}\0${match.expectedSpec}`;
+          const finding = findings.get(key) ?? {
+            shrinkwrapSources: new Set<string>(),
+            violation: {
+              actualVersion: installedVersion ?? "<missing>",
+              actualPackageName: installedPackageName,
+              expectedPackageName: match.expectedPackageName,
+              expectedSpec: match.expectedSpec,
+              packageName: dependencyName,
+              packagePath: parseLockPackagePath(dependencyPath),
+              path: dependencyPath,
+            },
+          };
+          if (shrinkwrapSource) {
+            finding.shrinkwrapSources.add(shrinkwrapSource);
+          }
+          findings.set(key, finding);
+        }
+      }
+      pending.push({
+        path: dependencyPath,
+        policies: childPolicies,
+        shrinkwrapSource,
+      });
+    }
+  }
+
+  for (const violation of broadViolations) {
+    if (!reachedPaths.has(violation.path)) {
+      findings.set(`${violation.path}\0${violation.expectedSpec}`, {
+        shrinkwrapSources: new Set<string>(),
+        violation,
+      });
+    }
+  }
+
+  return [...findings.values()].map((finding) => {
+    if (finding.shrinkwrapSources.size === 0) {
+      const shrinkwrappedAncestor = finding.violation.packagePath
+        .slice(0, -1)
+        .toReversed()
+        .find((ancestor) => recordAt(packages, ancestor.path)?.hasShrinkwrap === true);
+      if (shrinkwrappedAncestor) {
+        finding.shrinkwrapSources.add(shrinkwrappedAncestor.path);
+      }
+    }
+    return Object.assign({}, finding.violation, {
+      shrinkwrapSources: [...finding.shrinkwrapSources].toSorted((left, right) =>
+        left.localeCompare(right),
+      ),
+    });
+  });
+}
+
 function disableDependencyShrinkwrapOverrideConflictSources(
   lockfile: unknown,
-  overrideRules: ExactOverrideRule[],
+  overrideRules: Record<string, string>,
+  overrides: OverrideMap = overrideRules,
+  artifactContext?: LocalArtifactPolicyContext,
 ) {
   const packages = recordAt(lockfile, "packages");
   if (!packages) {
     return [];
   }
   const disabled = new Set<string>();
-  for (const violation of collectOverrideViolations(lockfile, overrideRules)) {
-    const ancestors = violation.packagePath.slice(0, -1).toReversed();
-    const shrinkwrappedAncestor = ancestors.find((ancestor) => {
-      const metadata = packages[ancestor.path];
-      return isRecord(metadata) && metadata.hasShrinkwrap === true;
-    });
-    if (!shrinkwrappedAncestor) {
-      continue;
+  for (const violation of collectUnallowedOverrideViolations(
+    lockfile,
+    overrideRules,
+    overrides,
+    artifactContext,
+  )) {
+    for (const source of violation.shrinkwrapSources) {
+      const sourceMetadata = packages[source];
+      if (isRecord(sourceMetadata)) {
+        delete sourceMetadata.hasShrinkwrap;
+      }
+      disabled.add(source);
     }
-    const ancestorMetadata = packages[shrinkwrappedAncestor.path];
-    if (isRecord(ancestorMetadata)) {
-      delete ancestorMetadata.hasShrinkwrap;
-    }
-    disabled.add(shrinkwrappedAncestor.path);
   }
   for (const ancestorPath of disabled) {
     const subtreePrefix = `${ancestorPath}/node_modules/`;
@@ -1245,47 +1781,88 @@ function describeOverrideViolations(violations: ReturnType<typeof collectOverrid
     .slice(0, 5)
     .map(
       (violation) =>
-        `${violation.path} locked ${violation.actualVersion}, expected ${violation.expectedVersion}`,
+        `${violation.path} locked ${violation.expectedPackageName ? `${violation.actualPackageName}@` : ""}${violation.actualVersion}, expected ${violation.expectedPackageName ? `${violation.expectedPackageName}@` : ""}${violation.expectedSpec}`,
     )
     .join("; ");
 }
 
-function normalizeNpmLockOverrides(
+function installNpmPackageLock(
   tempDir: string,
-  npmLockOverrides: OverrideMap,
   npmInstallArgs: string[],
   env: NodeJS.ProcessEnv,
+  enforcedOverrides: OverrideMap,
+  approvedNpmArchive?: Buffer,
+  artifactContext?: LocalArtifactPolicyContext,
 ) {
   const npmLockPath = path.join(tempDir, "package-lock.json");
-  const overrideRules = exactOverrideRulesFromOverrides(npmLockOverrides);
-  if (overrideRules.length === 0) {
-    return;
-  }
-
-  const npmLock = parseJsonObject(readFileSync(npmLockPath, "utf8"));
-  const disabled = disableDependencyShrinkwrapOverrideConflictSources(npmLock, overrideRules);
-  if (disabled.length === 0) {
-    const violations = collectOverrideViolations(npmLock, overrideRules);
-    if (violations.length > 0) {
+  const overrideRules = validationOverrideRulesFromOverrides(enforcedOverrides);
+  const disabledSources = new Set<string>();
+  const disabledPaths = new Set<string>();
+  let previousLockText: string | undefined;
+  let reloadPasses = 0;
+  while (true) {
+    runNpm(npmInstallArgs, tempDir, env);
+    const npmLockText = readFileSync(npmLockPath, "utf8");
+    const npmLock = parseJsonObject(npmLockText);
+    bindApprovedNpmArchiveLock(npmLock, approvedNpmArchive);
+    const remaining = collectUnallowedOverrideViolations(
+      npmLock,
+      overrideRules,
+      enforcedOverrides,
+      artifactContext,
+    );
+    if (remaining.length === 0) {
+      // npm can assign nested override sets differently on a fresh tree than when it
+      // reloads that lock, so `npm ci` rejects a first-pass lock as out of sync.
+      // Rerun from the written lock until npm's own reload leaves it unchanged.
+      if (npmLockText === previousLockText) {
+        return;
+      }
+      if (++reloadPasses > NPM_LOCK_MAX_RELOAD_PASSES) {
+        throw new Error(
+          `generated package-lock.json did not stabilize after ${NPM_LOCK_MAX_RELOAD_PASSES} npm reloads`,
+        );
+      }
+      previousLockText = npmLockText;
+      continue;
+    }
+    if (
+      approvedNpmArchive &&
+      remaining.some(({ shrinkwrapSources }) =>
+        shrinkwrapSources.some(
+          (source) => source === "node_modules/npm" || source.startsWith("node_modules/npm/"),
+        ),
+      )
+    ) {
+      throw new Error("workspace overrides conflict with the approved local npm bundle");
+    }
+    // npm 11 ignores root overrides inside dependency-owned shrinkwraps. Disable every
+    // current source, rerun npm, then rescan the whole graph because its placement can change.
+    const newlyDisabled = disableDependencyShrinkwrapOverrideConflictSources(
+      npmLock,
+      overrideRules,
+      enforcedOverrides,
+      artifactContext,
+    );
+    const packages = recordAt(npmLock, "packages") ?? {};
+    const newSources = newlyDisabled.filter((source) => {
+      const version = recordAt(packages, source)?.version;
+      return !disabledSources.has(`${source}\0${typeof version === "string" ? version : ""}`);
+    });
+    if (newSources.length === 0) {
+      const suffix =
+        disabledPaths.size > 0 ? ` after disabling ${[...disabledPaths].join(", ")}` : "";
       throw new Error(
-        `generated package-lock.json violates workspace overrides: ${describeOverrideViolations(violations)}`,
+        `generated package-lock.json violates workspace overrides${suffix}: ${describeOverrideViolations(remaining)}`,
       );
     }
-    return;
-  }
-
-  // npm 11 ignores root overrides inside dependency-owned shrinkwraps. Mark those embedded
-  // shrinkwraps as inactive, drop their cached subtree, then ask npm to recalculate this
-  // package's authoritative lock with registry integrity hashes.
-  writeFileSync(npmLockPath, `${JSON.stringify(npmLock, null, 2)}\n`);
-  runNpm(npmInstallArgs, tempDir, env);
-
-  const normalized = parseJsonObject(readFileSync(npmLockPath, "utf8"));
-  const remaining = collectOverrideViolations(normalized, overrideRules);
-  if (remaining.length > 0) {
-    throw new Error(
-      `generated package-lock.json violates workspace overrides after disabling ${disabled.join(", ")}: ${describeOverrideViolations(remaining)}`,
-    );
+    for (const source of newSources) {
+      const version = recordAt(packages, source)?.version;
+      disabledSources.add(`${source}\0${typeof version === "string" ? version : ""}`);
+      disabledPaths.add(source);
+    }
+    previousLockText = `${JSON.stringify(npmLock, null, 2)}\n`;
+    writeFileSync(npmLockPath, previousLockText);
   }
 }
 
@@ -1294,19 +1871,59 @@ function normalizeNpmVersionDrift<T>(lockfile: T): T {
   if (!packages) {
     return lockfile;
   }
-  for (const metadata of Object.values(packages)) {
+  for (const [lockPath, metadata] of Object.entries(packages)) {
     if (!isRecord(metadata)) {
       continue;
     }
-    // npm versions and mutable registry metadata disagree on these package-lock
-    // fields. None affect resolution, so keep generated npm locks stable.
+    if (metadata.inBundle === undefined && isApprovedNpmBundledDependency(packages, lockPath)) {
+      metadata.inBundle = true;
+    }
+    // Normalize descriptive metadata and peer bookkeeping, never platform
+    // constraints: npm uses os/cpu/libc to filter native package installs.
     delete metadata.deprecated;
-    delete metadata.libc;
     if (metadata.peer === true) {
       delete metadata.peer;
     }
   }
   return lockfile;
+}
+
+function normalizeNpmRegistryIntegrities(
+  lockfile: unknown,
+  pnpmIntegrities: ReadonlyMap<string, ReadonlySet<string>>,
+) {
+  for (const [lockPath, metadata] of Object.entries(recordAt(lockfile, "packages") ?? {})) {
+    if (
+      !isRecord(metadata) ||
+      metadata.link === true ||
+      metadata.inBundle === true ||
+      typeof metadata.resolved !== "string" ||
+      !/^https?:\/\//u.test(metadata.resolved) ||
+      typeof metadata.integrity !== "string" ||
+      !/^sha1-[A-Za-z0-9+/]{27}=$/u.test(metadata.integrity)
+    ) {
+      continue;
+    }
+    const name =
+      typeof metadata.name === "string"
+        ? metadata.name
+        : parseLockPackagePath(lockPath).at(-1)?.name;
+    const packageKey = `${name}@${String(metadata.version)}`;
+    const pins = pnpmIntegrities.get(packageKey);
+    if (pins?.has(metadata.integrity)) {
+      continue;
+    }
+    const [pin] = pins ?? [];
+    if (pins?.size !== 1 || !pin || !/^sha512-[A-Za-z0-9+/]{86}==$/u.test(pin)) {
+      throw new Error(
+        `cannot normalize registry integrity for ${packageKey}: expected one pnpm SHA512 pin`,
+      );
+    }
+    // Some mirrors expose only dist.shasum. Carry the reviewed archive constraint,
+    // not an assertion that SHA1 metadata authenticated those bytes. Consumers
+    // still verify downloaded archives against this SHA512; strong mismatches stay errors.
+    metadata.integrity = pin;
+  }
 }
 
 export function createNpmPackageLockInstallStrategyArgs(
@@ -1329,12 +1946,26 @@ export function generateNpmPackageLock(packageDir: string, options: NpmLockOptio
     const packageJson = parseJsonObject(
       readFileSync(path.join(packageDir, "package.json"), "utf8"),
     );
-    const localPackageArtifacts = options.localPackageArtifacts ?? [];
-    validateLocalPackageArtifacts(packageDir, localPackageArtifacts);
-    const npmLockOverrides = readNpmLockOverrides(packageJson, packageDir, localPackageArtifacts);
+    // One source snapshot per generation; the next generation reads fresh policy.
+    const pnpmLock = readPnpmLock();
+    const useApprovedNpmArchive = selectApprovedNpmArchive(packageDir, packageJson, pnpmLock);
+    const suppliedArtifacts = options.localPackageArtifacts ?? [];
+    if (useApprovedNpmArchive && suppliedArtifacts.some(({ name }) => name === "npm")) {
+      throw new Error("the approved local npm archive cannot be selected by caller metadata");
+    }
+    const localPackageArtifacts = validateLocalPackageArtifacts(
+      packageDir,
+      useApprovedNpmArchive ? [...suppliedArtifacts, APPROVED_NPM_ARCHIVE] : suppliedArtifacts,
+    );
+    const { installOverrides, enforcedOverrides } = resolveNpmLockPolicies(
+      packageJson,
+      packageDir,
+      localPackageArtifacts,
+      pnpmLock,
+    );
     const normalizedPackageJson = packageJsonForNpmLock(
       packageJson,
-      npmLockOverrides,
+      installOverrides,
       localPackageArtifacts,
     );
     const peerResolutionArgs = shouldUseLegacyPeerDepsForNpmLock(packageJson)
@@ -1354,30 +1985,155 @@ export function generateNpmPackageLock(packageDir: string, options: NpmLockOptio
       `${JSON.stringify(normalizedPackageJson, null, 2)}\n`,
     );
     copyLocalFileDependencies(normalizedPackageJson, packageDir, tempDir);
-    runNpm(npmInstallArgs, tempDir, env);
-    normalizeNpmLockOverrides(tempDir, npmLockOverrides, npmInstallArgs, env);
+    const approvedNpmArchive = useApprovedNpmArchive
+      ? readStagedApprovedNpmArchive(tempDir)
+      : undefined;
+    // Lock-derived overrides steer npm placement. Only explicit workspace overrides
+    // are policy that dependency shrinkwraps must not violate.
+    const artifactContext =
+      localPackageArtifacts.length > 0
+        ? {
+            localPackageArtifacts,
+            effectiveOverrides: normalizeOverrides(normalizedPackageJson.overrides),
+          }
+        : undefined;
+    installNpmPackageLock(
+      tempDir,
+      npmInstallArgs,
+      env,
+      enforcedOverrides,
+      approvedNpmArchive,
+      artifactContext,
+    );
     const generated = normalizeNpmVersionDrift(
       applyPackageExtensionPeerMetadata(
         parseJsonObject(readFileSync(path.join(tempDir, "package-lock.json"), "utf8")),
       ),
     );
-    assertNpmLockMatchesPnpmLock(generated, localPackageArtifacts);
+    const pnpmIntegrities = readPnpmLockPackageIntegrities(pnpmLock);
+    normalizeNpmRegistryIntegrities(generated, pnpmIntegrities);
+    bindApprovedNpmArchiveLock(generated, approvedNpmArchive);
+    let npmBundleTarball = approvedNpmArchive;
+    const npmVersion = recordAt(recordAt(generated, "packages"), "node_modules/npm")?.version;
+    if (
+      !approvedNpmArchive &&
+      typeof npmVersion === "string" &&
+      NPM_BUNDLED_DEPENDENCY_POLICIES.has(npmVersion)
+    ) {
+      runNpm(
+        ["pack", `npm@${npmVersion}`, "--ignore-scripts", "--pack-destination", tempDir],
+        tempDir,
+        env,
+      );
+      npmBundleTarball = readFileSync(path.join(tempDir, `npm-${npmVersion}.tgz`));
+    }
+    assertNpmLockMatchesPnpmLock(
+      generated,
+      pnpmLock,
+      pnpmIntegrities,
+      localPackageArtifacts,
+      npmBundleTarball,
+    );
     return `${JSON.stringify(generated, null, 2)}\n`;
   } finally {
     rmSync(tempDir, { recursive: true, force: true });
   }
 }
 
+// Bundled packages have no independent pnpm resolution or registry integrity.
+// Prove their exact occurrence from the parent tarball that pnpm locked instead.
+function verifiedNpmBundlePackages(
+  packages: UnknownRecord,
+  tarball: Buffer | undefined,
+  pnpmIntegrities: ReadonlyMap<string, ReadonlySet<string>>,
+) {
+  const manifests = new Map<string, { name: string; version: string }>();
+  if (!tarball) {
+    return manifests;
+  }
+  const npm = recordAt(packages, "node_modules/npm");
+  const npmVersion = typeof npm?.version === "string" ? npm.version : undefined;
+  const policy = npmVersion ? NPM_BUNDLED_DEPENDENCY_POLICIES.get(npmVersion) : undefined;
+  const integrity = `sha512-${createHash("sha512").update(tarball).digest("base64")}`;
+  const approvedLocal = approvedNpmLockPackages.has(packages);
+  if (
+    (!policy && !approvedLocal) ||
+    (approvedLocal &&
+      createHash("sha256").update(tarball).digest("hex") !== APPROVED_NPM_ARCHIVE.sha256) ||
+    !npm ||
+    (npm.name !== undefined && npm.name !== "npm") ||
+    npm.integrity !== integrity ||
+    !pnpmIntegrities.get(`npm@${npmVersion}`)?.has(integrity)
+  ) {
+    throw new Error(
+      `npm bundled dependency tarball does not match the pnpm-locked npm@${npmVersion ?? "unknown"} integrity`,
+    );
+  }
+  listTar({
+    input: tarball,
+    strict: true,
+    onEntry(entry) {
+      if (!entry.path.startsWith("package/") || !entry.path.endsWith("/package.json")) {
+        return;
+      }
+      const relative = entry.path.slice("package/".length, -"/package.json".length);
+      if (relative && parseLockPackagePath(relative).at(-1)?.path !== relative) {
+        return;
+      }
+      if (entry.type !== "File" || entry.linkpath || manifests.has(relative)) {
+        throw new Error(`invalid npm bundled package manifest: ${entry.path}`);
+      }
+      const manifest = parseJsonObject(Buffer.from(entry.bytes()).toString("utf8"));
+      if (typeof manifest.name !== "string" || typeof manifest.version !== "string") {
+        throw new Error(`invalid npm bundled package identity: ${entry.path}`);
+      }
+      manifests.set(relative, { name: manifest.name, version: manifest.version });
+    },
+  });
+  if (approvedLocal) {
+    for (const [relative, name, version] of [
+      ["node_modules/minimatch", "minimatch", "10.2.5"],
+      ["node_modules/glob", "glob", "13.0.6"],
+      ["node_modules/http-cache-semantics", "http-cache-semantics", "4.3.0"],
+      ["node_modules/ip-address", "ip-address", "10.7.5"],
+      ["node_modules/tar", "tar", "7.5.22"],
+      ["node_modules/brace-expansion", "brace-expansion", "5.0.12"],
+    ] as const) {
+      const manifest = manifests.get(relative);
+      if (!manifest || manifest.name !== name || manifest.version !== version) {
+        throw new Error(
+          `approved npm bundle differs from its pinned package metadata: ${relative}`,
+        );
+      }
+    }
+  }
+  const root = manifests.get("");
+  if (root?.name !== "npm" || root.version !== npmVersion) {
+    throw new Error("npm bundled dependency tarball has an unexpected package identity");
+  }
+  return new Map(
+    [...manifests]
+      .filter(([relative]) => relative)
+      .map(([relative, manifest]) => [`node_modules/npm/${relative}`, manifest]),
+  );
+}
+
 function collectPnpmLockViolations(
   npmLock: unknown,
   pnpmLockPackages = readPnpmLockPackages(),
-  pnpmLockIntegrities = readPnpmLockPackageIntegrities(),
+  pnpmLockIntegrities: ReadonlyMap<string, ReadonlySet<string>> = readPnpmLockPackageIntegrities(),
   localPackageArtifacts: NpmLocalPackageArtifact[] = [],
+  npmBundleTarball?: Buffer,
 ) {
   const packages = recordAt(npmLock, "packages");
   if (!packages) {
     return [];
   }
+  const bundledPackages = verifiedNpmBundlePackages(
+    packages,
+    npmBundleTarball,
+    pnpmLockIntegrities,
+  );
   const violations: Array<{
     actualIntegrity?: string;
     expectedIntegrities?: string[];
@@ -1399,6 +2155,14 @@ function collectPnpmLockViolations(
         ? metadata.name
         : parseLockPackagePath(lockPath).at(-1)?.name;
     if (!packageName) {
+      continue;
+    }
+    const bundled = bundledPackages.get(lockPath);
+    if (
+      metadata.inBundle === true &&
+      bundled?.name === packageName &&
+      bundled.version === metadata.version
+    ) {
       continue;
     }
     const packageKey = `${packageName}@${metadata.version}`;
@@ -1429,9 +2193,107 @@ function collectPnpmLockViolations(
   return violations;
 }
 
+export function collectNpmPlatformOptionalDependencies(npmLock: unknown): Record<string, string> {
+  const dependencies: Array<[string, string]> = [];
+  for (const [lockPath, metadata] of Object.entries(recordAt(npmLock, "packages") ?? {})) {
+    const packagePath = parseLockPackagePath(lockPath);
+    const packageEntry = packagePath[0];
+    if (
+      packagePath.length !== 1 ||
+      packageEntry?.path !== lockPath ||
+      !isRecord(metadata) ||
+      metadata.optional !== true ||
+      metadata.dev === true ||
+      metadata.link === true ||
+      typeof metadata.version !== "string" ||
+      !EXACT_VERSION_PATTERN.test(metadata.version) ||
+      !["os", "cpu", "libc"].some((field) => {
+        const constraint = metadata[field];
+        return (
+          Array.isArray(constraint) &&
+          constraint.length > 0 &&
+          constraint.every((value) => typeof value === "string")
+        );
+      })
+    ) {
+      continue;
+    }
+    const actualName = typeof metadata.name === "string" ? metadata.name : packageEntry.name;
+    dependencies.push([
+      packageEntry.name,
+      actualName === packageEntry.name ? metadata.version : `npm:${actualName}@${metadata.version}`,
+    ]);
+  }
+  return Object.fromEntries(dependencies.toSorted(([left], [right]) => left.localeCompare(right)));
+}
+
+function collectPnpmLockPlatformViolations(npmLock: unknown, pnpmLock = readPnpmLock()) {
+  const pnpmPackages = new Map<string, UnknownRecord>();
+  for (const [packageKey, metadata] of Object.entries(recordAt(pnpmLock, "packages") ?? {})) {
+    if (!isRecord(metadata)) {
+      continue;
+    }
+    for (const key of pnpmPackageKeys(packageKey, metadata)) {
+      pnpmPackages.set(key, metadata);
+    }
+  }
+
+  const violations: Array<{
+    actualConstraint: unknown;
+    expectedConstraint: string[];
+    field: "os" | "cpu" | "libc";
+    packageKey: string;
+    path: string;
+  }> = [];
+  for (const [lockPath, metadata] of Object.entries(recordAt(npmLock, "packages") ?? {})) {
+    if (
+      lockPath === "" ||
+      !isRecord(metadata) ||
+      metadata.link === true ||
+      typeof metadata.version !== "string"
+    ) {
+      continue;
+    }
+    const packageName =
+      typeof metadata.name === "string"
+        ? metadata.name
+        : parseLockPackagePath(lockPath).at(-1)?.name;
+    const packageKey = `${packageName}@${metadata.version}`;
+    const expectedMetadata = pnpmPackages.get(packageKey);
+    for (const field of ["os", "cpu", "libc"] as const) {
+      const expected = expectedMetadata?.[field];
+      if (expected === undefined) {
+        continue;
+      }
+      if (!Array.isArray(expected) || !expected.every((value) => typeof value === "string")) {
+        throw new Error(`invalid pnpm platform constraint: ${packageKey} ${field}`);
+      }
+      const actual = metadata[field];
+      if (
+        Array.isArray(actual) &&
+        actual.every((value) => typeof value === "string") &&
+        JSON.stringify(actual.toSorted()) === JSON.stringify(expected.toSorted())
+      ) {
+        continue;
+      }
+      violations.push({
+        actualConstraint: actual,
+        expectedConstraint: expected,
+        field,
+        packageKey,
+        path: lockPath,
+      });
+    }
+  }
+  return violations;
+}
+
 function assertNpmLockMatchesPnpmLock(
   npmLock: unknown,
+  pnpmLock: unknown,
+  pnpmIntegrities: ReadonlyMap<string, ReadonlySet<string>>,
   localPackageArtifacts: NpmLocalPackageArtifact[] = [],
+  npmBundleTarball?: Buffer,
 ) {
   const packages = recordAt(npmLock, "packages");
   for (const artifact of localPackageArtifacts) {
@@ -1450,20 +2312,27 @@ function assertNpmLockMatchesPnpmLock(
   }
   const violations = collectPnpmLockViolations(
     npmLock,
-    undefined,
-    undefined,
+    readPnpmLockPackages(pnpmLock),
+    pnpmIntegrities,
     localPackageArtifacts,
+    npmBundleTarball,
   );
-  if (violations.length === 0) {
+  const platformViolations = collectPnpmLockPlatformViolations(npmLock, pnpmLock);
+  if (violations.length === 0 && platformViolations.length === 0) {
     return;
   }
-  const examples = violations
-    .slice(0, 5)
-    .map((violation) =>
+  const examples = [
+    ...violations.map((violation) =>
       violation.expectedIntegrities
         ? `${violation.path} integrity ${violation.actualIntegrity}, expected ${violation.expectedIntegrities.join(" or ")}`
         : `${violation.path} locked ${violation.packageKey}`,
-    )
+    ),
+    ...platformViolations.map(
+      (violation) =>
+        `${violation.path} ${violation.field} ${JSON.stringify(violation.actualConstraint ?? "<missing>")}, expected ${JSON.stringify(violation.expectedConstraint)}`,
+    ),
+  ]
+    .slice(0, 5)
     .join("; ");
   throw new Error(`generated package-lock.json violates pnpm-lock.yaml: ${examples}`);
 }
@@ -1474,64 +2343,11 @@ function packageLabel(packageDir: string) {
 }
 
 export function listManagedNpmLockPackageDirs(rootDir = ROOT_DIR) {
-  // npm locks are generated on demand for every publishable package, but never committed.
-  return ["extensions", "packages"]
-    .flatMap((parentDir) =>
-      readdirSync(path.join(rootDir, parentDir), { withFileTypes: true })
-        .filter((entry) => entry.isDirectory())
-        .map((entry) => path.posix.join(parentDir, entry.name)),
-    )
-    .filter((packageDir) => {
-      const packageJsonPath = path.join(rootDir, packageDir, "package.json");
-      if (!existsSync(packageJsonPath)) {
-        return false;
-      }
-      const packageJson: unknown = JSON.parse(readFileSync(packageJsonPath, "utf8"));
-      return recordAt(recordAt(packageJson, "openclaw"), "release")?.publishToNpm === true;
-    })
-    .toSorted((left, right) => left.localeCompare(right));
+  return listManagedPackageDirs(rootDir);
 }
 
 function npmLockPackageDirsForChangedPaths(changedPaths: string[]) {
-  const packageDirs = new Set<string>();
-  const managedNpmLockPackageDirs = new Set(listManagedNpmLockPackageDirs());
-  let hasAmbiguousDependencyPolicyChange = false;
-  let hasLockfileChange = false;
-
-  for (const changedPath of changedPaths) {
-    if (!changedPath) {
-      continue;
-    }
-    if (changedPath === "package.json") {
-      packageDirs.add(ROOT_DIR);
-      continue;
-    }
-    const workspacePackageMatch = changedPath.match(
-      /^((?:extensions|packages)\/[^/]+)(?:\/.*)?\/package\.json$/u,
-    );
-    const workspacePackageDir = workspacePackageMatch?.[1];
-    if (workspacePackageDir && managedNpmLockPackageDirs.has(workspacePackageDir)) {
-      packageDirs.add(path.resolve(ROOT_DIR, workspacePackageDir));
-      continue;
-    }
-    if (changedPath === "pnpm-lock.yaml") {
-      hasLockfileChange = true;
-      continue;
-    }
-    if (
-      changedPath === "pnpm-workspace.yaml" ||
-      changedPath === "scripts/generate-npm-package-lock.mts"
-    ) {
-      hasAmbiguousDependencyPolicyChange = true;
-    }
-  }
-
-  if (hasAmbiguousDependencyPolicyChange || hasLockfileChange) {
-    return [ROOT_DIR, ...listManagedNpmLockPackageDirs().map((dir) => path.resolve(ROOT_DIR, dir))];
-  }
-  return [...packageDirs].toSorted((left, right) =>
-    packageLabel(left).localeCompare(packageLabel(right)),
-  );
+  return selectChangedPackageDirs(changedPaths, ROOT_DIR);
 }
 
 /** @internal Directly tested script implementation detail. */
@@ -1556,27 +2372,19 @@ export function resolvePackageDirs(args: string[]) {
     if (arg === "--all" || arg === "--plugins" || arg === "--changed" || arg === "--staged") {
       continue;
     }
-    if (arg === "--package-dir") {
+    if (arg === "--package-dir" || arg === "--base" || arg === "--head" || arg === "--jobs") {
       const value = args[index + 1];
       if (!value || value.startsWith("-")) {
-        throw new Error("--package-dir requires a package directory.");
+        const expected =
+          arg === "--package-dir"
+            ? "a package directory"
+            : arg === "--jobs"
+              ? "a positive integer"
+              : "a git ref";
+        throw new Error(`${arg} requires ${expected}.`);
       }
-      packageDirs.push(path.resolve(ROOT_DIR, value));
-      index += 1;
-      continue;
-    }
-    if (arg === "--base" || arg === "--head") {
-      const value = args[index + 1];
-      if (!value || value.startsWith("-")) {
-        throw new Error(`${arg} requires a git ref.`);
-      }
-      index += 1;
-      continue;
-    }
-    if (arg === "--jobs") {
-      const value = args[index + 1];
-      if (!value || value.startsWith("-")) {
-        throw new Error("--jobs requires a positive integer.");
+      if (arg === "--package-dir") {
+        packageDirs.push(path.resolve(ROOT_DIR, value));
       }
       index += 1;
       continue;
@@ -1649,11 +2457,10 @@ export function resolveNpmLockJobs(
 
 async function runPackageWorker(packageDir: string, rootDir: string) {
   return await new Promise<string>((resolve, reject) => {
-    const worker = new Worker(new URL(import.meta.url), {
+    const worker = new Worker(resolveRuntimeToolingEntrypointUrl("npmPackageLock"), {
       // Each worker loads policy from the source checkout, using this checkout's tooling.
       env: { ...process.env, OPENCLAW_NPM_PACKAGE_LOCK_REPO_ROOT: rootDir },
       workerData: {
-        kind: NPM_LOCK_WORKER_KIND,
         packageDir,
       },
     });
@@ -1732,15 +2539,7 @@ async function main() {
   }
 }
 
-if (!isMainThread && workerData?.kind === NPM_LOCK_WORKER_KIND) {
-  const sendToParent = parentPort?.postMessage.bind(parentPort);
-  try {
-    const output = generateNpmPackageLock(workerData.packageDir);
-    sendToParent?.({ output });
-  } catch (error) {
-    sendToParent?.({ error: error instanceof Error ? error.message : String(error) });
-  }
-} else if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   main().catch(handleMainError);
 }
 
@@ -1754,10 +2553,14 @@ export {
   // Test-facing helpers cover lockfile normalization, override merging, and
   // changed-package detection without invoking npm.
   collectOverrideViolations,
-  collectPnpmLockViolations,
-  disableDependencyShrinkwrapOverrideConflictSources,
+  collectUnallowedOverrideViolations,
   exactOverrideRulesFromOverrides,
   exactVersionFromOverrideSpec,
+  validateLocalPackageArtifacts,
+  collectPnpmLockViolations,
+  collectPnpmLockPlatformViolations,
+  disableDependencyShrinkwrapOverrideConflictSources,
+  validationOverrideRulesFromOverrides,
   mergeOverrides,
   normalizeOverrides,
   applyPackageExtensionPeerMetadata,
@@ -1768,6 +2571,7 @@ export {
   parsePnpmPackageKey,
   parseLockPackagePath,
   readNpmLockOverrides,
+  runtimePnpmLock,
   shouldUseLegacyPeerDepsForNpmLock,
   npmLockPackageDirsForChangedPaths,
 };

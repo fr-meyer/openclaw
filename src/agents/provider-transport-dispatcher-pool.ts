@@ -1,18 +1,43 @@
+import {
+  fetchWithSsrFGuard,
+  fetchWithSsrFGuardAndRequiredBody,
+  type GuardedFetchOptions,
+  type GuardedFetchResult,
+} from "../infra/net/fetch-guard.js";
 import { PinnedDispatcherPool } from "../infra/net/pinned-dispatcher-pool.js";
 import { setProviderTransportDispatcherPoolActive } from "./provider-runtime-lifecycle.js";
 
-const PROVIDER_DISPATCHER_POOL_MAX_ENTRIES = 16;
-const PROVIDER_DISPATCHER_POOL_IDLE_TTL_MS = 60_000;
-
 let activePool: PinnedDispatcherPool | undefined;
 
+type ProviderHttpGuardOptions = Omit<GuardedFetchOptions, "dispatcherPool">;
+
+function withProviderDispatcherPool(options: ProviderHttpGuardOptions): GuardedFetchOptions {
+  return {
+    ...options,
+    outboundHttpFamily: options.outboundHttpFamily ?? "provider",
+    dispatcherPool: getProviderTransportDispatcherPool(),
+  };
+}
+
+/** Reuse provider connections without exposing their lifecycle-owned pool to callers. */
+export function fetchWithProviderHttpGuard(
+  options: ProviderHttpGuardOptions,
+): Promise<GuardedFetchResult> {
+  return fetchWithSsrFGuard(withProviderDispatcherPool(options));
+}
+
+/** Use the same leased provider connection and verify the final body before each send. */
+export function fetchWithProviderHttpGuardAndRequiredBody(
+  options: ProviderHttpGuardOptions,
+  assertFinalBody: Parameters<typeof fetchWithSsrFGuardAndRequiredBody>[1],
+): Promise<GuardedFetchResult> {
+  return fetchWithSsrFGuardAndRequiredBody(withProviderDispatcherPool(options), assertFinalBody);
+}
+
 /** Returns the current process-lifecycle provider dispatcher pool generation. */
-export function getProviderTransportDispatcherPool(): PinnedDispatcherPool {
+function getProviderTransportDispatcherPool(): PinnedDispatcherPool {
   if (!activePool) {
-    activePool = new PinnedDispatcherPool({
-      maxEntries: PROVIDER_DISPATCHER_POOL_MAX_ENTRIES,
-      idleTtlMs: PROVIDER_DISPATCHER_POOL_IDLE_TTL_MS,
-    });
+    activePool = new PinnedDispatcherPool();
     setProviderTransportDispatcherPoolActive(true);
   }
   return activePool;

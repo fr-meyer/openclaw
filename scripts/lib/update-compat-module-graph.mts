@@ -1,13 +1,9 @@
 import fs from "node:fs";
 import path from "node:path";
-import * as ts from "typescript/unstable/ast";
+import * as ts from "typescript/ast";
+import { bundledModuleRegions } from "./bundled-module-regions.mjs";
 import type { NativeTypeScriptParser } from "./native-typescript.mts";
-import {
-  collectEmittedOwnerSections,
-  emittedOwnerAt,
-  type EmittedOwnerSection,
-} from "./update-compat-owner-sections.mts";
-import { buildUpdateConfigRuntimeAlias } from "./update-config-runtime-compat.mts";
+import { isUpdateConfigRuntimeAlias } from "./update-config-runtime-compat.mts";
 
 export type UpdateCompatibilityOrigin = { module: string; symbol: string };
 
@@ -20,11 +16,7 @@ type ModuleBinding =
   | { kind: "file"; file: string; symbol: string; origin: UpdateCompatibilityOrigin | undefined }
   | { kind: "external"; external: string; symbol: string; origin: undefined }
   | { kind: "namespace"; namespace: string; symbol: "*"; origin: undefined };
-type ModuleSyntax = {
-  sourceFile: ts.SourceFile;
-  ownerSections: readonly EmittedOwnerSection[];
-};
-type ModuleInfo = ModuleSyntax & {
+type ModuleInfo = {
   imports: Map<string, Binding>;
   exports: Map<string, Binding>;
   stars: string[];
@@ -40,11 +32,24 @@ function namedBinding(node: ts.BindingName): string[] {
   );
 }
 
-function inspectModule(file: string, syntax: ModuleSyntax, sourceModule?: string): ModuleInfo {
-  const { sourceFile, ownerSections } = syntax;
+/** Only real top-level comments can establish bundled declaration provenance. */
+export function moduleSourceRegions(sourceFile: ts.SourceFile) {
+  const regions: Array<{ index: number; owner: string | undefined }> = [];
+  for (const statement of sourceFile.statements) {
+    for (const comment of ts.getLeadingCommentRanges(sourceFile.text, statement.pos) ?? []) {
+      if (comment.kind !== ts.SyntaxKind.SingleLineCommentTrivia) {
+        continue;
+      }
+      for (const marker of bundledModuleRegions(sourceFile.text.slice(comment.pos, comment.end))) {
+        regions.push({ index: comment.pos + marker.index, owner: marker[1] });
+      }
+    }
+  }
+  return regions;
+}
+
+function inspectModule(file: string, sourceFile: ts.SourceFile, sourceModule?: string): ModuleInfo {
   const info: ModuleInfo = {
-    sourceFile,
-    ownerSections,
     imports: new Map(),
     exports: new Map(),
     stars: [],
@@ -63,6 +68,9 @@ function inspectModule(file: string, syntax: ModuleSyntax, sourceModule?: string
     const resolvedFile = target(specifier);
     return resolvedFile ? { file: resolvedFile, symbol } : { external: specifier, symbol };
   };
+  const regions = moduleSourceRegions(sourceFile);
+  let regionIndex = 0;
+  let regionOwner: string | undefined;
   for (const statement of sourceFile.statements) {
     if (ts.isImportDeclaration(statement) && ts.isStringLiteral(statement.moduleSpecifier)) {
       const clause = statement.importClause;
@@ -121,7 +129,15 @@ function inspectModule(file: string, syntax: ModuleSyntax, sourceModule?: string
       : (ts.isFunctionDeclaration(statement) || ts.isClassDeclaration(statement)) && statement.name
         ? [statement.name.text]
         : [];
-    const owner = sourceModule ?? emittedOwnerAt(ownerSections, statement.getStart(sourceFile));
+    while (regionIndex < regions.length) {
+      const region = regions[regionIndex];
+      if (!region || region.index >= statement.getStart()) {
+        break;
+      }
+      regionOwner = region.owner;
+      regionIndex += 1;
+    }
+    const owner = sourceModule ?? regionOwner;
     for (const symbol of names) {
       info.declarations.set(symbol, owner ? { module: owner, symbol } : undefined);
       if (
@@ -151,7 +167,6 @@ function moduleBindingKey(binding: ModuleBinding): string {
 }
 
 export class ModuleGraph {
-  private syntaxFiles = new Map<string, ModuleSyntax>();
   private modules = new Map<string, ModuleInfo>();
   private sourceDir: string | undefined;
   private parser: NativeTypeScriptParser;
@@ -161,28 +176,13 @@ export class ModuleGraph {
     this.sourceDir = sourceDir;
   }
 
-  syntax(file: string, sourceText?: string): ModuleSyntax {
-    let syntax = this.syntaxFiles.get(file);
-    if (!syntax) {
-      const source = sourceText ?? fs.readFileSync(file, "utf8");
-      const sourceFile = this.parser.parseSourceFile(file, source);
-      syntax = {
-        sourceFile,
-        ownerSections: this.sourceDir === undefined ? collectEmittedOwnerSections(sourceFile) : [],
-      };
-      this.syntaxFiles.set(file, syntax);
-    }
-    return syntax;
-  }
-
-  info(file: string, sourceText?: string): ModuleInfo {
+  info(file: string): ModuleInfo {
     let info = this.modules.get(file);
     if (!info) {
-      const syntax = this.syntax(file, sourceText);
-      const source = syntax.sourceFile.text;
+      const source = fs.readFileSync(file, "utf8");
       info = inspectModule(
         file,
-        syntax,
+        this.parser.parseSourceFile(file, source),
         this.sourceDir === undefined
           ? undefined
           : path.relative(this.sourceDir, file).split(path.sep).join("/"),
@@ -197,18 +197,13 @@ export class ModuleGraph {
       ) {
         const targetFile = path.join(path.dirname(file), delegatedTarget);
         const targetSource = fs.readFileSync(targetFile, "utf8");
-        // A delegator's own declarations are not release-source bindings. In particular,
-        // its leading prose can look like a simple emitted module header.
-        for (const symbol of info.declarations.keys()) {
-          info.declarations.set(symbol, undefined);
-        }
         // Only the complete generated read contract proves delegation. Unknown wrappers
         // must still fail provenance tracing; never execute a release to discover exports.
         if (
-          source ===
-          buildUpdateConfigRuntimeAlias(
+          isUpdateConfigRuntimeAlias(
+            source,
             delegatedTarget,
-            this.syntax(targetFile, targetSource).sourceFile,
+            this.parser.parseSourceFile(targetFile, targetSource),
           )
         ) {
           for (const name of info.exports.keys()) {

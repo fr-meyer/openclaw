@@ -52,6 +52,7 @@ protected_runtime_read_saved() {
   local file="$1" key="$2" line value="" found=""
   [[ -f "$file" ]] || return 1
   while IFS= read -r line || [[ -n "$line" ]]; do
+    line="${line%$'\r'}"
     if [[ "${line%%=*}" == "$key" && "$line" == *=* ]]; then
       value="${line#*=}"
       found=1
@@ -87,6 +88,9 @@ protected_runtime_load() {
     for key in "${OPENCLAW_DOCKER_SETUP_ENV_KEYS[@]}"; do
       # Token resolution stays with setup.sh's existing config/token owner.
       [[ "$key" == OPENCLAW_GATEWAY_TOKEN ]] && continue
+      if [[ "$key" == OPENCLAW_SANDBOX && "${OPENCLAW_PROTECTED_RUNTIME:-}" != 1 && "${OPENCLAW_INSTALL_PROTECTED_TOOLS:-}" != 1 ]]; then
+        continue
+      fi
       protected_runtime_load_key "$file" "$key"
     done
     protected_runtime_load_key "$file" COMPOSE_FILE

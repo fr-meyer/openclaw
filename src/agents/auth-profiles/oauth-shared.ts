@@ -1,8 +1,6 @@
-/**
- * Shared OAuth credential identity policy.
- * Used by manager, external CLI overlays, and persistence paths to decide when
- * incoming runtime credentials may bootstrap or settle stored profiles.
- */
+import { asDateTimestampMs } from "@openclaw/normalization-core/number-coercion";
+import { omitUndefinedFields } from "@openclaw/normalization-core/record-coerce";
+import type { ProviderExternalAuthProfile } from "../../plugins/provider-external-auth.types.js";
 import { cloneAuthProfileStore } from "./clone.js";
 import { hasUsableOAuthCredential } from "./credential-state.js";
 import {
@@ -12,20 +10,10 @@ import {
 } from "./oauth-identity.js";
 import type { AuthProfileStore, OAuthCredential, RuntimeAuthProfileStore } from "./types.js";
 
-export {
-  hasOAuthIdentity,
-  normalizeAuthEmailToken,
-  normalizeAuthIdentityToken,
-} from "./oauth-identity.js";
+export { hasOAuthIdentity } from "./oauth-identity.js";
 
-/** OAuth profile imported from a runtime external CLI source. */
-export type RuntimeExternalOAuthProfile = {
-  profileId: string;
-  credential: OAuthCredential;
-  persistence?: "runtime-only" | "persisted";
-};
+export type RuntimeExternalOAuthProfile = ProviderExternalAuthProfile;
 
-/** Returns true when two OAuth credentials contain the same token/identity data. */
 export function areOAuthCredentialsEquivalent(
   a: OAuthCredential | undefined,
   b: OAuthCredential,
@@ -46,7 +34,6 @@ export function areOAuthCredentialsEquivalent(
   );
 }
 
-/** Returns true when both credentials describe the same registered identity. */
 export function hasMatchingOAuthIdentity(
   existing: OAuthIdentity,
   incoming: OAuthIdentity,
@@ -54,7 +41,6 @@ export function hasMatchingOAuthIdentity(
   return hasOAuthIdentity(existing) && isSafeToCopyOAuthIdentity(existing, incoming);
 }
 
-/** Returns true when the current owner accepts its provider refresh result. */
 export function isSafeOAuthOwnerRefreshResult(
   claimed: OAuthCredential,
   refreshed: OAuthCredential,
@@ -62,7 +48,6 @@ export function isSafeOAuthOwnerRefreshResult(
   return claimed.provider === refreshed.provider && isSafeToCopyOAuthIdentity(claimed, refreshed);
 }
 
-/** Returns true when a claimed generation may settle with a live credential. */
 export function isSafeOAuthPostClaimSettlement(
   claimedGeneration: OAuthCredential,
   candidate: OAuthCredential | undefined,
@@ -75,63 +60,32 @@ export function isSafeOAuthPostClaimSettlement(
   );
 }
 
-// Different adoption paths have different safety thresholds. Bootstrap can
-// adopt missing identities, while stored overwrite requires an identity match.
-type OAuthIdentitySafetyPolicy = {
-  whenExistingCredentialMissing: boolean;
-  whenExistingIdentityMissing: boolean;
-};
-
-function isSafeOAuthIdentityTransition(
-  existing: OAuthCredential | undefined,
-  incoming: OAuthCredential,
-  policy: OAuthIdentitySafetyPolicy,
-): boolean {
-  if (!existing || existing.type !== "oauth") {
-    return policy.whenExistingCredentialMissing;
-  }
-  if (existing.provider !== incoming.provider) {
-    return false;
-  }
-  return (
-    isSafeToCopyOAuthIdentity(existing, incoming) &&
-    (hasOAuthIdentity(existing) || policy.whenExistingIdentityMissing)
-  );
-}
-
-/** Returns true when bootstrap may adopt an external OAuth identity. */
 export function isSafeToAdoptBootstrapOAuthIdentity(
   existing: OAuthCredential | undefined,
   incoming: OAuthCredential,
 ): boolean {
-  return isSafeOAuthIdentityTransition(existing, incoming, {
-    whenExistingCredentialMissing: true,
-    whenExistingIdentityMissing: true,
-  });
+  return (
+    !existing || existing.type !== "oauth" || isSafeOAuthOwnerRefreshResult(existing, incoming)
+  );
 }
 
-/** Returns true when agent-local state may adopt a main-store OAuth identity. */
 export function isSafeToAdoptMainStoreOAuthIdentity(
   existing: OAuthCredential | undefined,
   incoming: OAuthCredential,
 ): boolean {
-  return isSafeOAuthIdentityTransition(existing, incoming, {
-    whenExistingCredentialMissing: false,
-    whenExistingIdentityMissing: true,
-  });
+  return existing?.type === "oauth" && isSafeOAuthOwnerRefreshResult(existing, incoming);
 }
 
-/** Returns true when an external CLI credential should bootstrap stored OAuth. */
-export function shouldBootstrapFromExternalCliCredential(params: {
-  existing: OAuthCredential | undefined;
-  imported: OAuthCredential;
-  now?: number;
-}): boolean {
-  const now = params.now ?? Date.now();
-  if (hasUsableOAuthCredential(params.existing, { now })) {
-    return false;
-  }
-  return hasUsableOAuthCredential(params.imported, { now });
+export function selectNewerMainOAuthCredential(
+  local: OAuthCredential,
+  main: OAuthCredential,
+): OAuthCredential | null {
+  const localExpires = asDateTimestampMs(local.expires);
+  return hasUsableOAuthCredential(main) &&
+    (localExpires === undefined || main.expires > localExpires) &&
+    isSafeToAdoptMainStoreOAuthIdentity(local, main)
+    ? main
+    : null;
 }
 
 /** Overlays runtime external OAuth profiles on a cloned store. */
@@ -171,10 +125,10 @@ export function overlayRuntimeExternalOAuthProfiles(
       : undefined;
   next.runtimeExternalProfileIdsAuthoritative =
     options?.runtimeExternalProfileIdsAuthoritative === true ? true : undefined;
-  return next;
+  // Match the stored JSON shape so an unchanged scoped lookup skips snapshot publication.
+  return omitUndefinedFields(next);
 }
 
-/** Returns true when a runtime external OAuth profile should be persisted. */
 export function shouldPersistRuntimeExternalOAuthProfile(params: {
   profileId: string;
   credential: OAuthCredential;

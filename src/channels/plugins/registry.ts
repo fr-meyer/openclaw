@@ -1,22 +1,23 @@
 /** Active channel plugin registry with bundled fallback. */
 import { normalizeOptionalString } from "@openclaw/normalization-core/string-coerce";
 import { getPluginRuntimeGatewayRequestScope } from "../../plugins/runtime/gateway-request-scope.js";
-import { normalizeAnyChannelId } from "../registry.js";
 import { getBundledChannelPlugin } from "./bundled.js";
 import {
   getLoadedChannelPluginById,
   getLoadedChannelPluginEntryById,
   listLoadedChannelPlugins,
 } from "./registry-loaded.js";
-import type { ChannelPlugin } from "./types.plugin.js";
+import type { AnyChannelPlugin } from "./types.plugin.js";
 import type { ChannelId } from "./types.public.js";
 
-export const listChannelPlugins = (): ChannelPlugin[] => listLoadedChannelPlugins();
+export { normalizeAnyChannelId as normalizeChannelId } from "../registry.js";
+
+export const listChannelPlugins = (): AnyChannelPlugin[] => listLoadedChannelPlugins();
 
 /**
  * Returns a loaded channel plugin without falling back to bundled metadata.
  */
-export function getLoadedChannelPlugin(id: ChannelId): ChannelPlugin | undefined {
+export function getLoadedChannelPlugin(id: ChannelId): AnyChannelPlugin | undefined {
   return getLoadedChannelPluginById(id);
 }
 
@@ -26,9 +27,10 @@ export function getLoadedChannelPlugin(id: ChannelId): ChannelPlugin | undefined
 export function resolveChannelPluginRegistration(
   id: ChannelId,
   options: { loadedOnly?: boolean } = {},
+  requestScope = getPluginRuntimeGatewayRequestScope(),
 ):
   | {
-      plugin: ChannelPlugin;
+      plugin: AnyChannelPlugin;
       origin?: string;
       captureReadAuthority?: () => (() => boolean) | undefined;
       resolveChannelRuntime?: NonNullable<
@@ -42,15 +44,15 @@ export function resolveChannelPluginRegistration(
   }
   // Resolve implementation and provenance together. Loaded overrides win and
   // must never borrow bundled authority from the fallback with the same id.
-  const scopedRegistry = getPluginRuntimeGatewayRequestScope()?.pluginRegistry;
+  const scopedRegistry = requestScope?.pluginRegistry;
   const scopedEntry = scopedRegistry
     ? getLoadedChannelPluginEntryById(resolvedId, scopedRegistry)
     : undefined;
   const loadedEntry = scopedEntry ?? getLoadedChannelPluginEntryById(resolvedId);
   if (loadedEntry) {
-    const origin = normalizeOptionalString(loadedEntry.origin) ?? undefined;
+    const origin = normalizeOptionalString(loadedEntry.origin);
     return {
-      plugin: loadedEntry.plugin as ChannelPlugin,
+      plugin: loadedEntry.plugin,
       ...(loadedEntry.resolveChannelRuntime
         ? { resolveChannelRuntime: loadedEntry.resolveChannelRuntime }
         : {}),
@@ -71,13 +73,6 @@ export function resolveChannelPluginRegistration(
 /**
  * Returns the active channel plugin, with bundled fallback for built-in channels.
  */
-export function getChannelPlugin(id: ChannelId): ChannelPlugin | undefined {
+export function getChannelPlugin(id: ChannelId): AnyChannelPlugin | undefined {
   return resolveChannelPluginRegistration(id)?.plugin;
-}
-
-/**
- * Normalizes user-facing channel aliases to canonical channel ids.
- */
-export function normalizeChannelId(raw?: string | null): ChannelId | null {
-  return normalizeAnyChannelId(raw);
 }

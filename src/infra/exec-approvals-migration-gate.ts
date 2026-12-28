@@ -1,5 +1,6 @@
 // Blocks runtime use while retired exec approval state still awaits Doctor import.
 import path from "node:path";
+import { normalizeProfileName } from "../cli/profile-utils.js";
 import { resolveExecApprovalsPath } from "./exec-approvals-config.js";
 import { pathMayExistSync } from "./path-existence.js";
 import { formatDoctorStateRepairFailure } from "./state-repair-message.js";
@@ -17,7 +18,10 @@ const legacyAbsenceCache = new Set<string>();
  */
 function doctorFixInstruction(filePath: string, env: NodeJS.ProcessEnv): string {
   const command = "Run `openclaw doctor --fix`";
-  return env.OPENCLAW_STATE_DIR?.trim()
+  if (filePath.endsWith("#exec_approvals_config")) {
+    return `${command} with OPENCLAW_STATE_DIR set to ${path.dirname(path.dirname(filePath))}`;
+  }
+  return env.OPENCLAW_STATE_DIR?.trim() || normalizeProfileName(env.OPENCLAW_PROFILE)
     ? `${command} with OPENCLAW_STATE_DIR set to ${path.dirname(filePath)}`
     : command;
 }

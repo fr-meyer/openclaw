@@ -4,9 +4,11 @@ import { emitAgentHarnessAttemptEvent } from "openclaw/plugin-sdk/agent-harness-
 import {
   awaitAgentEndSideEffects,
   embeddedAgentLog,
-  runAgentEndSideEffects,
-  type EmbeddedRunAttemptParamsV2 as EmbeddedRunAttemptParams,
+  formatErrorMessage,
+  runAgentEndSideEffectsAsync,
+  runAgentCleanupStep,
 } from "openclaw/plugin-sdk/agent-harness-runtime";
+import type { CodexRunAttemptParams } from "./attempt-params.js";
 import { attemptTerminal, type EmbeddedRunAttemptResult } from "./attempt-terminal.js";
 import type { CodexAppServerRuntimeOptions } from "./config.js";
 import { codexWorkspaceDirCache } from "./workspace-dir-cache.js";
@@ -14,7 +16,7 @@ import { codexWorkspaceDirCache } from "./workspace-dir-cache.js";
 const CODEX_APP_SERVER_PROJECTED_CHARS_PER_TOKEN = 4;
 
 export function shouldKeepCodexSharedAbortOpen(params: {
-  trigger: EmbeddedRunAttemptParams["trigger"];
+  trigger: CodexRunAttemptParams["trigger"];
   result: EmbeddedRunAttemptResult;
   attemptSucceeded: boolean;
   explicitCancellationObserved: boolean;
@@ -31,18 +33,18 @@ export function shouldKeepCodexSharedAbortOpen(params: {
 
 export function withCodexAppServerFastModeServiceTier(
   appServer: CodexAppServerRuntimeOptions,
-  params: EmbeddedRunAttemptParams,
+  params: Pick<CodexRunAttemptParams, "fastMode">,
+  configuredAppServer: Pick<CodexAppServerRuntimeOptions, "serviceTier"> = appServer,
 ): CodexAppServerRuntimeOptions {
   const fastMode = typeof params.fastMode === "function" ? params.fastMode() : params.fastMode;
-  const serviceTier =
-    fastMode === undefined ? appServer.serviceTier : fastMode ? "priority" : undefined;
+  // Ultrafast starts from Fast; the actual turn revalidates native account/model access.
+  const configuredServiceTier =
+    configuredAppServer.serviceTier === "ultrafast" ? "priority" : configuredAppServer.serviceTier;
+  const serviceTier = fastMode === undefined ? configuredServiceTier : fastMode ? "priority" : null;
   if (serviceTier === appServer.serviceTier) {
     return appServer;
   }
-  if (serviceTier) {
-    return { ...appServer, serviceTier };
-  }
-  return { ...appServer, serviceTier: null };
+  return { ...appServer, serviceTier: serviceTier || null };
 }
 
 export function estimateCodexAppServerProjectedTurnTokens(params: {
@@ -64,8 +66,8 @@ export async function ensureCodexWorkspaceDirOnce(workspaceDir: string): Promise
 }
 
 export function emitCodexAppServerEvent(
-  params: EmbeddedRunAttemptParams,
-  event: Parameters<NonNullable<EmbeddedRunAttemptParams["onAgentEvent"]>>[0],
+  params: CodexRunAttemptParams,
+  event: Parameters<NonNullable<CodexRunAttemptParams["onAgentEvent"]>>[0],
 ): Promise<void> {
   return emitAgentHarnessAttemptEvent(params, event, {
     label: "codex app-server",
@@ -73,10 +75,10 @@ export function emitCodexAppServerEvent(
   });
 }
 
-type CodexAgentEndHookParams = Parameters<typeof runAgentEndSideEffects>[0];
+type CodexAgentEndHookParams = Parameters<typeof runAgentEndSideEffectsAsync>[0];
 
 export async function runCodexAgentEndHook(
-  params: EmbeddedRunAttemptParams,
+  params: CodexRunAttemptParams,
   hookParams: CodexAgentEndHookParams,
 ): Promise<void> {
   const sideEffectParams = {
@@ -87,5 +89,35 @@ export async function runCodexAgentEndHook(
     await awaitAgentEndSideEffects(sideEffectParams);
     return;
   }
-  runAgentEndSideEffects(sideEffectParams);
+  await runAgentEndSideEffectsAsync(sideEffectParams);
+}
+
+export function reportCodexBackgroundCleanupFailure(
+  params: CodexRunAttemptParams,
+  error: unknown,
+): void {
+  const message = formatErrorMessage(error);
+  embeddedAgentLog.warn("codex native background work remains unsettled", {
+    runId: params.runId,
+    sessionId: params.sessionId,
+    error: message,
+  });
+  void emitCodexAppServerEvent(params, {
+    stream: "codex_app_server.lifecycle",
+    data: { phase: "background_cleanup_failed", error: message },
+  });
+}
+
+export function runCodexCleanupStep(
+  params: Pick<CodexRunAttemptParams, "runId" | "sessionId">,
+  step: string,
+  cleanup: () => Promise<void>,
+): Promise<void> {
+  return runAgentCleanupStep({
+    runId: params.runId,
+    sessionId: params.sessionId,
+    step,
+    log: embeddedAgentLog,
+    cleanup,
+  });
 }

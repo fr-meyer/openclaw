@@ -11,8 +11,9 @@ import type { ExecAutoReviewHost } from "../infra/exec-auto-review.js";
  * Handle all three results explicitly: `allow-once` with low/medium risk permits
  * one execution; `ask` routes to human approval; `deny` must not run or escalate
  * to human approval and must return the rationale and rejection guidance to the
- * agent. Provider failures, timeouts, and invalid responses become `ask`;
- * detected reviewer-directed prompt injection becomes high-risk `deny`.
+ * agent. Provider failures, timeouts, and invalid responses become `ask`.
+ * The reviewer model is instructed to return `deny` with high risk if it
+ * detects prompt injection aimed at the review.
  * Facade loading or reviewer construction errors may still reject the promise.
  */
 export async function reviewExecRequestWithConfiguredModel(params: {
@@ -48,14 +49,14 @@ export async function buildExecAutoReviewInputForShellCommand(params: {
   };
 }): Promise<import("../infra/exec-auto-review.js").ExecAutoReviewInput | undefined> {
   const [
-    { commandRequiresSecurityAuditSuppressionApproval, evaluateShellAllowlistWithAuthorization },
+    { evaluateShellAllowlistWithAuthorization },
     { detectUnsafeExecControlShellCommand },
-    { detectPolicyInlineEval },
+    { detectInlineEvalInSegments },
     { isBlockedShellWrapperCommand },
   ] = await Promise.all([
     import("../infra/exec-approvals.js"),
     import("../infra/exec-control-command-guard.js"),
-    import("../infra/command-analysis/policy.js"),
+    import("../infra/command-analysis/risks.js"),
     import("../infra/exec-wrapper-resolution.js"),
   ]);
   const command = params.command.trim();
@@ -83,19 +84,10 @@ export async function buildExecAutoReviewInputForShellCommand(params: {
   if (segment.resolution?.policyBlocked === true || isBlockedShellWrapperCommand(segment.argv)) {
     return undefined;
   }
-  if (
-    commandRequiresSecurityAuditSuppressionApproval({
-      command,
-      cwd: params.cwd ?? undefined,
-      segments: allowlistEval.segments,
-    })
-  ) {
-    return undefined;
-  }
   if ((await detectUnsafeExecControlShellCommand(command)) !== null) {
     return undefined;
   }
-  const inlineEval = detectPolicyInlineEval(allowlistEval.segments) !== null;
+  const inlineEval = detectInlineEvalInSegments(allowlistEval.segments) !== null;
   const heredoc = segment.argv.some((token) => token.startsWith("<<"));
   return {
     command,

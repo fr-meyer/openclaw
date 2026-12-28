@@ -1,15 +1,21 @@
-// Records structured diagnostics timeline events and spans.
 import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
-import { channel } from "node:diagnostics_channel";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { performance } from "node:perf_hooks";
 import { appendRegularFileSync } from "@openclaw/fs-safe/advanced";
+import { hasObservedModelUsage } from "../agents/usage.js";
 import type { OpenClawConfig } from "../config/types.openclaw.js";
+import type { CommandQueueWait } from "../process/command-queue.types.js";
 import { resolveGlobalSingleton } from "../shared/global-singleton.js";
+import type { DiagnosticBaseEvent } from "./diagnostic-event-snapshot.js";
 import { isDiagnosticFlagEnabled } from "./diagnostic-flags.js";
+import type { DiagnosticModelCallUsage } from "./diagnostic-model-call-types.js";
+import type { DiagnosticModelUsageFields } from "./diagnostic-model-usage-types.js";
+import type { DiagnosticRunScopeFields } from "./diagnostic-run-types.js";
+import { getActiveDiagnosticTraceContext } from "./diagnostic-trace-context.js";
 import { isTruthyEnvValue } from "./env.js";
+import { runWithMainThreadTask } from "./main-thread-stall.js";
 
 const OPENCLAW_DIAGNOSTICS_TIMELINE_SCHEMA_VERSION = "openclaw.diagnostics.v1";
 const MAX_PENDING_TIMELINE_BYTES = 64 * 1024;
@@ -24,6 +30,62 @@ type DiagnosticsTimelineEventType =
   | "childProcess.exit";
 
 type DiagnosticsTimelineAttributes = Record<string, string | number | boolean | null>;
+
+/** Usage is a terminal observation, not proof of all requests hidden inside a logical call. */
+export function modelUsageTimelineAttributes(
+  usage: DiagnosticModelCallUsage | undefined,
+): DiagnosticsTimelineAttributes {
+  const attributes: DiagnosticsTimelineAttributes = {
+    usageState:
+      usage?.usageReport?.state ?? (hasObservedModelUsage(usage) ? "available" : "unreported"),
+  };
+  for (const key of [
+    "input",
+    "output",
+    "cacheRead",
+    "cacheWrite",
+    "cacheWrite1h",
+    "cacheWrite5m",
+    "reasoningTokens",
+    "promptTokens",
+    "total",
+  ] as const) {
+    const value = usage?.[key];
+    if (value !== undefined) {
+      attributes[key] = value;
+    }
+  }
+  return attributes;
+}
+
+export function recordDiagnosticModelUsageTimeline(
+  event: DiagnosticModelUsageFields &
+    Pick<DiagnosticBaseEvent, "trace"> &
+    Pick<DiagnosticRunScopeFields, "sessionId">,
+): void {
+  if (!isDiagnosticsTimelineEnabled()) {
+    return;
+  }
+  // The process-lifetime sink survives plugin disposal and async diagnostic queue loss.
+  // These aggregate observations reconcile logical calls; they are never additive to them.
+  const trace = event.trace ?? getActiveDiagnosticTraceContext();
+  emitDiagnosticsTimelineEvent({
+    type: "mark",
+    name: "model.usage",
+    provider: event.provider,
+    attributes: {
+      ...modelUsageTimelineAttributes({ ...event.usage, usageReport: event.usageReport }),
+      ...(event.model ? { model: event.model } : {}),
+      ...(event.sessionId ? { sessionId: event.sessionId } : {}),
+      ...(trace ? { traceId: trace.traceId } : {}),
+      ...(event.purpose ? { purpose: event.purpose } : {}),
+      ...(event.runtimeKind ? { runtimeKind: event.runtimeKind } : {}),
+      ...(event.completionId ? { completionId: event.completionId } : {}),
+      ...(event.attemptId ? { attemptId: event.attemptId } : {}),
+      ...(event.costUsd !== undefined ? { costUsd: event.costUsd } : {}),
+    },
+  });
+}
 
 type DiagnosticsTimelineEvent = {
   type: DiagnosticsTimelineEventType;
@@ -53,205 +115,137 @@ type DiagnosticsTimelineEvent = {
   signal?: string | null;
 };
 
-type DiagnosticsTimelineSpanOptions = {
-  phase?: string;
-  parentSpanId?: string;
-  attributes?: DiagnosticsTimelineAttributes;
-  config?: OpenClawConfig;
-  env?: NodeJS.ProcessEnv;
-  omitErrorMessage?: boolean;
-};
+type DiagnosticsTimelineSpanOptions = DiagnosticsTimelineOptions &
+  Pick<DiagnosticsTimelineEvent, "phase" | "parentSpanId" | "attributes"> & {
+    omitErrorMessage?: boolean;
+  };
 
-type DiagnosticsTimelineOptions = {
+export type DiagnosticsTimelineOptions = {
   config?: OpenClawConfig;
   env?: NodeJS.ProcessEnv;
 };
 
 /** Active timeline span carried through async-local scope for nested diagnostics. */
-type ActiveDiagnosticsTimelineSpan = {
-  name: string;
-  phase?: string;
-  spanId: string;
-  parentSpanId?: string;
-  attributes?: DiagnosticsTimelineAttributes;
-};
+type ActiveDiagnosticsTimelineSpan = Pick<
+  DiagnosticsTimelineEvent,
+  "name" | "phase" | "parentSpanId" | "attributes"
+> & { spanId: string };
 
 type StartedDiagnosticsTimelineSpan = ActiveDiagnosticsTimelineSpan & {
   config?: OpenClawConfig;
   env: NodeJS.ProcessEnv;
   startedAt: number;
   omitErrorMessage?: boolean;
-  nativeOnly?: true;
 };
 
 const activeDiagnosticsTimelineSpan = new AsyncLocalStorage<ActiveDiagnosticsTimelineSpan>();
-// The existing native worker observer owns storage/capture. No raw timeline is enabled.
-const nativeLifecycleSpans = channel("openclaw.test.gateway-lifecycle");
-const nativeLifecycleSpanLabels = new Set([
-  "config-rpc.server-start",
-  "config-rpc.handle-published",
-  "config-rpc.server-close",
-  "gateway.close-prelude",
-  "gateway.close-prepare",
-  "config.snapshot",
-  "config.auth",
-  "runtime.config",
-  "plugins.bootstrap",
-  "gateway.kernel-state",
-  "gateway.lifecycle",
-  "gateway.core-runtime",
-  "gateway.request-runtime",
-  "gateway.shutdown-runtime-import",
-  "gateway.active-work-import",
-  "gateway.ws-attach",
-  "gateway.ws-imports",
-  "http.listen",
-  "runtime.post-attach",
-  "plugins.runtime-post-bind",
-  "post-attach.log",
-  "post-attach.system-ca",
-  "sidecars.acp.identity-reconcile",
-  "sidecars.acp.runtime-ready",
-  "sidecars.channel-skip",
-  "sidecars.channel-start",
-  "sidecars.channels",
-  "sidecars.chat-metadata",
-  "sidecars.internal-hooks",
-  "sidecars.main-session-recovery",
-  "sidecars.main-session-recovery-load",
-  "sidecars.main-session-recovery-scan",
-  "sidecars.model-auth",
-  "sidecars.model-runtime",
-  "sidecars.plugin-services",
-  "sidecars.reply-runtime",
-  "sidecars.total",
-  "shutdown.connection-dependent-sidecars",
-  "shutdown.received-connection-work",
-  "shutdown.terminal-sessions",
-  "shutdown.gateway-lifetime-sidecars",
-  "shutdown.post-ready-sidecars",
-  "shutdown.gateway_stop-plugin-hooks",
-  "shutdown.gateway-close-prelude",
-  "shutdown.late-sidecar-cleanup",
-  "shutdown.gateway-close",
-  "restart.close.acp-session-manager",
-  "restart.close.bundle-runtimes",
-  "restart.close.channels",
-  "restart.close.config-reloader",
-  "restart.close.gmail-watcher",
-  "restart.close.http-server",
-  "restart.close.plugin-services",
-  "restart.close.reply-drain",
-  "restart.close.session-end-drain",
-  "restart.close.websocket-server",
-]);
+/** Scalar phase facts live on the existing controller admission record. */
+export type AdmissionDiagnostics = {
+  phase?: "laneMs" | "writerMs" | "placementMs";
+  phaseStartedAt?: number;
+  laneMs?: number;
+  writerMs?: number;
+  placementMs?: number;
+  queueWait?: Readonly<CommandQueueWait>;
+};
 
-function hasNativeLifecycleObserver(): boolean {
-  return Boolean(
-    process.env.OPENCLAW_VITEST_LIFECYCLE_DIRECTORY &&
-    typeof process.send === "function" &&
-    nativeLifecycleSpans.hasSubscribers,
-  );
-}
-
-function observationNumber(value: unknown): value is number {
-  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
-}
-
-function canObserveNativeSpan(name: string, attributes?: DiagnosticsTimelineAttributes): boolean {
-  const generation = attributes?.fixtureGeneration;
-  return (
-    hasNativeLifecycleObserver() &&
-    nativeLifecycleSpanLabels.has(name) &&
-    observationNumber(generation) &&
-    generation > 0
-  );
-}
-
-function publishNativeLifecycleSpan(event: DiagnosticsTimelineEvent): void {
+export function transitionAdmissionPhase(
+  state: AdmissionDiagnostics,
+  phase?: AdmissionDiagnostics["phase"],
+) {
+  const now = performance.now();
+  const previous = state.phase;
+  const elapsed = previous ? now - state.phaseStartedAt! : 0;
+  if (previous) {
+    state[previous] = (state[previous] ?? 0) + elapsed;
+  }
+  state.phase = phase;
+  state.phaseStartedAt = now;
   try {
-    if (!hasNativeLifecycleObserver()) {
-      return;
-    }
-    const context = getActiveDiagnosticsTimelineSpan();
-    const attributes = { ...context?.attributes, ...event.attributes };
-    const traceName = event.attributes?.traceName;
-    const owner =
-      typeof traceName === "string" && nativeLifecycleSpanLabels.has(traceName)
-        ? traceName
-        : event.name;
-    if (!canObserveNativeSpan(owner, attributes)) {
-      return;
-    }
-    let status: "begin" | "complete" | "failed" | "mark";
-    switch (event.type) {
-      case "span.start":
-        status = "begin";
-        break;
-      case "span.end":
-        status = "complete";
-        break;
-      case "span.error":
-        status = "failed";
-        break;
-      case "mark":
-        status = "mark";
-        break;
-      default:
-        return;
-    }
-    const numericId = (id?: string) => {
-      const match = /^native-([1-9][0-9]{0,15})$/u.exec(id ?? "");
-      const value = match ? Number(match[1]) : undefined;
-      return observationNumber(value) && value > 0 ? value : undefined;
-    };
-    const spanId = numericId(event.spanId);
-    if (spanId === undefined) {
-      return;
-    }
-    const parentSpanId = numericId(event.parentSpanId ?? context?.spanId);
-    const atMs = Math.floor(performance.now());
-    if (!observationNumber(atMs)) {
-      return;
-    }
-    // Explicit projection only. Never forward attributes, exception text or raw events.
-    nativeLifecycleSpans.publish({
-      kind: "span",
-      owner,
-      event: status,
-      spanId,
-      ...(parentSpanId !== undefined ? { parentSpanId } : {}),
-      generation: attributes.fixtureGeneration,
-      ...(observationNumber(attributes.targetGeneration)
-        ? { targetGeneration: attributes.targetGeneration }
-        : {}),
-      atMs,
-    });
+    spanObserver.getStore()?.(previous ?? "agent.admission", undefined, elapsed, state);
   } catch {
-    // Observation cannot replace a callback value, error or shutdown owner.
+    // Diagnostics cannot change admission.
   }
 }
 
+type SpanObserver = (
+  name: string,
+  attributes: DiagnosticsTimelineAttributes | undefined,
+  durationMs?: number,
+  admission?: AdmissionDiagnostics,
+) => (() => void) | undefined;
+const spanObserver = new AsyncLocalStorage<SpanObserver>();
+
+/** Observe existing spans within one request, independently of timeline file logging. */
+export function withDiagnosticsTimelineObserver<T>(observer: SpanObserver, run: () => T): T {
+  return spanObserver.run(observer, run);
+}
+
+/** Forward an owner's measured duration without timing the same operation again. */
+export function recordDiagnosticsTimelineDuration(name: string, durationMs: number) {
+  try {
+    spanObserver.getStore()?.(name, undefined, durationMs)?.();
+  } catch {
+    // Diagnostic observers cannot change the measured operation.
+  }
+}
+
+function observeSpan(name: string, options: DiagnosticsTimelineSpanOptions) {
+  let finish: (() => void) | undefined;
+  try {
+    finish = spanObserver.getStore()?.(name, options.attributes);
+  } catch {
+    // Best-effort observers cannot change the operation they measure.
+  }
+  if (!finish) {
+    return undefined;
+  }
+  return {
+    [Symbol.dispose]() {
+      try {
+        finish?.();
+      } catch {
+        // Preserve the original result or failure.
+      }
+    },
+  };
+}
+
+/** Consecutive owner phases cover waits and synchronous work without gaps or extra async hops. */
+export function observeDiagnosticsTimelinePhases(initialPhase: string) {
+  let current = observeSpan(initialPhase, {});
+  return {
+    mark(phase: string) {
+      current?.[Symbol.dispose]();
+      current = observeSpan(phase, {});
+    },
+    [Symbol.dispose]() {
+      current?.[Symbol.dispose]();
+      current = undefined;
+    },
+  };
+}
 const timelineWriter = resolveGlobalSingleton(
   Symbol.for("openclaw.diagnosticsTimelineWriter"),
   () => {
-    let pending: { path: string; content: string; bytes: number } | undefined;
+    type Capture = { path: string; id: string; sequence: number; failedWrites: number };
+    let capture: Capture | undefined;
+    let pending: { capture: Capture; content: string; bytes: number } | undefined;
     let scheduledFlush: NodeJS.Immediate | undefined;
     let exiting = false;
     let warnedAboutWrite = false;
-    let observationGeneration = 0;
-    let observationSpanId = 0;
     const createdDirs = new Set<string>();
 
-    function append(path: string, content: string): void {
+    function append(owner: Capture, content: string): void {
       try {
-        const dir = dirname(path);
+        const dir = dirname(owner.path);
         if (!createdDirs.has(dir)) {
           mkdirSync(dir, { recursive: true });
           createdDirs.add(dir);
         }
-        appendRegularFileSync({ filePath: path, content });
+        appendRegularFileSync({ filePath: owner.path, content });
       } catch (error) {
+        owner.failedWrites++;
         if (!warnedAboutWrite) {
           warnedAboutWrite = true;
           // Diagnostics stay best-effort; do not replay a possibly partially written batch.
@@ -268,7 +262,7 @@ const timelineWriter = resolveGlobalSingleton(
       const batch = pending;
       pending = undefined;
       if (batch) {
-        append(batch.path, batch.content);
+        append(batch.capture, batch.content);
       }
     }
 
@@ -280,69 +274,43 @@ const timelineWriter = resolveGlobalSingleton(
 
     return {
       flush,
-      nextObservationGeneration: () => ++observationGeneration,
-      nextObservationSpanId: () => ++observationSpanId,
-      write(path: string, content: string): void {
+      write(path: string, event: DiagnosticsTimelineEvent, env: NodeJS.ProcessEnv): void {
+        if (capture?.path !== path) {
+          flush();
+          capture = { path, id: randomUUID(), sequence: 0, failedWrites: 0 };
+        }
+        const content = serializeTimelineEvent(
+          {
+            ...event,
+            attributes: {
+              ...event.attributes,
+              captureId: capture.id,
+              sequence: ++capture.sequence,
+              failedWrites: capture.failedWrites,
+            },
+          },
+          env,
+        );
         const bytes = Buffer.byteLength(content, "utf8");
-        if (
-          pending &&
-          (pending.path !== path || pending.bytes + bytes > MAX_PENDING_TIMELINE_BYTES)
-        ) {
+        if (pending && pending.bytes + bytes > MAX_PENDING_TIMELINE_BYTES) {
           flush();
         }
         // Capacity applies to retained work; preserve an oversized event without queuing or dropping it.
         if (exiting || bytes > MAX_PENDING_TIMELINE_BYTES) {
-          append(path, content);
+          append(capture, content);
           return;
         }
         if (pending) {
           pending.content += content;
           pending.bytes += bytes;
         } else {
-          pending = { path, content, bytes };
+          pending = { capture, content, bytes };
         }
         scheduledFlush ??= setImmediate(flush).unref();
       },
     };
   },
 );
-
-/** Allocate correlation only under the already-installed native test observer. */
-export function nextDiagnosticsTimelineObservationGeneration(): number {
-  try {
-    return hasNativeLifecycleObserver() ? timelineWriter.nextObservationGeneration() : 0;
-  } catch {
-    return 0;
-  }
-}
-
-/** Native IDs are process-singleton unique; normal diagnostic IDs stay unchanged. */
-export function createDiagnosticsTimelineSpanId(fallback?: string): string {
-  return hasNativeLifecycleObserver()
-    ? `native-${timelineWriter.nextObservationSpanId()}`
-    : (fallback ?? randomUUID());
-}
-
-/** Observe an existing await without wrapping, racing or replacing its callback Promise. */
-export function observeDiagnosticsTimelineSpan(name: string): (failed: boolean) => void {
-  try {
-    const attributes = getActiveDiagnosticsTimelineSpan()?.attributes;
-    if (!canObserveNativeSpan(name, attributes)) {
-      return () => {};
-    }
-    const spanId = createDiagnosticsTimelineSpanId();
-    publishNativeLifecycleSpan({ type: "span.start", name, spanId });
-    return (failed) => {
-      publishNativeLifecycleSpan({
-        type: failed ? "span.error" : "span.end",
-        name,
-        spanId,
-      });
-    };
-  } catch {
-    return () => {};
-  }
-}
 
 /** Makes all previously emitted timeline events visible before reading or closing their files. */
 export function flushDiagnosticsTimeline(): void {
@@ -352,12 +320,14 @@ export function flushDiagnosticsTimeline(): void {
 /** Returns true when diagnostics flags and a JSONL output path both allow timeline writes. */
 export function isDiagnosticsTimelineEnabled(options: DiagnosticsTimelineOptions = {}): boolean {
   const { config, env = process.env } = options;
+  const path = env.OPENCLAW_DIAGNOSTICS_TIMELINE_PATH;
+  if (typeof path !== "string" || path.trim().length === 0) {
+    return false;
+  }
   return (
-    (isDiagnosticFlagEnabled("timeline", config, env) ||
-      isDiagnosticFlagEnabled("diagnostics.timeline", config, env) ||
-      isTruthyEnvValue(env.OPENCLAW_DIAGNOSTICS)) &&
-    typeof env.OPENCLAW_DIAGNOSTICS_TIMELINE_PATH === "string" &&
-    env.OPENCLAW_DIAGNOSTICS_TIMELINE_PATH.trim().length > 0
+    isDiagnosticFlagEnabled("timeline", config, env) ||
+    isDiagnosticFlagEnabled("diagnostics.timeline", config, env) ||
+    isTruthyEnvValue(env.OPENCLAW_DIAGNOSTICS)
   );
 }
 
@@ -378,7 +348,8 @@ function normalizeAttributes(
   for (const [key, value] of Object.entries(attributes)) {
     if (typeof value === "number") {
       if (Number.isFinite(value)) {
-        normalized[key] = normalizeNumber(value) ?? 0;
+        // Scalar metadata includes monetary observations, not only millisecond timings.
+        normalized[key] = value;
       }
       continue;
     }
@@ -402,27 +373,25 @@ function serializeTimelineEvent(event: DiagnosticsTimelineEvent, env: NodeJS.Pro
     ...(event.runId ? { runId: event.runId } : {}),
     ...(event.envName ? { envName: event.envName } : {}),
     ...(typeof event.pid === "number" ? { pid: event.pid } : {}),
-    ...(event.phase ? { phase: event.phase } : {}),
-    ...(event.spanId ? { spanId: event.spanId } : {}),
-    ...(event.parentSpanId ? { parentSpanId: event.parentSpanId } : {}),
-    ...(typeof event.durationMs === "number"
-      ? { durationMs: normalizeNumber(event.durationMs) }
-      : {}),
-    ...(event.errorName ? { errorName: event.errorName } : {}),
-    ...(event.errorMessage ? { errorMessage: event.errorMessage } : {}),
-    ...(typeof event.p50Ms === "number" ? { p50Ms: normalizeNumber(event.p50Ms) } : {}),
-    ...(typeof event.p95Ms === "number" ? { p95Ms: normalizeNumber(event.p95Ms) } : {}),
-    ...(typeof event.p99Ms === "number" ? { p99Ms: normalizeNumber(event.p99Ms) } : {}),
-    ...(typeof event.maxMs === "number" ? { maxMs: normalizeNumber(event.maxMs) } : {}),
-    ...(event.activeSpanName ? { activeSpanName: event.activeSpanName } : {}),
-    ...(event.provider ? { provider: event.provider } : {}),
-    ...(event.operation ? { operation: event.operation } : {}),
-    ...(typeof event.ok === "boolean" ? { ok: event.ok } : {}),
-    ...(typeof event.status === "number" ? { status: normalizeNumber(event.status) } : {}),
-    ...(event.command ? { command: event.command } : {}),
-    ...(event.exitCode !== undefined ? { exitCode: event.exitCode } : {}),
-    ...(event.signal !== undefined ? { signal: event.signal } : {}),
-    ...(attributes ? { attributes } : {}),
+    phase: event.phase || undefined,
+    spanId: event.spanId || undefined,
+    parentSpanId: event.parentSpanId || undefined,
+    durationMs: normalizeNumber(event.durationMs),
+    errorName: event.errorName || undefined,
+    errorMessage: event.errorMessage || undefined,
+    p50Ms: normalizeNumber(event.p50Ms),
+    p95Ms: normalizeNumber(event.p95Ms),
+    p99Ms: normalizeNumber(event.p99Ms),
+    maxMs: normalizeNumber(event.maxMs),
+    activeSpanName: event.activeSpanName || undefined,
+    provider: event.provider || undefined,
+    operation: event.operation || undefined,
+    ok: typeof event.ok === "boolean" ? event.ok : undefined,
+    status: normalizeNumber(event.status),
+    command: event.command || undefined,
+    exitCode: event.exitCode,
+    signal: event.signal,
+    attributes,
   };
   return `${JSON.stringify(normalized)}\n`;
 }
@@ -433,7 +402,6 @@ export function emitDiagnosticsTimelineEvent(
   options: DiagnosticsTimelineOptions = {},
 ): void {
   const env = options.env ?? process.env;
-  publishNativeLifecycleSpan(event);
   if (!isDiagnosticsTimelineEnabled(options)) {
     return;
   }
@@ -441,39 +409,63 @@ export function emitDiagnosticsTimelineEvent(
   if (!path) {
     return;
   }
-  timelineWriter.write(path, serializeTimelineEvent(event, env));
+  timelineWriter.write(path, event, env);
+}
+
+/** Starts the accounting window before the caller admits any model producers. */
+export function startDiagnosticsTimeline(exclusiveProcess: boolean): void {
+  emitDiagnosticsTimelineEvent({
+    type: "mark",
+    name: "timeline.capture.started",
+    attributes: { exclusiveProcess },
+  });
+}
+
+/** The caller owns producer settlement; flushing alone cannot certify a complete capture. */
+export function finishDiagnosticsTimeline(
+  complete: boolean,
+  options: DiagnosticsTimelineOptions = {},
+): void {
+  // Flush first so a failed earlier batch remains visible in the terminal receipt.
+  flushDiagnosticsTimeline();
+  emitDiagnosticsTimelineEvent(
+    { type: "mark", name: "timeline.capture.completed", attributes: { complete } },
+    options,
+  );
+  flushDiagnosticsTimeline();
 }
 
 /** Replays a completed span after its activation config becomes available. */
 export function emitCompletedDiagnosticsTimelineSpan(
   name: string,
-  durationMs: number,
+  timing: { startedAt: number; completedAt: number },
   options: DiagnosticsTimelineSpanOptions = {},
 ): void {
   if (!isDiagnosticsTimelineEnabled(options)) {
     return;
   }
-  const spanId = randomUUID();
+  const span = {
+    name,
+    phase: options.phase,
+    spanId: randomUUID(),
+    parentSpanId: options.parentSpanId,
+    attributes: options.attributes,
+  };
+  // Replay observed monotonic edges, anchored to the process clock rather than flush time.
   emitDiagnosticsTimelineEvent(
     {
       type: "span.start",
-      name,
-      phase: options.phase,
-      spanId,
-      parentSpanId: options.parentSpanId,
-      attributes: options.attributes,
+      ...span,
+      timestamp: new Date(performance.timeOrigin + timing.startedAt).toISOString(),
     },
     options,
   );
   emitDiagnosticsTimelineEvent(
     {
       type: "span.end",
-      name,
-      phase: options.phase,
-      spanId,
-      parentSpanId: options.parentSpanId,
-      durationMs,
-      attributes: options.attributes,
+      ...span,
+      timestamp: new Date(performance.timeOrigin + timing.completedAt).toISOString(),
+      durationMs: timing.completedAt - timing.startedAt,
     },
     options,
   );
@@ -484,62 +476,13 @@ export function getActiveDiagnosticsTimelineSpan(): ActiveDiagnosticsTimelineSpa
   return activeDiagnosticsTimelineSpan.getStore();
 }
 
-// Native-only metadata is optional. Failure here precedes the actual callback.
-function startNativeDiagnosticsTimelineSpan(
-  name: string,
-  options: DiagnosticsTimelineSpanOptions,
-  env: NodeJS.ProcessEnv,
-): StartedDiagnosticsTimelineSpan | undefined {
-  try {
-    if (!hasNativeLifecycleObserver()) {
-      return undefined;
-    }
-    const activeSpan = getActiveDiagnosticsTimelineSpan();
-    const inherited = activeSpan?.attributes;
-    const inheritedGeneration = inherited?.fixtureGeneration;
-    const inheritedTarget = inherited?.targetGeneration;
-    const attributes = {
-      ...(observationNumber(inheritedGeneration) ? { fixtureGeneration: inheritedGeneration } : {}),
-      ...(observationNumber(inheritedTarget) ? { targetGeneration: inheritedTarget } : {}),
-      ...options.attributes,
-    };
-    if (!canObserveNativeSpan(name, attributes)) {
-      return undefined;
-    }
-    const phase = options.phase ?? activeSpan?.phase;
-    const parentSpanId = options.parentSpanId ?? activeSpan?.spanId;
-    const span: StartedDiagnosticsTimelineSpan = {
-      name,
-      env,
-      nativeOnly: true,
-      spanId: createDiagnosticsTimelineSpanId(),
-      startedAt: performance.now(),
-      ...(phase ? { phase } : {}),
-      ...(parentSpanId ? { parentSpanId } : {}),
-      attributes,
-    };
-    publishNativeLifecycleSpan({
-      type: "span.start",
-      name: span.name,
-      phase: span.phase,
-      spanId: span.spanId,
-      parentSpanId: span.parentSpanId,
-      attributes: span.attributes,
-    });
-    return span;
-  } catch {
-    // Do not prevent the callback, inspect an exception, or retry an executed callback.
-    return undefined;
-  }
-}
-
 function startDiagnosticsTimelineSpan(
   name: string,
   options: DiagnosticsTimelineSpanOptions,
 ): StartedDiagnosticsTimelineSpan | undefined {
   const env = options.env ?? process.env;
   if (!isDiagnosticsTimelineEnabled({ config: options.config, env })) {
-    return startNativeDiagnosticsTimelineSpan(name, options, env);
+    return undefined;
   }
   const activeSpan = getActiveDiagnosticsTimelineSpan();
   const phase = options.phase ?? activeSpan?.phase;
@@ -555,17 +498,7 @@ function startDiagnosticsTimelineSpan(
     ...(options.attributes ? { attributes: options.attributes } : {}),
     ...(options.omitErrorMessage ? { omitErrorMessage: true } : {}),
   };
-  emitDiagnosticsTimelineEvent(
-    {
-      type: "span.start",
-      name: span.name,
-      phase: span.phase,
-      spanId: span.spanId,
-      parentSpanId: span.parentSpanId,
-      attributes: span.attributes,
-    },
-    { config: span.config, env: span.env },
-  );
+  emitDiagnosticsTimelineEvent({ type: "span.start", ...span }, span);
   return span;
 }
 
@@ -586,31 +519,11 @@ function emitFinishedDiagnosticsTimelineSpan(
   span: StartedDiagnosticsTimelineSpan,
   failure?: { error: unknown },
 ): void {
-  if (span.nativeOnly) {
-    try {
-      // Native output needs status only. Never inspect the unknown callback rejection.
-      publishNativeLifecycleSpan({
-        type: failure ? "span.error" : "span.end",
-        name: span.name,
-        phase: span.phase,
-        spanId: span.spanId,
-        parentSpanId: span.parentSpanId,
-        attributes: span.attributes,
-      });
-    } catch {
-      // Terminal metadata cannot replace the actual async/sync callback value or error.
-    }
-    return;
-  }
   emitDiagnosticsTimelineEvent(
     {
       type: failure ? "span.error" : "span.end",
-      name: span.name,
-      phase: span.phase,
-      spanId: span.spanId,
-      parentSpanId: span.parentSpanId,
+      ...span,
       durationMs: performance.now() - span.startedAt,
-      attributes: span.attributes,
       ...(failure
         ? {
             errorName: failure.error instanceof Error ? failure.error.name : typeof failure.error,
@@ -623,7 +536,7 @@ function emitFinishedDiagnosticsTimelineSpan(
           }
         : {}),
     },
-    { config: span.config, env: span.env },
+    span,
   );
 }
 
@@ -633,12 +546,13 @@ export async function measureDiagnosticsTimelineSpan<T>(
   run: () => Promise<T> | T,
   options: DiagnosticsTimelineSpanOptions = {},
 ): Promise<T> {
+  using _ = observeSpan(name, options);
   const span = startDiagnosticsTimelineSpan(name, options);
   if (!span) {
-    return await run();
+    return await runWithMainThreadTask(name, run);
   }
   try {
-    const result = await runInDiagnosticsTimelineSpan(span, () => run());
+    const result = await runInDiagnosticsTimelineSpan(span, () => runWithMainThreadTask(name, run));
     emitFinishedDiagnosticsTimelineSpan(span);
     return result;
   } catch (error) {
@@ -653,12 +567,13 @@ export function measureDiagnosticsTimelineSpanSync<T>(
   run: () => T,
   options: DiagnosticsTimelineSpanOptions = {},
 ): T {
+  using _ = observeSpan(name, options);
   const span = startDiagnosticsTimelineSpan(name, options);
   if (!span) {
-    return run();
+    return runWithMainThreadTask(name, run);
   }
   try {
-    const result = runInDiagnosticsTimelineSpan(span, run);
+    const result = runInDiagnosticsTimelineSpan(span, () => runWithMainThreadTask(name, run));
     emitFinishedDiagnosticsTimelineSpan(span);
     return result;
   } catch (error) {

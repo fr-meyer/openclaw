@@ -32,8 +32,15 @@ export function racePromiseWithAbortSignal<T>(
   }
   let onAbort!: () => void;
   const aborted = new Promise<never>((_, reject) => {
-    // oxlint-disable-next-line typescript/prefer-promise-reject-errors -- Callers own abort reasons, including non-Error values.
-    onAbort = () => reject(abortError());
+    let abortHandled = false;
+    onAbort = () => {
+      if (abortHandled) {
+        return;
+      }
+      abortHandled = true;
+      // oxlint-disable-next-line typescript/prefer-promise-reject-errors -- Callers own abort reasons, including non-Error values.
+      reject(abortError());
+    };
     signal.addEventListener("abort", onAbort, { once: true });
     if (signal.aborted) {
       onAbort();
@@ -117,53 +124,44 @@ export function computeBackoffSchedule(scheduleMs: readonly number[], attempt: n
   return attempt <= 0 ? 0 : (scheduleMs[index] ?? 0);
 }
 
+export function resolveSleepDelayMs(ms: number): number {
+  return Number.isFinite(ms) && ms > 0
+    ? Math.min(Math.max(Math.floor(ms), 1), MAX_TIMER_TIMEOUT_MS)
+    : 0;
+}
+
 export async function sleepWithAbort(
   ms: number,
   abortSignal?: AbortSignal,
   options: { ref?: boolean } = {},
 ): Promise<void> {
-  if (!Number.isFinite(ms) || ms <= 0) {
+  const delayMs = resolveSleepDelayMs(ms);
+  if (delayMs === 0) {
     return;
   }
-  const delayMs = Math.min(Math.max(Math.floor(ms), 1), MAX_TIMER_TIMEOUT_MS);
   await new Promise<void>((resolve, reject) => {
-    let settled = false;
-    let timer: ReturnType<typeof setTimeout> | null = null;
     const cleanup = () => abortSignal?.removeEventListener("abort", onAbort);
-    const onAbort = () => {
-      if (settled) {
-        return;
-      }
-      settled = true;
-      if (timer) {
-        clearTimeout(timer);
-      }
-      timer = null;
+    const timer = setTimeout(() => {
       cleanup();
-      // This leaf package cannot import the host abort helper; preserve its contract here.
-      const error = new Error("aborted", {
-        cause: abortSignal?.reason ?? new Error("aborted"),
-      });
-      error.name = "AbortError";
-      reject(error);
+      resolve();
+    }, delayMs);
+    const onAbort = () => {
+      clearTimeout(timer);
+      cleanup();
+      reject(
+        createAbortError("aborted", {
+          cause: abortSignal?.reason ?? new Error("aborted"),
+        }),
+      );
     };
     abortSignal?.addEventListener("abort", onAbort, { once: true });
     if (abortSignal?.aborted) {
       onAbort();
       return;
     }
-    timer = setTimeout(() => {
-      settled = true;
-      cleanup();
-      timer = null;
-      resolve();
-    }, delayMs);
     // Retry loops can stay abortable without keeping an otherwise idle process alive.
     if (options.ref === false) {
       timer.unref?.();
-    }
-    if (abortSignal?.aborted) {
-      onAbort();
     }
   });
 }
@@ -246,7 +244,7 @@ export type RetryOptions = RetryConfig & {
 };
 
 export type RetryRuntime = {
-  sleep?: (ms: number) => Promise<void>;
+  shouldRetry?: (err: unknown) => boolean;
   random?: () => number;
   createFailure?: (attemptErrors: readonly unknown[]) => Error;
 };
@@ -271,16 +269,13 @@ const defaultSleep = async (ms: number): Promise<void> => {
 };
 
 function clampNumber(value: unknown, fallback: number, min?: number, max?: number): number {
-  const next = Number.isFinite(value as number) ? (value as number) : undefined;
-  if (next === undefined) {
+  if (typeof value !== "number" || !Number.isFinite(value)) {
     return fallback;
   }
-  return Math.min(Math.max(next, min ?? Number.NEGATIVE_INFINITY), max ?? Number.POSITIVE_INFINITY);
-}
-
-function resolveAttemptCount(value: unknown, fallback: number): number {
-  const attemptCount = Number.isFinite(value as number) ? (value as number) : fallback;
-  return Math.max(1, Math.round(attemptCount));
+  return Math.min(
+    Math.max(value, min ?? Number.NEGATIVE_INFINITY),
+    max ?? Number.POSITIVE_INFINITY,
+  );
 }
 
 function resolveRetryDelayMs(value: number): number {
@@ -289,19 +284,11 @@ function resolveRetryDelayMs(value: number): number {
   return Math.min(Math.max(Math.round(finite), 0), MAX_TIMER_TIMEOUT_MS);
 }
 
-function resolveJitterConfig(value: unknown, fallback: number | "full"): number | "full" {
-  if (value === "full") {
-    return "full";
-  }
-  const fraction = Number.isFinite(value as number) ? (value as number) : undefined;
-  return fraction === undefined ? fallback : Math.min(Math.max(fraction, 0), 1);
-}
-
 export function resolveRetryConfig(
   defaults: Required<RetryConfig> = DEFAULT_RETRY_CONFIG,
   overrides?: RetryConfig,
 ): Required<RetryConfig> {
-  const attempts = resolveAttemptCount(overrides?.attempts, defaults.attempts);
+  const attempts = Math.max(1, Math.round(clampNumber(overrides?.attempts, defaults.attempts)));
   const minDelayMs = resolveRetryDelayMs(
     clampNumber(overrides?.minDelayMs, defaults.minDelayMs, 0),
   );
@@ -309,11 +296,18 @@ export function resolveRetryConfig(
     minDelayMs,
     resolveRetryDelayMs(clampNumber(overrides?.maxDelayMs, defaults.maxDelayMs, 0)),
   );
+  const jitter = overrides?.jitter;
+  const fallbackJitter = defaults.jitter;
   return {
     attempts,
     minDelayMs,
     maxDelayMs,
-    jitter: resolveJitterConfig(overrides?.jitter, defaults.jitter),
+    jitter:
+      jitter === "full"
+        ? jitter
+        : typeof jitter === "number" && Number.isFinite(jitter)
+          ? Math.min(Math.max(jitter, 0), 1)
+          : fallbackJitter,
   };
 }
 
@@ -359,7 +353,6 @@ export function toRetryError(value: unknown, fallbackMessage = "Non-Error thrown
 }
 
 export function createRetryRunner(runtime: RetryRuntime = {}) {
-  const runtimeSleep = runtime.sleep ?? defaultSleep;
   const runtimeRandom = runtime.random ?? Math.random;
   const createFailure =
     runtime.createFailure ??
@@ -371,23 +364,9 @@ export function createRetryRunner(runtime: RetryRuntime = {}) {
     initialDelayMs = 300,
   ): Promise<T> {
     const attemptErrors: unknown[] = [];
-    if (typeof attemptsOrOptions === "number") {
-      const attempts = resolveAttemptCount(attemptsOrOptions, DEFAULT_RETRY_CONFIG.attempts);
-      for (let index = 0; index < attempts; index += 1) {
-        try {
-          return await fn();
-        } catch (err) {
-          attemptErrors.push(err);
-          if (index === attempts - 1) {
-            break;
-          }
-          await runtimeSleep(resolveRetryDelayMs(initialDelayMs * 2 ** index));
-        }
-      }
-      throw createFailure(attemptErrors);
-    }
-
-    const options = attemptsOrOptions;
+    const numeric = typeof attemptsOrOptions === "number";
+    const options: RetryOptions =
+      typeof attemptsOrOptions === "number" ? { attempts: attemptsOrOptions } : attemptsOrOptions;
     const resolved = resolveRetryConfig(DEFAULT_RETRY_CONFIG, options);
     const maxAttempts = resolved.attempts;
     const minDelayMs = resolved.minDelayMs;
@@ -400,7 +379,7 @@ export function createRetryRunner(runtime: RetryRuntime = {}) {
             resolveRetryDelayMs(clampNumber(options.retryAfterMaxDelayMs, maxDelayMs, 0)),
           );
     const random = options.random ?? runtimeRandom;
-    const sleep = options.sleep ?? runtimeSleep;
+    const sleep = options.sleep ?? defaultSleep;
     const shouldRetry = options.shouldRetry ?? (() => true);
 
     for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
@@ -408,8 +387,16 @@ export function createRetryRunner(runtime: RetryRuntime = {}) {
         return await fn();
       } catch (err) {
         attemptErrors.push(err);
-        if (attempt >= maxAttempts || !shouldRetry(err, attempt)) {
+        if (
+          attempt >= maxAttempts ||
+          runtime.shouldRetry?.(err) === false ||
+          !shouldRetry(err, attempt)
+        ) {
           break;
+        }
+        if (numeric) {
+          await defaultSleep(resolveRetryDelayMs(initialDelayMs * 2 ** (attempt - 1)));
+          continue;
         }
 
         const context: RetryDelayContext = {
@@ -420,6 +407,9 @@ export function createRetryRunner(runtime: RetryRuntime = {}) {
         };
         const retryAfterMs = options.retryAfterMs?.(err);
         const hasRetryAfter = typeof retryAfterMs === "number" && Number.isFinite(retryAfterMs);
+        if (hasRetryAfter && retryAfterMs > retryAfterMaxDelayMs) {
+          break;
+        }
         const configuredDelay =
           typeof options.delayMs === "function" ? options.delayMs(context) : options.delayMs;
         const resolvedConfiguredDelay =
@@ -432,11 +422,7 @@ export function createRetryRunner(runtime: RetryRuntime = {}) {
         const delayCap = hasRetryAfter ? retryAfterMaxDelayMs : maxDelayMs;
         let delay = Math.min(baseDelay, delayCap);
 
-        // Honorable Retry-After hints use positive jitter. Only an over-cap,
-        // already-unsatisfiable hint may spread downward to avoid lockstep.
-        const canHonorRetryAfter = hasRetryAfter && (retryAfterMs ?? 0) <= delayCap;
-        const wantsPositiveDraw =
-          resolved.jitter === "full" ? !hasRetryAfter || canHonorRetryAfter : canHonorRetryAfter;
+        const wantsPositiveDraw = resolved.jitter === "full" || hasRetryAfter;
         delay = applyJitter(
           delay,
           resolved.jitter,

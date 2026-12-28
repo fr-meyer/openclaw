@@ -1,6 +1,6 @@
 {
   "name": "@openclaw/subagent-model-override-guard",
-  "version": "2026.9.6",
+  "version": "2026.12.12",
   "private": true,
   "description": "Policy guard for explicit subagent model overrides",
   "type": "module",

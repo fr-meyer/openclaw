@@ -14,8 +14,10 @@ export type PreparedGatewayModelCatalogSnapshot = GatewayModelCatalogSnapshot &
     | "pluginRegistry"
     | "isCurrent"
     | "observationConfig"
+    | "accountCatalog"
   > & {
     authMaterializations: readonly RuntimeAuthMaterialization[];
+    oauthRefreshConfigured?: ReadonlyMap<string, boolean>;
   };
 
 type GatewayModelCatalogReadParams = {
