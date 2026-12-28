@@ -786,7 +786,7 @@ export async function runAcpHarnessAttempt(params: {
   // Close can fail or flag an unclassified request after the drain deadline.
   const unknownToolActivity =
     openedLoopback &&
-    (!toolFacts || (toolFacts.didSendViaMessagingTool === true && toolFacts.toolCallCount === 0));
+    (!toolFacts || (toolFacts.didSendViaMessagingTool && toolFacts.toolCallCount === 0));
   const { toolCallCount = 0, ...deliveredFacts } = toolFacts ?? {};
   const result: EmbeddedRunAttemptResult = {
     terminal: timedOut
