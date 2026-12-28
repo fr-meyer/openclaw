@@ -236,6 +236,134 @@ class CoordinatorRecoveryTests(unittest.TestCase):
                        "planned_video_ids": IDS, "moved_video_ids": IDS}
         return remote, run, projection, journal, transaction
 
+    def cutover_fixture(self, outcome="all"):
+        remote, run, projection, journal, transaction = self.transfer_fixture()
+        self.patch(sv, "CANARY_IDS", [CANARY])
+        self.patch(sv, "RUNS_ROOT", self.root.parent)
+        self.patch(sv, "POOL_ROOT", self.pool)
+        self.patch(sv, "MARKER_PATH", self.pool / "gates/cutover.json")
+        self.patch(sv.WC, "WINDOWS_CONFIG", {**CONFIG, "validation_canaries": [{"id": CANARY, "archived_count": len(IDS) - int(outcome != "all")}]})
+        self.patch(sv.WC, "validate_host", return_value={"node": self.node})
+        self.patch(sv, "verify_managed_sources")
+        job = {"id": "fixture", "enabled": False, "declarationKey": sv.DECLARATION_KEY,
+               "payload": {"kind": "command", "argv": sv.EXPECTED_ARGV, "cwd": str(sv.WORKSPACE)}}
+        self.patch(sv, "read_cron_job", return_value=job)
+        self.write(self.root / "manifest.json", {**self.manifest, "run_kind": "windows_canary",
+                                               "cookies_used": False, "media_files": 0})
+        receipt = wc.read_json(self.root / "imports/chunk-0001.json")
+        if outcome != "all":
+            receipt["video_ids"] = IDS[:-1]
+            transaction.update(planned_video_ids=IDS[:-1], moved_video_ids=IDS[:-1])
+            if outcome == "terminal":
+                receipt["terminal_items"] = [{"video_id": IDS[-1], "state": "skipped_private"}]
+            else:
+                receipt["incomplete_items"] = [{"video_id": IDS[-1], "state": "blocked_interrupted"}]
+                remote["state"] = "complete_with_blocked"
+            self.write(self.root / "imports/chunk-0001.json", receipt)
+        self.write(journal, transaction)
+        lc.finalize_global_import(CANARY, receipt, remote, root_override=self.root)
+        self.addCleanup(run.assert_not_called)
+        self.addCleanup(projection.assert_not_called)
+        return job, journal, transaction, receipt
+
+    def test_cutover_refuses_uncommitted_import_without_writing_a_marker(self):
+        _, journal, transaction, _ = self.cutover_fixture()
+        self.assertEqual(wc.read_json(self.root / "finalization.json")["state"], "committed")
+        with self.assertRaises(gp.PoolError):
+            wc.reconcile_canary(CANARY)
+        with self.assertRaises(sv.GP.PoolError):
+            sv.record_cutover("fixture")
+        self.assertFalse(sv.MARKER_PATH.exists())
+        self.assertEqual(wc.read_json(journal), transaction)
+
+    def test_cutover_rechecks_local_commit_before_trusting_existing_marker(self):
+        job, journal, transaction, _ = self.cutover_fixture()
+        committed = {**transaction, "phase": "committed"}
+        self.write(journal, committed)
+        marker = sv.record_cutover("fixture")
+        job["enabled"] = True
+        self.assertEqual(sv.validate_cutover(), marker)
+        original = sv.MARKER_PATH.read_bytes()
+        for case in (None, transaction, {**committed, "bundle_sha256": "b" * 64}):
+            with self.subTest(case=case):
+                if case is None:
+                    journal.unlink()
+                else:
+                    self.write(journal, case)
+                with self.assertRaises(sv.GP.PoolError):
+                    sv.validate_cutover()
+                self.assertEqual(original, sv.MARKER_PATH.read_bytes())
+                self.assertEqual(wc.read_json(journal), case)
+
+    def test_cutover_retains_legacy_receipt_only_with_bound_finalization(self):
+        _, journal, _, receipt = self.cutover_fixture()
+        journal.unlink()
+        legacy = {key: receipt[key] for key in ("validated", "bundle_sha256", "video_ids", "terminal_items", "incomplete_items")}
+        self.write(self.root / "imports/chunk-0001.json", legacy)
+        self.assertEqual(sv.completed_canary_evidence()[0]["bundle_sha256"], receipt["bundle_sha256"])
+        finalization = self.root / "finalization.json"
+        self.write(finalization, {**wc.read_json(finalization), "journal_sha256": "0" * 64})
+        with self.assertRaises(sv.GP.PoolError):
+            sv.completed_canary_evidence()
+        self.assertFalse(journal.exists())
+
+    def test_cutover_rejects_invalid_or_linked_global_journal(self):
+        _, journal, transaction, _ = self.cutover_fixture()
+        self.write(journal, {**transaction, "phase": "committed"})
+        manifest_path = self.root / "manifest.json"
+        valid_manifest = wc.read_json(manifest_path)
+        for change in ({"video_ids": IDS + IDS[:1]}, {"video_ids": ["bad"] + IDS[1:]},
+                       {"expected_item_count": 1}, {"archived_count": str(len(IDS))}, {"incomplete_count": False}):
+            with self.subTest(change=change):
+                self.write(manifest_path, {**valid_manifest, **change})
+                with self.assertRaises(sv.GP.PoolError):
+                    sv.completed_canary_evidence()
+        self.write(manifest_path, valid_manifest)
+        finalization = self.root / "finalization.json"
+        valid = wc.read_json(finalization)
+        for change in ({"journal_sha256": "0" * 64}, {"lease_id": "other"}, {"state": "prepared"}):
+            with self.subTest(change=change):
+                self.write(finalization, {**valid, **change})
+                with self.assertRaises(sv.GP.PoolError):
+                    sv.completed_canary_evidence()
+        for raw in ("null", "{"):
+            with self.subTest(raw=raw):
+                finalization.write_text(raw)
+                with self.assertRaises(sv.GP.PoolError):
+                    sv.completed_canary_evidence()
+        finalization.unlink()
+        other = self.root / "other.json"
+        self.write(other, valid)
+        finalization.symlink_to(other)
+        with self.assertRaises(sv.GP.PoolError):
+            sv.completed_canary_evidence()
+        self.assertTrue(finalization.is_symlink())
+        self.assertFalse(sv.MARKER_PATH.exists())
+
+    def test_cutover_counts_archives_separately_from_terminal_outcomes(self):
+        _, journal, transaction, receipt = self.cutover_fixture("terminal")
+        self.write(journal, {**transaction, "phase": "committed"})
+        self.assertEqual(sv.completed_canary_evidence()[0]["item_count"], len(IDS) - 1)
+        changed = IDS[1:]
+        self.write(journal, {**transaction, "phase": "committed", "moved_video_ids": changed, "planned_video_ids": changed})
+        self.write(self.root / "imports/chunk-0001.json", {**receipt, "video_ids": changed,
+                   "terminal_items": [{"video_id": IDS[0], "state": "skipped_private"}]})
+        with self.assertRaises(sv.GP.PoolError):
+            sv.completed_canary_evidence()
+        self.write(journal, {**transaction, "phase": "committed", "moved_video_ids": IDS, "planned_video_ids": IDS})
+        self.write(self.root / "imports/chunk-0001.json", {**receipt, "video_ids": IDS, "terminal_items": []})
+        with self.assertRaises(sv.GP.PoolError):
+            sv.completed_canary_evidence()
+
+    def test_cutover_refuses_partial_without_blocking_repeated_partial_reconciliation(self):
+        _, journal, transaction, _ = self.cutover_fixture("partial")
+        self.write(journal, {**transaction, "phase": "committed"})
+        self.assertEqual(wc.reconcile_canary(CANARY)["state"], "partial")
+        with self.assertRaises(sv.GP.PoolError):
+            sv.completed_canary_evidence()
+        self.assertEqual(wc.reconcile_canary(CANARY)["state"], "partial")
+        self.assertFalse(sv.MARKER_PATH.exists())
+
     def test_receipt_before_commit_resumes_local_import_before_projection(self):
         remote, run, projection, journal, transaction = self.transfer_fixture()
         def finish(command, **kwargs):
