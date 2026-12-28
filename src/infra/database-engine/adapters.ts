@@ -34,6 +34,7 @@ export const databaseEngineAdapters: {
   sqlite: {
     openConnection: ({ anchor }) => observeConnection(anchor),
     schema: {
+      // The store's existing SQLite schema/migration owner runs unchanged at open.
       bootstrap: (store) => store.openSqlite(),
     },
   },
@@ -147,6 +148,7 @@ export const databaseEngineAdapters: {
             ),
           );
           db.exec(migration.sql);
+          // A step never lowers the floor the store already records.
           const minReader = Math.min(
             version,
             Math.max(
@@ -183,6 +185,7 @@ export const databaseEngineAdapters: {
   },
 };
 
+/** Worker envelopes need a transaction only on PostgreSQL; native SQLite statements stay identical. */
 export function runEngineWorkerWrite<T>(
   input: DatabaseEngineInput,
   operation: () => T,
@@ -200,6 +203,7 @@ export function runEngineStoreReadSnapshot<T>(
     : runSqliteDeferredTransactionSync(db, operation);
 }
 
+/** Dedicated streaming readers retain this snapshot until their last host acknowledgement. */
 export function beginEngineStoreReadSnapshot(db: DatabaseSync | PostgresSqlConnection): {
   close: () => void;
 } {
