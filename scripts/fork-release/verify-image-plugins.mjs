@@ -83,24 +83,58 @@ function validateRuntimeExpectations(expected) {
   );
 }
 
+function pinnedNodeVersion(dockerfile) {
+  const message = "Source must pin matching exact Node build/runtime images";
+  const pins = new Map();
+  let stage = false;
+  for (const line of dockerfile.toString("utf8").split(/\r?\n/u)) {
+    if (/^\s*FROM\s/iu.test(line)) {
+      stage = true;
+    }
+    if (!/^\s*ARG\b.*\bOPENCLAW_NODE_/iu.test(line)) {
+      continue;
+    }
+    const local = /^ARG (OPENCLAW_NODE_(?:BOOKWORM|TRIXIE)_SLIM_DIGEST)$/u.exec(line);
+    if (stage && local && pins.has(local[1])) {
+      continue;
+    }
+    const pin =
+      /^ARG (OPENCLAW_NODE_(?:BOOKWORM|TRIXIE)_(?:IMAGE|SLIM_IMAGE|SLIM_DIGEST))="([^"]+)"$/u.exec(
+        line,
+      );
+    need(!stage && pin && !pins.has(pin[1]), message);
+    pins.set(pin[1], pin[2]);
+  }
+  const family = pins.has("OPENCLAW_NODE_TRIXIE_IMAGE") ? "TRIXIE" : "BOOKWORM";
+  const prefix = `OPENCLAW_NODE_${family}`;
+  const build =
+    /^docker\.io\/library\/node:(\d+\.\d+\.\d+)-(bookworm|trixie)@sha256:[a-f0-9]{64}$/u.exec(
+      pins.get(`${prefix}_IMAGE`) ?? "",
+    );
+  const runtime =
+    /^docker\.io\/library\/node:(\d+\.\d+\.\d+)-(bookworm|trixie)-slim@(sha256:[a-f0-9]{64})$/u.exec(
+      pins.get(`${prefix}_SLIM_IMAGE`) ?? "",
+    );
+  const digest = pins.get(`${prefix}_SLIM_DIGEST`);
+  need(
+    build &&
+      runtime &&
+      build[1] === runtime[1] &&
+      build[2] === family.toLowerCase() &&
+      runtime[2] === build[2] &&
+      (family === "BOOKWORM" || digest !== undefined) &&
+      (digest === undefined || digest === runtime[3]) &&
+      pins.size === (digest === undefined ? 2 : 3),
+    message,
+  );
+  return build[1];
+}
+
 // Read only the reviewed source's known Docker/pnpm contracts. Do not infer an
 // expected version from the built image we are supposed to be checking.
 export function readRuntimeExpectations(root) {
   const dockerfile = regularFile(join(root, "Dockerfile"));
-  const pins = [
-    ...dockerfile
-      .toString("utf8")
-      .matchAll(
-        /^ARG OPENCLAW_NODE_BOOKWORM(_SLIM)?_IMAGE="docker\.io\/library\/node:(\d+\.\d+\.\d+)-bookworm(-slim)?@sha256:([a-f0-9]{64})"$/gmu,
-      ),
-  ];
-  need(
-    pins.length === 2 &&
-      pins.filter((p) => !p[1] && !p[3]).length === 1 &&
-      pins.filter((p) => p[1] === "_SLIM" && p[3] === "-slim").length === 1 &&
-      pins[0][2] === pins[1][2],
-    "Source must pin matching exact Node build/runtime images",
-  );
+  const nodeVersion = pinnedNodeVersion(dockerfile);
   const consumer = regularFile(join(root, "packages/markdown-core/package.json"));
   const metadata = JSON.parse(consumer);
   const markdownVersion = metadata.dependencies?.["markdown-it"];
@@ -133,7 +167,7 @@ export function readRuntimeExpectations(root) {
     "Missing exact Markdown argparse lock dependency",
   );
   const expected = {
-    nodeVersion: pins[0][2],
+    nodeVersion,
     markdownVersion,
     argparseVersion: pinsArgparse[0].trim().slice("argparse: ".length),
     dockerfileSha256: hash(dockerfile),
