@@ -372,20 +372,27 @@ suite.define(() => {
       });
       await streamingBubble.waitFor();
       const steerBubble = page.locator(".chat-group.user", { hasText: steerText }).last();
-      const steerElement = await steerBubble.elementHandle();
-      // Scrolling between separate protocol reads can make adjacent rows appear to overlap.
-      const [steerBounds, streamingBounds] = await streamingBubble.evaluate(
-        (streaming, steer) =>
-          [steer, streaming].map((element) => {
-            if (!element?.isConnected || element.getClientRects().length === 0) {
+      await steerBubble.waitFor({ state: "attached" });
+      // Resolve both locators together. A retained row handle can go stale during reconciliation.
+      const [steerBounds, streamingBounds] = await steerBubble
+        .or(streamingBubble)
+        .evaluateAll((rows) => {
+          if (rows.length !== 2) {
+            return [null, null];
+          }
+          const steer = rows.find((row) => row.matches(".chat-group.user"));
+          const streaming = rows.find((row) => row.matches(".chat-bubble.streaming"));
+          if (!steer || !streaming || steer === streaming) {
+            return [null, null];
+          }
+          return [steer, streaming].map((element) => {
+            if (!element.isConnected || element.getClientRects().length === 0) {
               return null;
             }
             const { y, height } = element.getBoundingClientRect();
             return { y, height };
-          }),
-        steerElement,
-      );
-      await steerElement?.dispose();
+          });
+        });
       expect(steerBounds).not.toBeNull();
       expect(streamingBounds).not.toBeNull();
       expect(streamingBounds!.y).toBeGreaterThanOrEqual(steerBounds!.y + steerBounds!.height - 1);
