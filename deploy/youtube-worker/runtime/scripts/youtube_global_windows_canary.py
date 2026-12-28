@@ -1576,6 +1576,67 @@ def _transfer_bundle(canary_id: str, package: dict[str, Any]) -> tuple[Path, dic
     return local, receipt
 
 
+def _read_import_record(path: Path) -> dict[str, Any] | None:
+    try:
+        mode = path.lstat().st_mode
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(mode):
+        raise GP.PoolError("Windows import record must be a regular file")
+    record = read_json(path)
+    if not isinstance(record, dict):
+        raise GP.PoolError("Windows import record is invalid")
+    return record
+
+
+def _committed_import_receipt(
+    root: Path, digest: str, requested_ids: list[str], *, finalization_replay: bool = False,
+) -> dict[str, Any] | None:
+    receipt = _read_import_record(root / "imports" / f"chunk-{REMOTE_CHUNK_ID}.json")
+    transaction = _read_import_record(root / "imports" / f"chunk-{REMOTE_CHUNK_ID}.transaction.json")
+    for record in (receipt, transaction):
+        if record is not None and record.get("bundle_sha256") != digest:
+            raise GP.PoolError("Windows import record does not match this bundle")
+    if transaction is None:
+        if receipt is None:
+            return None
+        if finalization_replay and set(receipt) == {
+            "validated", "bundle_sha256", "video_ids", "terminal_items", "incomplete_items",
+        }:
+            LC.import_outcomes({**receipt, "requested_video_ids": requested_ids})
+            return receipt
+        raise GP.PoolError("Windows import receipt has no transaction")
+    if receipt is not None:
+        if (receipt.get("schema") != "franck.youtube-catalog-chunk-import.v1"
+            or receipt.get("chunk_id") != REMOTE_CHUNK_ID
+            or receipt.get("requested_video_ids") != requested_ids
+            or receipt.get("cookies_used") is not False or type(receipt.get("media_files")) is not int
+            or receipt["media_files"] != 0):
+            raise GP.PoolError("Windows import receipt differs from the requested chunk")
+        LC.import_outcomes(receipt)
+
+    phase = transaction.get("phase")
+    planned = transaction.get("planned_video_ids")
+    moved = transaction.get("moved_video_ids")
+    if (transaction.get("schema") != "franck.youtube-catalog-chunk-import-transaction.v1"
+        or transaction.get("chunk_id") != REMOTE_CHUNK_ID
+        or phase not in ("prepared", "moving", "failed_rolled_back", "committed")
+        or not isinstance(planned, list) or planned != [video for video in requested_ids if video in planned]
+        or not isinstance(moved, list) or any(video not in planned for video in moved)
+        or len(moved) != len(set(moved))
+        or (receipt is not None and planned != receipt.get("video_ids"))):
+        raise GP.PoolError("Windows import transaction is invalid or differs from the receipt")
+    if "pending_move_video_id" in transaction:
+        pending = transaction["pending_move_video_id"]
+        if phase not in ("prepared", "moving") or pending not in planned or pending in moved:
+            raise GP.PoolError("Windows import transaction has an invalid pending move")
+    if phase != "committed":
+        return None
+    if receipt is None:
+        raise GP.PoolError("Windows committed import is missing its receipt")
+    return receipt
+
+
 def transfer_and_import(canary_id: str, remote: dict[str, Any] | None = None) -> dict[str, Any]:
     canary_id = validate_canary_id(canary_id)
     root = canary_root(canary_id)
@@ -1588,8 +1649,8 @@ def transfer_and_import(canary_id: str, remote: dict[str, Any] | None = None) ->
     if remote.get("items") is None and isinstance(remote.get("status"), dict):
         remote = _normalise_probe(remote)
     with store.import_lock(blocking=False):
-        evidence = read_json(root / "imports" / f"chunk-{REMOTE_CHUNK_ID}.json", {}) or {}
-        if evidence.get("bundle_sha256") == package.get("sha256") and evidence.get("validated") is True:
+        evidence = _committed_import_receipt(root, package["sha256"], manifest["video_ids"])
+        if evidence is not None:
             imported = {"state": "already_imported", "bundle_sha256": package["sha256"]}
         else:
             completed = YC.run_command([
@@ -1598,9 +1659,9 @@ def transfer_and_import(canary_id: str, remote: dict[str, Any] | None = None) ->
                 "--project-root", str(root), "--archive-root", str(ARCHIVE_ROOT), "--chunk-id", REMOTE_CHUNK_ID,
             ], timeout=900, operation=f"import Windows canary {canary_id}")
             imported = YC.parse_json_output(completed.stdout)
-            evidence = read_json(root / "imports" / f"chunk-{REMOTE_CHUNK_ID}.json", {}) or {}
-        if evidence.get("bundle_sha256") != package.get("sha256") or evidence.get("validated") is not True:
-            raise GP.PoolError("Windows canary import evidence is absent or not bundle-bound")
+            evidence = _committed_import_receipt(root, package["sha256"], manifest["video_ids"])
+            if evidence is None:
+                raise GP.PoolError("Windows canary importer did not commit its transaction")
     with STORAGE.writer_lock(STORAGE.DEFAULT_STATE_ROOT):
         LC.persist_catalog_outcomes(canary_id, evidence, YC_ROOT)
         catalog = YC.run_command([
@@ -1635,22 +1696,33 @@ def reconcile_canary(canary_id: str) -> dict[str, Any]:
     root = canary_root(canary_id)
     with GP.FileLock(root / "reconcile.lock", blocking=False):
         manifest = read_json(root / "manifest.json", {}) or {}
+        journal = _read_import_record(root / "finalization.json")
         if manifest.get("state") in {"completed", "partial"}:
             queue = read_json(root / "queue/state.json", {}) or {}
             if queue.get("state") == manifest.get("state") and queue.get("bundle_sha256") == manifest.get("bundle_sha256") and queue.get("worker_alive") is False:
+                if journal is None:
+                    for suffix in ("", ".transaction"):
+                        if _read_import_record(root / "imports" / f"chunk-{REMOTE_CHUNK_ID}{suffix}.json") is not None:
+                            raise GP.PoolError("Windows import lacks a finalization journal")
+                else:
+                    digest = str(manifest.get("bundle_sha256") or "")
+                    if not digest or journal.get("state") != "committed":
+                        raise GP.PoolError("Windows finalization journal is not committed")
+                    LC.validate_journal(journal, canary_id, str(manifest["lease_id"]), digest, set(manifest["video_ids"]))
+                    if _committed_import_receipt(root, digest, manifest["video_ids"], finalization_replay=True) is None:
+                        raise GP.PoolError("Windows finalization lacks a committed import")
                 return {"state": manifest["state"], "canary_id": canary_id, "already_final": True}
-        journal = read_json(root / "finalization.json")
         if journal is not None:
             # A crash can happen after the ordinary lease completion write but
             # before journal/manifest closeout. Replay already-validated local
             # receipts without demanding an active lease or re-packaging.
             _manifest_and_files_valid(canary_id, manifest)
-            evidence = read_json(root / "imports" / f"chunk-{REMOTE_CHUNK_ID}.json", {}) or {}
             receipt = read_json(root / "bundles" / f"chunk-{REMOTE_CHUNK_ID}" / "receipt.json", {}) or {}
-            digest = str(evidence.get("bundle_sha256") or "")
+            digest = str(receipt.get("sha256") or "")
+            evidence = _committed_import_receipt(root, digest, manifest["video_ids"], finalization_replay=True)
             bundle = root / "bundles" / f"chunk-{REMOTE_CHUNK_ID}" / f"validated-archive-bundle-{manifest['lease_id']}.tar.gz"
             projection = read_json(root / "source-projection.json", {}) or {}
-            if (evidence.get("validated") is not True or receipt.get("sha256") != digest
+            if (evidence is None or not digest
                 or receipt.get("canary_id") != canary_id or receipt.get("lease_id") != manifest.get("lease_id")
                 or receipt.get("cookies_used") is not False or receipt.get("media_files") != 0
                 or projection.get("canary_id") != canary_id or projection.get("bundle_sha256") != digest

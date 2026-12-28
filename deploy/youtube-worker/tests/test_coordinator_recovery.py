@@ -219,6 +219,130 @@ class CoordinatorRecoveryTests(unittest.TestCase):
         self.write(self.root / "source-projection.json", {"canary_id": CANARY, "bundle_sha256": digest})
         return imported, remote
 
+    def transfer_fixture(self):
+        receipt, remote = self.import_receipt()
+        receipt.update(schema="franck.youtube-catalog-chunk-import.v1", requested_video_ids=IDS,
+                       chunk_id="0001", cookies_used=False, media_files=0)
+        self.write(self.root / "imports/chunk-0001.json", receipt)
+        bundle = self.root / "bundles/chunk-0001" / ("validated-archive-bundle-" + LEASE + ".tar.gz")
+        digest = receipt["bundle_sha256"]
+        self.patch(wc, "package_canary", return_value={"sha256": digest})
+        self.patch(wc, "_transfer_bundle", return_value=(bundle, {"sha256": digest}))
+        run = self.patch(wc.YC, "run_command", return_value=subprocess.CompletedProcess([], 0, stdout='{"state":"ok"}'))
+        projection = self.patch(wc.STORAGE, "writer_lock", side_effect=AssertionError("projection boundary"))
+        journal = self.root / "imports/chunk-0001.transaction.json"
+        transaction = {"schema": "franck.youtube-catalog-chunk-import-transaction.v1",
+                       "chunk_id": "0001", "bundle_sha256": digest, "phase": "moving",
+                       "planned_video_ids": IDS, "moved_video_ids": IDS}
+        return remote, run, projection, journal, transaction
+
+    def test_receipt_before_commit_resumes_local_import_before_projection(self):
+        remote, run, projection, journal, transaction = self.transfer_fixture()
+        def finish(command, **kwargs):
+            self.assertEqual(Path(command[1]), wc.YC_CODE_ROOT / "import_chunk_bundle.py")
+            self.assertEqual(command[command.index("--expected-sha256") + 1], transaction["bundle_sha256"])
+            self.write(journal, {**transaction, "phase": "committed"})
+            return subprocess.CompletedProcess(command, 0, stdout='{"state":"ok"}')
+        run.side_effect = finish
+        for phase in ("prepared", "moving", "failed_rolled_back"):
+            with self.subTest(phase=phase):
+                self.write(journal, {**transaction, "phase": phase})
+                run.reset_mock()
+                with self.assertRaisesRegex(AssertionError, "projection boundary"):
+                    wc.transfer_and_import(CANARY, remote)
+                run.assert_called_once()
+                self.assertEqual(wc.read_json(journal)["phase"], "committed")
+        self.assertEqual(projection.call_count, 3)
+
+    def test_import_process_success_without_durable_commit_blocks_projection(self):
+        remote, run, projection, journal, transaction = self.transfer_fixture()
+        self.write(journal, transaction)
+        with self.assertRaisesRegex(gp.PoolError, "did not commit"):
+            wc.transfer_and_import(CANARY, remote)
+        run.assert_called_once()
+        projection.assert_not_called()
+
+    def test_current_receipt_requires_matching_transaction_and_preserves_committed_bytes(self):
+        remote, run, projection, journal, transaction = self.transfer_fixture()
+        receipt = self.root / "imports/chunk-0001.json"
+        original = receipt.read_bytes()
+        with self.assertRaisesRegex(gp.PoolError, "no transaction"):
+            wc.transfer_and_import(CANARY, remote)
+        self.assertFalse(journal.exists())
+        projection.assert_not_called()
+        self.write(journal, {**transaction, "phase": "committed"})
+        before = journal.read_bytes()
+        with self.assertRaisesRegex(AssertionError, "projection boundary"):
+            wc.transfer_and_import(CANARY, remote)
+        self.assertEqual(receipt.read_bytes(), original)
+        self.assertEqual(journal.read_bytes(), before)
+        run.assert_not_called()
+        projection.assert_called_once()
+
+    def test_finalization_replay_blocks_inconclusive_import_before_lease_completion(self):
+        remote, run, projection, journal, transaction = self.transfer_fixture()
+        receipt = wc.read_json(self.root / "imports/chunk-0001.json")
+        with patch.object(gp.PoolStore, "save_item", side_effect=OSError("synthetic interruption")):
+            with self.assertRaises(OSError):
+                lc.finalize_global_import(CANARY, receipt, remote, root_override=self.root)
+        finalization = self.root / "finalization.json"
+        lease = self.store.leases_dir / (LEASE + ".json")
+        before = [path.read_bytes() for path in (lease, finalization)]
+        for state in (None, "moving", "unknown"):
+            with self.subTest(phase=state):
+                if state is not None:
+                    self.write(journal, {**transaction, "phase": state})
+                with self.assertRaises(gp.PoolError):
+                    wc.reconcile_canary(CANARY)
+                self.assertEqual(before, [path.read_bytes() for path in (lease, finalization)])
+        self.write(journal, {**transaction, "phase": "committed"})
+        self.assertTrue(wc.reconcile_canary(CANARY).get("finalization_replayed"))
+        self.assertEqual(wc.read_json(lease)["state"], "completed")
+        self.assertEqual(self.calls, [])
+        run.assert_not_called()
+        projection.assert_not_called()
+
+    def test_already_final_with_uncommitted_import_is_refused_without_mutation(self):
+        remote, run, projection, journal, transaction = self.transfer_fixture()
+        receipt = wc.read_json(self.root / "imports/chunk-0001.json")
+        lc.finalize_global_import(CANARY, receipt, remote, root_override=self.root)
+        self.write(journal, transaction)
+        records = [journal, self.root / "finalization.json", self.root / "manifest.json",
+                   self.root / "queue/state.json", self.store.leases_dir / (LEASE + ".json")]
+        before = [path.read_bytes() for path in records]
+        with self.assertRaises(gp.PoolError):
+            wc.reconcile_canary(CANARY)
+        self.assertEqual(before, [path.read_bytes() for path in records])
+        finalization = self.root / "finalization.json"
+        finalization.unlink()
+        with self.assertRaises(gp.PoolError):
+            wc.reconcile_canary(CANARY)
+        self.assertFalse(finalization.exists())
+        self.write(finalization, None)
+        with self.assertRaises(gp.PoolError):
+            wc.reconcile_canary(CANARY)
+        finalization.write_bytes(before[1])
+        self.assertEqual(before, [path.read_bytes() for path in records])
+        self.write(journal, {**transaction, "phase": "committed"})
+        self.assertTrue(wc.reconcile_canary(CANARY)["already_final"])
+        self.assertEqual(self.calls, [])
+        run.assert_not_called()
+        projection.assert_not_called()
+
+    def test_invalid_import_journal_never_authorizes_projection_or_replacement(self):
+        remote, run, projection, journal, transaction = self.transfer_fixture()
+        for bad in ({"schema": "other"}, {"chunk_id": "9999"}, {"bundle_sha256": "0" * 64},
+                    {"phase": "unknown"}, {"planned_video_ids": IDS[:-1]}, {"moved_video_ids": IDS + IDS},
+                    {"phase": "committed", "pending_move_video_id": IDS[0]}):
+            with self.subTest(bad=bad):
+                self.write(journal, {**transaction, **bad})
+                original = journal.read_bytes()
+                with self.assertRaises(gp.PoolError):
+                    wc.transfer_and_import(CANARY, remote)
+                self.assertEqual(journal.read_bytes(), original)
+        run.assert_not_called()
+        projection.assert_not_called()
+
     def test_public_reconcile_replays_after_ordinary_lease_completion_crash(self):
         imported, remote = self.import_receipt()
         with patch.object(gp.PoolStore, "write_state", side_effect=OSError("synthetic crash after lease commit")):
