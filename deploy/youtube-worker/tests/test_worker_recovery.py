@@ -270,13 +270,52 @@ class WorkerRecoveryTests(unittest.TestCase):
         record = self.checkpoint()
         record["items"][VIDEO_IDS[3]].update(state="skipped_private", failure_class="private_video")
         record["items"][VIDEO_IDS[4]].update(state="blocked_error", attempts=3, error="synthetic exhausted attempt")
+        for video in VIDEO_IDS[3:5]:
+            folder = self.archive / video
+            folder.mkdir()
+            (folder / "metadata.json").write_text(video)
         self.save(record)
         launched = self.successful_launches()
         self.assertEqual(self.invoke(), 6)
         self.assertEqual(launched, VIDEO_IDS[5:])
         status = json.loads(self.status.read_text())
+        self.assertEqual({p.name for p in self.archive.iterdir()}, set(VIDEO_IDS[:3] + VIDEO_IDS[5:]))
         for video in VIDEO_IDS[3:5]:
             self.assertEqual(status["items"][video], record["items"][video])
+            self.assertEqual((self.base / f"partial-{video}" / "metadata.json").read_text(), video)
+
+    def test_final_interruption_preserves_partial_files_and_refuses_unsafe_moves(self):
+        record = self.checkpoint()
+        video = VIDEO_IDS[3]
+        record["items"][video]["attempts"] = 3
+        self.save(record)
+        partial = self.archive / video
+        partial.mkdir()
+        (partial / "subtitles-list.txt").write_text("unfinished")
+        (partial / "report.md").write_text("partial report")
+        launched = self.successful_launches()
+        for name in ("unexpected.mp4", "manifest.json"):
+            with self.subTest(name=name):
+                unsafe = partial / name
+                unsafe.write_text("[]")
+                self.assertEqual(self.invoke(), 4)
+                self.assertEqual(json.loads(self.status.read_text())["state"], "blocked_configuration")
+                unsafe.unlink()
+        destination = self.base / f"partial-{video}"
+        destination.mkdir()
+        self.assertEqual(self.invoke(), 4)
+        destination.rmdir()
+        with patch.object(Path, "rename", side_effect=OSError("synthetic rename failure")):
+            self.assertEqual(self.invoke(), 4)
+        self.assertEqual((partial / "subtitles-list.txt").read_text(), "unfinished")
+        self.assertEqual(self.invoke(), 6)
+        self.assertEqual(self.invoke(), 6)
+        self.assertEqual(launched, VIDEO_IDS[4:])
+        self.assertFalse(partial.exists())
+        self.assertEqual((destination / "subtitles-list.txt").read_text(), "unfinished")
+        status = json.loads(self.status.read_text())
+        self.assertEqual(status["state"], "complete_with_blocked")
+        self.assertEqual(status["items"][video], record["items"][video])
 
     def test_damaged_completed_archive_refuses_without_pid_or_status_mutation(self):
         self.checkpoint()
