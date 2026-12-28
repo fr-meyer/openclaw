@@ -152,7 +152,7 @@ const systemBusyness = {
   name: "System busyness",
   label: "System busyness",
   tag: "openclaw-debug-overlay-content",
-  modulePath: "ui/src/pages/debug/debug-overlay-content.ts",
+  modulePath: "ui/src/pages/debug/debug-overlay-content.tsx",
   dock: undefined,
   frame: (page: Page) => page.locator(".debug-overlay"),
   close: (page: Page) =>

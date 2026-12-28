@@ -15,7 +15,7 @@ import {
 import { resolveTestNodeExecPath } from "../../src/test-utils/node-process.js";
 import { useAutoCleanupTempDirTracker } from "../helpers/temp-dir.js";
 
-const EXPECTED_NODE_ENGINE_RANGE = ">=24.16.0 <25 || >=26.1.0";
+const EXPECTED_NODE_ENGINE_RANGE = ">=24.22.1 <25 || >=26.12.1";
 const tempDirs = useAutoCleanupTempDirTracker(afterEach);
 const testNodeExecPath = resolveTestNodeExecPath();
 const lifecyclePrefix = [
@@ -55,8 +55,12 @@ function expectPathRuntime(options: Parameters<typeof probe>[0], execPath: strin
 describe("install runtime enforcement", () => {
   it.each([
     ["v24.22.1+local.1", true],
-    ["24.16.0", true],
-    ["26.1.0", true],
+    ["24.16.0", false],
+    ["24.22.0", false],
+    ["24.22.1", true],
+    ["26.1.0", false],
+    ["26.12.0", false],
+    ["26.12.1", true],
     ["27.0.0-nightly20261018f88a1d25e9", true],
     ["24.22.1-rc.1", false],
     ["27.0.0-nightly..1", false],

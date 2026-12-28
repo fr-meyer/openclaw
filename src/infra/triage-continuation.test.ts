@@ -81,7 +81,8 @@ afterEach(() => {
   vi.resetAllMocks();
 });
 
-function createFixture(reply: unknown = receipt, membership = "0::" + group) {
+function createFixture(reply: unknown = receipt, initialMembership = "0::" + group) {
+  let membership = initialMembership;
   const scope = createManagedHandoffScopeReader({});
   const scopeReceipt = {
     Id: lifetime.scope,

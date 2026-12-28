@@ -2,7 +2,10 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { createControlUiModuleKey } from "../../ui/config/control-ui-module-identity.ts";
+import {
+  createControlUiModuleKey,
+  isControlUiHtmlDocumentDecoder,
+} from "../../ui/config/control-ui-module-identity.ts";
 
 const directories: string[] = [];
 afterEach(() => {
@@ -86,5 +89,36 @@ describe("Control UI module identity", () => {
     const prerelease = installed(directory, "9.0.0-beta.2+build.5");
     const key = createControlUiModuleKey([original, prerelease], basename);
     expect(key(original)).not.toBe(key(prerelease));
+  });
+});
+
+describe("Control UI HTML document decoder identity", () => {
+  it("selects only a verified installed entities 9.0.0 manifest", () => {
+    const directory = root();
+    const markdown = installed(directory, "8.1.0");
+    const html = installed(directory, "9.0.0");
+    const misleadingStoreKey = installed(directory, "8.1.0", "entities@9.0.0_misleading");
+    const missingManifest = path.join(
+      directory,
+      "node_modules",
+      ".pnpm",
+      "entities@9.0.0_unverified",
+      "node_modules",
+      "entities",
+      "dist",
+      "decode.js",
+    );
+    expect(isControlUiHtmlDocumentDecoder(html)).toBe(true);
+    expect(isControlUiHtmlDocumentDecoder(`${html}?query`)).toBe(true);
+    for (const id of [
+      markdown,
+      misleadingStoreKey,
+      missingManifest,
+      installed(directory, "9.0.0-rc.1"),
+      installed(directory, "09.0.0"),
+      path.join(directory, "node_modules", "entities", "dist", "decode.js"),
+    ]) {
+      expect(isControlUiHtmlDocumentDecoder(id)).toBe(false);
+    }
   });
 });

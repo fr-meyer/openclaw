@@ -30,12 +30,14 @@ export async function prepareConfigFileWrite(
   const assertBeforeMutation = createConfigWriteAuthorityGuard(
     params.assertBeforeMutation ?? assertCurrent,
   );
-  const rethrowRequiredBackupConflict = (...errors: unknown[]) => {
+  const backupFailure = (
+    errors: [unknown, unknown],
+    message: string,
+    { cause, conflictOrder = errors }: { cause: unknown; conflictOrder?: [unknown, unknown] },
+  ) => {
     const conflict =
-      requireBackup && errors.find((error) => error instanceof ConfigMutationConflictError);
-    if (conflict) {
-      throw conflict;
-    }
+      requireBackup && conflictOrder.find((error) => error instanceof ConfigMutationConflictError);
+    return conflict || new AggregateError(errors, message, { cause });
   };
   let backupRotationWarningIssued = false;
   const warnBackupRotationFailure = () => {
@@ -79,12 +81,9 @@ export async function prepareConfigFileWrite(
     try {
       await backup?.[Symbol.asyncDispose]();
     } catch (cleanupError) {
-      rethrowRequiredBackupConflict(error, cleanupError);
-      throw new AggregateError(
-        [error, cleanupError],
-        "Config backup preparation and cleanup failed",
-        { cause: requireBackup ? error : cleanupError },
-      );
+      throw backupFailure([error, cleanupError], "Config backup preparation and cleanup failed", {
+        cause: requireBackup ? error : cleanupError,
+      });
     }
     backup = undefined;
     if (requireBackup) {
@@ -211,11 +210,10 @@ export async function prepareConfigFileWrite(
                 if (!requireBackup || authorityError === error) {
                   throw authorityError;
                 }
-                rethrowRequiredBackupConflict(authorityError, error);
-                throw new AggregateError(
+                throw backupFailure(
                   [error, authorityError],
                   "Config backup mutation and authority check failed",
-                  { cause: error },
+                  { cause: error, conflictOrder: [authorityError, error] },
                 );
               }
               if (requireBackup || error instanceof ConfigMutationConflictError) {
@@ -250,8 +248,7 @@ export async function prepareConfigFileWrite(
               }
             }
             if (primaryFailure && closeFailure) {
-              rethrowRequiredBackupConflict(primaryFailure.error, closeFailure.error);
-              throw new AggregateError(
+              throw backupFailure(
                 [primaryFailure.error, closeFailure.error],
                 "Config backup sync and close failed",
                 { cause: primaryFailure.error },

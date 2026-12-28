@@ -62,7 +62,13 @@ async function expandSystemdEnvironmentFilePattern(pattern: string): Promise<str
       }
       try {
         for (const entry of await fs.readdir(parent)) {
-          if (part instanceof RegExp && part.test(entry)) {
+          // Minimatch 11 uses Matcher objects where earlier releases used RegExp.
+          if (
+            typeof part === "object" &&
+            part !== null &&
+            typeof part.test === "function" &&
+            part.test(entry)
+          ) {
             matches.push(`${prefix}${entry}`);
           }
         }

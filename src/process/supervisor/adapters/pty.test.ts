@@ -19,6 +19,7 @@ vi.mock("../../terminal-pty.js", async (importOriginal) => ({
   spawnTerminalPty: (...args: unknown[]) => spawnMock(...args),
 }));
 
+// mock-isolation: PTY fixtures use synthetic PIDs; never call real host process-tree signalling.
 vi.mock("../../kill-tree.js", () => ({
   signalProcessTree: (...args: unknown[]) => signalProcessTreeMock(...args),
   signalPtySessionTree: (...args: unknown[]) => signalPtySessionTreeMock(...args),
