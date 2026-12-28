@@ -1,4 +1,5 @@
 import { getAgentWorkspaceAccess } from "openclaw/plugin-sdk/agent-workspace-runtime";
+import { isDiagnosticFlagEnabled } from "openclaw/plugin-sdk/diagnostic-flags";
 import { formatErrorMessage, readErrorName } from "openclaw/plugin-sdk/error-runtime";
 import { classifyMemoryMultimodalPath } from "openclaw/plugin-sdk/memory-core-host-engine-embeddings";
 import { createSubsystemLogger } from "openclaw/plugin-sdk/memory-core-host-engine-foundation";
@@ -31,6 +32,7 @@ import type { MemoryKeywordWorkerResult } from "./manager-search-types.js";
 import { prepareExactPathMatcher } from "./manager-search.js";
 import type { MemorySourceFileStateRow } from "./manager-source-state.js";
 import { applyRetrievalRanking, prepareActiveProjectKeys } from "./project-ranking.js";
+import { startSearchPhase, timeSearchPhase, withSearchTimings } from "./search-timings.js";
 import { applyTemporalDecayToHybridResults } from "./temporal-decay.js";
 
 const SEARCH_CANDIDATE_UNIVERSE = 200;
@@ -70,14 +72,20 @@ export abstract class MemorySearchOrchestration extends MemorySearchRetrieval {
     // Only cap the expanded window here so partial and final recall survive together.
     const selectResults = (results: MemoryRetrievalResult[]) =>
       results.slice(0, maxResults).map(({ sourceMtime: _sourceMtime, ...result }) => result);
-    const results = await this.searchCandidates(normalizedQuery, {
-      ...opts,
-      maxResults: candidateMaxResults,
-      minScore,
-      onPartialResults: opts?.onPartialResults
-        ? (partial) => opts.onPartialResults?.(partial && selectResults(partial))
-        : undefined,
-    });
+    const results = await withSearchTimings(
+      isDiagnosticFlagEnabled("memory.search.timings", this.cfg),
+      (event) => log.info(`memory.search.timings ${JSON.stringify(event)}`),
+      opts?.signal,
+      () =>
+        this.searchCandidates(normalizedQuery, {
+          ...opts,
+          maxResults: candidateMaxResults,
+          minScore,
+          onPartialResults: opts?.onPartialResults
+            ? (partial) => opts.onPartialResults?.(partial && selectResults(partial))
+            : undefined,
+        }),
+    );
     return selectResults(results);
   }
 
@@ -204,10 +212,10 @@ export abstract class MemorySearchOrchestration extends MemorySearchRetrieval {
         });
       }
       if (this.providerRequirement.mode === "required") {
-        await this.ensureProviderInitialized();
+        await timeSearchPhase("provider-ready", () => this.ensureProviderInitialized());
         this.assertRequiredProviderAvailable("search");
       }
-      let indexState = await readIndexState();
+      let indexState = await timeSearchPhase("index", readIndexState);
       let hasIndexedContent = this.hasIndexedContent(indexState);
       if (!hasIndexedContent) {
         await releaseReadGeneration();
@@ -250,7 +258,7 @@ export abstract class MemorySearchOrchestration extends MemorySearchRetrieval {
             log.warn(`memory sync failed (search-bootstrap): ${formatErrorMessage(err)}`);
           }
         }
-        indexState = await readIndexState();
+        indexState = await timeSearchPhase("index", readIndexState);
         hasIndexedContent = this.hasIndexedContent(indexState);
       }
       if (!hasIndexedContent) {
@@ -270,9 +278,8 @@ export abstract class MemorySearchOrchestration extends MemorySearchRetrieval {
       ) {
         await releaseReadGeneration();
       }
-      const embeddingBootstrapKeywordOnly = await this.ensureEmbeddingProviderForSearch(
-        indexState,
-        opts?.onDebug,
+      const embeddingBootstrapKeywordOnly = await timeSearchPhase("provider-ready", () =>
+        this.ensureEmbeddingProviderForSearch(indexState, opts?.onDebug),
       );
       searchWeights = this.provider?.weightsChanged;
       const refreshSearchIdentity = () =>
@@ -283,7 +290,7 @@ export abstract class MemorySearchOrchestration extends MemorySearchRetrieval {
               indexState,
             });
       if (recoveringEmbeddingProvider) {
-        indexState = await readIndexState();
+        indexState = await timeSearchPhase("index", readIndexState);
       }
       const searchSyncEnabled = this.purpose === "default" || this.purpose === "cli";
       if (
@@ -300,7 +307,7 @@ export abstract class MemorySearchOrchestration extends MemorySearchRetrieval {
         if (fuseRecallMetadata) {
           await releaseReadGeneration();
         }
-        await this.ensureProviderInitialized();
+        await timeSearchPhase("provider-ready", () => this.ensureProviderInitialized());
       }
       this.assertRequiredProviderAvailable("search");
       if (
@@ -320,7 +327,7 @@ export abstract class MemorySearchOrchestration extends MemorySearchRetrieval {
       if (indexIdentity.status === "mismatched" && !embeddingBootstrapKeywordOnly) {
         await this.adoptPublishedFallbackProviderIfMatched(indexState, releaseReadGeneration);
         if (!releaseGeneration) {
-          indexState = await readIndexState();
+          indexState = await timeSearchPhase("index", readIndexState);
           indexIdentity = refreshSearchIdentity();
         }
       }
@@ -360,7 +367,7 @@ export abstract class MemorySearchOrchestration extends MemorySearchRetrieval {
           }
           log.warn(`memory sync failed (search-identity-repair): ${formatErrorMessage(err)}`);
         });
-        indexState = await readIndexState();
+        indexState = await timeSearchPhase("index", readIndexState);
       }
       const repairedIndexIdentity =
         shouldRepairIdentity || shouldUpgradeProviderKey ? refreshSearchIdentity() : indexIdentity;
@@ -386,7 +393,7 @@ export abstract class MemorySearchOrchestration extends MemorySearchRetrieval {
       let effectiveIdentity: MemoryIndexIdentityState = repairedIndexIdentity;
       for (let identityAttempt = 0; identityAttempt < 2; identityAttempt += 1) {
         if (!releaseGeneration) {
-          indexState = await readIndexState();
+          indexState = await timeSearchPhase("index", readIndexState);
         }
         const leasedIdentity = refreshSearchIdentity();
         effectiveIdentity = leasedIdentity;
@@ -407,13 +414,15 @@ export abstract class MemorySearchOrchestration extends MemorySearchRetrieval {
         return [];
       }
       const finalizeKeywords = (results: KeywordSearchHit[]) =>
-        this.finalizeKeywordOnlyResults({
-          results,
-          temporalDecay: hybrid.temporalDecay,
-          maxResults,
-          minScore,
-          activeProjectKeys: opts?.activeProjectKeys,
-        });
+        timeSearchPhase("rank", () =>
+          this.finalizeKeywordOnlyResults({
+            results,
+            temporalDecay: hybrid.temporalDecay,
+            maxResults,
+            minScore,
+            activeProjectKeys: opts?.activeProjectKeys,
+          }),
+        );
 
       const keywordOnly =
         embeddingBootstrapKeywordOnly ||
@@ -472,12 +481,14 @@ export abstract class MemorySearchOrchestration extends MemorySearchRetrieval {
         try {
           keywordResults = await loadKeywordResults();
           try {
-            queryVec = await this.embedQueryWithRetry(
-              normalizedQuery,
-              opts?.signal,
-              semanticProvider,
-              semanticProviderRuntime,
-              opts?.[MEMORY_SEARCH_DEADLINE_CONTROL],
+            queryVec = await timeSearchPhase("embedding", () =>
+              this.embedQueryWithRetry(
+                normalizedQuery,
+                opts?.signal,
+                semanticProvider,
+                semanticProviderRuntime,
+                opts?.[MEMORY_SEARCH_DEADLINE_CONTROL],
+              ),
             );
             const dimensions = indexState.meta?.vectorDims;
             if (dimensions !== undefined && queryVec.length !== dimensions) {
@@ -537,15 +548,17 @@ export abstract class MemorySearchOrchestration extends MemorySearchRetrieval {
         );
       }
       const vector = hasVector
-        ? await this.searchVector(
-            queryVec,
-            candidates,
-            sourceFilterList,
-            vectorProviderIdentity,
-            indexState,
-            keywordResults.map((entry) => entry.id),
-            keywordOptions.excludedSessionPaths,
-            opts?.signal,
+        ? await timeSearchPhase("vector", () =>
+            this.searchVector(
+              queryVec,
+              candidates,
+              sourceFilterList,
+              vectorProviderIdentity,
+              indexState,
+              keywordResults.map((entry) => entry.id),
+              keywordOptions.excludedSessionPaths,
+              opts?.signal,
+            ),
           ).catch((error: unknown) => ({
             results: this.handleRetrievalError("vector", error, opts?.signal),
             candidates: [],
@@ -553,62 +566,70 @@ export abstract class MemorySearchOrchestration extends MemorySearchRetrieval {
         : { results: [], candidates: [] };
       const vectorResults = vector.results;
 
-      if (!hybrid.enabled || !this.fts.enabled || !this.fts.available) {
-        const activeProjects = prepareActiveProjectKeys(opts?.activeProjectKeys);
-        const eligible = applyRetrievalRanking(vectorResults, activeProjects).filter(
-          (entry) => entry.score >= minScore,
-        );
-        const decayed = await applyTemporalDecayToHybridResults({
-          results: eligible,
+      const finishRank = startSearchPhase("rank");
+      try {
+        if (!hybrid.enabled || !this.fts.enabled || !this.fts.available) {
+          const activeProjects = prepareActiveProjectKeys(opts?.activeProjectKeys);
+          const eligible = applyRetrievalRanking(vectorResults, activeProjects).filter(
+            (entry) => entry.score >= minScore,
+          );
+          const decayed = await applyTemporalDecayToHybridResults({
+            results: eligible,
+            temporalDecay: hybrid.temporalDecay,
+            workspaceDir: this.workspaceDir,
+            extraPaths: this.settings.extraPaths,
+            sessionSourceMtimes: this.loadSourceMtimes("sessions", vectorResults),
+            memorySourceMtimes: this.loadSourceMtimes("memory", vectorResults),
+          });
+          // Recency reorders eligible hits without changing their membership.
+          return decayed
+            .toSorted(
+              (left, right) =>
+                right.score - left.score ||
+                left.path.localeCompare(right.path) ||
+                left.startLine - right.startLine ||
+                left.endLine - right.endLine,
+            )
+            .slice(0, maxResults);
+        }
+
+        const matchExactPath = prepareExactPathMatcher(normalizedQuery);
+        const merged = await mergeHybridResults({
+          vector: vectorResults.map((entry) => ({
+            ...entry,
+            vectorScore: entry.score,
+            exactPathSpecificity: matchExactPath(entry.path),
+          })),
+          keyword: keywordResults.map((entry) => ({ ...entry, rankingScore: entry.score })),
+          vectorWeight: hybrid.vectorWeight,
+          textWeight: hybrid.textWeight,
+          isNonTextMediaPath: (path) =>
+            classifyMemoryMultimodalPath(path, this.settings.multimodal) !== null,
+          mmr: hybrid.mmr,
           temporalDecay: hybrid.temporalDecay,
+          activeProjectKeys: opts?.activeProjectKeys,
           workspaceDir: this.workspaceDir,
           extraPaths: this.settings.extraPaths,
-          sessionSourceMtimes: this.loadSourceMtimes("sessions", vectorResults),
-          memorySourceMtimes: this.loadSourceMtimes("memory", vectorResults),
+          // Vector enrichment runs last, so its facts win for paths in both sets.
+          sessionSourceMtimes: this.loadSourceMtimes("sessions", [
+            ...keywordResults,
+            ...vectorResults,
+          ]),
+          memorySourceMtimes: this.loadSourceMtimes("memory", [
+            ...keywordResults,
+            ...vectorResults,
+          ]),
         });
-        // Recency reorders eligible hits without changing their membership.
-        return decayed
-          .toSorted(
-            (left, right) =>
-              right.score - left.score ||
-              left.path.localeCompare(right.path) ||
-              left.startLine - right.startLine ||
-              left.endLine - right.endLine,
-          )
-          .slice(0, maxResults);
+        return selectHybridSearchResults({
+          merged,
+          keyword: keywordResults,
+          vectorCandidates: vector.candidates,
+          maxResults,
+          minScore,
+        });
+      } finally {
+        finishRank();
       }
-
-      const matchExactPath = prepareExactPathMatcher(normalizedQuery);
-      const merged = await mergeHybridResults({
-        vector: vectorResults.map((entry) => ({
-          ...entry,
-          vectorScore: entry.score,
-          exactPathSpecificity: matchExactPath(entry.path),
-        })),
-        keyword: keywordResults.map((entry) => ({ ...entry, rankingScore: entry.score })),
-        vectorWeight: hybrid.vectorWeight,
-        textWeight: hybrid.textWeight,
-        isNonTextMediaPath: (path) =>
-          classifyMemoryMultimodalPath(path, this.settings.multimodal) !== null,
-        mmr: hybrid.mmr,
-        temporalDecay: hybrid.temporalDecay,
-        activeProjectKeys: opts?.activeProjectKeys,
-        workspaceDir: this.workspaceDir,
-        extraPaths: this.settings.extraPaths,
-        // Vector enrichment runs last, so its facts win for paths in both sets.
-        sessionSourceMtimes: this.loadSourceMtimes("sessions", [
-          ...keywordResults,
-          ...vectorResults,
-        ]),
-        memorySourceMtimes: this.loadSourceMtimes("memory", [...keywordResults, ...vectorResults]),
-      });
-      return selectHybridSearchResults({
-        merged,
-        keyword: keywordResults,
-        vectorCandidates: vector.candidates,
-        maxResults,
-        minScore,
-      });
     };
     return await this.withManagerOperation(async () => {
       try {

@@ -32,9 +32,19 @@ export function racePromiseWithAbortSignal<T>(
   }
   let onAbort!: () => void;
   const aborted = new Promise<never>((_, reject) => {
-    // oxlint-disable-next-line typescript/prefer-promise-reject-errors -- Callers own abort reasons, including non-Error values.
-    onAbort = () => reject(abortError());
+    let abortHandled = false;
+    onAbort = () => {
+      if (abortHandled) {
+        return;
+      }
+      abortHandled = true;
+      // oxlint-disable-next-line typescript/prefer-promise-reject-errors -- Callers own abort reasons, including non-Error values.
+      reject(abortError());
+    };
     signal.addEventListener("abort", onAbort, { once: true });
+    if (signal.aborted) {
+      onAbort();
+    }
   });
   return Promise.race([run(), aborted]).finally(() => {
     signal.removeEventListener("abort", onAbort);

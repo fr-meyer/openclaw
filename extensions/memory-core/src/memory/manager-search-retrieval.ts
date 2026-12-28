@@ -32,6 +32,7 @@ import {
   prepareActiveProjectKeys,
   projectScoreMultiplier,
 } from "./project-ranking.js";
+import { startSearchPhase } from "./search-timings.js";
 import { applyTemporalDecayToHybridResults } from "./temporal-decay.js";
 
 const SNIPPET_MAX_CHARS = 700;
@@ -248,14 +249,20 @@ export abstract class MemorySearchRetrieval extends MemoryProviderLifecycle {
       candidates: results.map(({ id, path, source }) => ({ id, path, source })),
       includeMemoryMtimes: Boolean(this.memoryFiles),
     };
-    const metadata = await runMemoryRecallMetadata(
-      {
-        agentId: this.agentId,
-        databasePath: resolveUserPath(this.settings.store.databasePath),
-      },
-      query,
-      signal,
-    );
+    const finishTiming = startSearchPhase("keyword-metadata");
+    let metadata: Awaited<ReturnType<typeof runMemoryRecallMetadata>>;
+    try {
+      metadata = await runMemoryRecallMetadata(
+        {
+          agentId: this.agentId,
+          databasePath: resolveUserPath(this.settings.store.databasePath),
+        },
+        query,
+        signal,
+      );
+    } finally {
+      finishTiming();
+    }
     return this.applyRecallMetadata(results, metadata);
   }
 
@@ -321,12 +328,18 @@ export abstract class MemorySearchRetrieval extends MemoryProviderLifecycle {
     sourceFilterList: MemorySource[],
   ) {
     const publishedState = await this.publishedRetrievalState();
-    const result = await runMemoryKeywordSearch(
-      { agentId: this.agentId, databasePath: resolveUserPath(this.settings.store.databasePath) },
-      this.buildKeywordSearchQuery(query, limit, options, sourceFilterList),
-      options.signal,
-      publishedState === undefined,
-    );
+    const finishTiming = startSearchPhase("keyword-full");
+    let result: Awaited<ReturnType<typeof runMemoryKeywordSearch>>;
+    try {
+      result = await runMemoryKeywordSearch(
+        { agentId: this.agentId, databasePath: resolveUserPath(this.settings.store.databasePath) },
+        this.buildKeywordSearchQuery(query, limit, options, sourceFilterList),
+        options.signal,
+        publishedState === undefined,
+      );
+    } finally {
+      finishTiming();
+    }
     const indexState = publishedState ?? result.indexState;
     if (!indexState) {
       throw new Error("Memory keyword preparation returned no index state");
@@ -365,13 +378,22 @@ export abstract class MemorySearchRetrieval extends MemoryProviderLifecycle {
     if (!this.fts.enabled || !this.fts.available) {
       return [];
     }
-    const result =
-      initialResult ??
-      (await runMemoryKeywordSearch(
-        { agentId: this.agentId, databasePath: resolveUserPath(this.settings.store.databasePath) },
-        this.buildKeywordSearchQuery(query, limit, options, sourceFilterList),
-        options?.signal,
-      ));
+    let result = initialResult;
+    if (result === undefined || result === null) {
+      const finishTiming = startSearchPhase("keyword-full");
+      try {
+        result = await runMemoryKeywordSearch(
+          {
+            agentId: this.agentId,
+            databasePath: resolveUserPath(this.settings.store.databasePath),
+          },
+          this.buildKeywordSearchQuery(query, limit, options, sourceFilterList),
+          options?.signal,
+        );
+      } finally {
+        finishTiming();
+      }
+    }
     options?.signal?.throwIfAborted();
     const results = this.resolveKeywordSearchResult(result, query, limit);
     // Fused reads already observed metadata in the admitted generation.
