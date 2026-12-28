@@ -12,6 +12,7 @@ import { buildSandboxHostPath } from "../../../src/agents/sandbox-host.js";
 import { waitForLayoutSettled } from "../pages/chat/chat-layout.browser.test-support.ts";
 import type { ChatMessageCache } from "../pages/chat/session-message-cache.ts";
 import { CHAT_SNAPSHOT_PROJECTION_VERSION } from "../pages/chat/session-snapshot-record.ts";
+import { recordControlUiE2eFailureFacts } from "../test-helpers/control-ui-e2e-diagnostics.ts";
 import {
   controlUiBundledSettingsStorageKey,
   controlUiSessionUrl,
@@ -41,6 +42,44 @@ const suite = createControlUiE2eSuite({
     return (http = await startControlUiBenchGatewayServer(root));
   },
 });
+
+function withoutReadiness(fact: string) {
+  return JSON.stringify(JSON.parse(fact), (_key, value: unknown) =>
+    // The probe serializes an image as [source, loaded, naturalWidth, naturalHeight].
+    Array.isArray(value) && value.length === 4 && typeof value[1] === "boolean"
+      ? [value[0]]
+      : value,
+  );
+}
+
+// Record fixed labels only. Frame values contain text, media URLs and session identifiers.
+function cachedRowChangeKinds(
+  frames: readonly Record<"links" | "images" | "notices" | "avatars", readonly string[]>[],
+) {
+  const kinds = new Set<string>();
+  for (const [index, frame] of frames.entries()) {
+    const previous = frames[index - 1];
+    if (!previous) {
+      continue;
+    }
+    for (const part of ["links", "images", "notices", "avatars"] as const) {
+      const before = previous[part];
+      const after = frame[part];
+      if (JSON.stringify(before) === JSON.stringify(after)) {
+        continue;
+      }
+      if (part === "links" || part === "notices") {
+        kinds.add(part);
+      } else {
+        const readinessOnly =
+          JSON.stringify(before.map(withoutReadiness)) ===
+          JSON.stringify(after.map(withoutReadiness));
+        kinds.add(readinessOnly ? `${part}.readinessOnly` : `${part}.sourceOrPresentation`);
+      }
+    }
+  }
+  return [...kinds];
+}
 
 function observeStoreWrite(
   page: Page,
@@ -607,6 +646,15 @@ suite.define(() => {
         const proof = await page.evaluate(
           () => Reflect.get(window, "__warmReload").read().lateRowFacts,
         );
+        if (proof.visualChanges > 0) {
+          try {
+            recordControlUiE2eFailureFacts(page, {
+              cachedRowChanges: cachedRowChangeKinds(proof.frames),
+            });
+          } catch {
+            // Diagnostic parsing must preserve the original assertion failure.
+          }
+        }
         expect(proof).toMatchObject({ measuredPaint: true, visualChanges: 0 });
         // ResizeObserver can leave a 1/64 px rounding residual after cached row hydration.
         expect(Math.abs(proof.heightDelta ?? Infinity)).toBeLessThanOrEqual(0.5);

@@ -12,6 +12,7 @@ import {
 import { readSessionEntryReadOnlyInWorker } from "../../config/sessions/session-entry-read-runtime.js";
 import type { SessionEntry } from "../../config/sessions/types.js";
 import type { OpenClawConfig } from "../../config/types.openclaw.js";
+import { hasScheduledAccountOwner } from "../../cron/execution-context-registry.js";
 import { resolveSessionAgentId } from "../agent-scope.js";
 import { isHostScopedAgentToolActive } from "../agent-tools.ring-zero-context.js";
 import { resolveConversationCapabilityProfile } from "../conversation-capability-profile.js";
@@ -216,7 +217,10 @@ type ExecutionEnvironmentParams = Pick<
   | "disableTools"
   | "swarmCollector"
   | "senderIsOwner"
->;
+  | "trigger"
+  | "scheduledToolPolicy"
+> &
+  Partial<Pick<EmbeddedRunAttemptParams, "admittedRunContext">>;
 
 /** Revalidates execution policy and returns whether this run has native permission consent. */
 export async function assertAgentHarnessExecutionEnvironment(
@@ -311,18 +315,26 @@ function assertPreparedAgentHarnessExecutionEnvironment(
 ): boolean {
   const remembered = hasRememberedNativeRuntimeConsent(params.config, agentId, harness.id);
   // Per-chat consent belongs to this incarnation; agent consent authorizes the selected harness.
-  // Only a live owner sender counts; a stored spawn receipt is not current authority.
-  const modes =
-    entry && withOwnerNativeConsentModes(entry, params.senderIsOwner, runtime.sandboxed);
+  const policy = params.scheduledToolPolicy;
+  const ownerTurn =
+    params.senderIsOwner ??
+    (params.trigger === "cron" &&
+      (policy?.mode === "trusted" ||
+        (policy?.mode === "account" &&
+          hasScheduledAccountOwner(params.admittedRunContext?.operationalRunInstance, policy))));
+  const modes = entry && withOwnerNativeConsentModes(entry, ownerTurn, runtime.sandboxed);
   const nativeRuntimeConsent =
     entry?.sessionId === params.sessionId &&
+    (ownerTurn || (!policy && params.trigger !== "cron")) &&
     (entry.agentRuntimeOverride === harness.id || remembered) &&
     modes?.permissionMode === "full" &&
     (params.permissionMode ?? modes.permissionMode) === "full" &&
     !params.sandbox?.enabled &&
     modes.sandboxMode === "off" &&
     !params.disableTools &&
-    params.toolsAllow === undefined &&
+    (params.toolsAllow === undefined ||
+      (params.toolsAllow.length > 0 && !toolPolicyRestrictsTools({ allow: params.toolsAllow }))) &&
+    !params.scheduledToolPolicy?.execTarget?.ask &&
     !params.swarmCollector
       ? remembered
         ? harness.id
