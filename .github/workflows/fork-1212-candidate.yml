@@ -79,7 +79,7 @@ jobs:
         if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'tooling'"
         shell: bash
         run: |
-          bash "$RUNNER_TEMP/launch.sh" tooling test/scripts/ci-release-node-test-plan.test.ts test/scripts/ci-test-timings-tooling.test.ts test/scripts/stable-publish-recovery.test.ts test/scripts/verify-full-release-producer-job.test.ts
+          bash "$RUNNER_TEMP/launch.sh" tooling test/scripts/ci-release-node-test-plan.test.ts test/scripts/stable-publish-recovery.test.ts test/scripts/verify-full-release-producer-job.test.ts
       - name: Additional schema coverage
         if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'schema'"
         shell: bash
@@ -90,3 +90,8 @@ jobs:
         shell: bash
         run: |
           bash "$RUNNER_TEMP/launch.sh" extension-database-workers extensions/memory-core/src/migration/doctor-dreaming-cron.test.ts
+      - name: Timing tooling routed to unit-fast
+        if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'tooling'"
+        shell: bash
+        run: |
+          bash "$RUNNER_TEMP/launch.sh" unit-fast test/scripts/ci-test-timings-tooling.test.ts
