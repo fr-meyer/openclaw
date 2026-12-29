@@ -35,17 +35,23 @@ type GatewayOptions = JsonOptions & {
 };
 
 type DispatchOptions = GatewayOptions & {
+  card?: string;
+  intentRunId?: string;
   maxStarts?: number;
 };
+
+function invalidCliArgument(message: string): Error {
+  return Object.assign(new Error(message), {
+    name: "InvalidArgumentError",
+    code: "commander.invalidArgument",
+    exitCode: 1,
+  });
+}
 
 function parseMaxStarts(value: string): number {
   const parsed = parseStrictPositiveInteger(value);
   if (parsed === undefined) {
-    throw Object.assign(new Error("--max-starts must be a positive integer."), {
-      name: "InvalidArgumentError",
-      code: "commander.invalidArgument",
-      exitCode: 1,
-    });
+    throw invalidCliArgument("--max-starts must be a positive integer.");
   }
   return parsed;
 }
@@ -102,11 +108,15 @@ export function registerWorkboardCli(params: {
       target: "Workboard",
       ...options,
       recoveryCommand: "openclaw workboard list --json",
-      runLocal: ({ assertCurrent }) =>
-        params.withStore(async (store) => {
+      runLocal: ({ assertCurrent }) => {
+        if (method === "workboard.cards.dispatchExact") {
+          throw new Error("Exact dispatch requires a running Gateway with Workboard support.");
+        }
+        return params.withStore(async (store) => {
           assertCurrent();
           return await action(store, assertCurrent);
-        }),
+        });
+      },
     });
   const list = async (boardId?: string) => {
     const cards = new Map<string, WorkboardCard>();
@@ -263,6 +273,8 @@ export function registerWorkboardCli(params: {
       .command("dispatch")
       .description("Promote ready cards and start worker runs through the Gateway")
       .option("--board <id>", "Dispatch a single board")
+      .option("--card <id>", "Dispatch one exact card id without scanning other queued cards")
+      .option("--intent-run-id <id>", "Bind an exact-card launch to a dispatch intent receipt")
       .option(
         "--max-starts <count>",
         "Maximum new worker runs to start in this pass (default 3)",
@@ -271,12 +283,34 @@ export function registerWorkboardCli(params: {
       .option("--admin", "Request full-host workspace access", false)
       .option("--json", "Print JSON", false),
   ).action(async (options: DispatchOptions) => {
-    const method =
-      options.maxStarts === undefined
+    const cardId = options.card?.trim();
+    if (options.card !== undefined && !cardId) {
+      throw invalidCliArgument("--card must be a non-empty string.");
+    }
+    if (options.intentRunId !== undefined && !cardId) {
+      throw invalidCliArgument("--intent-run-id requires --card.");
+    }
+    if (
+      options.intentRunId !== undefined &&
+      (options.intentRunId.length !== 43 || !/^wb-[0-9a-f]{40}$/.test(options.intentRunId))
+    ) {
+      throw invalidCliArgument(
+        "--intent-run-id must be a wb-<40 lowercase hex> dispatch intent id.",
+      );
+    }
+    if (cardId && options.maxStarts !== undefined && options.maxStarts !== 1) {
+      throw invalidCliArgument("--max-starts must be 1 when --card is provided.");
+    }
+    // Older Gateways ignore cardId in dispatchWithOptions and would scan the board.
+    const method = cardId
+      ? "workboard.cards.dispatchExact"
+      : options.maxStarts === undefined
         ? "workboard.cards.dispatch"
         : "workboard.cards.dispatchWithOptions";
     const input = {
       boardId: options.board,
+      ...(cardId ? { cardId } : {}),
+      ...(options.intentRunId ? { intentRunId: options.intentRunId } : {}),
       ...(options.maxStarts !== undefined ? { maxStarts: options.maxStarts } : {}),
     };
     const scopes: NonNullable<Parameters<typeof callGatewayFromCli>[3]>["scopes"] = options.admin
@@ -288,14 +322,16 @@ export function registerWorkboardCli(params: {
       ? local(
           method,
           input,
-          async (store, assertCurrent) => ({
-            ...redactDispatchResult(
-              await store.dispatch({ boardId: options.board, assertOwnerCurrent: assertCurrent }),
-            ),
-            gatewayUnavailable: true,
-            started: [],
-            startFailures: [],
-          }),
+          async (store, assertCurrent) => {
+            return {
+              ...redactDispatchResult(
+                await store.dispatch({ boardId: options.board, assertOwnerCurrent: assertCurrent }),
+              ),
+              gatewayUnavailable: true,
+              started: [],
+              startFailures: [],
+            };
+          },
           {
             scopes,
             timeoutMs: parseTimeoutMsWithFallback(options.timeout, 30_000, {

@@ -30,7 +30,7 @@ export function createWorkboardCardMutations(
     if (requireClaim && !claim) {
       throw new Error("card must be claimed before lifecycle completion.");
     }
-    return { record, id: card.id, scope: { ownerId, token, runId } };
+    return { record, id: card.id, scope: { ownerId, token, runId, worker: true as const } };
   };
   const cardMutation =
     (mutate: WorkboardCardMutation, requireClaim = false) =>

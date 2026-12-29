@@ -30,6 +30,7 @@ import {
 import { createWindowsTaskAutoStartGuard } from "../cli/update-cli/update-command-service-maintenance.js";
 import { withUpdateCommandTerminalResult } from "../cli/update-cli/update-command-terminal.js";
 import { createWindowsTaskAutoStartRecovery } from "../cli/update-cli/update-command-windows-task.js";
+import { assertNoLegacyDoctorBackupReuse } from "../commands/doctor-backup-reuse-guard.js";
 import { cloneEnvWithPlatformSemantics } from "../config/config-env-vars.js";
 import { withPluginCohortConfigCapture } from "../config/plugin-cohort-recovery.js";
 import { routeLogsToStderr } from "../logging/console.js";
@@ -166,6 +167,9 @@ async function finalizeMigratedUpdate(): Promise<void> {
   // bypasses that bootstrap, so install the same kill-on-close owner before input.
   // POSIX callers own the detached process group and join its kernel extinction.
   await withCliProcessScope(retainCliProcessJobUntilExit);
+  if (process.argv[2] === "--doctor") {
+    assertNoLegacyDoctorBackupReuse();
+  }
   if (
     settlePluginCohort ||
     commitPluginCohort ||

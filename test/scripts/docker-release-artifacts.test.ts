@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { runInNewContext } from "node:vm";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -769,6 +769,102 @@ describe("prepared Docker publication", () => {
         readApi: fixture.readApi,
       }),
     ).rejects.toThrow(/requires authenticated P admission/u);
+  });
+
+  it("runs the workspace smoke by its verified OCI config ID", async () => {
+    const directory = temporaryDirectory();
+    const output = path.join(directory, "metadata.json");
+    const layout = path.join(directory, "default");
+    const image = createLayout(layout, "amd64");
+    const tag = "openclaw-release-smoke:amd64-default";
+    const execute = vi.fn((command: string, args: readonly string[]) =>
+      command === "docker" && args[0] === "image" ? `${image.configDigest}\n` : "",
+    );
+    const argv = process.argv;
+    const exitCode = process.exitCode;
+    vi.resetModules();
+    vi.doMock("node:child_process", async (importOriginal) => ({
+      ...(await importOriginal<typeof import("node:child_process")>()),
+      execFileSync: execute,
+    }));
+    try {
+      for (const [key, value] of Object.entries({
+        PATH: directory,
+        GITHUB_REPOSITORY: repository,
+        GITHUB_WORKFLOW_SHA: toolingSha,
+        GITHUB_RUN_ID: runId,
+        GITHUB_RUN_ATTEMPT: runAttempt,
+        GITHUB_WORKFLOW_REF: workflowRef("docker-release-prepare"),
+        JOB_CONTEXT: JSON.stringify({
+          workflow_sha: toolingSha,
+          workflow_repository: repository,
+          workflow_file_path: workflowPath("docker-release-prepare"),
+          workflow_ref: workflowRef("docker-release-prepare"),
+        }),
+        RELEASE_TAG: `v${defaultVersion}`,
+        RELEASE_SHA: sourceSha,
+        IMAGE_TAG_SUFFIX: "",
+        BUILT_AT: builtAt,
+        INCLUDE_BROWSER: "false",
+        DEFAULT_DIGEST: image.indexDigest,
+      })) {
+        vi.stubEnv(key, value);
+      }
+      process.exitCode = undefined;
+      process.argv = [
+        process.execPath,
+        path.resolve("scripts/docker-release-artifacts.mjs"),
+        "prepare",
+        "--directory",
+        directory,
+        "--architecture",
+        "amd64",
+        "--output",
+        output,
+      ];
+      await import("../../scripts/docker-release-artifacts.mjs");
+      await vi.waitFor(() => expect(existsSync(output)).toBe(true));
+      expect(process.exitCode ?? 0).toBe(0);
+      expect(execute.mock.calls).toEqual([
+        [
+          "skopeo",
+          [
+            "--override-os",
+            "linux",
+            "--override-arch",
+            "amd64",
+            "copy",
+            `oci:${layout}`,
+            `docker-daemon:${tag}`,
+          ],
+          expect.any(Object),
+        ],
+        ["docker", ["image", "inspect", "--format", "{{.Id}}", tag], expect.any(Object)],
+        [
+          "docker",
+          [
+            "run",
+            "--rm",
+            "--pull=never",
+            "--entrypoint",
+            "/bin/sh",
+            image.configDigest,
+            "-lc",
+            expect.stringContaining("agents add workspace-bootstrap-smoke"),
+          ],
+          expect.any(Object),
+        ],
+      ]);
+      expect(JSON.parse(readFileSync(output, "utf8")).images).toMatchObject([
+        { variant: "default", configDigest: image.configDigest, smoke: "success" },
+      ]);
+    } finally {
+      process.argv = argv;
+      process.exitCode = exitCode;
+      vi.unstubAllEnvs();
+      vi.doUnmock("node:child_process");
+      vi.resetModules();
+    }
   });
 
   it("rejects missing provenance and mismatched source labels in actual OCI bytes", async () => {

@@ -385,6 +385,29 @@ describe("searchVector sqlite-vec KNN", () => {
     }
   });
 
+  it("skips incompatible widths in both the fallback scan and candidate rescoring", async () => {
+    using db = createFallbackDb();
+    for (let index = 0; index < 256; index += 1) {
+      insertFallbackChunk(db, `short-${index}`, [1]);
+    }
+    insertFallbackChunk(db, "long", [1, 0, 1]);
+    insertFallbackChunk(db, "same", [-1, 0]);
+
+    const results = await search(db, { limit: 1 });
+    expect(results.map(({ id, score }) => ({ id, score }))).toEqual([{ id: "same", score: -1 }]);
+    const query = {
+      db,
+      providerModel: "target-model",
+      queryVec: [1, 0],
+      limit: 3,
+      snippetMaxChars: 200,
+      sourceFilter: { sql: "", params: [] },
+      candidateIds: ["short-0", "long", "same"],
+    };
+    expect((await searchChunksByEmbedding(query)).map((row) => row.id)).toEqual(["same"]);
+    await expect(searchChunksByEmbedding({ ...query, queryVec: [] })).resolves.toEqual([]);
+  });
+
   it("preserves exact ranking without normalizing the query again for every row", async () => {
     using db = createFallbackDb();
     const random = seededRandom(20251003);
@@ -407,6 +430,7 @@ describe("searchVector sqlite-vec KNN", () => {
       rows.push({ id, blob });
     }
     const expected = rows
+      .filter(({ blob }) => decodeMemoryEmbedding(blob).length === queryDims)
       .map(({ id, blob }) => ({
         id,
         score: referenceCosine(queryVec, decodeMemoryEmbedding(blob)),

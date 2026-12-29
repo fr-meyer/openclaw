@@ -220,6 +220,117 @@ catch(error) {{ if (!error.message.includes("timed out")) throw error; console.l
         self.assertEqual(result.stdout, "")
 
 
+
+class Workboard1212ProtocolTests(unittest.TestCase):
+    """An isolated SQLite fixture exercises the image verifier, not image qualification."""
+
+    def inspect(self, mode="normal"):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name)
+        runtime = root / "dist/plugin-sdk/database-engine-runtime.js"
+        worker = root / "dist/extensions/workboard/src/sqlite-store.worker.js"
+        for file in (runtime, worker):
+            file.parent.mkdir(parents=True, exist_ok=True)
+        worker.write_text("export {};")
+        (root / "package.json").write_text(json.dumps({"type": "module", "version": "2026.12.12"}))
+        (root / "mode").write_text(mode)
+        runtime.write_text(r"""
+import assert from "node:assert/strict";
+import { appendFileSync, readFileSync, unlinkSync } from "node:fs";
+import { DatabaseSync } from "node:sqlite";
+const mode = readFileSync("mode", "utf8");
+let opened = 0;
+export async function openEngineWorkerStore({ moduleUrl, databasePath, input }, engine) {
+  assert.equal(engine, undefined);
+  assert.equal(input, undefined);
+  assert.ok(moduleUrl.href.endsWith("/workboard/src/sqlite-store.worker.js"));
+  const db = new DatabaseSync(databasePath);
+  db.exec("CREATE TABLE IF NOT EXISTS proof (id TEXT PRIMARY KEY, value TEXT)");
+  opened++;
+  return {
+    databasePath,
+    db,
+    close() {
+      db.close();
+      appendFileSync("closed", String(opened));
+      if (mode === "missing-db") unlinkSync(databasePath);
+      if (mode === "close" || (mode === "last-close" && opened === 2)) throw Error("close refused");
+    },
+  };
+}
+export function runEngineStoreOperation(store, engine, writes, operation, authority, databasePath) {
+  assert.equal(engine, undefined);
+  assert.equal(authority, undefined);
+  assert.equal(databasePath, store.databasePath);
+  return operation({
+    execute({ type, input }) {
+      assert.deepEqual(Object.keys(input), ["args"]);
+      const [key, value] = input.args;
+      assert.equal(writes, type === "boards.register");
+      if (type === "boards.register") {
+        assert.equal(opened, 1);
+        if (mode === "write") return {ok: false};
+        store.db.prepare("INSERT INTO proof VALUES (?,?)").run(key, JSON.stringify(value));
+        return {ok: true};
+      }
+      assert.equal(type, "boards.lookup");
+      const row = store.db.prepare("SELECT value FROM proof WHERE id=?").get(key);
+      if (mode === "dirty" && !row) return {ok: true, value: {}};
+      if (mode === "reopen" && opened === 2) return {ok: true};
+      return {ok: true, value: row ? JSON.parse(row.value) : undefined};
+    },
+  });
+}
+""")
+        if mode == "missing":
+            runtime.unlink()
+        result = subprocess.run(
+            ["node", str(SCRIPT.resolve()), "--workboard", str(root), str(root)],
+            cwd=root, capture_output=True, text=True, timeout=10,
+        )
+        closed = root / "closed"
+        return result, closed.read_text() if closed.exists() else ""
+
+    def test_current_store_reopens_persisted_board(self):
+        result, closed = self.inspect()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(closed, "12")
+        self.assertEqual(json.loads(result.stdout), {"worker": "sqlite", "roundTrip": True, "closed": True})
+
+    def test_current_store_refuses_failures_without_legacy_fallback(self):
+        for mode, expected, closes in [
+            ("missing", "database-engine-runtime.js", ""),
+            ("dirty", "already exists", "1"),
+            ("write", "operation failed: boards.register", "1"),
+            ("close", "close refused", "1"),
+            ("last-close", "close refused", "12"),
+            ("missing-db", "workboard.sqlite", "1"),
+            ("reopen", "did not round trip", "12"),
+        ]:
+            with self.subTest(mode=mode):
+                result, closed = self.inspect(mode)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(expected, result.stderr)
+                self.assertEqual(result.stdout, "")
+                self.assertEqual(closed, closes)
+
+    def test_archived_sqlite_worker_retains_its_connection_protocol(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            runtime = root / "dist/plugin-sdk/sqlite-runtime.js"
+            worker = root / "dist/extensions/workboard/src/sqlite-store.worker.js"
+            (root / "package.json").write_text(json.dumps({"type": "module", "version": VERSION}))
+            for file, data in ((runtime, SQLITE_RUNTIME), (worker, SQLITE_WORKER)):
+                file.parent.mkdir(parents=True, exist_ok=True)
+                file.write_text(data)
+            result = subprocess.run(
+                ["node", str(SCRIPT.resolve()), "--workboard", str(root), str(root)],
+                cwd=root, capture_output=True, text=True, timeout=10,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(json.loads(result.stdout), {"worker": "sqlite", "roundTrip": True, "closed": True})
+
 class ImageRuntimeProofTests(unittest.TestCase):
     """Synthetic package/assets only: no Docker, network or database execution."""
 
@@ -286,6 +397,49 @@ export function renderMarkdownWithMarkers(ir, options) {
     def inspect(self, expected=None):
         return self.run_js(f'console.log(JSON.stringify(await inspectImageRuntime({json.dumps(str(self.root))}, {json.dumps(expected or self.expected)})));')
 
+    def test_docker_manifest_writer_matches_runtime_and_covers_compression(self):
+        writer = HERE.parent / "docker" / "write-control-ui-asset-manifest.mjs"
+        manifest = self.root / "dist/control-ui/asset-manifest.json"
+        manifest.unlink()
+        self.write("dist/control-ui/assets/nested/style.css", "body {}")
+        sidecar = self.write("dist/control-ui/assets/nested/style.css.br", "fixture")
+        self.write("dist/control-ui/assets/app.js.map", "{}")
+        self.assertNotEqual(self.inspect().returncode, 0)
+        command = ["node", str(writer)]
+        subprocess.run(command, cwd=self.root, check=True, timeout=5)
+        result = self.inspect()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["controlUi"]["assetCount"], 3)
+        original = manifest.read_bytes()
+        self.assertNotEqual(subprocess.run(command, cwd=self.root, capture_output=True,
+                                           timeout=5).returncode, 0)
+        self.assertEqual(manifest.read_bytes(), original)
+        sidecar.write_text("changed")
+        self.assertNotEqual(self.inspect().returncode, 0)
+
+    def test_docker_manifest_writer_rejects_bad_trees_and_html(self):
+        writer = HERE.parent / "docker" / "write-control-ui-asset-manifest.mjs"
+        ui = self.root / "dist/control-ui"
+        manifest = ui / "asset-manifest.json"
+        manifest.unlink()
+        def refused():
+            result = subprocess.run(["node", str(writer)], cwd=self.root, capture_output=True, timeout=5)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertFalse(manifest.exists())
+        link = ui / "assets/linked"
+        link.symlink_to(ui / "assets/app.js")
+        refused()
+        link.unlink()
+        oversized = ui / "assets/oversized"
+        with oversized.open("wb") as handle:
+            handle.truncate(96 * 1024 * 1024 + 1)
+        refused()
+        oversized.unlink()
+        (ui / "index.html").write_text('<script src="./assets/missing.js"></script>')
+        refused()
+        (ui / "index.html").write_text('<p>no application reference</p>')
+        refused()
+
     def test_production_store_survives_pruned_root_dev_link_and_runs_compiled_consumer(self):
         self.assertFalse((self.root / "node_modules/markdown-it").exists())
         result = self.inspect()
@@ -313,6 +467,49 @@ export function renderMarkdownWithMarkers(ir, options) {
         result = self.run_js(f'readRuntimeExpectations({json.dumps(str(self.root))});')
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("argparse lock", result.stderr)
+
+    def test_trixie_node_pins_bind_both_images_and_slim_digest(self):
+        docker = self.root / "Dockerfile"
+        original = docker.read_text()
+        pair = original.replace("BOOKWORM", "TRIXIE").replace("bookworm", "trixie")
+        pair = pair.replace("a" * 64, "b" * 64, 1)
+        digest = 'ARG OPENCLAW_NODE_TRIXIE_SLIM_DIGEST="sha256:' + "a" * 64 + '"\n'
+        stage = 'FROM ${OPENCLAW_NODE_TRIXIE_SLIM_IMAGE} AS base-runtime\n'
+        local = "ARG OPENCLAW_NODE_TRIXIE_SLIM_DIGEST\n"
+        valid = pair + digest + stage + local
+        script = f"console.log(JSON.stringify(readRuntimeExpectations({json.dumps(str(self.root))})))"
+        for text in (valid, valid.replace("\n", "\r\n")):
+            docker.write_bytes(text.encode())
+            result = self.run_js(script)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(json.loads(result.stdout), {
+                **self.expected, "dockerfileSha256": hashlib.sha256(text.encode()).hexdigest()
+            })
+        for case, changed in {
+            "mixed names": valid.replace("TRIXIE", "BOOKWORM", 1),
+            "wrong build family": valid.replace("trixie", "bookworm", 1),
+            "wrong runtime family": valid.replace("trixie-slim", "bookworm-slim"),
+            "wrong role": valid.replace("trixie-slim", "trixie"),
+            "version mismatch": valid.replace(self.node_version, "1.2.3", 1),
+            "unpinned": valid.replace("@sha256:" + "b" * 64, ""),
+            "short digest": valid.replace("b" * 64, "b" * 63),
+            "wrong registry": valid.replace("docker.io", "example.org", 1),
+            "missing digest": pair,
+            "wrong digest": pair + digest.replace("a" * 64, "b" * 64),
+            "duplicate digest": pair + digest + digest,
+            "duplicate image": pair + valid,
+            "two families": original + valid,
+            "unknown family": valid.replace("TRIXIE", "OTHER").replace("trixie", "other"),
+            "malformed shadow": valid + "arg OPENCLAW_NODE_TRIXIE_IMAGE=latest\n",
+            "local override": valid + digest,
+            "late declaration": stage + pair + digest,
+            "Bookworm mismatch": original + digest.replace("TRIXIE", "BOOKWORM").replace("a" * 64, "b" * 64),
+        }.items():
+            with self.subTest(case=case):
+                docker.write_text(changed)
+                result = self.run_js(script)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("matching exact Node", result.stderr)
 
     def test_wrong_runtime_versions_and_source_lock_refuse(self):
         self.assertNotEqual(self.inspect({**self.expected, "nodeVersion": "1.2.3"}).returncode, 0)

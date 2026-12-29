@@ -1,3 +1,4 @@
+import { assertNoLegacyDoctorBackupReuse } from "../commands/doctor-backup-reuse-guard.js";
 import type { DoctorDatabasePreflight } from "../commands/doctor-database-preflight.js";
 
 type DoctorCliStartup =
@@ -15,6 +16,7 @@ export async function prepareDoctorCliStartup(
       return { handled: true };
     }
   }
+  assertNoLegacyDoctorBackupReuse();
   // Debug capture can migrate shared state before Commander reaches Doctor.
   // Resolve the update guard after selectors settle, before any bootstrap writer.
   const { preflightUpdateDoctorCli } = await import("../commands/doctor-update-schema-guard.js");

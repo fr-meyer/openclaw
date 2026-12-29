@@ -48,6 +48,9 @@ import {
 } from "../plugins/services.test-support.js";
 import { resetGatewayWorkAdmission } from "../process/gateway-work-admission.js";
 import { createDeferredCore } from "../shared/deferred.js";
+import { executeExistingOpenClawStateRead } from "../state/openclaw-state-db-readonly.js";
+import { resolveUserChannelAuthorizationPolicy } from "../state/user-channel-identities.js";
+import { publishCanonicalUserChannelPolicy } from "../state/user-channel-identity-operations.js";
 import { createTestGatewayScheduler } from "../test-utils/gateway-scheduler-clock.js";
 import {
   withOpenClawTestState,
@@ -558,6 +561,9 @@ it.for(["cold start", "hot enable", "hot limits"] as const)(
         tools: { allow: [visitorToolName] },
       });
       let config = configFor(mode !== "hot enable");
+      // Gateway bootstrap commits channel policy before publishing the runtime snapshot.
+      // Include that transaction so visitor startup runs against the admitted shared store.
+      await publishCanonicalUserChannelPolicy(config.gateway, config.commands?.ownerAllowFrom);
       await using fixture = await createPublishedPluginFixture(state, config);
       const { initial, registryOwner, runtime, log } = fixture;
       // Match post-attach startup: publish configured model owners, start services,
@@ -594,6 +600,14 @@ it.for(["cold start", "hot enable", "hot limits"] as const)(
         });
         await fixture.refresh(config);
       }
+      const policy = await executeExistingOpenClawStateRead(
+        { env: state.env },
+        { type: "operator.channelPolicy" },
+        { current: true },
+      );
+      assert(policy?.row, "Visitor startup requires the published Gateway channel policy");
+      const publishedPolicy: unknown = JSON.parse(policy.row.value_json);
+      expect(publishedPolicy).toEqual(resolveUserChannelAuthorizationPolicy(config.gateway));
       // Use the published owner and the same acquisition as Gateway agent admission.
       const published = await loadPublishedGatewayReplyDispatchRuntime({ agentId: "main" });
       assert(published);

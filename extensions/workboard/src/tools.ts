@@ -271,7 +271,12 @@ export function createWorkboardTools(params: {
         normalizeCappedStringList(record.parents, "parents");
         return jsonResult({
           card: redactClaimToken(
-            await store.create(record, { ownerId, token: record.token as string | undefined }),
+            await store.create(record, {
+              ownerId,
+              token: record.token as string | undefined,
+              runId,
+              worker: true,
+            }),
           ),
         });
       },
@@ -292,7 +297,7 @@ export function createWorkboardTools(params: {
             await store.linkCards(
               (await store.requireCardByIdOrPrefix(parentId)).id,
               (await store.requireCardByIdOrPrefix(childId)).id,
-              { ownerId, token },
+              { ownerId, token, runId, worker: true },
             ),
           ),
         });

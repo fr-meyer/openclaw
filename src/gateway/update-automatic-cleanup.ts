@@ -16,7 +16,7 @@ const pending = new Map<string, Promise<unknown>>();
 
 /** Serving-state cleanup stays with its real owner and off the Gateway main thread. */
 function runGatewayRecoveryCleanup<T>(
-  selection: Pick<AutomaticCleanupInput, "runId" | "dryRun">,
+  selection: Pick<AutomaticCleanupInput, "runId" | "dryRun" | "expectedSelection">,
   env: NodeJS.ProcessEnv,
   assertCallerCurrent: () => void,
   settle?: (work: Promise<T>, assertCurrent: () => void) => Promise<T>,
@@ -39,9 +39,15 @@ function runGatewayRecoveryCleanup<T>(
       assertCurrent();
       assertAccess();
       const admission = createSqliteWorkerOperationAdmission(
-        (_request, grant) => {
+        (request, grant) => {
           assertCurrent();
           assertAccess();
+          if (
+            selection.expectedSelection !== undefined &&
+            request.facts !== selection.expectedSelection
+          ) {
+            throw new Error("Recovery worker did not confirm the selected copies.");
+          }
           if (!grant()) {
             throw new Error("Recovery cleanup authority expired");
           }
@@ -109,6 +115,11 @@ export function cleanupGatewayRecovery(
   dryRun: boolean,
   env: NodeJS.ProcessEnv,
   assertCurrent: () => void,
+  expectedSelection?: string,
 ): Promise<RecoveryCleanupReport> {
-  return runGatewayRecoveryCleanup<RecoveryCleanupReport>({ dryRun }, env, assertCurrent);
+  return runGatewayRecoveryCleanup<RecoveryCleanupReport>(
+    { dryRun, expectedSelection },
+    env,
+    assertCurrent,
+  );
 }

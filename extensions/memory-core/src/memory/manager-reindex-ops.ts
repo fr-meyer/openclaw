@@ -11,6 +11,7 @@ import {
 } from "openclaw/plugin-sdk/memory-core-host-engine-storage";
 import { withMemoryWorkspaceLock } from "../memory-workspace-lock.js";
 import { MemoryIndexDatabase } from "./manager-database-context.js";
+import { MemoryIndexRevisionConflictError } from "./manager-db-kernel.js";
 import { cleanupAgedMemoryReindexTempFiles, removeMemoryDatabaseFiles } from "./manager-db.js";
 import { withMemoryIndexGeneration } from "./manager-index-generation-lease.js";
 import {
@@ -46,6 +47,7 @@ export abstract class MemoryManagerReindexOps extends MemoryManagerSourceSyncOps
     originalRevision: number;
     originalRetryState: MemoryReindexRetryState;
     providerKey: string | null;
+    embeddingDimensions: number | undefined;
     publishedIdentity: string | null;
     progress: MemoryReindexProgress;
     startedAt: number;
@@ -128,6 +130,17 @@ export abstract class MemoryManagerReindexOps extends MemoryManagerSourceSyncOps
         await cleanupAgedMemoryReindexTempFiles(dbPath);
       }
       const originalRevision = resuming?.originalRevision ?? this.database.facts.revision;
+      // A different writer can publish the same identity while a SQLite rebuild yields.
+      // Refuse stale work before embedding and keep the final transaction check.
+      if (
+        resuming &&
+        !postgresStage &&
+        originalRevision !== this.publishedDatabase.facts.revision
+      ) {
+        throw new MemoryIndexRevisionConflictError(
+          `Memory index changed during a suspended rebuild (expected revision ${originalRevision}, found ${this.publishedDatabase.facts.revision}).`,
+        );
+      }
       const shadow =
         resuming?.shadow ??
         postgresStage ??
@@ -139,6 +152,7 @@ export abstract class MemoryManagerReindexOps extends MemoryManagerSourceSyncOps
         originalRevision,
         originalRetryState,
         providerKey: this.syncProviderGeneration?.providerKey ?? this.providerKey,
+        embeddingDimensions: undefined,
         publishedIdentity: originalDatabase.facts.serialized,
         startedAt: Date.now(),
         progress: {
@@ -150,6 +164,19 @@ export abstract class MemoryManagerReindexOps extends MemoryManagerSourceSyncOps
           yielded: false,
         },
       });
+      // A background yield releases the provider generation but keeps the shadow's
+      // rows. Carry only their width across successful readmission, never the lease.
+      const generation = this.syncProviderGeneration;
+      if (resuming?.embeddingDimensions !== undefined) {
+        if (
+          generation?.kind !== "semantic" ||
+          (generation.embeddingDimensions !== undefined &&
+            generation.embeddingDimensions !== resuming.embeddingDimensions)
+        ) {
+          throw new Error("Memory reindex dimensions changed while the shadow was suspended");
+        }
+        generation.embeddingDimensions = resuming.embeddingDimensions;
+      }
       state.progress.yielded = false;
       if (!resuming) {
         shadow.vector.enabled = this.vector.enabled;
@@ -181,6 +208,9 @@ export abstract class MemoryManagerReindexOps extends MemoryManagerSourceSyncOps
             progress,
           });
           if (state.progress.yielded) {
+            if (generation?.kind === "semantic") {
+              state.embeddingDimensions = generation.embeddingDimensions;
+            }
             suspended = true;
             return undefined;
           }
@@ -223,6 +253,26 @@ export abstract class MemoryManagerReindexOps extends MemoryManagerSourceSyncOps
           nextMeta.vectorDims = embeddingDimensions;
         } else if (this.vector.available && this.vector.dims) {
           nextMeta.vectorDims = this.vector.dims;
+        } else if (
+          !postgresStage &&
+          !shadow.facts.hasIndexedChunks &&
+          syncProvider?.id === "openai-compatible" &&
+          syncProvider.dimensions === undefined
+        ) {
+          // An empty SQLite publication keeps unmatched cache rows. Preserve the
+          // width for this identity so a stale first hit cannot redefine it.
+          const prior = originalDatabase.facts.meta;
+          if (
+            prior?.vectorDims !== undefined &&
+            prior.provider === syncProvider.id &&
+            prior.model === syncProvider.model &&
+            prior.providerKey === nextMeta.providerKey
+          ) {
+            if (!Number.isSafeInteger(prior.vectorDims) || prior.vectorDims <= 0) {
+              throw new Error("Invalid published memory embedding width for an empty rebuild");
+            }
+            nextMeta.vectorDims = prior.vectorDims;
+          }
         }
 
         await this.database.writeMetadata(nextMeta);

@@ -1,15 +1,28 @@
 import assert from "node:assert/strict";
-import { matchesGlob } from "node:path";
+import { copyFile, mkdir, rm } from "node:fs/promises";
+import { dirname, matchesGlob, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 import { createEveryFileTestMatrix } from "../../scripts/ci-scheduled-test-plan.mts";
+import {
+  NATIVE_RUNNER_PROOF,
+  nativeSecurityIntegrationStatus,
+} from "../../scripts/fork-release/native_security.mjs";
 import { decodeNodeTestGroups } from "../../scripts/lib/ci-node-test-groups-codec.mts";
 import { SCHEDULED_COVERAGE_EXCEPTIONS } from "../../scripts/lib/ci-node-test-inventory.mts";
 import {
   listScheduledTestFiles,
   listUnscheduledTestFiles,
 } from "../../scripts/lib/ci-scheduled-coverage.mts";
+import { listScheduledNativeChildren } from "../../scripts/lib/ci-scheduled-native-children.mts";
 import { spawnNodeEvalSync } from "../../src/test-utils/node-process.js";
 import { listGitTrackedFiles } from "../../src/test-utils/repo-files.js";
+import { withTempDir } from "../../src/test-utils/temp-dir.js";
+import { dependencyNodeOwner, dependencyNodeSuites } from "../helpers/dependency-node-suites.js";
+import {
+  mergeguezPublisherCatalog,
+  mergeguezPublisherOwner,
+  dockerPackageSuites,
+} from "../helpers/mergeguez-publisher-suites.js";
 
 function listTrackedTests(): string[] {
   const files = listGitTrackedFiles({ pathspecs: "." });
@@ -22,6 +35,86 @@ function isExcepted(file: string): boolean {
 }
 
 describe("scheduled test coverage", () => {
+  const a2ui = "test/a2ui-native-zod-regression.test.mjs";
+
+  it("delegates the fork-only child and shared children once to the scheduled native wrapper", () => {
+    const scheduled = listScheduledTestFiles();
+    const native = [...dependencyNodeSuites, a2ui];
+    expect(scheduled).toContain(dependencyNodeOwner);
+    expect(scheduled.filter((file) => native.includes(file)).toSorted()).toEqual(native.toSorted());
+    expect(listUnscheduledTestFiles()).not.toContain(a2ui);
+    const tracked = [...native, a2ui, dependencyNodeSuites[0], "test/unowned.test.mjs"];
+    expect(listScheduledNativeChildren(new Set(), tracked, process.cwd())).toEqual([]);
+    expect(
+      listScheduledNativeChildren(new Set([dependencyNodeOwner]), tracked, process.cwd()),
+    ).toEqual(native);
+  });
+
+  it("refuses coverage for a tracked but missing fork child without changing historical ownership", async () => {
+    await withTempDir("scheduled-native-coverage-", async (root) => {
+      await mkdir(resolve(root, "test/scripts"), { recursive: true });
+      const historical = [dependencyNodeOwner, NATIVE_RUNNER_PROOF, ...dependencyNodeSuites];
+      for (const file of historical) {
+        await copyFile(resolve(file), resolve(root, file));
+      }
+      const selected = new Set([dependencyNodeOwner]);
+      expect(nativeSecurityIntegrationStatus(root)).toMatchObject({
+        interfaceComplete: false,
+        qualified: false,
+        missing: [a2ui],
+      });
+      expect(listScheduledNativeChildren(selected, historical, root)).toEqual(dependencyNodeSuites);
+      expect(() => listScheduledNativeChildren(selected, [...historical, a2ui], root)).toThrow(
+        /integration incomplete.*a2ui-native-zod-regression/,
+      );
+    });
+  });
+
+  it("delegates the Matrix and four Mergeguez suites once to the selected tooling owner", () => {
+    const native = new Set<string>(dockerPackageSuites);
+    expect(native.size).toBe(5);
+    expect(native.has("scripts/docker/run-with-matrix-crypto-cache.test.mjs")).toBe(true);
+    const scheduled = listScheduledTestFiles();
+    expect(scheduled).toContain(mergeguezPublisherOwner);
+    expect(scheduled.filter((file) => native.has(file)).toSorted()).toEqual(
+      dockerPackageSuites.toSorted(),
+    );
+    expect(listUnscheduledTestFiles().filter((file) => native.has(file))).toEqual([]);
+    const tracked = [mergeguezPublisherOwner, ...dockerPackageSuites, ...dockerPackageSuites];
+    expect(
+      listScheduledNativeChildren(new Set([dependencyNodeOwner]), tracked, process.cwd()),
+    ).toEqual([]);
+    expect(
+      listScheduledNativeChildren(new Set([mergeguezPublisherOwner]), tracked, process.cwd()),
+    ).toEqual(dockerPackageSuites);
+  });
+
+  it("refuses Docker package coverage when the catalog, owner or a native child is missing", async () => {
+    await withTempDir("scheduled-publisher-coverage-", async (root) => {
+      const tracked = [mergeguezPublisherOwner, ...dockerPackageSuites];
+      const selected = new Set([mergeguezPublisherOwner]);
+      for (const file of [mergeguezPublisherCatalog, ...tracked]) {
+        await mkdir(dirname(resolve(root, file)), { recursive: true });
+        await copyFile(resolve(file), resolve(root, file));
+      }
+      expect(listScheduledNativeChildren(selected, tracked, root)).toEqual(dockerPackageSuites);
+      for (const missing of [mergeguezPublisherCatalog, ...tracked]) {
+        await rm(resolve(root, missing));
+        expect(() => listScheduledNativeChildren(selected, tracked, root)).toThrow(missing);
+        await copyFile(resolve(missing), resolve(root, missing));
+      }
+      for (const missing of tracked) {
+        expect(() =>
+          listScheduledNativeChildren(
+            selected,
+            tracked.filter((file) => file !== missing),
+            root,
+          ),
+        ).toThrow(missing);
+      }
+    });
+  });
+
   it("preserves the tracked test inventory with literal Git pathspecs", () => {
     const result = spawnNodeEvalSync(
       'import { scheduledTrackedTestFiles } from "./scripts/lib/ci-node-test-inventory.mts"; console.log(JSON.stringify(scheduledTrackedTestFiles()));',

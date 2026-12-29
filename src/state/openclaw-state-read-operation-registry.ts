@@ -9,6 +9,8 @@ import {
 } from "./worker-operation-registry.js";
 
 const loaders = {
+  managedTasks: () =>
+    import("../tasks/managed-task-flow.worker.js").then((m) => m.managedTaskReadOperations),
   devicePairingJoin: () =>
     import("../infra/device-pairing-join-code.worker.js").then(
       (m) => m.devicePairingJoinReadOperations,

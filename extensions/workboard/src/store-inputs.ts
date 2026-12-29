@@ -46,6 +46,8 @@ export type WorkboardOwnedCardPatch = WorkboardCardPatch & {
   ownedLaunch?: WorkboardLaunchState;
 };
 export type WorkboardUpdateCardOptions = {
+  /** Only progress operations can advance a prepared worker's admission revision. */
+  workerProgress?: WorkboardMutationScope;
   automationLaunch?: WorkboardLaunchState;
   /** Replaces automation.verifications; built only by workboard_verify. */
   automationVerifications?: WorkboardVerification[];
@@ -96,6 +98,8 @@ export type WorkboardClaimInput = WorkboardMutationScope & {
   ttlSeconds?: unknown;
 };
 export type WorkboardClaimOptions = {
+  exactDispatch?: boolean;
+  intentRunId?: string;
   assertOwnerCurrent?: () => void;
   /** Trusted dispatcher guard; never accepted from public tool or gateway input. */
   expectedAuthority?: {
@@ -146,6 +150,8 @@ export type WorkboardListOptions = {
   boardId?: unknown;
 };
 export type WorkboardDispatchOptions = WorkboardListOptions & {
+  intentRunId?: string;
+  cardId?: unknown;
   now?: unknown;
   assertOwnerCurrent?: () => void;
 };
@@ -201,6 +207,12 @@ export type WorkboardNotificationEventsInput = WorkboardNotificationListOptions 
   limit?: unknown;
 };
 export type WorkboardMutationScope = {
+  /** Bound by the worker tool factory even when the host did not supply a run ID. */
+  worker?: true;
+  /** Dispatcher mutations require both the board and the exact live claim. */
+  expectedBoardId?: string;
+  expectedClaimGeneration?: number;
+  expectedClaimRevision?: number;
   ownerId?: unknown;
   token?: unknown;
   /** Host run id of the calling agent turn; refuses writes from a superseded attempt. */

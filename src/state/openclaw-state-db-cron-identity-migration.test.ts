@@ -3,6 +3,7 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, expect, it } from "vitest";
 import { useAutoCleanupTempDirTracker } from "../../test/helpers/temp-dir.js";
+import { resolveCronStoreSelectionInDatabase } from "../cron/store/paths.js";
 import { OPENCLAW_STATE_SCHEMA_VERSION } from "./openclaw-state-db-contract.js";
 import {
   CRON_DEFAULT_STORE_IDENTITY_SCHEMA_VERSION,
@@ -80,6 +81,7 @@ function legacyStore(
   const databasePath = database.path;
   const storeKey = path.join(stateDir, "cron", "jobs.json");
   closeState();
+  replaceClosedFile(databasePath);
   using legacy = new DatabaseSync(databasePath);
   legacy.exec(`DELETE FROM config_machine_state WHERE state_key IN
     ('cron.defaultStoreKey', 'state.schema.contentVersion');
@@ -114,7 +116,6 @@ it("gives fresh state a durable path-derived identity and resolves legacy config
 
 it("preserves an upgraded partition and receipt bytes across a stopped state-directory move", async () => {
   const fixture = legacyStore();
-  replaceClosedFile(fixture.databasePath);
   await withStateMigrationBackupForTest(fixture.options, () => openState(fixture.options));
   const migrated = openState(fixture.options);
   expect(readCronDefaultStoreKeyInDatabase(migrated.db)).toBe(fixture.storeKey);
@@ -182,6 +183,9 @@ it("leaves multiple already-moved partitions unresolved without deleting them", 
   const options = { env: { OPENCLAW_STATE_DIR: moved } };
   await withStateMigrationBackupForTest(options, () => openState(options));
   const migrated = openState(options);
+  expect(migrated.db.prepare("PRAGMA user_version").get()).toMatchObject({
+    user_version: OPENCLAW_STATE_SCHEMA_VERSION,
+  });
   expect(readCronDefaultStoreKeyInDatabase(migrated.db)).toBeUndefined();
   expect(readCronStorePartitionInventoryInDatabase(migrated.db)).toMatchObject([
     { storeKey: fixture.storeKey, jobs: 1 },
@@ -189,9 +193,32 @@ it("leaves multiple already-moved partitions unresolved without deleting them", 
   ]);
 });
 
+it("pauses an unbound default with only retained evidence when another partition owns jobs", async () => {
+  const fixture = legacyStore(false);
+  const other = path.join(fixture.root, "other", "cron", "jobs.json");
+  {
+    using db = new DatabaseSync(fixture.databasePath);
+    db.prepare(`INSERT INTO cron_jobs
+      (store_key, job_id, name, enabled, payload_kind, job_json, state_json, updated_at)
+      VALUES (?, 'other-job', 'Other job', 0, 'agentTurn', '{}', '{}', 1)`).run(other);
+  }
+  await withStateMigrationBackupForTest(fixture.options, () => openState(fixture.options));
+  const { db } = openState(fixture.options);
+  expect(readCronDefaultStoreKeyInDatabase(db)).toBeUndefined();
+  const select = () => resolveCronStoreSelectionInDatabase(db, undefined, fixture.options.env);
+  expect(select()).toMatchObject({
+    status: "unresolved",
+    partitions: expect.arrayContaining([
+      expect.objectContaining({ storeKey: fixture.storeKey, jobs: 0, receipts: 1 }),
+      expect.objectContaining({ storeKey: other, jobs: 1 }),
+    ]),
+  });
+  selectCronDefaultStoreIdentityInDatabase(db, other);
+  expect(select()).toMatchObject({ status: "ready", storeKey: other });
+});
+
 it("uses retained history, scratch, quarantine and provisioning evidence after all jobs were removed", async () => {
   const fixture = legacyStore(false);
-  replaceClosedFile(fixture.databasePath);
   await withStateMigrationBackupForTest(fixture.options, () => openState(fixture.options));
   expect(readCronDefaultStoreKeyInDatabase(openState(fixture.options).db)).toBe(fixture.storeKey);
 });
@@ -217,8 +244,6 @@ it.each([false, true])("selects history-only legacy partition (moved: %s)", asyn
   const destination = moved ? path.join(fixture.root, "moved") : fixture.stateDir;
   if (moved) {
     renameSync(fixture.stateDir, destination);
-  } else {
-    replaceClosedFile(fixture.databasePath);
   }
   const options = { env: { OPENCLAW_STATE_DIR: destination } };
   await withStateMigrationBackupForTest(options, () => openState(options));
@@ -241,7 +266,6 @@ it("rolls back the binding with failed schema publication", async () => {
     db.exec(`CREATE TRIGGER refuse_cron_identity_publication BEFORE UPDATE ON schema_meta
       BEGIN SELECT RAISE(ABORT, 'fixture publication refusal'); END;`);
   }
-  replaceClosedFile(fixture.databasePath);
   await expect(
     withStateMigrationBackupForTest(fixture.options, () => openState(fixture.options)),
   ).rejects.toThrow("fixture publication refusal");

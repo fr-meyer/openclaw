@@ -54,12 +54,14 @@ export function createWorkboardSqliteStores(options: {
   ): Promise<WorkboardSqliteOperations[K]["output"]> {
     const authority = writes ? writeAuthority.getStore() : undefined;
     const store = await (worker ??= openWorker());
+    const sqliteWriteAdmission = !selectedDatabase && Boolean(authority?.assertCurrent);
     const result = unwrapWorkboardSqliteResult(
       await runEngineStoreOperation(
         store,
         selectedDatabase,
         writes,
-        (scope) => scope.execute({ type, input }),
+        (scope) =>
+          scope.execute({ type, input: sqliteWriteAdmission ? { guarded: input } : input }),
         authority
           ? () => {
               if (!authority.active) {
@@ -69,6 +71,7 @@ export function createWorkboardSqliteStores(options: {
             }
           : undefined,
         databasePath,
+        { sqliteWriteAdmission },
       ),
     );
     // A rejected comparison has accepted no mutation; a retry still needs authority.

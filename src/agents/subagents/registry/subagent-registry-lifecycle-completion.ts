@@ -15,6 +15,7 @@ import {
   prepareSubagentKillSession,
   type SubagentKillSession,
 } from "./subagent-control-session.js";
+import { SUBAGENT_ENDED_REASON_GATEWAY_RESTART } from "./subagent-lifecycle-events.js";
 import type { SubagentLifecycleCompletionContext } from "./subagent-registry-lifecycle-context.js";
 import { captureSubagentRunResult } from "./subagent-registry-lifecycle-delivery.js";
 import { getCurrentSubagentRunOwner } from "./subagent-registry-memory.js";
@@ -168,6 +169,17 @@ export async function completeSubagentRunAttempt(
                   ),
                 ]
               : undefined;
+            const terminalEvent = terminalEvents?.[0]?.input.event;
+            if (
+              terminalEvent &&
+              outcomeStatus === "error" &&
+              completeParams.restartResult === "unconfirmed" &&
+              entry.endedReason === SUBAGENT_ENDED_REASON_GATEWAY_RESTART
+            ) {
+              // Keep the existing run_failed signal while describing what the Gateway knows.
+              terminalEvent.summary =
+                "Gateway restarted. Child run outcome unknown. Check the worker before retrying.";
+            }
             publishesTerminalSignal = terminalEvents !== undefined;
             return {
               value: planned,

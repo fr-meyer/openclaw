@@ -48,6 +48,7 @@ export function createSyntheticPluginRuntimeClient(
       | "pluginRuntimeOwnerId"
       | "pluginApprovalRequestOwnerId"
       | "nodeInvokeApprovalSessionKey"
+      | "managedFlowDispatch"
       | "pluginSubagentRequester"
       | "runtimePluginToolGrant"
       | "pluginSubagentToolsAllow"
@@ -103,6 +104,7 @@ export function createSyntheticPluginRuntimeClient(
       ...(params?.nodeInvokeApprovalSessionKey
         ? { nodeInvokeApprovalSessionKey: params.nodeInvokeApprovalSessionKey }
         : {}),
+      ...(params?.managedFlowDispatch ? { managedFlowDispatch: params.managedFlowDispatch } : {}),
       ...(params?.pluginSubagentRequester
         ? { pluginSubagentRequester: params.pluginSubagentRequester }
         : {}),

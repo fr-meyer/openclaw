@@ -1,9 +1,11 @@
 /** Offers retirable recovery copies when an update's space check finds a shortfall. */
+import { GATEWAY_SERVER_CAPS } from "../../../packages/gateway-protocol/src/server-capabilities.js";
 import {
   inspectSessionSqliteRecovery,
   type RecoveryCleanupReport,
 } from "../../commands/doctor-session-sqlite-recovery-inventory.js";
 import { retireOwnedSessionSqliteRecovery } from "../../commands/doctor-session-sqlite-retirement.js";
+import { recoveryCleanupSelection } from "../../commands/update-cleanup-selection.js";
 import { createConfigIO } from "../../config/io.js";
 import { formatDiskSpaceBytes } from "../../infra/disk-space.js";
 import { formatErrorMessage } from "../../infra/errors.js";
@@ -33,23 +35,35 @@ function readCleanupConfig(env: NodeJS.ProcessEnv) {
 }
 
 /** Removal goes to a running Gateway, which owns state until the update stops it. */
-function retireRecoveryCopies(env: NodeJS.ProcessEnv): Promise<RecoveryCleanupReport> {
+function retireRecoveryCopies(
+  env: NodeJS.ProcessEnv,
+  preview: RecoveryCleanupReport,
+  expectedSelection: string,
+): Promise<RecoveryCleanupReport> {
   return withOwnedManagedUpdateEnv(env, () =>
-    runWithLocalStateOwner({
+    runWithLocalStateOwner<RecoveryCleanupReport>({
       method: "update.recovery.cleanup",
-      params: { dryRun: false },
+      params: { dryRun: false, expectedSelection },
+      requiredCapabilities: [GATEWAY_SERVER_CAPS.UPDATE_RECOVERY_SELECTION],
       target: "retirable update recovery copies",
       recoveryCommand: "openclaw update cleanup --dry-run",
       timeoutMs: 10 * 60_000,
       runLocal: async ({ env: selectedEnv, assertCurrent }) => {
         const readConfig = readCleanupConfig(selectedEnv);
-        const preview = await inspectSessionSqliteRecovery({
-          cfg: await readConfig(),
-          env: selectedEnv,
-        });
         assertCurrent();
+        if (recoveryCleanupSelection(preview) !== expectedSelection) {
+          return { ...preview, status: "refused" as const };
+        }
         return retireOwnedSessionSqliteRecovery(
-          { env: selectedEnv, preview, readConfig, confirm: async () => true },
+          {
+            env: selectedEnv,
+            preview,
+            readConfig,
+            confirm: async (verified) => {
+              assertCurrent();
+              return recoveryCleanupSelection(verified) === expectedSelection;
+            },
+          },
           { assertCurrent },
         );
       },
@@ -102,6 +116,7 @@ export async function assessSnapshotCapacityOfferingCleanup(
             .join("\n"),
         };
   }
+  const expectedSelection = recoveryCleanupSelection(preview);
   options.print(summary);
   for (const item of candidates) {
     options.print(`  ${item.path} (${formatDiskSpaceBytes(item.bytes)}; ${item.reason})`);
@@ -120,10 +135,14 @@ export async function assessSnapshotCapacityOfferingCleanup(
     return result;
   }
   try {
-    const report = await retireRecoveryCopies(env);
-    options.print(
-      `Removed ${report.totals.removedFiles} recovery files (${formatDiskSpaceBytes(report.totals.removedBytes)}).`,
-    );
+    const report = await retireRecoveryCopies(env, preview, expectedSelection);
+    if (report.status === "refused") {
+      options.print("Recovery selection changed. Review the copies again.");
+    } else {
+      options.print(
+        `Removed ${report.totals.removedFiles} recovery files (${formatDiskSpaceBytes(report.totals.removedBytes)}).`,
+      );
+    }
   } catch (error) {
     options.print(`Recovery cleanup did not finish: ${formatErrorMessage(error)}`);
   }

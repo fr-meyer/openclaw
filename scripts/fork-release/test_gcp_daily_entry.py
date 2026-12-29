@@ -112,7 +112,22 @@ class DailyNativeHandoffTests(unittest.TestCase):
         # the caller's image or clean-input receipt before binding them.
         write_private(self.op / 'image-receipt.json', (json.dumps(self.image, indent=3) + '\n').encode())
         self.clean = self.root / 'clean.json'
-        write_private(self.clean, b'{ "restorationState": "unmigrated", "configSha256": "synthetic" }\n')
+        self.run['imageReceiptSha256'] = hashlib.sha256((self.op / 'image-receipt.json').read_bytes()).hexdigest()
+        write_private(self.op / 'run.json', self.run)
+        mount = self.root / 'candidate'
+        state = mount / 'state-mount'
+        (state / 'state').mkdir(parents=True)
+        self.db = state / 'state' / 'openclaw.sqlite'
+        self.db.write_bytes(b'synthetic metadata fixture')
+        self.dataset = {
+            'restorationState': 'unmigrated', 'integrationsDisabled': True,
+            'mountRoot': str(mount), 'filesystemDevice': mount.stat().st_dev,
+            'mounts': [{'source': str(state), 'target': '/home/node/.openclaw', 'readOnly': False}],
+            'restoreReceiptSha256': '8' * 64, 'configSha256': '9' * 64,
+        }
+        write_private(self.clean, (json.dumps(self.dataset, indent=3) + '\n').encode())
+        self.post = self.root / 'post-doctor.json'
+        write_private(self.post, {**self.dataset, 'restorationState': 'doctor-complete', 'configSha256': 'a' * 64})
         self.states = {}
         self.patches = ExitStack()
         self.addCleanup(self.patches.close)
@@ -127,8 +142,11 @@ class DailyNativeHandoffTests(unittest.TestCase):
         self.validation = mock(daily.trial, 'validate')
         self.prepare = mock(daily.trial, 'prepare', side_effect=self.native_prepare)
         mock(daily.trial, 'load', side_effect=self.native_load)
-        self.status = mock(daily.trial, 'status', side_effect=lambda location:
-                           {'state': self.states.get(location.name, 'prepared')})
+        self.no_users = mock(daily, 'no_container_users', return_value=None)
+        # Other jobs can change the shared filesystem's free space between measurements.
+        mock(daily.hygiene.os, 'statvfs', return_value=daily.hygiene.os.statvfs(mount))
+        self.inspect = mock(daily.trial, 'inspect_container')
+        self.status = mock(daily.trial, 'status', side_effect=self.native_status)
         self.prerequisites = mock(daily.trial, 'phase_prerequisites')
         self.claim = mock(daily, 'claim')
         self.start = mock(daily.trial, 'start', side_effect=self.native_start)
@@ -153,11 +171,73 @@ class DailyNativeHandoffTests(unittest.TestCase):
     def prepare_phase(self, phase, path=None):
         return daily.prepare_check(self.op, phase, path or self.clean, self.tooling, self.cloud)
 
+    def native_status(self, location):
+        observed = {'state': self.states.get(location.name, 'prepared')}
+        if (location / 'result.json').exists():
+            observed['result'] = daily.durable.read_private(location / 'result.json')
+        return observed
+
     def settled_doctor(self, state='succeeded'):
         location = Path(self.prepare_phase('doctor')['operation'])
+        self.native_start(location)
         self.states[location.name] = state
-        write_private(location / 'result.json', {'state': state, 'nativeExitCode': 0 if state == 'succeeded' else 137})
+        code = 0 if state == 'succeeded' else 137
+        native = {'Running': False, 'Pid': 0, 'StartedAt': '2026-10-21T00:00:00Z',
+                  'FinishedAt': '2026-10-21T00:00:01Z', 'ExitCode': code, 'OOMKilled': False}
+        cid = 'b' * 64
+        self.inspect.return_value = {
+            'Id': cid, 'Name': '/openclaw-doctor-' + location.name, 'State': native,
+            'Config': {'Labels': {'openclaw.snapshot-trial.operation': location.name}},
+        }
+        write_private(location / 'result.json', {
+            'state': state, 'nativeExitCode': code, 'containerId': cid, 'nativeState': native,
+            'cleanup': 'owned_container_stopped_retained',
+        })
         return location
+
+    def test_missing_or_enabled_integrations_stop_before_preparation(self):
+        for value in (None, False):
+            with self.subTest(disabled=value):
+                dataset = dict(self.dataset)
+                if value is None:
+                    del dataset['integrationsDisabled']
+                else:
+                    dataset['integrationsDisabled'] = value
+                write_private(self.clean, dataset)
+                with self.assertRaisesRegex(release.Refusal, 'daily.hygiene.clean_state'):
+                    self.prepare_phase('doctor')
+                self.prepare.assert_not_called()
+                self.assertFalse((self.op / 'hygiene-baseline.json').exists())
+
+    def test_new_wal_after_preparation_refuses_dispatch(self):
+        self.prepare_phase('doctor')
+        intended = daily.check_action(self.op, 'doctor', self.cloud)
+        wal = Path(str(self.db) + '-wal')
+        wal.write_bytes(b'synthetic later write')
+        with self.assertRaisesRegex(release.Refusal, 'daily.hygiene.generation_changed'):
+            daily.run_check(self.op, 'doctor', daily.challenge(intended), self.cloud)
+        self.claim.assert_not_called()
+        self.start.assert_not_called()
+        self.assertEqual(wal.read_bytes(), b'synthetic later write')
+
+    def test_changed_native_owner_holds_startup(self):
+        self.settled_doctor()
+        self.inspect.return_value['Name'] = '/different-owner'
+        with self.assertRaisesRegex(release.Refusal, 'trial.container.stop_ownership'):
+            self.prepare_phase('startup', self.post)
+        self.prepare.assert_called_once()
+        self.assertFalse((self.op / 'hygiene-post-doctor.json').exists())
+
+    def test_doctor_status_must_still_be_successful_after_assessment(self):
+        prior = self.settled_doctor()
+        for status in ('failed', 'running', 'unknown'):
+            with self.subTest(status=status):
+                self.status.side_effect = [self.native_status(prior), {'state': status}]
+                with self.assertRaisesRegex(release.Refusal, 'daily.check.doctor_unsettled'):
+                    self.prepare_phase('startup', self.post)
+                self.prepare.assert_called_once()
+                self.assertTrue((self.op / 'hygiene-post-doctor.json').exists())
+                self.assertFalse((self.op / 'startup.trial.json').exists())
 
     def test_prepare_binds_exact_input_bytes_and_reuses_one_deterministic_native_operation(self):
         result = self.prepare_phase('doctor')
@@ -170,6 +250,12 @@ class DailyNativeHandoffTests(unittest.TestCase):
         self.assertEqual(plan['imageReceiptSha256'], hashlib.sha256((self.op / 'image-receipt.json').read_bytes()).hexdigest())
         self.assertEqual(plan['checkInputSha256'], hashlib.sha256((self.op / 'doctor-input/check.json').read_bytes()).hexdigest())
         self.assertEqual(intent['clean'], json.loads(self.clean.read_bytes()))
+        receipt = daily.durable.read_private(self.op / 'hygiene-baseline.json')
+        self.no_users.assert_called_once_with(Path(self.dataset['mountRoot']))
+        self.assertEqual(receipt['metrics']['scope'], 'default-layout-only')
+        self.assertEqual(receipt['cleanInputSha256'], plan['cleanInputSha256'])
+        self.assertFalse(receipt['decision']['mutatingActionDispatched'])
+        self.assertFalse(receipt['promotionAuthorized'])
         self.assertNotIn('diskType', plan['limits'])
         self.validation.assert_called_once_with(plan, intent['image'], intent['clean'], intent['check'])
         self.clean_admission.assert_called_once_with(self.op, self.run, 'doctor', intent['clean'], self.cloud)
@@ -195,8 +281,7 @@ class DailyNativeHandoffTests(unittest.TestCase):
 
     def test_startup_binds_current_clean_bytes_and_retained_doctor_result(self):
         prior = self.settled_doctor()
-        post = self.root / 'post-doctor.json'
-        write_private(post, {'restorationState': 'doctor-complete', 'configSha256': 'changed-by-doctor'})
+        post = self.post
         location = Path(self.prepare_phase('startup', post)['operation'])
         _, intent = daily.trial.load(location)
         self.assertEqual(intent['check']['doctorOperationId'], prior.name)
@@ -208,11 +293,25 @@ class DailyNativeHandoffTests(unittest.TestCase):
 
     def test_failed_doctor_refuses_startup_but_rollback_binds_independent_baseline(self):
         prior = self.settled_doctor('failed')
-        with self.assertRaisesRegex(release.Refusal, 'daily.check.doctor_unsettled'):
-            self.prepare_phase('startup')
+        with self.assertRaisesRegex(release.Refusal, 'daily.hygiene.doctor_not_complete'):
+            self.prepare_phase('startup', self.post)
         self.prepare.assert_called_once()
-        location = Path(self.prepare_phase('rollback')['operation'])
+        mount = self.root / 'rollback'
+        state = mount / 'state-mount'
+        state.mkdir(parents=True)
+        rollback = self.root / 'rollback.json'
+        write_private(rollback, {
+            **self.dataset, 'mountRoot': str(mount), 'filesystemDevice': mount.stat().st_dev,
+            'restoreReceiptSha256': 'c' * 64,
+            'mounts': [{**self.dataset['mounts'][0], 'source': str(state)}],
+        })
+        location = Path(self.prepare_phase('rollback', rollback)['operation'])
         _, intent = daily.trial.load(location)
+        self.assertEqual(intent['plan']['cleanInputSha256'], hashlib.sha256(rollback.read_bytes()).hexdigest())
+        self.assertNotEqual(intent['clean']['restoreReceiptSha256'], self.dataset['restoreReceiptSha256'])
+        self.assertFalse(daily.trial.overlaps(Path(intent['clean']['mountRoot']), Path(self.dataset['mountRoot'])))
+        self.assertFalse(daily.trial.overlaps(Path(intent['clean']['mounts'][0]['source']),
+                                             Path(self.dataset['mounts'][0]['source'])))
         self.assertEqual(intent['image'], {'schema': 'openclaw.rehearsal-baseline-image.v1',
                                          'architecture': 'amd64', **self.baseline})
         self.assertEqual(intent['check']['doctorOperationId'], prior.name)

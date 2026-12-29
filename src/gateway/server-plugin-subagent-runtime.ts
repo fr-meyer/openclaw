@@ -34,6 +34,7 @@ import type { PluginOrigin } from "../plugins/types.js";
 import { enqueueCommandInLane } from "../process/command-queue.js";
 import { getGatewayRestartDrainSignal } from "../process/gateway-work-admission.js";
 import { CommandLane } from "../process/lanes.js";
+import { takeManagedDispatch } from "../tasks/managed-task-flow-launch.js";
 import { hasOperatorBoundary } from "./operator-role-policy.js";
 import { ADMIN_SCOPE, hasGatewayAdminScope } from "./operator-scopes.js";
 import type { GatewayContextResolver, GatewayRequestOptions } from "./server-methods/types.js";
@@ -576,12 +577,23 @@ export function createGatewaySubagentRuntime(
       );
       const scope = getPluginRuntimeGatewayRequestScope();
       const pluginId = normalizeOptionalString(scope?.pluginId);
+      const managedFlowDispatch = takeManagedDispatch(params, pluginId);
+      if (managedFlowDispatch && pluginSubagentRequester) {
+        throw new Error("A managed launch already has a requester");
+      }
       const runtimePluginToolGrant = resolvePluginSubagentToolsAlsoAllow({
         pluginId,
         toolsAlsoAllow: params.toolsAlsoAllow,
       });
       const { allowOverride, allowSyntheticModelOverride, policy } = authorizeModelOverride(params);
-      let sessionMutationCommitGuard = assertCurrent;
+      const assertLaunchCurrent = managedFlowDispatch
+        ? () => {
+            assertCurrent?.();
+            managedFlowDispatch.assertCurrent();
+            runtimeLifetime?.throwIfAborted();
+          }
+        : assertCurrent;
+      let sessionMutationCommitGuard = assertLaunchCurrent;
       if (policy) {
         const context = getInProcessGatewayRequestContext(resolveGatewayContext);
         if (!context) {
@@ -589,7 +601,7 @@ export function createGatewaySubagentRuntime(
         }
         const cfg = context.getRuntimeConfig();
         sessionMutationCommitGuard = () => {
-          assertCurrent?.();
+          assertLaunchCurrent?.();
           runtimeLifetime?.throwIfAborted();
           if (
             getInProcessGatewayRequestContext(resolveGatewayContext) !== context ||
@@ -660,6 +672,7 @@ export function createGatewaySubagentRuntime(
           ...(!scope?.client ? { operatorRoleActor: { kind: "system" as const } } : {}),
           ...(pluginId ? { pluginRuntimeOwnerId: pluginId } : {}),
           ...(pluginSubagentRequester ? { pluginSubagentRequester } : {}),
+          ...(managedFlowDispatch ? { managedFlowDispatch } : {}),
           ...(runtimePluginToolGrant ? { runtimePluginToolGrant } : {}),
           ...(params.disableTools === true ? { pluginSubagentToolsAllow: [] } : {}),
           resolveGatewayContext,
@@ -670,6 +683,13 @@ export function createGatewaySubagentRuntime(
         throw new Error("Gateway agent method returned an invalid runId.");
       }
       const sessionKey = payload?.sessionKey?.trim() || params.sessionKey;
+      if (
+        managedFlowDispatch &&
+        (managedFlowDispatch.acceptedRunId !== runId ||
+          managedFlowDispatch.claim.childSessionKey !== sessionKey)
+      ) {
+        throw new Error("Gateway did not acknowledge the captured managed worker");
+      }
       const runtime = normalizePluginSubagentRunRuntime(payload?.runtime);
       return { runId, sessionKey, ...(runtime ? { runtime } : {}) };
     },

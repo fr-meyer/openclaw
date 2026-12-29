@@ -279,6 +279,7 @@ export type SubagentRegistrationScope = {
 };
 
 export type RegisterSubagentRunOptions = {
+  managedFlowLaunch?: import("../../../tasks/managed-task-flow-kill-claim.worker.js").ManagedFlowNativeLaunchClaim;
   /** In-process receipt owner, never persisted or recovered from a run ID. */
   requesterRunInstance?: OperationalRunInstanceRef;
   /** An accepted dispatch replay retains its original completion owner and waiter. */

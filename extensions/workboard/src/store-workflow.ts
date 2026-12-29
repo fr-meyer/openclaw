@@ -12,10 +12,17 @@ import {
   resolveOptionalIntegerOption,
 } from "openclaw/plugin-sdk/number-runtime";
 import { safeEqualSecret } from "openclaw/plugin-sdk/security-runtime";
-import { isRecord, normalizeOptionalString } from "openclaw/plugin-sdk/string-coerce-runtime";
+import {
+  asPositiveSafeInteger,
+  isRecord,
+  normalizeOptionalString,
+} from "openclaw/plugin-sdk/string-coerce-runtime";
+import { assertDispatchIntentAvailable, intentProvisionalRunId } from "./dispatch-intent.js";
+import { claimMatchesLaunch, pendingDispatchIsCurrent } from "./session-link.js";
 import {
   appendComment,
   assertCanMutateClaimedCard,
+  assertExactDispatchWorker,
   cardBoardId,
   cardChildIds,
   cardParentIds,
@@ -80,6 +87,23 @@ function assertClaimIdentity(claim: WorkboardClaim, input: WorkboardHeartbeatInp
   }
 }
 
+function assertClaimAuthority(
+  card: WorkboardCard,
+  expected: WorkboardClaimOptions["expectedAuthority"],
+  phase: "before-promotion" | "after-promotion",
+): void {
+  if (
+    expected &&
+    ((phase === "after-promotion" && card.status !== expected.status) ||
+      cardBoardId(card) !== expected.boardId ||
+      card.agentId !== expected.agentId ||
+      !isDeepStrictEqual(card.metadata?.automation?.workspace, expected.workspace) ||
+      !isDeepStrictEqual(card.metadata?.automation?.workspaceAccess, expected.workspaceAccess))
+  ) {
+    throw new Error("card workspace or placement changed. Retry the claim.");
+  }
+}
+
 export class WorkboardWorkflowStore extends WorkboardPromoteStore {
   async claim(
     id: string,
@@ -99,27 +123,20 @@ export class WorkboardWorkflowStore extends WorkboardPromoteStore {
         now,
         ttlSeconds ? secondsToDurationMs(ttlSeconds) : DEFAULT_CLAIM_TTL_MS,
       );
-      const guarded = await this.promoteDependencyReady(await this.requireCard(id), now);
+      const selected = await this.requireCard(id);
+      // Promotion can itself write to a due card. Verify its placement before that write.
+      assertClaimAuthority(selected, options.expectedAuthority, "before-promotion");
+      if (options.intentRunId !== undefined) {
+        assertDispatchIntentAvailable(
+          selected,
+          intentProvisionalRunId(selected.id, options.intentRunId),
+        );
+      }
+      const guarded = await this.promoteDependencyReady(selected, now);
       if (guarded.metadata?.archivedAt) {
         throw new Error("card is archived.");
       }
-      const expectedAuthority = options.expectedAuthority;
-      if (
-        expectedAuthority &&
-        (guarded.status !== expectedAuthority.status ||
-          cardBoardId(guarded) !== expectedAuthority.boardId ||
-          guarded.agentId !== expectedAuthority.agentId ||
-          !isDeepStrictEqual(
-            guarded.metadata?.automation?.workspace,
-            expectedAuthority.workspace,
-          ) ||
-          !isDeepStrictEqual(
-            guarded.metadata?.automation?.workspaceAccess,
-            expectedAuthority.workspaceAccess,
-          ))
-      ) {
-        throw new Error("card workspace or placement changed. Retry the claim.");
-      }
+      assertClaimAuthority(guarded, options.expectedAuthority, "after-promotion");
       const existingClaim = guarded.metadata?.claim;
       const activeClaim =
         existingClaim &&
@@ -151,6 +168,19 @@ export class WorkboardWorkflowStore extends WorkboardPromoteStore {
         throw new WorkboardClaimRefusedError(`card already claimed by ${activeClaim.ownerId}.`);
       }
       const metadata = clearDiagnostics(guarded.metadata, ["stranded_ready"]);
+      // A release advances the card revision even when no launch was ever prepared.
+      // Keep lease timing on the wall clock while ordering claim generations by revision.
+      const claimedAt = asPositiveSafeInteger(
+        Math.max(
+          now,
+          guarded.updatedAt,
+          (existingClaim?.claimedAt ?? 0) + 1,
+          (guarded.metadata?.automation?.launch?.preparedAt ?? 0) + 1,
+        ),
+      );
+      if (claimedAt === undefined) {
+        throw new Error("Workboard claim generation is invalid.");
+      }
       const board = await this.boardStore.lookup(cardBoardId(guarded));
       const card = await this.updateCard(
         guarded,
@@ -164,7 +194,14 @@ export class WorkboardWorkflowStore extends WorkboardPromoteStore {
             : {}),
           metadata: {
             ...metadata,
-            claim: { ownerId, token, claimedAt: now, lastHeartbeatAt: now, expiresAt },
+            claim: {
+              ownerId,
+              token,
+              claimedAt,
+              lastHeartbeatAt: now,
+              expiresAt,
+              ...(options.exactDispatch ? { exactDispatch: true } : {}),
+            },
           },
         },
         {
@@ -178,34 +215,52 @@ export class WorkboardWorkflowStore extends WorkboardPromoteStore {
 
   async heartbeat(id: string, input: WorkboardHeartbeatInput): Promise<WorkboardCard> {
     const note = normalizeBoundedString(input.note, undefined, 400, "heartbeat note");
-    return await this.updateMetadata(id, (existing) => {
-      const claim = existing.metadata?.claim;
-      if (!claim) {
-        throw new Error("card is not claimed.");
-      }
-      const now = Math.max(Date.now(), claim.lastHeartbeatAt + 1);
-      assertClaimIdentity(claim, input);
-      const nextClaim = {
-        ...claim,
-        lastHeartbeatAt: now,
-        expiresAt: claim.expiresAt
-          ? addWorkboardDurationMs(
-              now,
-              Math.max(
-                1,
-                claim.expiresAt > claim.claimedAt
-                  ? claim.expiresAt - claim.lastHeartbeatAt
-                  : DEFAULT_CLAIM_TTL_MS,
-              ),
-            )
-          : undefined,
-      };
-      const metadata = clearDiagnostics(existing.metadata, ["running_without_heartbeat"]);
-      return {
-        ...metadata,
-        claim: nextClaim,
-        comments: appendComment(metadata.comments, note, now),
-      };
+    return await this.enqueueMutation(async () => {
+      const result = await this.updateLatestCard(id, (existing) => {
+        const claim = existing.metadata?.claim;
+        if (!claim) {
+          throw new Error("card is not claimed.");
+        }
+        const now = Math.max(Date.now(), claim.lastHeartbeatAt + 1);
+        assertClaimIdentity(claim, input);
+        assertExactDispatchWorker(existing, input);
+        const launch = existing.metadata?.automation?.launch;
+        const pending =
+          launch?.phase === "prepared" &&
+          launch.preparedBoardId &&
+          claimMatchesLaunch(claim, launch);
+        if (pending && !pendingDispatchIsCurrent(existing)) {
+          throw new Error("Workboard card changed or its claim expired during worker admission.");
+        }
+        if (pending && !normalizeOptionalString(input.token)) {
+          throw new Error("A pending exact dispatch heartbeat requires the current claim token.");
+        }
+        const nextClaim = {
+          ...claim,
+          lastHeartbeatAt: now,
+          expiresAt: claim.expiresAt
+            ? addWorkboardDurationMs(
+                now,
+                Math.max(
+                  1,
+                  claim.expiresAt > claim.claimedAt
+                    ? claim.expiresAt - claim.lastHeartbeatAt
+                    : DEFAULT_CLAIM_TTL_MS,
+                ),
+              )
+            : undefined,
+        };
+        const metadata = clearDiagnostics(existing.metadata, ["running_without_heartbeat"]);
+        return {
+          ...(pending ? { ownedLaunch: launch } : {}),
+          metadata: {
+            ...metadata,
+            claim: nextClaim,
+            comments: appendComment(metadata.comments, note, now),
+          },
+        };
+      });
+      return result.card;
     });
   }
 
@@ -219,6 +274,7 @@ export class WorkboardWorkflowStore extends WorkboardPromoteStore {
       const claim = existing.metadata?.claim;
       if (claim) {
         assertClaimIdentity(claim, input);
+        assertExactDispatchWorker(existing, input);
       }
       return await this.updateCard(
         existing,
@@ -330,7 +386,10 @@ export class WorkboardWorkflowStore extends WorkboardPromoteStore {
       return await this.updateCard(
         existing,
         {},
-        { automationVerifications: appendVerification(existing, verification) },
+        {
+          automationVerifications: appendVerification(existing, verification),
+          workerProgress: scope,
+        },
       );
     });
   }
@@ -366,7 +425,7 @@ export class WorkboardWorkflowStore extends WorkboardPromoteStore {
     id: string,
     input: WorkboardBlockInput = {},
     scope: WorkboardMutationScope | null | undefined = input,
-    options: { clearExecutionAssociation?: boolean } = {},
+    options: { clearExecutionAssociation?: boolean; assertOwnerCurrent?: () => void } = {},
   ): Promise<WorkboardCard> {
     return await this.enqueueMutation(async () => {
       const existing = await this.requireCard(id);
@@ -379,7 +438,7 @@ export class WorkboardWorkflowStore extends WorkboardPromoteStore {
         existing,
         this.buildBlockedCardPatch(existing, reason, now, options),
       );
-    });
+    }, options.assertOwnerCurrent);
   }
 
   async unblock(id: string, scope?: WorkboardMutationScope): Promise<WorkboardCard> {
@@ -576,7 +635,7 @@ export class WorkboardWorkflowStore extends WorkboardPromoteStore {
                   },
                 },
               },
-              { enforceStatusHolds: true },
+              { enforceStatusHolds: true, workerProgress: scope ?? undefined },
             );
           })();
       const decomposedParent = await this.updateCard(
@@ -584,6 +643,7 @@ export class WorkboardWorkflowStore extends WorkboardPromoteStore {
         {},
         {
           event: { kind: "decomposed" },
+          workerProgress: completeParent ? undefined : (scope ?? undefined),
           expectedUpdatedAt: updatedParent.updatedAt,
         },
       );

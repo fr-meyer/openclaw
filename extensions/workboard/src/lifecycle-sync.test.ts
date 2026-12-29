@@ -1,3 +1,4 @@
+import { createDeferred } from "openclaw/plugin-sdk/concurrency-runtime";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createWorkboardAutomationNudgeService } from "./automation-nudge.js";
 import { dispatchAndStartWorkboardCards } from "./dispatcher.js";
@@ -15,6 +16,7 @@ import {
 } from "./lifecycle-sync.js";
 import { createLinkedCard } from "./lifecycle-sync.test-support.js";
 import { workboardSessionKeyForCard } from "./session-link.js";
+import { MAX_CARD_ATTEMPTS } from "./store-constants.js";
 import { WorkboardStore } from "./store.js";
 import {
   createWorkboardSqliteTestHarness,
@@ -462,21 +464,24 @@ describe("Workboard gateway lifecycle sync", () => {
   it("does not backfill over a newer attempt after lifecycle matching", async () => {
     const provisionalSessionKey = "subagent:workboard-race";
     const created = await createLinkedCard(store, { sessionKey: provisionalSessionKey });
-    const provisionalRunId = `workboard:${created.id}:${created.updatedAt}`;
-    const card = await store.update(created.id, {
-      runId: provisionalRunId,
-      execution: execution(provisionalSessionKey, provisionalRunId),
+    const claimed = await store.claim(created.id, { ownerId: "worker" });
+    const { card } = await store.prepareExecutionLaunch(created.id, {
+      requestedSessionKey: provisionalSessionKey,
+      now: created.updatedAt,
+      scope: { ownerId: "worker", token: claimed.token },
     });
     const newerSessionKey = "agent:newer:subagent:workboard-race";
     const originalSync = store.syncLifecycle.bind(store);
-    vi.spyOn(store, "syncLifecycle").mockImplementationOnce(async (id, input) => {
-      await store.update(id, {
-        sessionKey: newerSessionKey,
-        runId: "newer-run",
-        execution: execution(newerSessionKey, "newer-run"),
+    const syncLifecycle = vi
+      .spyOn(store, "syncLifecycle")
+      .mockImplementationOnce(async (id, input) => {
+        await store.update(id, {
+          sessionKey: newerSessionKey,
+          runId: "newer-run",
+          execution: execution(newerSessionKey, "newer-run"),
+        });
+        return await originalSync(id, input);
       });
-      return await originalSync(id, input);
-    });
 
     await syncWorkboardSubagentEnded({
       store,
@@ -488,6 +493,7 @@ describe("Workboard gateway lifecycle sync", () => {
       },
     });
 
+    expect(syncLifecycle).toHaveBeenCalledOnce();
     await expect(store.get(card.id)).resolves.toMatchObject({
       status: "running",
       sessionKey: newerSessionKey,
@@ -505,6 +511,22 @@ describe("Workboard gateway lifecycle sync", () => {
       runId: "current-run",
       execution: { runId: "current-run", status: "running" },
     });
+  });
+
+  it("does not settle the current accepted run from an older terminal session snapshot", async () => {
+    const key = "agent:worker:subagent:workboard-default-retried";
+    const { card, read, sweep } = await runningCard(key, "current-run");
+    await sweep([{ ...lifecycleSession(key, "done", card.updatedAt + 1), lastRunId: "older-run" }]);
+    await expect(read()).resolves.toEqual(card);
+  });
+
+  it("retains the session owner's terminal run identity from exact Gateway reads", async () => {
+    const key = "agent:worker:subagent:workboard-default-terminal";
+    const session = lifecycleSession(key, "done", 100);
+    const { readSessions } = sessionFixture(() => [{ ...session, lastRunId: " accepted-run " }]);
+    await expect(readSessions({ sessionKey: key })).resolves.toEqual(
+      lifecycleSnapshot({ ...session, lastRunId: "accepted-run" }),
+    );
   });
 
   it.each([false, true])(
@@ -710,6 +732,126 @@ describe("Workboard lifecycle session discovery", () => {
     );
     expect(snapshot.complete).toBe(false);
     expect(snapshot.sessions).toHaveLength(2);
+  });
+});
+
+it("requires the exact current worker after earlier run IDs leave the attempt log", async () => {
+  resetStore();
+  const card = await store.create({
+    title: "Retry on a shared session",
+    status: "ready",
+    workspaceAccess: { unrestricted: true },
+  });
+  type Admission = { sessionKey: string; idempotencyKey?: string };
+  const start = async (index: number, runId?: string) =>
+    dispatchAndStartWorkboardCards({
+      store,
+      subagent: {
+        run: async (input: Admission) => ({ runId: runId ?? input.idempotencyKey! }),
+      },
+      options: {
+        targetMode: "dispatch",
+        cardId: card.id,
+        intentRunId: `wb-${index.toString(16).padStart(40, "0")}`,
+      },
+    });
+  const older = new Set<string>();
+  for (let index = 0; index <= MAX_CARD_ATTEMPTS; index++) {
+    const result = await start(index, index === 1 ? "old-runtime" : undefined);
+    expect(result.started).toHaveLength(1);
+    if (index < 2) {
+      older.add(result.started[0]!.runId);
+    }
+    await store.releaseClaim(card.id, {
+      token: (await store.get(card.id))?.metadata?.claim?.token,
+    });
+    await store.move(card.id, "ready", undefined);
+  }
+  const requested = createDeferred<{ sessionKey: string; runId: string }>();
+  const reply = createDeferred<{ runId: string }>();
+  const dispatch = dispatchAndStartWorkboardCards({
+    store,
+    subagent: {
+      run: async (input: Admission) => {
+        requested.resolve({ sessionKey: input.sessionKey, runId: input.idempotencyKey! });
+        return await reply.promise;
+      },
+    },
+    options: { targetMode: "dispatch", cardId: card.id, intentRunId: `wb-${"f".repeat(40)}` },
+  });
+  const { sessionKey, runId: pendingId } = await Promise.race([
+    requested.promise,
+    dispatch.then(() => {
+      throw new Error("Exact dispatch did not request a worker.");
+    }),
+  ]);
+  const end = (runId?: string) =>
+    syncWorkboardSubagentEnded({
+      store,
+      event: { targetSessionKey: sessionKey, runId, outcome: "error", endedAt: Date.now() + 1_000 },
+    });
+  try {
+    const before = await store.get(card.id);
+    expect(before?.metadata?.automation?.launch?.phase).toBe("prepared");
+    const attempts = before?.metadata?.attempts?.map((attempt) => attempt.runId);
+    for (const id of older) {
+      expect(attempts).not.toContain(id);
+      await expect(end(id)).resolves.toBe(0);
+    }
+    await expect(end()).resolves.toBe(0);
+    await runSessionSweep({
+      sessions: [
+        { ...lifecycleSession(sessionKey, "running", Date.now(), true), lastRunId: "old-runtime" },
+      ],
+    });
+    await expect(store.get(card.id)).resolves.toEqual(before);
+  } finally {
+    reply.resolve({ runId: "current-runtime" });
+    await dispatch;
+  }
+  const accepted = await store.get(card.id);
+  expect(accepted?.runId).toBe("current-runtime");
+  await expect(end(pendingId)).resolves.toBe(0);
+  await expect(end()).resolves.toBe(0);
+  await expect(store.get(card.id)).resolves.toEqual(accepted);
+  await expect(end("current-runtime")).resolves.toBe(1);
+  await expect(store.get(card.id)).resolves.toMatchObject({ status: "blocked" });
+});
+
+it("keeps a live worker start pending across an empty recovery sweep", async () => {
+  resetStore();
+  const card = await store.create({
+    title: "Slow worker admission",
+    status: "ready",
+    workspaceAccess: { unrestricted: true },
+  });
+  const requested = createDeferred();
+  const accepted = createDeferred<{ runId: string }>();
+  const dispatch = dispatchAndStartWorkboardCards({
+    store,
+    subagent: {
+      run: () => {
+        requested.resolve();
+        return accepted.promise;
+      },
+    },
+    options: { maxStarts: 1 },
+  });
+  try {
+    await requested.promise;
+    await runSessionSweep({ sessions: [] });
+    await expect(store.get(card.id)).resolves.toMatchObject({
+      status: "running",
+      metadata: { automation: { launch: { phase: "prepared" } } },
+    });
+  } finally {
+    accepted.resolve({ runId: "accepted-run" });
+    await dispatch;
+  }
+  await expect(store.get(card.id)).resolves.toMatchObject({
+    status: "running",
+    runId: "accepted-run",
+    metadata: { attempts: [{ status: "running", runId: "accepted-run" }] },
   });
 });
 

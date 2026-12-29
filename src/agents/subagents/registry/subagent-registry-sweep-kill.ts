@@ -38,7 +38,10 @@ import {
   resolveSubagentRunDeadlineMs,
   resolveSubagentRunEffectiveEndedAt,
 } from "./subagent-run-timeout.js";
-import { resolveSubagentSessionCompletion } from "./subagent-session-reconciliation.js";
+import {
+  resolveCompletionFromSessionEntry,
+  withSubagentSessionEntry,
+} from "./subagent-session-reconciliation.js";
 
 function findNextSubagentRunCreatedAt(
   candidates: Iterable<SubagentRunRecord>,
@@ -368,20 +371,35 @@ async function confirmProvisionalSubagentKill(
         reconciliation.taskCancellationAccepted === true)
     );
   };
-  const completion =
+  // Read identity and terminal timing together. A later lookup can already
+  // describe the replacement session while returning the original timestamp.
+  const observed =
     authority.status === "legacy-unverified"
       ? undefined
-      : await resolveSubagentSessionCompletion({
-          childSessionKey: entry.childSessionKey,
-          childAgentId: entry.childAgentId,
-          fallbackEndedAt: now,
-          notBeforeMs: entry.execution.startedAt ?? entry.createdAt,
-          assertCurrent: () => {
-            if (!isCurrentKill()) {
-              throw new Error("Subagent completion read lost its provisional kill owner.");
-            }
+      : await withSubagentSessionEntry(
+          {
+            childSessionKey: entry.childSessionKey,
+            childAgentId: entry.childAgentId,
+            assertCurrent: () => {
+              if (!isCurrentKill()) {
+                throw new Error("Subagent completion read lost its provisional kill owner.");
+              }
+            },
           },
-        });
+          (session) => ({
+            completion: resolveCompletionFromSessionEntry(session, now, {
+              notBeforeMs: entry.execution.startedAt ?? entry.createdAt,
+            }),
+            conflictingOwner: Boolean(
+              session &&
+              (resolveSubagentChildAuthority(entry, session).status !== "verified" ||
+                (session.lastRunId &&
+                  session.lastRunId !== entry.runId &&
+                  !(entry.collect === true && session.lastRunId === entry.swarmRunId))),
+            ),
+          }),
+        );
+  const completion = observed?.completion;
   if (!isCurrentKill()) {
     return false;
   }
@@ -400,13 +418,25 @@ async function confirmProvisionalSubagentKill(
       : undefined;
   const completionBelongsToGeneration =
     nextRunCreatedAt === undefined || (completion != null && completion.endedAt < nextRunCreatedAt);
-  if (
+  const candidate =
     completion &&
     completionEndedAt !== undefined &&
     completionBelongsToGeneration &&
     (completion.reason !== SUBAGENT_ENDED_REASON_KILLED ||
-      killedSnapshotExpiredDeadline !== undefined)
+      killedSnapshotExpiredDeadline !== undefined);
+  // Never forward another owner's result. If the timing could displace
+  // Stop, wait for reconciliation. The normal supersession and stable
+  // cancellation paths below still own retirement and cleanup.
+  if (
+    candidate &&
+    observed?.conflictingOwner &&
+    nextRunCreatedAt === undefined &&
+    (runs.get(runId)?.killReconciliation?.taskCancellationAccepted !== true ||
+      completionEndedAt < killedAt)
   ) {
+    return false;
+  }
+  if (candidate && !observed?.conflictingOwner) {
     const hasNewerGeneration = nextRunCreatedAt !== undefined;
     await params.completeSubagentRunWithRecovery(
       {

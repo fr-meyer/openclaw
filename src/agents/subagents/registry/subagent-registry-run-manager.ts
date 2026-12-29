@@ -83,6 +83,7 @@ class SubagentRunManager extends SubagentLaunchManager {
   };
 
   readonly claimSubagentRunKill = async (claimParams: {
+    managedFlowKill?: import("../../../tasks/managed-task-flow-kill-claim.worker.js").ManagedFlowNativeKillClaim;
     runId: string;
     expected: SubagentRunRecord;
     sessionId?: string;
@@ -122,7 +123,13 @@ class SubagentRunManager extends SubagentLaunchManager {
         ) {
           return { value: undefined };
         }
-        return { value: claim, postimages: new Map([[runId, { ...entry, killIntent: claim }]]) };
+        return {
+          value: claim,
+          ...(claimParams.managedFlowKill
+            ? { managedFlow: { kind: "cancel" as const, claim: claimParams.managedFlowKill } }
+            : {}),
+          postimages: new Map([[runId, { ...entry, killIntent: claim }]]),
+        };
       },
       {
         runs: this.options.runs,

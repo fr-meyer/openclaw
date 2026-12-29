@@ -75,15 +75,18 @@ export function readCronDefaultStoreKeyInDatabase(db: EngineConnection): string 
   return binding.status === "ready" ? binding.storeKey : undefined;
 }
 
-/** Only a matching original selector or an empty inventory proves a legacy default. */
 export function resolveUnboundCronDefaultStoreKey(
   inventory: readonly CronStorePartitionInventory[],
   legacyDefaultStoreKey: string,
 ): string | undefined {
-  return inventory.length === 0 ||
-    inventory.some((entry) => entry.storeKey === legacyDefaultStoreKey)
-    ? legacyDefaultStoreKey
-    : undefined;
+  if (inventory.length === 0) {
+    return legacyDefaultStoreKey;
+  }
+  const match = inventory.find((entry) => entry.storeKey === legacyDefaultStoreKey);
+  if (match?.jobs === 0 && inventory.some((entry) => entry.jobs > 0)) {
+    return undefined;
+  }
+  return match?.storeKey;
 }
 
 const keyedTables = [
@@ -286,19 +289,16 @@ export function migrateCronDefaultStoreIdentity(
   }
   let storeKey = options.fresh ? options.legacyDefaultStoreKey : undefined;
   if (!options.fresh) {
-    // Normal upgrades with jobs use indexed existence reads instead of scanning retained history.
-    const matched = keyedTables.some(
-      ([table]) =>
-        (options.sourceTables?.has(table) ?? tableExists(db, table)) &&
-        executeSqliteQueryTakeFirstSync(
-          db,
-          getNodeSqliteKysely<DB>(db)
-            .selectFrom(table)
-            .select("store_key")
-            .where("store_key", "=", options.legacyDefaultStoreKey)
-            .limit(1),
-        ),
-    );
+    const matched =
+      (options.sourceTables?.has("cron_jobs") ?? tableExists(db, "cron_jobs")) &&
+      executeSqliteQueryTakeFirstSync(
+        db,
+        getNodeSqliteKysely<DB>(db)
+          .selectFrom("cron_jobs")
+          .select("store_key")
+          .where("store_key", "=", options.legacyDefaultStoreKey)
+          .limit(1),
+      );
     if (matched) {
       storeKey = options.legacyDefaultStoreKey;
     } else {

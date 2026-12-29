@@ -56,6 +56,7 @@ const emptyPayload = z.object({}).strict();
 const sidebarIdentifier = identifier.refine(
   (value) => new TextEncoder().encode(value).length <= 4096,
 );
+const MAX_SESSION_FACTS = 64;
 const sessionFactsPayload = z
   .array(
     z
@@ -67,7 +68,7 @@ const sessionFactsPayload = z
       })
       .strict(),
   )
-  .max(64);
+  .max(MAX_SESSION_FACTS);
 
 type Conversation = {
   context: { agentId: string; sessionKey: string };
@@ -251,9 +252,16 @@ export function createNativeConversationBridge(
     if (!current() || !features.includes("session-facts-v1")) {
       return;
     }
-    // These are the sidebar's stored facts, not the selected pane's input. An
-    // unresolved global owner must never be assigned to the currently selected agent.
-    const parsed = sessionFactsPayload.safeParse(sessions?.filter((row) => row.agentId));
+    // An unresolved global owner must never be assigned to the currently selected agent.
+    // Stop as soon as the whole snapshot is unavailable. Never publish a truncated list.
+    const resolved: StoredSidebarSessionFacts[] = [];
+    const overflow = sessions?.some((row) => {
+      if (row.agentId) {
+        resolved.push(row);
+      }
+      return resolved.length > MAX_SESSION_FACTS;
+    });
+    const parsed = sessionFactsPayload.safeParse(sessions && !overflow ? resolved : null);
     const message: NativeConversationMessage = {
       ...binding,
       type: "session-facts",

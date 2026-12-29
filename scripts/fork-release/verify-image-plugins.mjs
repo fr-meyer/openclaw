@@ -83,24 +83,58 @@ function validateRuntimeExpectations(expected) {
   );
 }
 
+function pinnedNodeVersion(dockerfile) {
+  const message = "Source must pin matching exact Node build/runtime images";
+  const pins = new Map();
+  let stage = false;
+  for (const line of dockerfile.toString("utf8").split(/\r?\n/u)) {
+    if (/^\s*FROM\s/iu.test(line)) {
+      stage = true;
+    }
+    if (!/^\s*ARG\b.*\bOPENCLAW_NODE_/iu.test(line)) {
+      continue;
+    }
+    const local = /^ARG (OPENCLAW_NODE_(?:BOOKWORM|TRIXIE)_SLIM_DIGEST)$/u.exec(line);
+    if (stage && local && pins.has(local[1])) {
+      continue;
+    }
+    const pin =
+      /^ARG (OPENCLAW_NODE_(?:BOOKWORM|TRIXIE)_(?:IMAGE|SLIM_IMAGE|SLIM_DIGEST))="([^"]+)"$/u.exec(
+        line,
+      );
+    need(!stage && pin && !pins.has(pin[1]), message);
+    pins.set(pin[1], pin[2]);
+  }
+  const family = pins.has("OPENCLAW_NODE_TRIXIE_IMAGE") ? "TRIXIE" : "BOOKWORM";
+  const prefix = `OPENCLAW_NODE_${family}`;
+  const build =
+    /^docker\.io\/library\/node:(\d+\.\d+\.\d+)-(bookworm|trixie)@sha256:[a-f0-9]{64}$/u.exec(
+      pins.get(`${prefix}_IMAGE`) ?? "",
+    );
+  const runtime =
+    /^docker\.io\/library\/node:(\d+\.\d+\.\d+)-(bookworm|trixie)-slim@(sha256:[a-f0-9]{64})$/u.exec(
+      pins.get(`${prefix}_SLIM_IMAGE`) ?? "",
+    );
+  const digest = pins.get(`${prefix}_SLIM_DIGEST`);
+  need(
+    build &&
+      runtime &&
+      build[1] === runtime[1] &&
+      build[2] === family.toLowerCase() &&
+      runtime[2] === build[2] &&
+      (family === "BOOKWORM" || digest !== undefined) &&
+      (digest === undefined || digest === runtime[3]) &&
+      pins.size === (digest === undefined ? 2 : 3),
+    message,
+  );
+  return build[1];
+}
+
 // Read only the reviewed source's known Docker/pnpm contracts. Do not infer an
 // expected version from the built image we are supposed to be checking.
 export function readRuntimeExpectations(root) {
   const dockerfile = regularFile(join(root, "Dockerfile"));
-  const pins = [
-    ...dockerfile
-      .toString("utf8")
-      .matchAll(
-        /^ARG OPENCLAW_NODE_BOOKWORM(_SLIM)?_IMAGE="docker\.io\/library\/node:(\d+\.\d+\.\d+)-bookworm(-slim)?@sha256:([a-f0-9]{64})"$/gmu,
-      ),
-  ];
-  need(
-    pins.length === 2 &&
-      pins.filter((p) => !p[1] && !p[3]).length === 1 &&
-      pins.filter((p) => p[1] === "_SLIM" && p[3] === "-slim").length === 1 &&
-      pins[0][2] === pins[1][2],
-    "Source must pin matching exact Node build/runtime images",
-  );
+  const nodeVersion = pinnedNodeVersion(dockerfile);
   const consumer = regularFile(join(root, "packages/markdown-core/package.json"));
   const metadata = JSON.parse(consumer);
   const markdownVersion = metadata.dependencies?.["markdown-it"];
@@ -133,7 +167,7 @@ export function readRuntimeExpectations(root) {
     "Missing exact Markdown argparse lock dependency",
   );
   const expected = {
-    nodeVersion: pins[0][2],
+    nodeVersion,
     markdownVersion,
     argparseVersion: pinsArgparse[0].trim().slice("argparse: ".length),
     dockerfileSha256: hash(dockerfile),
@@ -546,13 +580,63 @@ export async function smokeCodexAppServer(
   });
 }
 
+// The 12.12 Workboard backend owns its database handle. Its worker accepts
+// store operations with positional args and has no connection.* commands.
+async function smokeWorkboard1212(root, moduleUrl, databasePath) {
+  const runtime = containedFile(root, join(root, "dist/plugin-sdk/database-engine-runtime.js"));
+  const { openEngineWorkerStore, runEngineStoreOperation } = await import(
+    pathToFileURL(runtime).href
+  );
+  const board = { id: "image-proof", name: "Image proof", createdAt: 1, updatedAt: 1 };
+  // An undefined engine input selects SQLite, independent of any operator configuration.
+  const input = undefined;
+  const check = async (write) => {
+    const store = await openEngineWorkerStore({ moduleUrl, databasePath, input }, input);
+    try {
+      const execute = async (type, args, writes) => {
+        const result = await runEngineStoreOperation(
+          store,
+          input,
+          writes,
+          (scope) => scope.execute({ type, input: { args } }),
+          undefined,
+          databasePath,
+        );
+        need(result?.ok === true, `Workboard native operation failed: ${type}`);
+        return result.value;
+      };
+      const lookup = () => execute("boards.lookup", [board.id], false);
+      if (write) {
+        need((await lookup()) === undefined, "Workboard probe board already exists");
+        await execute("boards.register", [board.id, { version: 1, board }], true);
+      }
+      const result = await lookup();
+      need(
+        result?.version === 1 &&
+          Object.entries(board).every(([key, value]) => result.board?.[key] === value),
+        "Workboard native write/read did not round trip",
+      );
+    } finally {
+      await store.close();
+    }
+  };
+  await check(true);
+  const database = lstatSync(databasePath);
+  need(database.isFile() && database.size > 0, "Workboard native database was not created");
+  await check(false);
+  return { worker: "sqlite", roundTrip: true, closed: true };
+}
+
 async function smokeWorkboardWorker(root, directory) {
-  const runtimePath = containedFile(root, join(root, "dist/plugin-sdk/sqlite-runtime.js"));
   const moduleUrl = pathToFileURL(
     containedFile(root, join(root, "dist/extensions/workboard/src/sqlite-store.worker.js")),
   );
-  const { openSqliteWorkerStore } = await import(pathToFileURL(runtimePath).href);
   const databasePath = join(directory, "workboard.sqlite");
+  if (json(join(root, "package.json")).version === "2026.12.12") {
+    return smokeWorkboard1212(root, moduleUrl, databasePath);
+  }
+  const runtimePath = containedFile(root, join(root, "dist/plugin-sdk/sqlite-runtime.js"));
+  const { openSqliteWorkerStore } = await import(pathToFileURL(runtimePath).href);
   const store = await openSqliteWorkerStore({ moduleUrl, databasePath, input: undefined });
   let connection;
   const execute = async (type, input) => {

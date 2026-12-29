@@ -96,6 +96,7 @@ export type GatewayClient = Pick<
     nodeInvokeStream?: GatewayNodeInvokeStream;
     agentRunTracking?: GatewayAgentRunTaskOwner;
     /** Host-captured requester lineage for opt-in plugin subagent completion delivery. */
+    managedFlowDispatch?: import("../../tasks/managed-task-flow-launch.js").ManagedDispatch;
     pluginSubagentRequester?: PluginSubagentRequesterContext;
     runtimeContextFragments?: RuntimeContextFragment[];
     /** Host-owned: deliver only authored output, never runtime error payloads. */

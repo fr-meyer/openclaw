@@ -169,6 +169,7 @@ const CLI_OWNER_METHODS = new Set([
   "workboard.cards.move",
   "workboard.cards.dispatch",
   "workboard.cards.dispatchWithOptions",
+  "workboard.cards.dispatchExact",
 ]);
 
 function sessionsBoardView(input: Record<string, unknown>): WorkboardSessionsBoardView | undefined {
@@ -383,16 +384,55 @@ export function registerWorkboardGatewayMethods(params: {
   };
   const dispatchCards = async (
     { params: requestParams, client, context, sessionMutationCommitGuard }: GatewayMethodContext,
-    options: { supportsMaxStarts: boolean; directCard?: boolean },
+    options: {
+      supportsMaxStarts: boolean;
+      supportsCardId?: boolean;
+      requireCardId?: boolean;
+      directCard?: boolean;
+    },
   ) => {
-    const cardId = options.directCard ? readId(requestParams) : undefined;
-    const { boardId, maxStarts: rawMaxStarts } = asRecord(requestParams);
+    const {
+      boardId,
+      cardId: rawCardId,
+      intentRunId: rawIntentRunId,
+      maxStarts: rawMaxStarts,
+    } = asRecord(requestParams);
+    if (!options.directCard && !options.supportsCardId && rawCardId !== undefined) {
+      throw new Error("cardId requires workboard.cards.dispatchWithOptions.");
+    }
+    let cardId = options.directCard ? readId(requestParams) : undefined;
+    if (!options.directCard && rawCardId !== undefined) {
+      if (typeof rawCardId !== "string" || !rawCardId.trim()) {
+        throw new Error("cardId must be a non-empty string.");
+      }
+      cardId = rawCardId.trim();
+    }
     if (!options.supportsMaxStarts && rawMaxStarts !== undefined) {
       throw new Error("maxStarts requires workboard.cards.dispatchWithOptions.");
     }
     const maxStarts = options.supportsMaxStarts
       ? readOptionalPositiveInteger(rawMaxStarts, "maxStarts")
       : undefined;
+    if (cardId && maxStarts !== undefined && maxStarts !== 1) {
+      throw new Error("maxStarts must be 1 when cardId is provided.");
+    }
+    if (rawIntentRunId !== undefined && (!options.supportsCardId || !cardId)) {
+      throw new Error("intentRunId requires one exact card through dispatchWithOptions.");
+    }
+    if (
+      rawIntentRunId !== undefined &&
+      (typeof rawIntentRunId !== "string" ||
+        rawIntentRunId.length !== 43 ||
+        !/^wb-[0-9a-f]{40}$/.test(rawIntentRunId))
+    ) {
+      throw new Error("intentRunId must be a wb-<40 lowercase hex> dispatch intent id.");
+    }
+    if (options.requireCardId && !cardId) {
+      throw new Error("Exact dispatch requires a cardId.");
+    }
+    if (cardId && boardId !== undefined && (typeof boardId !== "string" || !boardId.trim())) {
+      throw new Error("boardId must be a non-empty string.");
+    }
     const provider = options.directCard
       ? normalizeOptionalString(requestParams.provider)
       : undefined;
@@ -405,6 +445,8 @@ export function registerWorkboardGatewayMethods(params: {
         ...(cardId ? { cardId, maxStarts: 1 } : {}),
         boardId: typeof boardId === "string" ? boardId : undefined,
         ...(maxStarts !== undefined ? { maxStarts } : {}),
+        ...(cardId && !options.directCard ? { targetMode: "dispatch" } : {}),
+        ...(typeof rawIntentRunId === "string" ? { intentRunId: rawIntentRunId } : {}),
         ...(provider ? { provider } : {}),
         ...(model ? { model } : {}),
         materializeWorktree: true,
@@ -432,14 +474,21 @@ export function registerWorkboardGatewayMethods(params: {
         workspaceAccess: resolveGatewayWorkboardWorkspaceAccess({ context, client }),
       },
     });
-    if (cardId) {
+    if (options.directCard && cardId) {
       const started = result.started[0];
       if (!started?.card) {
         throw new Error(result.startFailures[0]?.error ?? "Workboard card did not start.");
       }
       return { ...started, card: redactClaimToken(started.card) };
     }
-    return redactDispatchResult(result);
+    return {
+      ...redactDispatchResult(result),
+      started: result.started.map((started) =>
+        started.card
+          ? Object.assign({}, started, { card: redactClaimToken(started.card) })
+          : started,
+      ),
+    };
   };
 
   register("workboard.cards.list", READ_SCOPE, async ({ params: input }) => {
@@ -539,7 +588,10 @@ export function registerWorkboardGatewayMethods(params: {
     dispatchCards(request, { supportsMaxStarts: false }),
   );
   register("workboard.cards.dispatchWithOptions", WRITE_SCOPE, (request) =>
-    dispatchCards(request, { supportsMaxStarts: true }),
+    dispatchCards(request, { supportsMaxStarts: true, supportsCardId: true }),
+  );
+  register("workboard.cards.dispatchExact", WRITE_SCOPE, (request) =>
+    dispatchCards(request, { supportsMaxStarts: true, supportsCardId: true, requireCardId: true }),
   );
   register("workboard.boards.list", READ_SCOPE, async () => ({
     boards: await presentWorkboardBoards(api.runtime.gateway, (await store.listBoards()).boards),

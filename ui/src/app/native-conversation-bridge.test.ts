@@ -208,6 +208,40 @@ describe("native conversation contract", () => {
     expect(f.messages).toHaveLength(count);
   });
 
+  it("counts resolved owners only and stops after the first excess sidebar fact", async () => {
+    const f = fixture(["session-facts-v1"]);
+    const draft = { hasComposerDraft: true, outboxAttentionCount: 0 };
+    const unresolved = { ...draft, sessionKey: "global" };
+    const rows = Array.from({ length: 64 }, (_, index) => ({
+      ...draft,
+      agentId: "work",
+      sessionKey: `agent:work:session-${index}`,
+    }));
+    const excess = { ...draft, agentId: "work", sessionKey: "agent:work:excess" };
+    const readTail = vi.fn(() => "work");
+    const tail = {
+      ...draft,
+      sessionKey: "agent:work:tail",
+      get agentId() {
+        return readTail();
+      },
+    };
+
+    f.bridge.publishSessionFacts([unresolved, ...rows]);
+    await flush();
+    f.bridge.publishSessionFacts([unresolved, ...rows, excess, tail]);
+    await flush();
+    f.bridge.publishSessionFacts([unresolved]);
+    await flush();
+
+    expect(f.messagesOf("session-facts")).toEqual([
+      { ...f.binding, type: "session-facts", revision: 1, sessions: rows },
+      { ...f.binding, type: "session-facts", revision: 2, sessions: null },
+      { ...f.binding, type: "session-facts", revision: 3, sessions: [] },
+    ]);
+    expect(readTail).not.toHaveBeenCalled();
+  });
+
   it("rejects unadvertised or hidden session action commands before navigation", async () => {
     const old = fixture();
     await old.send("open-session-actions", old.data);

@@ -66,6 +66,7 @@ import {
   prefersBuiltPluginArtifacts,
 } from "./plugin-runtime-artifact-selection.js";
 import { getPluginSetupModuleLoader } from "./plugin-setup-module.js";
+import { rollbackPluginConstruction } from "./registry-contributions.js";
 import type { createPluginRegistry, PluginRecord } from "./registry.js";
 import {
   clearActiveDegradedPlugin,
@@ -495,6 +496,19 @@ export function* loadRuntimePluginCandidate(params: {
   let modulePreparationMs = 0;
   let beforeRegister: number | undefined;
   let failed = false;
+  const rollbackFailure = (failures: unknown[]) => {
+    try {
+      rollbackPluginConstruction(params.registryBuilder, record);
+    } catch (rollbackError) {
+      failed = true;
+      failures.push(rollbackError);
+    }
+    if (failed) {
+      throw new AggregateError(failures, "Plugin registration and rollback failed", {
+        cause: failures[0],
+      });
+    }
+  };
   const beforeModuleLoad = performance.now();
   const artifactPreparationMs = beforeModuleLoad - beforeArtifactPreparation;
   const traceRun = <T>(run: () => T): T =>
@@ -572,6 +586,7 @@ export function* loadRuntimePluginCandidate(params: {
         seenIds: state.seenIds,
         logger: params.logger,
         pushPluginLoadError,
+        rollbackSetupFailure: (error) => rollbackFailure([error]),
       });
     if (instance ? instance.run(loadSetupCandidate) : loadSetupCandidate()) {
       return;
@@ -689,17 +704,30 @@ export function* loadRuntimePluginCandidate(params: {
     }
   } catch (error) {
     const failurePhase = beforeRegister === undefined ? "load" : "register";
-    let failure = error;
+    const failures: unknown[] = [error];
     try {
       params.options.prepareRegistrationFailureCleanup?.(registry, record);
     } catch (cleanupError) {
-      failure = new AggregateError(
-        [error, cleanupError],
-        `${formatErrorMessage(error)}; registration cleanup preparation failed: ${formatErrorMessage(cleanupError)}`,
-        { cause: error },
-      );
+      failures.push(cleanupError);
     }
-    params.registryBuilder.rollbackPluginGlobalSideEffects(record.id, record);
+    // A failed setup rollback still needs the host cleanup hook. Never repeat the rollback.
+    if (failed) {
+      if (failures.length > 1) {
+        throw new AggregateError(failures, "Plugin setup rollback and cleanup preparation failed", {
+          cause: error,
+        });
+      }
+      throw error;
+    }
+    rollbackFailure(failures);
+    const failure =
+      failures.length === 1
+        ? error
+        : new AggregateError(
+            failures,
+            `${formatErrorMessage(error)}; registration cleanup preparation failed: ${formatErrorMessage(failures[1])}`,
+            { cause: error },
+          );
     recordPluginError({
       logger: params.logger,
       registry,

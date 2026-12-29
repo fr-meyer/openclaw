@@ -17,7 +17,12 @@ export const updateRecoveryCleanupHandler = defineValidatedGatewayHandler(
     const result =
       "runId" in request.params
         ? await cleanupGatewayUpdateRecovery(request.params.runId, process.env, assertCurrent)
-        : await cleanupGatewayRecovery(request.params.dryRun === true, process.env, assertCurrent);
+        : await cleanupGatewayRecovery(
+            request.params.dryRun === true,
+            process.env,
+            assertCurrent,
+            "expectedSelection" in request.params ? request.params.expectedSelection : undefined,
+          );
     request.respond(true, result ?? null);
   },
   localStateOwnerChangedError,

@@ -107,6 +107,126 @@ export abstract class MemoryManagerEmbeddingCacheOps extends MemoryManagerSyncOp
     }
   }
 
+  // Compatible servers can change their native width without changing the request.
+  // The published width remains bound even after the last chunk is removed.
+  // A shadow rebuild can learn a new width, but must not write it to the serving
+  // cache or clear that identity on a conflict before a successful publication.
+  private checkPublishedEmbeddingWidth(
+    generation: MemorySemanticProviderGeneration,
+    vectors: Iterable<number[]>,
+    requirePublishedWidth = this.database === generation.database,
+  ): number | undefined {
+    const { database, provider, providerKey } = generation;
+    if (
+      provider.id !== "openai-compatible" ||
+      provider.dimensions !== undefined ||
+      database !== this.publishedDatabase ||
+      database.isShadow
+    ) {
+      return undefined;
+    }
+    const { meta } = database.facts;
+    if (
+      !meta?.vectorDims ||
+      meta.provider !== provider.id ||
+      meta.model !== provider.model ||
+      meta.providerKey !== providerKey
+    ) {
+      return undefined;
+    }
+    if (requirePublishedWidth) {
+      for (const vector of vectors) {
+        if (Array.isArray(vector) && vector.length > 0 && vector.length !== meta.vectorDims) {
+          throw new Error(
+            `Memory embedding width changed for the published index: expected ${meta.vectorDims} dimensions, got ${vector.length}. Verify the provider before rebuilding.`,
+          );
+        }
+      }
+    }
+    return meta.vectorDims;
+  }
+
+  // Retirement keeps cache rows whose bytes differ from a rebuilt index. A live
+  // width conflict may use an exact published row, but must never become a miss.
+  private async recoverPublishedEmbeddingHits(
+    generation: MemorySemanticProviderGeneration,
+    candidates: MemoryEmbeddingCacheCandidate[],
+    read: Map<string, number[]>,
+  ): Promise<void> {
+    const { database, provider, providerKey } = generation;
+    if (!read.size || !this.cache.enabled) {
+      return;
+    }
+    const dimensions = this.checkPublishedEmbeddingWidth(generation, []);
+    if (
+      dimensions === undefined ||
+      (generation.embeddingDimensions !== undefined &&
+        generation.embeddingDimensions !== dimensions)
+    ) {
+      return;
+    }
+    const stale = new Set<string>();
+    for (const [hash, vector] of read) {
+      if (vector.length > 0 && vector.length !== dimensions) {
+        stale.add(hash);
+      }
+    }
+    const { meta, serialized, revision } = database.facts;
+    if (
+      !stale.size ||
+      !serialized ||
+      !this.sources.has("memory") ||
+      this.resolveCurrentIndexIdentityState({ meta, provider }).status !== "valid"
+    ) {
+      return;
+    }
+    const chunks: Array<{ source: "memory"; path: string; hash: string }> = [];
+    const texts: Array<[string, string]> = [];
+    for (const { source, entry, chunk } of candidates) {
+      if (!stale.has(chunk.hash)) {
+        continue;
+      }
+      if (source !== "memory" || chunk.embeddingInput !== undefined) {
+        return;
+      }
+      chunks.push({ source, path: entry.path, hash: chunk.hash });
+      texts.push([chunk.hash, chunk.text]);
+    }
+    // One-to-one references only. A single matching path cannot prove other uses.
+    if (chunks.length !== stale.size) {
+      return;
+    }
+    const assertCurrent = () => {
+      if (
+        !database.isOpen ||
+        this.publishedDatabase !== database ||
+        this.syncProviderGeneration !== generation ||
+        database.facts.serialized !== serialized ||
+        database.facts.revision !== revision
+      ) {
+        throw new Error("Memory database changed during published embedding recovery");
+      }
+    };
+    const recovered = await database.read(
+      {
+        type: "cache.read",
+        input: {
+          providerIdentities: [{ provider: provider.id, model: provider.model, providerKey }],
+          hashes: [...stale],
+          cacheEnabled: false,
+          published: { chunks, dimensions, exact: { serialized, revision, texts } },
+        },
+      },
+      assertCurrent,
+    );
+    assertCurrent();
+    for (const [hash, vector] of recovered) {
+      if (stale.has(hash) && isValidMemoryEmbedding(vector, dimensions)) {
+        read.set(hash, vector);
+      }
+    }
+  }
+
   protected async collectCachedEmbeddings(
     candidates: MemoryEmbeddingCacheCandidate[],
     generation: MemorySemanticProviderGeneration,
@@ -168,6 +288,19 @@ export abstract class MemoryManagerEmbeddingCacheOps extends MemoryManagerSyncOp
           }
         },
       );
+      // A new SQLite shadow must not inherit a retired cache width before its
+      // first embedding. Keep a different width already learned by this rebuild.
+      const owner = this.database;
+      if (
+        owner === generation.database ||
+        (owner.isShadow &&
+          owner.supportsReindexSuspension &&
+          (generation.embeddingDimensions === undefined ||
+            generation.embeddingDimensions === meta?.vectorDims))
+      ) {
+        await this.recoverPublishedEmbeddingHits(generation, candidates, read);
+        this.checkPublishedEmbeddingWidth(generation, read.values(), true);
+      }
       // Cache hits and new batches must inhabit the same vector space during a sync.
       for (const [hash, embedding] of read) {
         if (isValidMemoryEmbedding(embedding, generation.embeddingDimensions)) {
@@ -263,6 +396,7 @@ export abstract class MemoryManagerEmbeddingCacheOps extends MemoryManagerSyncOp
     embeddings: number[][],
     generation: MemorySemanticProviderGeneration,
   ): Promise<void> {
+    const publishedWidth = this.checkPublishedEmbeddingWidth(generation, embeddings);
     if (candidates.length === 0 || !this.canWriteEmbeddingCache(generation)) {
       return;
     }
@@ -275,6 +409,7 @@ export abstract class MemoryManagerEmbeddingCacheOps extends MemoryManagerSyncOp
     ) {
       if (
         this.cache.enabled &&
+        publishedWidth === undefined &&
         generation.embeddingDimensions !== undefined &&
         embeddings.some(
           (embedding) =>
@@ -317,7 +452,7 @@ export abstract class MemoryManagerEmbeddingCacheOps extends MemoryManagerSyncOp
       );
     }
     generation.embeddingDimensions = dimensions;
-    if (!this.cache.enabled) {
+    if (!this.cache.enabled || (publishedWidth !== undefined && dimensions !== publishedWidth)) {
       return;
     }
     await withMemoryWorkspaceLock(this.workspaceDir, async () => {

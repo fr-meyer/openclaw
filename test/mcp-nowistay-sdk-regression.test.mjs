@@ -3,7 +3,11 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import test from "node:test";
 import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
-import { OpenClawStreamableHTTPClientTransport } from "../src/agents/mcp-http-transport.ts";
+import "../scripts/tsx.mjs";
+
+// The direct native runner lacks the dependency wrapper's TypeScript preload.
+const { OpenClawStreamableHTTPClientTransport } =
+  await import("../src/agents/mcp-http-transport.ts");
 
 const publishedSchema = JSON.parse(
   fs.readFileSync(

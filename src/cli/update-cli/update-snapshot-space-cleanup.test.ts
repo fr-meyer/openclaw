@@ -8,11 +8,16 @@ import { cleanupSessionStateForTest } from "../../test-utils/session-state-clean
 import { writeSucceededUpdateCopies } from "./update-recovery-copies.test-support.js";
 import { assessSnapshotCapacityOfferingCleanup } from "./update-snapshot-space-cleanup.js";
 
-const answer = vi.hoisted(() => ({ value: true as boolean, asked: [] as string[] }));
+const answer = vi.hoisted(() => ({
+  value: true as boolean,
+  asked: [] as string[],
+  beforeAnswer: undefined as (() => void) | undefined,
+}));
 vi.mock("@clack/prompts", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@clack/prompts")>()),
   confirm: async ({ message }: { message: string }) => {
     answer.asked.push(message);
+    answer.beforeAnswer?.();
     return answer.value;
   },
 }));
@@ -37,6 +42,7 @@ beforeEach(() => {
   closeOpenClawStateDatabaseForTest();
   answer.value = true;
   answer.asked = [];
+  answer.beforeAnswer = undefined;
 });
 
 afterEach(async () => {
@@ -97,6 +103,26 @@ it("removes retirable copies after an interactive yes and checks space again", a
   expect([superseded, latest].map(fs.existsSync)).toEqual([false, true]);
   expect(assess).toHaveBeenCalledTimes(2);
   expect(result.exitCode).toBe(0);
+});
+
+it("keeps both copies when the later one becomes eligible during the prompt", async () => {
+  terminal(true);
+  const assess = spaceCheck();
+  const printed: string[] = [];
+  answer.beforeAnswer = () => {
+    writeSucceededUpdateCopies(process.env.OPENCLAW_STATE_DIR!, [Date.UTC(2026, 9, 3)]);
+    closeOpenClawStateDatabaseForTest();
+  };
+  const result = await assessSnapshotCapacityOfferingCleanup(assess, {
+    print: (line) => printed.push(line),
+  });
+  expect(answer.asked).toHaveLength(1);
+  expect(printed).toContainEqual(expect.stringContaining(superseded));
+  expect(printed).not.toContainEqual(expect.stringContaining(latest));
+  expect(printed).toContainEqual(expect.stringContaining("Recovery selection changed"));
+  expect([superseded, latest].map(fs.existsSync)).toEqual([true, true]);
+  expect(assess).toHaveBeenCalledTimes(2);
+  expect(result.exitCode).toBe(1);
 });
 
 it("keeps every copy and the refusal when the user declines", async () => {

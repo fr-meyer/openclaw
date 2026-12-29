@@ -201,6 +201,7 @@ export async function registerPluginSubagentRunFromGateway(params: {
   workspaceDir: string;
   task: string;
   requester?: PluginSubagentRequesterContext;
+  managed?: import("../../tasks/managed-task-flow-launch.js").ManagedDispatch;
   pluginId?: string;
   gatewayContextResolver?: GatewayContextResolver;
   assertCurrent: () => SessionEntry | undefined;
@@ -210,8 +211,22 @@ export async function registerPluginSubagentRunFromGateway(params: {
   const { childSessionKey } = params;
   // A requester-bound run belongs to that requester. Without one, the woken session is
   // its own root: Stop on another session (main included) never reaches its work.
-  const independentWake = params.requester === undefined;
-  const requesterSessionKey = params.requester?.sessionKey ?? childSessionKey;
+  const managed = params.managed;
+  if (managed) {
+    managed.assertCurrent();
+    if (
+      managed.acceptedRunId ||
+      managed.claim.childSessionKey !== childSessionKey ||
+      params.requester ||
+      !params.pluginId ||
+      managed.claim.controllerId !== params.pluginId + "/v1"
+    ) {
+      throw new Error("Managed launch ownership changed");
+    }
+  }
+  const independentWake = params.requester === undefined && !managed;
+  const requesterSessionKey =
+    managed?.claim.ownerKey ?? params.requester?.sessionKey ?? childSessionKey;
   const {
     adoptPausedSubagentRunForFollowUp,
     adoptPausedSubagentRunIntoSuccessor,
@@ -235,6 +250,7 @@ export async function registerPluginSubagentRunFromGateway(params: {
   // a requester and therefore owns a separate delivery. Recheck after sibling
   // registration in case the pause publishes while admission is in flight.
   if (
+    !managed &&
     !params.requester &&
     (await adoptPausedSubagentRunForFollowUp({
       childSessionKey,
@@ -282,12 +298,21 @@ export async function registerPluginSubagentRunFromGateway(params: {
       gatewayContextResolver: params.gatewayContextResolver,
     },
     {
-      assertCurrent: params.assertCurrent,
+      managedFlowLaunch: managed?.claim,
+      assertCurrent: managed
+        ? () => {
+            params.assertCurrent();
+            managed.assertCurrent();
+          }
+        : params.assertCurrent,
       retainAdmission: params.retainAdmission,
       admissionSessionEffects,
     },
   );
-  if (!params.requester) {
+  if (managed) {
+    managed.acceptedRunId = params.runId;
+  }
+  if (!managed && !params.requester) {
     await adoptPausedSubagentRunIntoSuccessor({
       childSessionKey,
       childAgentId: params.childAgentId,

@@ -14,6 +14,7 @@ import {
   type OpenAsyncKeyedStoreOptions,
 } from "../plugin-state/plugin-state-store.js";
 import { createLazyRuntimeSurface } from "../shared/lazy-runtime.js";
+import { bindManagedTaskController } from "../tasks/managed-task-flow-service.js";
 import { getPluginInstance } from "./plugin-instance-scope.js";
 import { capturePluginStateOperationModuleSource } from "./plugin-state-operation-source.js";
 import { PluginTrustRefusalError } from "./plugin-trust.js";
@@ -220,9 +221,20 @@ export function createPluginRuntimeResolver(state: PluginRegistryState) {
     let scopedChannelRuntime:
       | { source: PluginRuntime["channel"]; value: PluginRuntime["channel"] }
       | undefined;
+    const service = registryParams.hostServices?.managedTasks;
+    const tasks =
+      service &&
+      registrationMode === "full" &&
+      record.enabled &&
+      registryParams.activateGlobalSideEffects !== false
+        ? bindManagedTaskController(service, record, assertRuntimeCurrent)
+        : undefined;
     const runtime = new Proxy(registryParams.runtime, {
       get(_target, prop, receiver) {
         const getRuntimeProperty = () => readRuntimeProperty(record, prop, receiver);
+        if (prop === "tasks") {
+          return tasks;
+        }
         if (prop === "capabilities") {
           const capabilities: PluginRuntime["capabilities"] = getRuntimeProperty();
           return record.contracts?.subagentProfiles?.length

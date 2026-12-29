@@ -1,5 +1,9 @@
 import { existsSync, lstatSync, realpathSync } from "node:fs";
 import path from "node:path";
+import {
+  dependencyNodeOwner,
+  dependencyNodeTarget,
+} from "../../test/helpers/dependency-node-suites.ts";
 import { pluginContractPatterns } from "../../test/vitest/vitest.contracts-paths.mjs";
 import { tuiPtyTestFiles } from "../../test/vitest/vitest.test-shards.mjs";
 import {
@@ -633,7 +637,9 @@ export function resolveChangedNodeTestTargets(
     ...new Set([
       ...targetPlan.targets,
       ...(aggressive
-        ? paths.filter((file) => isTestFileTarget(file) && isRoutableChangedTarget(file))
+        ? paths
+            .filter((file) => isTestFileTarget(file) && isRoutableChangedTarget(file))
+            .map(dependencyNodeTarget)
         : []),
       ...ownerOptIns,
       ...(aggressive
@@ -1328,8 +1334,20 @@ export function createChangedNodeTestShards(
     return fallback("invalid changed path");
   }
 
-  const selectedTargets =
+  const requested =
     options.selectedTestTargets ?? resolveChangedNodeTestTargets(changedPaths, options);
+  const requiresDependencyOwner = [...changedPaths, ...requested].some(
+    (file) => dependencyNodeTarget(file) === dependencyNodeOwner,
+  );
+  if (
+    requiresDependencyOwner &&
+    !lstatSync(path.join(cwd, dependencyNodeOwner), { throwIfNoEntry: false })?.isFile()
+  ) {
+    return fallback("missing dependency Node test owner");
+  }
+  const selectedTargets = requiresDependencyOwner
+    ? [...new Set([...requested.map(dependencyNodeTarget), dependencyNodeOwner])]
+    : requested;
   const livePaths = changedPaths.filter((file) => existsSync(path.join(cwd, file)));
   const policyTargets = new Set(resolvePolicyTestTargets(changedPaths, { cwd }));
   const resolvedTargetPlans = resolvePreciseChangedTargets(selectedTargets, cwd);

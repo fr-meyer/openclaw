@@ -5,6 +5,7 @@ import path from "node:path";
 import { z } from "zod";
 import type { BackupSqliteSnapshotFact } from "../../commands/backup-resource-inventory.js";
 import { projectLegacyConfigForUpdateAdmission } from "../../commands/doctor-automatic-heartbeat-repair.js";
+import { assertNoLegacyDoctorBackupReuse } from "../../commands/doctor-backup-reuse-guard.js";
 import { prepareDoctorDatabasePreflight } from "../../commands/doctor-database-preflight.js";
 import {
   assertConfigFileWritePathSnapshot,
@@ -158,6 +159,7 @@ export async function updateMigrateCommand(
   backupRoot: string,
   options: { fullIntegrityCheck?: boolean } = {},
 ): Promise<void> {
+  assertNoLegacyDoctorBackupReuse();
   const startedAtMs = Date.now();
   const measure = <T>(phase: string, run: () => T | Promise<T>) =>
     withDoctorProgress(

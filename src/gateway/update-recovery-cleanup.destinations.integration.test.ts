@@ -108,6 +108,20 @@ it.each(["write", "replace"] as const)(
           const owner = captureGatewayStateOwner(resolveOpenClawStateSqlitePath());
           expect(owner?.ownerId).toBeTruthy();
           const configBefore = fs.readFileSync(fixture.store.configPath);
+          if (change === "write") {
+            const before = fs.readFileSync(fixture.manifestPath);
+            const refused = await client.request<RecoveryCleanupReport>("update.recovery.cleanup", {
+              dryRun: false,
+              expectedOwnerId: owner!.ownerId,
+              expectedSelection: "0".repeat(64),
+            });
+            expect(refused.status).toBe("refused");
+            expect(refused.totals.removedFiles).toBe(0);
+            expect(fs.readFileSync(fixture.manifestPath)).toEqual(before);
+            for (const [file, bytes] of originals) {
+              expect(fs.readFileSync(file)).toEqual(bytes);
+            }
+          }
           observation.beforeAdmission = () => {
             const claimed = readSessionSqliteMigrationManifest(
               fixture.manifestPath,
