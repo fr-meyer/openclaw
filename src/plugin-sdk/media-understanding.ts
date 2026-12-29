@@ -46,5 +46,5 @@ export { transcribeOpenAiCompatibleAudio } from "../media-understanding/openai-c
 export async function validateImageBuffer(buffer: Buffer, signal?: AbortSignal): Promise<void> {
   signal?.throwIfAborted();
   const images = await import("../media/image-ops.js");
-  return images.validateImageBuffer(buffer, signal);
+  return images.validateRasterBuffer(buffer, signal);
 }

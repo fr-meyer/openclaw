@@ -776,13 +776,16 @@ it("honors explicit local extraction with an otherwise native PDF provider", asy
   });
 });
 
-it("defers a missing Mistral analysis primary until execution, including a local override", async () => {
-  const { loadSpy } = await stubPdfToolInfra();
-  const pdf = tool({ config: { agents: { defaults: { pdfExtractionModel: OCR } } } });
-  for (const mode of ["auto", "local"]) {
-    await expect(pdf.execute("pdf", { pdf: "/tmp/doc.pdf", extraction: mode })).rejects.toThrow(
-      "explicit agents.defaults.pdfModel.primary",
-    );
-  }
-  expect(loadSpy).not.toHaveBeenCalled();
-});
+it.each([OCR, "example/document-reader"])(
+  "defers a missing analysis primary for %s until execution, including a local override",
+  async (pdfExtractionModel) => {
+    const { loadSpy } = await stubPdfToolInfra();
+    const pdf = tool({ config: { agents: { defaults: { pdfExtractionModel } } } });
+    for (const mode of ["auto", "local"]) {
+      await expect(pdf.execute("pdf", { pdf: "/tmp/doc.pdf", extraction: mode })).rejects.toThrow(
+        "explicit agents.defaults.pdfModel.primary",
+      );
+    }
+    expect(loadSpy).not.toHaveBeenCalled();
+  },
+);

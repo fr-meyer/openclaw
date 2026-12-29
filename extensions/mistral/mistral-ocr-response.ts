@@ -1,6 +1,8 @@
 // Private Mistral OCR response translation and validation.
 import { canonicalizeBase64 } from "openclaw/plugin-sdk/blob-runtime";
 import type { DocumentTextExtractionResult } from "openclaw/plugin-sdk/media-understanding";
+import { asFiniteNumberInRange, asSafeIntegerInRange } from "openclaw/plugin-sdk/number-runtime";
+import { isRecord } from "openclaw/plugin-sdk/string-coerce-runtime";
 
 type DocumentTextExtractionPage = DocumentTextExtractionResult["pages"][number];
 type DocumentTextExtractionBlock = NonNullable<DocumentTextExtractionPage["blocks"]>[number];
@@ -48,37 +50,19 @@ type MistralOcrBlock = {
   confidence_scores?: unknown;
 };
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
-}
-
-function asFiniteNumber(value: unknown): number | undefined {
-  return typeof value === "number" && Number.isFinite(value) ? value : undefined;
-}
-
 function asConfidenceNumber(value: unknown): number | undefined {
-  const parsed = asFiniteNumber(value);
-  return parsed !== undefined && parsed >= 0 && parsed <= 1 ? parsed : undefined;
-}
-
-function asSafeInteger(value: unknown): number | undefined {
-  return typeof value === "number" && Number.isSafeInteger(value) ? value : undefined;
-}
-
-function asNonNegativeInteger(value: unknown): number | undefined {
-  const parsed = asSafeInteger(value);
-  return parsed !== undefined && parsed >= 0 ? parsed : undefined;
+  return asFiniteNumberInRange(value, { min: 0, max: 1 });
 }
 
 function parseNullableInteger(value: unknown): number | null | typeof INVALID {
   if (value === null) {
     return null;
   }
-  return asSafeInteger(value) ?? INVALID;
+  return asSafeIntegerInRange(value, {}) ?? INVALID;
 }
 
 function parseOptionalInteger(value: unknown): number | undefined | typeof INVALID {
-  return value === undefined ? undefined : (asSafeInteger(value) ?? INVALID);
+  return value === undefined ? undefined : (asSafeIntegerInRange(value, {}) ?? INVALID);
 }
 
 function parseOptionalNullableString(value: unknown): string | null | undefined | typeof INVALID {
@@ -90,7 +74,7 @@ function parseConfidenceScore(value: unknown): DocumentTextExtractionConfidenceS
     return null;
   }
   const confidence = asConfidenceNumber(value.confidence);
-  const startIndex = asNonNegativeInteger(value.start_index);
+  const startIndex = asSafeIntegerInRange(value.start_index, { min: 0 });
   if (
     typeof value.text !== "string" ||
     !value.text.trim() ||
@@ -360,9 +344,9 @@ function parsePageDimensions(
   if (!isRecord(value)) {
     return INVALID;
   }
-  const dpi = asSafeInteger(value.dpi);
-  const height = asSafeInteger(value.height);
-  const width = asSafeInteger(value.width);
+  const dpi = asSafeIntegerInRange(value.dpi, {});
+  const height = asSafeIntegerInRange(value.height, {});
+  const width = asSafeIntegerInRange(value.width, {});
   return dpi === undefined ||
     dpi <= 0 ||
     height === undefined ||
@@ -415,7 +399,7 @@ export async function parseMistralOcrResponse(
       throw new Error(`Mistral OCR returned an invalid page at position ${position}`);
     }
     const page = raw;
-    const index = asSafeInteger(page.index);
+    const index = asSafeIntegerInRange(page.index, {});
     const dimensions = parsePageDimensions(page.dimensions);
     const confidenceScores = parsePageConfidenceScores(page.confidence_scores);
     const header = parseOptionalNullableString(page.header);
@@ -549,13 +533,13 @@ export async function parseMistralOcrResponse(
     throw new Error("Mistral OCR response contained invalid document annotation");
   }
   const usageInfo = isRecord(payload.usage_info) ? payload.usage_info : undefined;
-  const pagesProcessed = asSafeInteger(usageInfo?.pages_processed);
+  const pagesProcessed = asSafeIntegerInRange(usageInfo?.pages_processed, {});
   const documentSizeBytes =
     usageInfo?.doc_size_bytes === undefined
       ? undefined
       : usageInfo.doc_size_bytes === null
         ? null
-        : asSafeInteger(usageInfo.doc_size_bytes);
+        : asSafeIntegerInRange(usageInfo.doc_size_bytes, {});
   if (
     pagesProcessed === undefined ||
     pagesProcessed < 0 ||

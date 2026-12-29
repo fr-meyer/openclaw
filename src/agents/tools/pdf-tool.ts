@@ -60,9 +60,9 @@ import {
 } from "./model-config.helpers.js";
 import { anthropicAnalyzePdf, geminiAnalyzePdf } from "./pdf-native-providers.js";
 import {
-  assertMistralPdfAnalysisPrimary,
-  resolveMistralPdfAnalysisCandidates,
-  assertMistralPdfAnalysisModel,
+  assertDirectPdfAnalysisPrimary,
+  resolveDirectPdfAnalysisCandidates,
+  assertDirectPdfAnalysisModel,
 } from "./pdf-tool.analysis-policy.js";
 import { extractPdfBatch } from "./pdf-tool.batch.js";
 import { resolvePdfExtractionRoute } from "./pdf-tool.extract.js";
@@ -189,13 +189,10 @@ export function createPdfTool(options?: {
     const maxBytes = Math.floor((maxBytesMb ?? configuredMaxBytesMb) * 1024 * 1024);
 
     const configuredRoute = resolvePdfExtractionRoute({ args: {}, config });
-    const configuredMistral =
-      configuredRoute.kind === "provider" && configuredRoute.provider === "mistral";
     const route = resolvePdfExtractionRoute({ args: record, config });
-    const requireDirectAnalysis =
-      configuredMistral || (route.kind === "provider" && route.provider === "mistral");
+    const requireDirectAnalysis = configuredRoute.kind === "provider" || route.kind === "provider";
     if (requireDirectAnalysis) {
-      assertMistralPdfAnalysisPrimary(config);
+      assertDirectPdfAnalysisPrimary(config);
     }
     const extractionSelection =
       route.kind === "provider"
@@ -392,7 +389,7 @@ export function createPdfTool(options?: {
         committedPdfModelConfig,
       );
       if (requireDirectAnalysis) {
-        const candidates = resolveMistralPdfAnalysisCandidates({
+        const candidates = resolveDirectPdfAnalysisCandidates({
           cfg: effectiveCfg ?? preparedRuntime.config,
           modelOverride,
           manifestPlugins: preparedRuntime.metadataSnapshot,
@@ -423,7 +420,7 @@ export function createPdfTool(options?: {
                 `Unknown PDF analysis model: ${candidate.provider}/${candidate.model}`,
             );
           }
-          assertMistralPdfAnalysisModel({
+          assertDirectPdfAnalysisModel({
             candidate,
             model: resolved.model,
             request: getModelProviderRequestTransport(resolved.model),
@@ -454,7 +451,7 @@ export function createPdfTool(options?: {
             const resolved = await resolveModelAsync(...args);
             if (resolved.model) {
               if (requireDirectAnalysis) {
-                assertMistralPdfAnalysisModel({
+                assertDirectPdfAnalysisModel({
                   candidate: { provider, model: modelId },
                   model: resolved.model,
                   request: getModelProviderRequestTransport(resolved.model),
@@ -568,7 +565,7 @@ export function createPdfTool(options?: {
           }
 
           if (requireDirectAnalysis) {
-            assertMistralPdfAnalysisModel({
+            assertDirectPdfAnalysisModel({
               candidate: { provider, model: modelId },
               model,
               request: getModelProviderRequestTransport(model),
@@ -593,17 +590,12 @@ export function createPdfTool(options?: {
           const hasImages = extractions.some((e) => e.images.length > 0);
           if (hasImages && !model.input?.includes("image")) {
             if (requireDirectAnalysis) {
-              assertMistralPdfAnalysisModel({
+              assertDirectPdfAnalysisModel({
                 candidate: { provider, model: modelId },
                 model,
                 request: getModelProviderRequestTransport(model),
                 requiresImages: true,
               });
-            }
-            if (route.kind === "provider") {
-              throw new ToolInputError(
-                `PDF OCR contains images; ${provider}/${modelId} must declare image input to preserve visual analysis.`,
-              );
             }
             const hasText = extractions.some((e) => e.text.trim().length > 0);
             if (!hasText) {

@@ -2,9 +2,9 @@ import { describe, expect, it } from "vitest";
 import type { OpenClawConfig } from "../../config/types.openclaw.js";
 import { resolveImageFallbackCandidates } from "../model-fallback-candidates.js";
 import {
-  assertMistralPdfAnalysisCandidates,
-  assertMistralPdfAnalysisModel,
-  assertMistralPdfAnalysisPrimary,
+  assertDirectPdfAnalysisCandidates,
+  assertDirectPdfAnalysisModel,
+  assertDirectPdfAnalysisPrimary,
 } from "./pdf-tool.analysis-policy.js";
 
 const directCandidate = { provider: "mistral", model: "mistral-medium-3-5" };
@@ -16,7 +16,7 @@ const directModel = {
   input: ["text", "image"],
 };
 
-describe("Mistral PDF analysis admission", () => {
+describe("Direct PDF analysis admission", () => {
   it.each([
     undefined,
     {},
@@ -27,7 +27,7 @@ describe("Mistral PDF analysis admission", () => {
   ] satisfies Array<OpenClawConfig | undefined>)(
     "requires an explicit PDF primary instead of inherited selection: %j",
     (config) => {
-      expect(() => assertMistralPdfAnalysisPrimary(config)).toThrow(
+      expect(() => assertDirectPdfAnalysisPrimary(config)).toThrow(
         "explicit agents.defaults.pdfModel.primary",
       );
     },
@@ -37,7 +37,7 @@ describe("Mistral PDF analysis admission", () => {
     "accepts an explicit PDF selection: %j",
     (pdfModel) => {
       expect(() =>
-        assertMistralPdfAnalysisPrimary({ agents: { defaults: { pdfModel } } }),
+        assertDirectPdfAnalysisPrimary({ agents: { defaults: { pdfModel } } }),
       ).not.toThrow();
     },
   );
@@ -46,6 +46,8 @@ describe("Mistral PDF analysis admission", () => {
     [
       [],
       [{ provider: "google", model: "gemini-flash-lite-latest" }],
+      [{ provider: "constructor", model: "gpt-5.4-mini" }],
+      [{ provider: "__proto__", model: "gpt-5.4-mini" }],
       [directCandidate, { provider: "google-vertex", model: "gemini-flash-latest" }],
       [{ provider: "litellm", model: "mistral-medium-3.5" }],
       [{ provider: "openai", model: "mistral-medium-3-5" }],
@@ -55,7 +57,7 @@ describe("Mistral PDF analysis admission", () => {
       [{ provider: "openai", model: "gpt-image-2" }],
     ].map((candidates) => ({ candidates })),
   )("rejects unverified routes anywhere in the chain: %j", ({ candidates }) => {
-    expect(() => assertMistralPdfAnalysisCandidates(candidates)).toThrow("unknown proxy routing");
+    expect(() => assertDirectPdfAnalysisCandidates(candidates)).toThrow("unknown proxy routing");
   });
 
   it.each([
@@ -83,17 +85,17 @@ describe("Mistral PDF analysis admission", () => {
       });
       if (allowed) {
         expect(candidates).toEqual([expect.objectContaining(directCandidate)]);
-        expect(() => assertMistralPdfAnalysisCandidates(candidates)).not.toThrow();
+        expect(() => assertDirectPdfAnalysisCandidates(candidates)).not.toThrow();
       } else {
         expect(candidates.some((candidate) => candidate.provider === "google")).toBe(true);
-        expect(() => assertMistralPdfAnalysisCandidates(candidates)).toThrow("Google routes");
+        expect(() => assertDirectPdfAnalysisCandidates(candidates)).toThrow("Google routes");
       }
     },
   );
 
   it("admits the exact direct route with image input", () => {
     expect(() =>
-      assertMistralPdfAnalysisModel({
+      assertDirectPdfAnalysisModel({
         candidate: directCandidate,
         model: directModel,
         requiresImages: true,
@@ -122,9 +124,9 @@ describe("Mistral PDF analysis admission", () => {
     },
   ])("preserves independent direct analysis providers: %j", (model) => {
     const candidate = { provider: model.provider, model: model.id };
-    expect(() => assertMistralPdfAnalysisCandidates([directCandidate, candidate])).not.toThrow();
+    expect(() => assertDirectPdfAnalysisCandidates([directCandidate, candidate])).not.toThrow();
     expect(() =>
-      assertMistralPdfAnalysisModel({ candidate, model: { ...model, input: ["text", "image"] } }),
+      assertDirectPdfAnalysisModel({ candidate, model: { ...model, input: ["text", "image"] } }),
     ).not.toThrow();
   });
 
@@ -146,7 +148,7 @@ describe("Mistral PDF analysis admission", () => {
     { baseUrl: "https://api.mistral.ai/other" },
   ])("rejects resolved identity, API, or endpoint substitution: %j", (changes) => {
     expect(() =>
-      assertMistralPdfAnalysisModel({
+      assertDirectPdfAnalysisModel({
         candidate: directCandidate,
         model: { ...directModel, ...changes },
       }),
@@ -159,13 +161,13 @@ describe("Mistral PDF analysis admission", () => {
     { tls: { insecureSkipVerify: true } },
   ])("rejects unverified transport overrides: %j", (request) => {
     expect(() =>
-      assertMistralPdfAnalysisModel({ candidate: directCandidate, model: directModel, request }),
+      assertDirectPdfAnalysisModel({ candidate: directCandidate, model: directModel, request }),
     ).toThrow("unknown proxy routing");
   });
 
   it("refuses to discard image evidence when model metadata is text-only", () => {
     expect(() =>
-      assertMistralPdfAnalysisModel({
+      assertDirectPdfAnalysisModel({
         candidate: directCandidate,
         model: { ...directModel, input: ["text"] },
         requiresImages: true,

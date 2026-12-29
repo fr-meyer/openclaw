@@ -102,7 +102,7 @@ export async function getImageMetadata(buffer: Buffer): Promise<ImageMetadata | 
 }
 
 /** Fully decodes bounded raster input without altering the caller's original bytes. */
-export async function validateImageBuffer(buffer: Buffer, signal?: AbortSignal): Promise<void> {
+export async function validateRasterBuffer(buffer: Buffer, signal?: AbortSignal): Promise<void> {
   signal?.throwIfAborted();
   await createImageProcessor().encode(buffer, {
     format: "png",

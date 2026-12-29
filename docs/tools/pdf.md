@@ -110,7 +110,7 @@ This example opts into Mistral OCR and specifies a separate vision model:
 
 - Set `extractionModel` on one call or `agents.defaults.pdfExtractionModel` for a default. Explicit extraction runs before the native PDF path.
 - The Mistral plugin uses the direct OCR endpoint with the pinned model above. It accepts files of up to 50,000,000 bytes and 1,000 pages. The tool's own size limit still applies.
-- Set an explicit `pdfModel` with a direct Mistral, OpenAI or Anthropic route. The same rule applies to analysis fallbacks and overrides. If you configure Mistral OCR as the default and select `extraction: "local"` for one call, the analysis restrictions still apply.
+- For provider extraction, set an explicit `pdfModel` with a direct Mistral, OpenAI or Anthropic route. The same rule applies to analysis fallbacks and overrides. If you configure an OCR provider as the default and select `extraction: "local"` for one call, the analysis restrictions still apply.
 - Password-protected files and invalid page selections fail before upload. Explicit OCR errors stop the request. OpenClaw does not silently switch to local extraction or a different PDF provider.
 - Inspect the original page for incomplete equations and the images for chart values. A high OCR confidence score cannot guarantee correct transcription.
 
@@ -137,7 +137,7 @@ Details:
 - Encrypted PDFs open with the top-level `password` parameter.
 - If the model has no image input and there is no extractable text, the tool errors.
 - If image rendering fails, OpenClaw drops the images and continues with the extracted text.
-- For ordinary local extraction, a text-only model receives just the text. If Mistral OCR is configured, analysis requires a vision model whenever extraction produces images, even with a local override.
+- For ordinary local extraction, a text-only model receives just the text. When an OCR provider is configured, analysis requires a vision model whenever extraction produces images, even with a local override.
 - If page, text, or image limits make extraction partial, OpenClaw includes a short partial-document notice in the analysis context and tool result.
 
 ## Config
