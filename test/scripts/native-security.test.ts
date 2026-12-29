@@ -1,5 +1,3 @@
-import { execFileSync } from "node:child_process";
-import { existsSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { expect, it } from "vitest";
 import { nativeSecurityIntegrationStatus } from "../../scripts/fork-release/native_security.mjs";
@@ -71,22 +69,6 @@ if (!catalog.interfaceComplete) {
     const maintained = new Set<string>(dependencyNodeSuites);
     const testFiles = listNativeSecurityTests(root).filter((name) => !maintained.has(name));
     expect(testFiles).toEqual([a2ui]);
-    const fixture = new URL(
-      "../../node_modules/.openclaw-test-fixtures/a2ui-10.5",
-      import.meta.url,
-    );
-    if (process.env.CI === "true" && !existsSync(fixture)) {
-      execFileSync("python3", ["-ISB", "test/fixtures/a2ui-10.5/prepare.py"], {
-        cwd: root,
-        timeout: 60_000,
-        env: {
-          PATH: process.env.PATH,
-          SystemRoot: process.env.SystemRoot,
-          GIT_CONFIG_NOSYSTEM: "1",
-          GIT_CONFIG_GLOBAL: process.platform === "win32" ? "NUL" : "/dev/null",
-        },
-      });
-    }
     const result = runNativeTests({ sourceRoot: root, testFiles });
     expect(result.testFiles).toEqual(testFiles);
     expect(result.status, result.error ?? result.signal ?? "native suite failed").toBe(0);
