@@ -516,6 +516,52 @@ describe("gateway run option collisions", () => {
 
   registerGatewayRunCleanupReceiptTests({ runGatewayCli, runGatewayLoop });
 
+  it("forwards only the in-process publisher owner through the configured boot loop", async () => {
+    const { runGatewayCommand } = await import("./run.js");
+    const owner = vi.fn(() => {
+      throw new Error("Only Gateway startup can ask for authority");
+    });
+    const config = localConfig();
+    configState.cfg = config;
+    configState.snapshot = configSnapshot(config);
+    await runGatewayCommand({}, {}, owner);
+    expect(gatewayStartOptions().managedTaskPublisher).toBe(owner);
+    expect(owner).not.toHaveBeenCalled();
+  });
+
+  it("does not collect publisher authority from command data", async () => {
+    const { runGatewayCommand } = await import("./run.js");
+    const options = { allowUnconfigured: true, managedTaskPublisher: vi.fn() };
+    await runGatewayCommand(options);
+    expect(gatewayStartOptions().managedTaskPublisher).toBeUndefined();
+    expect(options.managedTaskPublisher).not.toHaveBeenCalled();
+  });
+
+  it("refuses a deployment owner on an inherited dev profile", async () => {
+    const { runGatewayCommand } = await import("./run.js");
+    const owner = vi.fn(() => {
+      throw new Error("unexpected owner");
+    });
+    await withEnvAsync({ OPENCLAW_PROFILE: "Dev" }, async () => {
+      await expect(runGatewayCommand({}, {}, owner)).rejects.toThrow(/configured, non-canary/);
+    });
+    expect(startGatewayServer).not.toHaveBeenCalled();
+    expect(owner).not.toHaveBeenCalled();
+  });
+
+  it.each([{ updateCanary: true }, { allowUnconfigured: true }, { dev: true }, { reset: true }])(
+    "refuses a deployment owner during an unqualified start %j",
+    async (options) => {
+      const { runGatewayCommand } = await import("./run.js");
+      const owner = vi.fn(() => {
+        throw new Error("unexpected owner");
+      });
+      await expect(runGatewayCommand(options, {}, owner)).rejects.toThrow(/configured, non-canary/);
+      expect(startGatewayServer).not.toHaveBeenCalled();
+      expect(owner).not.toHaveBeenCalled();
+    },
+  );
+
   it("allows ambient channel triggers with the deprecated alias", async () => {
     await runUnconfigured("--dev-ambient-channels");
 

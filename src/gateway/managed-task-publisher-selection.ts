@@ -23,14 +23,23 @@ import {
   continuationPluginId as id,
   continuationRuntimeDigest,
 } from "../tasks/managed-task-continuations.js";
+import {
+  attachManagedTaskWebhook,
+  type ManagedTaskWebhookTransport,
+} from "../tasks/managed-task-flow-ingress.js";
 import type { ManagedTaskService } from "../tasks/managed-task-flow-service.js";
+import { createManagedTaskFlowExecute } from "../tasks/managed-task-flow-transport.js";
 import { createGatewayManagedTaskContinuations } from "./managed-task-continuations.js";
 import { createGatewayManagedTaskService } from "./managed-task-service.js";
 
 type Scheduling = Parameters<typeof createGatewayManagedTaskContinuations>[0];
 type Admission = NonNullable<ReturnType<Scheduling["verifyPackage"]>>;
 type TaskGrant = NonNullable<ReturnType<Parameters<typeof createGatewayManagedTaskService>[0]>>;
-type Authorization = TaskGrant & Pick<Admission, "owner">;
+type Authorization = TaskGrant &
+  Pick<Admission, "owner"> & {
+    /** Optional authenticated transport. Neither the plugin nor configuration can install it. */
+    webhook?: ManagedTaskWebhookTransport;
+  };
 type Options = Omit<Scheduling, "verifyPackage"> & {
   /** Canonical filesystem root of the admitted immutable image, "/" on the Gateway. */
   imageRoot: string;
@@ -205,9 +214,12 @@ function published(options: Options, record: PluginRecord, image: Image, incarna
   );
   const config = grant.config;
   const context = grant.context;
+  const webhook = grant.webhook;
   function assertCurrent() {
     current();
-    check(grant && grant.config === config && grant.context === context);
+    check(
+      grant && grant.config === config && grant.context === context && grant.webhook === webhook,
+    );
     grant.assertCurrent();
     context.admission.assertCurrent();
     const entry = config.plugins?.entries?.[id];
@@ -310,10 +322,15 @@ export function createVerifiedManagedTaskPublisher(options: Options) {
       };
     },
   });
+  let webhook: ReturnType<typeof attachManagedTaskWebhook> | undefined;
   const stop = async () => {
     closed = true;
     active = undefined;
-    await managedContinuations.stop();
+    try {
+      await webhook?.stop();
+    } finally {
+      await managedContinuations.stop();
+    }
   };
   return {
     hostServices: { managedTasks, managedContinuations },
@@ -328,6 +345,19 @@ export function createVerifiedManagedTaskPublisher(options: Options) {
       } catch (error) {
         await stop();
         throw error;
+      }
+    },
+    releaseWebhook() {
+      check(started);
+      const grant = current();
+      if (grant.webhook && !webhook) {
+        webhook = attachManagedTaskWebhook(
+          grant.webhook,
+          createManagedTaskFlowExecute(grant.context),
+          () => {
+            current();
+          },
+        );
       }
     },
     /** Run at image-owner verification boundaries. A mismatch permanently revokes this selection. */

@@ -1,4 +1,5 @@
 import { getRuntimeConfig } from "../../../config/config.js";
+import { matchesSessionCompletionOwner } from "../../../config/sessions/session-completion-owner.js";
 import { isSessionDeliveryGenerationRevokedError } from "../../../config/sessions/session-delivery-generation.js";
 import { isAgentEventLifecycleGenerationCurrent } from "../../../infra/agent-events.js";
 import { getAgentRunContext } from "../../../infra/agent-run-registry.js";
@@ -393,9 +394,7 @@ async function confirmProvisionalSubagentKill(
             conflictingOwner: Boolean(
               session &&
               (resolveSubagentChildAuthority(entry, session).status !== "verified" ||
-                (session.lastRunId &&
-                  session.lastRunId !== entry.runId &&
-                  !(entry.collect === true && session.lastRunId === entry.swarmRunId))),
+                !matchesSessionCompletionOwner(session, entry)),
             ),
           }),
         );

@@ -8,12 +8,21 @@ import {
   loadSubagentRegistryFromSqlite,
 } from "../agents/subagents/registry/subagent-registry-state.fixture.test-support.js";
 import type { SubagentRunRecord } from "../agents/subagents/registry/subagent-registry.types.js";
+import {
+  captureManagedWebhookRun,
+  matchesManagedAssignment,
+  matchesManagedKillTarget,
+  matchesManagedRunReceipt,
+  selectManagedNativeTask,
+  selectManagedRegistration,
+} from "../config/sessions/managed-task-run-custody.js";
 import type { PluginRecord } from "../plugins/registry-types.js";
 import {
   closeOpenClawStateDatabaseAsync,
   openOpenClawStateDatabase,
 } from "../state/openclaw-state-db.js";
 import { captureOpenClawStateWorkerContext } from "../state/openclaw-state-worker-context.js";
+import type { ManagedTaskJson } from "./managed-task-flow-contract.js";
 import type { ManagedFlowNativeKillClaim } from "./managed-task-flow-kill-claim.worker.js";
 import { takeManagedDispatch } from "./managed-task-flow-launch.js";
 import { bindManagedTaskController } from "./managed-task-flow-service.js";
@@ -97,7 +106,7 @@ function open() {
   };
 }
 
-async function registerWorker() {
+async function registerWorker(state: ManagedTaskJson = initial) {
   const { flows, runs, rows, context, db } = open();
   const created = await flows.createManaged({ controllerId, goal: "review" });
   const capacitySnapshot = await flows.capacitySnapshot({ ownerSessionKeys: [ownerKey] });
@@ -107,7 +116,7 @@ async function registerWorker() {
     expectedRevision: 0,
     status: "running",
     capacitySnapshot,
-    stateJson: initial,
+    stateJson: state,
   });
   expect(reserved.applied).toBe(true);
   const other = open();
@@ -168,7 +177,7 @@ async function registerWorker() {
     );
   await expect(register(0)).rejects.toThrow();
   expect(rows.size).toBe(0);
-  expect(await flows.get(flowId)).toMatchObject({ revision: 1, stateJson: initial });
+  expect(await flows.get(flowId)).toMatchObject({ revision: 1, stateJson: state });
   expect(await runs.get(runId)).toBeUndefined();
   await register(1);
   const activeWorker = { sessionKey: childSessionKey, runId, taskId: runId, nativeGeneration: 7 };
@@ -183,6 +192,26 @@ async function registerWorker() {
   });
   return { flows, runs, rows, context, db, dispatch, row, activeWorker, flowId };
 }
+
+it.each([
+  { label: "array instead of worker", state: { ...initial, activeWorker: [initial.activeWorker] } },
+  { label: "non-record launch outcome", state: { ...initial, launchOutcome: "unknown" } },
+])(
+  "rejects a malformed native reservation without registering a run ($label)",
+  async ({ state }) => {
+    await expect(registerWorker(state)).rejects.toThrow(/no longer owns the prelaunch window/);
+    const { flows, runs } = open();
+    try {
+      expect(await flows.list()).toMatchObject([
+        { revision: 1, status: "running", stateJson: state },
+      ]);
+      expect(await runs.get(runId)).toBeUndefined();
+      expect(loadSubagentRegistryFromSqlite().has(runId)).toBe(false);
+    } finally {
+      await Promise.all([flows.close(), runs.close()]);
+    }
+  },
+);
 
 it("retains the native task through an interrupted publisher attachment and a PR retarget", async () => {
   const { flows, runs, activeWorker, flowId } = await registerWorker();
@@ -292,4 +321,50 @@ it("commits the generation with the registered worker, rejects stale cancellatio
   expect(await reopened.runs.get(runId)).toMatchObject({ generation: 7 });
   await reopened.runs.close();
   await reopened.flows.close();
+});
+
+it("requires a complete native attempt and rejects ambiguous postimages", () => {
+  const claim = { ownerKey, childSessionKey, runId, taskId: "native-task", generation: 7 };
+  expect(matchesManagedKillTarget(claim, { ...claim })).toBe(true);
+  for (const wrong of [
+    { ownerKey: "agent:other:publisher" },
+    { childSessionKey: ownerKey },
+    { runId: "other" },
+    { taskId: runId },
+    { generation: 8 },
+    { generation: undefined },
+    { taskId: undefined },
+  ]) {
+    expect(matchesManagedKillTarget(claim, { ...claim, ...wrong })).toBe(false);
+  }
+  for (const generation of [0, -1, 1.5, Number.NaN, Number.MAX_SAFE_INTEGER + 1]) {
+    const malformed = { ...claim, generation };
+    expect(matchesManagedKillTarget(malformed, malformed)).toBe(false);
+  }
+  const receipt = { runId, sessionKey: childSessionKey };
+  expect(matchesManagedRunReceipt(receipt, { ...receipt })).toBe(true);
+  expect(matchesManagedRunReceipt(receipt, undefined)).toBe(false);
+  expect(matchesManagedRunReceipt({}, {})).toBe(false);
+  expect(matchesManagedRunReceipt(receipt, { runId })).toBe(false);
+  expect(matchesManagedRunReceipt(receipt, { ...receipt, sessionKey: ownerKey })).toBe(false);
+  const pending = { ...receipt, nativeGeneration: 7, taskId: null };
+  expect(matchesManagedAssignment(claim, pending, "kill")).toBe(false);
+  expect(matchesManagedAssignment(claim, pending, "observe")).toBe(true);
+  expect(matchesManagedAssignment(claim, { ...pending, taskId: claim.taskId }, "kill")).toBe(true);
+  const task = { id: claim.taskId, runId, childSessionKey, generation: 7 };
+  expect(selectManagedNativeTask([task], claim)).toBe(task);
+  expect(selectManagedNativeTask([task, { ...task, generation: 8 }], claim)).toBeUndefined();
+  expect(selectManagedRegistration([{ run_id: runId }, { run_id: runId }], runId)).toBeUndefined();
+});
+
+it("preserves the expected webhook receipt across an asynchronous handoff", () => {
+  const input = { runId, childSessionKey, runtime: "subagent", task: "one" };
+  const receipt = captureManagedWebhookRun(input);
+  expect(receipt?.matches(input)).toBe(true);
+  input.runId = "other";
+  expect(receipt?.matches(input)).toBe(false);
+  expect(receipt?.matches({ ...input, runId, childSessionKey: ownerKey })).toBe(false);
+  expect(receipt?.matches({ ...input, runId, runtime: "acp" })).toBe(false);
+  expect(receipt?.matches({ ...input, runId, task: "two" })).toBe(false);
+  expect(captureManagedWebhookRun({ ...input, runId: " padded " })).toBeUndefined();
 });

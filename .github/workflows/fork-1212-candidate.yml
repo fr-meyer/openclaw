@@ -15,16 +15,16 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        suite: [planners, tooling, schema, migration]
+        suite: [gateway, workboard, coverage, integrations, types, ratchets, authority, receipts]
     env:
-      SOURCE: "7ad194b60892fbd07760dca9e23c5a6849a2fa5d"
-      TREE: "a652cc26d0041f678df959ac8b6f905bf605e8c9"
+      SOURCE: "5bf5550218d1533f5c90d990d40c655a4ab7d035"
+      TREE: "c44602251c512b2b067a61904127f4a2e9589056"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           ref: ${{ env.SOURCE }}
           persist-credentials: false
-          fetch-depth: 1
+          fetch-depth: 3
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
         with:
           node-version: "24.22.1"
@@ -67,31 +67,810 @@ jobs:
             NODE_COMPILE_CACHE="$root/compile" RAYON_NUM_THREADS=1 GOMAXPROCS=1 \
             node scripts/run-vitest.mjs run --config "test/vitest/vitest.$config.config.ts" \
               --pool=forks --maxWorkers=1 --no-file-parallelism --no-cache --reporter=verbose "$@" 2>&1 | tee "$root/results"
-          passed="$#"; expected=""
+          passed="$#"; expected=""; if [[ "$#" = 34 && "$config" = extension-database-workers ]]; then passed=32; expected=".*2 skipped"; fi
           grep -E "Test Files +$passed passed$expected .*[(]$#[)]" "$root/results"
           SCRIPT
-      - name: Additional planners coverage
-        if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'planners'"
+      - name: Gateway reload and recovery
+        if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'gateway'"
         shell: bash
         run: |
-          bash "$RUNNER_TEMP/launch.sh" tooling test/scripts/ci-changed-node-test-plan.dependency-hubs.test.ts test/scripts/ci-changed-node-test-plan.integration.test.ts test/scripts/ci-changed-node-test-plan.process-owners.test.ts test/scripts/ci-changed-node-test-plan.selection.test.ts test/scripts/ci-changed-node-test-plan.source-owners.test.ts test/scripts/ci-changed-node-test-plan.test.ts
-      - name: Additional tooling coverage
-        if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'tooling'"
+          bash "$RUNNER_TEMP/launch.sh" gateway-server \
+            src/gateway/server-plugin-reload-lifecycle.test.ts \
+            src/gateway/server-plugin-reload-recovery.test.ts \
+            src/gateway/server-plugin-reload.prepared-borrow.test.ts \
+            src/gateway/server-plugin-reload.recovery.test.ts \
+            src/gateway/server-plugin-reload.retention.test.ts \
+            src/gateway/server-reload-handlers.test.ts \
+            src/gateway/server-reload-hot.cron-lazy.test.ts \
+            src/gateway/server-reload-hot.published-plugin-metadata.test.ts \
+            src/gateway/server-start.boot-id.test.ts \
+            src/gateway/server-startup-lifetime.test.ts \
+            src/gateway/server-startup-minimal-boot.test.ts
+      - name: Publisher projection and reconciliation
+        if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'gateway'"
         shell: bash
         run: |
-          bash "$RUNNER_TEMP/launch.sh" tooling test/scripts/ci-release-node-test-plan.test.ts test/scripts/stable-publish-recovery.test.ts test/scripts/verify-full-release-producer-job.test.ts
-      - name: Additional schema coverage
-        if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'schema'"
+          bash "$RUNNER_TEMP/launch.sh" gateway-server \
+            src/gateway/server-managed-task-publisher-projection.test.ts \
+            src/gateway/server-managed-task-publisher-reconciliation.test.ts
+      - name: Workboard SQLite and routing
+        if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'workboard'"
         shell: bash
         run: |
-          bash "$RUNNER_TEMP/launch.sh" runtime-config src/config/schema.help.quality.test.ts
-      - name: Additional migration coverage
-        if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'migration'"
+          bash "$RUNNER_TEMP/launch.sh" extension-database-workers \
+            extensions/workboard/src/card-redaction.test.ts \
+            extensions/workboard/src/change-events.test.ts \
+            extensions/workboard/src/cli.test.ts \
+            extensions/workboard/src/command.test.ts \
+            extensions/workboard/src/dispatcher-compensation.test.ts \
+            extensions/workboard/src/dispatcher-exact-dispatch.test.ts \
+            extensions/workboard/src/gateway.sessions-board-pagination.test.ts \
+            extensions/workboard/src/gateway.test.ts \
+            extensions/workboard/src/lifecycle-sync.archived-session.test.ts \
+            extensions/workboard/src/lifecycle-sync.cleanup-recovery.test.ts \
+            extensions/workboard/src/lifecycle-sync.test.ts \
+            extensions/workboard/src/postgres-store.test.ts \
+            extensions/workboard/src/sessions-board.test.ts \
+            extensions/workboard/src/sqlite-store-batch-read.test.ts \
+            extensions/workboard/src/sqlite-store-policy.test.ts \
+            extensions/workboard/src/sqlite-store.lifecycle.test.ts \
+            extensions/workboard/src/sqlite-store.recovery.test.ts \
+            extensions/workboard/src/sqlite-store.settlement.test.ts \
+            extensions/workboard/src/sqlite-store.transport.postgres.test.ts \
+            extensions/workboard/src/store-claim-generation.test.ts \
+            extensions/workboard/src/store-dispatch-authority.test.ts \
+            extensions/workboard/src/store-dispatch-intent.test.ts \
+            extensions/workboard/src/store-exact-dispatch.test.ts \
+            extensions/workboard/src/store-lifecycle.test.ts \
+            extensions/workboard/src/store-promote-completed.test.ts \
+            extensions/workboard/src/store-subscription-scope.test.ts \
+            extensions/workboard/src/store-verification.test.ts \
+            extensions/workboard/src/store.attempts.test.ts \
+            extensions/workboard/src/store.dispatch-comment-limit.test.ts \
+            extensions/workboard/src/store.scoped-list.test.ts \
+            extensions/workboard/src/store.sessions-board.test.ts \
+            extensions/workboard/src/store.test.ts \
+            extensions/workboard/src/tools.test.ts \
+            extensions/workboard/src/tools.upload-policy.test.ts
+      - name: Workboard PostgreSQL admission and recovery
+        if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'workboard'"
+        shell: bash
+        timeout-minutes: 12
+        run: |
+          env -i PATH="$PATH" /bin/bash --noprofile --norc -euo pipefail <<'BASH'
+          umask 077
+          (( EUID != 0 ))
+          pg=
+          for v in 16 17 18 19; do
+            bin=/usr/lib/postgresql/$v/bin
+            if [[ -x $bin/initdb && -x $bin/pg_ctl && -x $bin/postgres && -x $bin/psql ]]; then pg=$bin; break; fi
+          done
+          [[ -n $pg ]] || { echo 'No runner-local PostgreSQL 16+ server'; exit 1; }
+          "$pg/postgres" --version
+          root=$(mktemp -d /tmp/oc-pg.XXXXXXXX)
+          cleanup() {
+            if [[ -s $root/db/postmaster.pid ]]; then
+              "$pg/pg_ctl" -D "$root/db" -m fast -w -t 30 stop ||
+                "$pg/pg_ctl" -D "$root/db" -m immediate -w -t 15 stop || exit 1
+            fi
+            rm -rf -- "$root"
+          }
+          trap cleanup EXIT
+          trap 'exit 130' INT TERM
+          export HOME="$root/home" TMPDIR="$root" TEMP="$root" TMP="$root" USER="$(id -un)"
+          export OPENCLAW_HOME="$HOME" OPENCLAW_STATE_DIR="$root/state" NODE_COMPILE_CACHE="$root/compile"
+          mkdir "$HOME" "$OPENCLAW_STATE_DIR"
+          echo '{}' > "$root/package.json"
+          "$pg/initdb" -D "$root/db" -E UTF8 --locale=C --auth-local=peer --auth-host=reject >"$root/init.log"
+          "$pg/pg_ctl" -D "$root/db" -l "$root/pg.log" -w -t 45 \
+            -o "-h '' -k $root -c unix_socket_permissions=0700 -c max_locks_per_transaction=512" start
+          test "$("$pg/psql" -XAtw -h "$root" -d postgres -c \
+            "SELECT current_setting('server_version_num')::int >= 160000 AND current_setting('listen_addresses') = '' AND inet_server_addr() IS NULL")" = t
+          preload=$(node --input-type=module -e '
+            import {pathToFileURL} from "node:url";
+            const db = new URL("postgresql:///postgres");
+            db.searchParams.set("host", process.argv[1]);
+            db.searchParams.set("user", process.argv[2]);
+            const u = pathToFileURL("scripts/test-database-conformance-preload.mjs");
+            u.searchParams.set("connection", db.href);
+            console.log(u.href);' "$root" "$USER")
+          CI=true NO_COLOR=1 RAYON_NUM_THREADS=1 GOMAXPROCS=1 NODE_OPTIONS="--import=$preload" \
+            node scripts/run-vitest.mjs run --config test/vitest/vitest.extension-database-workers.config.ts \
+              --pool=forks --maxWorkers=1 --no-file-parallelism --no-cache --reporter=verbose \
+              extensions/workboard/src/postgres-store.test.ts \
+              extensions/workboard/src/sqlite-store.transport.postgres.test.ts >"$root/results" 2>&1 ||
+                { tail -80 "$root/results"; exit 1; }
+          tail -15 "$root/results"
+          grep -E '^[[:space:]]*Test Files +2 passed \(2\)[[:space:]]*$' "$root/results"
+          grep -E '^[[:space:]]*Tests +12 passed \(12\)[[:space:]]*$' "$root/results"
+          BASH
+      - name: Managed task dispatch, worker and webhook
+        if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'workboard'"
         shell: bash
         run: |
-          bash "$RUNNER_TEMP/launch.sh" extension-database-workers extensions/memory-core/src/migration/doctor-dreaming-cron.test.ts
-      - name: Timing tooling routed to unit-fast
-        if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'tooling'"
+          bash "$RUNNER_TEMP/launch.sh" unit \
+            src/tasks/managed-task-flow-dispatch.integration.test.ts \
+            src/tasks/managed-task-flow-host.test.ts \
+            src/tasks/managed-task-flow-webhook.integration.test.ts \
+            src/tasks/managed-task-flow.worker.integration.test.ts \
+            src/state/openclaw-state-read.validation.managed-task-flow.test.ts
+      - name: markdown regression tests
+        if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'coverage'"
         shell: bash
         run: |
-          bash "$RUNNER_TEMP/launch.sh" unit-fast test/scripts/ci-test-timings-tooling.test.ts
+          bash "$RUNNER_TEMP/launch.sh" markdown \
+            packages/markdown-core/src/render-aware-chunking.test.ts
+      - name: unit-fast regression tests
+        if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'coverage'"
+        shell: bash
+        run: |
+          bash "$RUNNER_TEMP/launch.sh" unit-fast \
+            packages/markdown-core/src/render.annotations.test.ts \
+            packages/markdown-core/src/render.crossing.test.ts
+      - name: unit regression tests
+        if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'coverage'"
+        shell: bash
+        run: |
+          bash "$RUNNER_TEMP/launch.sh" unit \
+            src/canvas/widget-tool.presenter.test.ts \
+            src/state/openclaw-state-db-cron-identity-migration.test.ts
+      - name: tooling regression tests
+        if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'coverage'"
+        shell: bash
+        run: |
+          bash "$RUNNER_TEMP/launch.sh" tooling \
+            test/scripts/dependency-node-ownership.test.ts \
+            test/scripts/dependency-node-selection.test.ts
+      - name: gateway regression tests
+        if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'coverage'"
+        shell: bash
+        run: |
+          bash "$RUNNER_TEMP/launch.sh" gateway \
+            src/gateway/managed-task-continuations.test.ts \
+            src/gateway/managed-task-publisher-selection.test.ts \
+            src/gateway/server-managed-task-flow-runtime.owners.test.ts \
+            src/gateway/server-methods/board.test.ts \
+            src/gateway/update-recovery-cleanup.destinations.integration.test.ts
+      - name: agents-support regression tests
+        if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'integrations'"
+        shell: bash
+        run: |
+          bash "$RUNNER_TEMP/launch.sh" agents-support \
+            src/agents/subagents/registry/subagent-control.managed-root.test.ts \
+            src/agents/subagents/registry/subagent-registry-lifecycle.restart-history.test.ts \
+            src/agents/subagents/registry/subagent-registry-lifecycle.settle-restart.test.ts \
+            src/agents/subagents/registry/subagent-registry.store.sqlite.test.ts
+      - name: plugins regression tests
+        if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'integrations'"
+        shell: bash
+        run: |
+          bash "$RUNNER_TEMP/launch.sh" plugins \
+            src/plugins/registry-contributions.rollback.test.ts \
+            src/plugins/registry-rollback-retirement.test.ts
+      - name: ui regression tests
+        if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'integrations'"
+        shell: bash
+        run: |
+          bash "$RUNNER_TEMP/launch.sh" ui \
+            ui/src/app/native-conversation-bridge.test.ts
+      - name: Local OpenAI-compatible embedding adapter
+        if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'integrations'"
+        shell: bash
+        run: |
+          bash "$RUNNER_TEMP/launch.sh" plugins \
+            src/plugins/openai-compatible-embedding-provider.test.ts \
+            src/plugins/openai-compatible-embedding-provider.integration.test.ts
+      - name: extension-database-workers regression tests
+        if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'integrations'"
+        shell: bash
+        run: |
+          bash "$RUNNER_TEMP/launch.sh" extension-database-workers \
+            extensions/memory-core/src/memory/manager-search-vector.test.ts
+      - name: Core type check
+        if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'types'"
+        shell: bash
+        run: |
+          export GOMAXPROCS=3 GOMEMLIMIT=8500MiB OPENCLAW_TYPECHECKER=tsgo OPENCLAW_TSGO_TIMEOUT_MS=1800000
+          pnpm tsgo:core
+      - name: UI type check
+        if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'types'"
+        shell: bash
+        run: |
+          export GOMAXPROCS=3 GOMEMLIMIT=8500MiB OPENCLAW_TYPECHECKER=tsgo OPENCLAW_TSGO_TIMEOUT_MS=1800000
+          pnpm tsgo:ui
+      - name: Extensions type check
+        if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'types'"
+        shell: bash
+        run: |
+          export GOMAXPROCS=3 GOMEMLIMIT=8500MiB OPENCLAW_TYPECHECKER=tsgo OPENCLAW_TSGO_TIMEOUT_MS=1800000
+          pnpm tsgo:extensions
+      - name: Scripts type check
+        if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'types'"
+        shell: bash
+        run: |
+          export GOMAXPROCS=3 GOMEMLIMIT=8500MiB OPENCLAW_TYPECHECKER=tsgo OPENCLAW_TSGO_TIMEOUT_MS=1800000
+          pnpm tsgo:scripts
+      - name: Gateway tests type check
+        if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'types'"
+        shell: bash
+        run: |
+          export GOMAXPROCS=3 GOMEMLIMIT=8500MiB OPENCLAW_TYPECHECKER=tsgo OPENCLAW_TSGO_TIMEOUT_MS=1800000
+          node scripts/run-tsgo.mjs -p test/tsconfig/tsconfig.core.test.gateway-server.json
+
+      - name: Verify the native baseline checks against main
+        if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'ratchets'"
+        shell: bash
+        run: |
+          set -euo pipefail
+          base=b9f0b1c85aa3cb8198005f0806ec0a9cc8f08bef
+          test "$(git rev-parse 'HEAD~2')" = "$base"
+          pnpm check:baseline-ratchets --base "$base" --no-merge-base
+      - name: Gateway CLI owner
+        if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'authority'"
+        shell: bash
+        run: |
+          bash "$RUNNER_TEMP/launch.sh" cli src/cli/gateway-cli/run.option-collisions.test.ts
+      - name: Session completion and replacement ownership
+        if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'receipts'"
+        shell: bash
+        run: |
+          bash "$RUNNER_TEMP/launch.sh" runtime-config src/config/sessions/session-completion-owner.test.ts
+      - name: Subagent kill and settlement
+        if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'receipts'"
+        shell: bash
+        run: |
+          bash "$RUNNER_TEMP/launch.sh" agents-support src/agents/subagents/registry/subagent-control-kill-settlement.test.ts src/agents/subagents/registry/subagent-registry-sweep-kill.test.ts
+      - name: Plugin runtime and managed workers
+        if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'authority'"
+        shell: bash
+        run: |
+          bash "$RUNNER_TEMP/launch.sh" gateway src/gateway/server-plugin-subagent-runtime.overrides.test.ts
+  quality:
+    if: github.repository == 'fr-meyer/openclaw' && github.event.repository.id == 1309456040 && github.event.repository.private == false
+    name: Linux / lint-${{ matrix.suite }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [1, 2, 3, 4, 5, 6]
+    env:
+      SOURCE: "5bf5550218d1533f5c90d990d40c655a4ab7d035"
+      TREE: "c44602251c512b2b067a61904127f4a2e9589056"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ env.SOURCE }}
+          persist-credentials: false
+          fetch-depth: 3
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version: "24.22.1"
+          package-manager-cache: false
+      - name: Check source and install locked packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "${{ env.SOURCE }}"
+          test "$(git rev-parse 'HEAD^{tree}')" = "${{ env.TREE }}"
+          git show -s --format='%H %T'
+          node --version
+          tools="$RUNNER_TEMP/locked-tools"
+          mkdir -p "$tools"
+          pkg="$(node -p 'require("./package.json").packageManager')"
+          root="$(node .github/actions/setup-pnpm-store-cache/seed-pnpm-from-image.mjs "$pkg")"
+          test -n "$root"
+          exe="$root/v1/pnpm/12.15.0/node_modules/@pnpm/exe.linux-x64/pnpm"
+          test -x "$exe"
+          ln -s "$exe" "$tools/pnpm"
+          echo "$tools" >> "$GITHUB_PATH"
+          export PATH="$tools:$PATH"
+          test "$(pnpm --version)" = "12.15.0"
+          pnpm install --frozen-lockfile --ignore-scripts --reporter=append-only
+      - name: Prepare validators and test launcher
+        id: prepare
+        shell: bash
+        run: |
+          set -euo pipefail
+          node scripts/prepare-protocol-validators.mjs
+          git diff --exit-code -- pnpm-lock.yaml
+          test "$(git rev-parse HEAD~2)" = b9f0b1c85aa3cb8198005f0806ec0a9cc8f08bef
+          test "$(git diff --no-renames --name-only HEAD~2 HEAD | wc -l)" = 215
+          git diff --check HEAD~2 HEAD
+      - name: Core lint using the five repository partitions
+        if: matrix.suite != 6
+        shell: bash
+        env:
+          CHECKOUT_BASE_SHA: b9f0b1c85aa3cb8198005f0806ec0a9cc8f08bef
+          OPENCLAW_OXLINT_SHARDS_SERIAL: "1"
+          OPENCLAW_OXLINT_SHARD_CONCURRENCY: "1"
+          OPENCLAW_OXLINT_BATCH_CONCURRENCY: "1"
+          STRIPE: ${{ matrix.suite }}
+          RAYON_NUM_THREADS: "1"
+          GOMAXPROCS: "3"
+          GOMEMLIMIT: 8GiB
+          NODE_OPTIONS: "--max-old-space-size=6144"
+        run: |
+          set -euo pipefail
+          timeout --kill-after=30s 25m node --import tsx scripts/run-oxlint-shards.mts --only=core --split-core --core-stripe="$STRIPE/5" --threads=1
+      - name: Scripts, controllers, i18n and stylesheets
+        if: matrix.suite == 6
+        shell: bash
+        env:
+          CHECKOUT_BASE_SHA: b9f0b1c85aa3cb8198005f0806ec0a9cc8f08bef
+          OPENCLAW_OXLINT_SHARDS_SERIAL: "1"
+          OPENCLAW_OXLINT_SHARD_CONCURRENCY: "1"
+          OPENCLAW_OXLINT_BATCH_CONCURRENCY: "1"
+          STRIPE: ${{ matrix.suite }}
+          RAYON_NUM_THREADS: "1"
+          GOMAXPROCS: "3"
+          GOMEMLIMIT: 8GiB
+          NODE_OPTIONS: "--max-old-space-size=6144"
+        run: |
+          set -euo pipefail
+          timeout --kill-after=30s 25m pnpm lint --only=scripts --threads=1
+      - name: Extension lint using the six repository partitions
+        if: "!cancelled() && steps.prepare.outcome == 'success'"
+        shell: bash
+        env:
+          CHECKOUT_BASE_SHA: b9f0b1c85aa3cb8198005f0806ec0a9cc8f08bef
+          OPENCLAW_OXLINT_SHARDS_SERIAL: "1"
+          OPENCLAW_OXLINT_SHARD_CONCURRENCY: "1"
+          OPENCLAW_OXLINT_BATCH_CONCURRENCY: "1"
+          STRIPE: ${{ matrix.suite }}
+          RAYON_NUM_THREADS: "1"
+          GOMAXPROCS: "3"
+          GOMEMLIMIT: 8GiB
+          NODE_OPTIONS: "--max-old-space-size=6144"
+        run: |
+          set -euo pipefail
+          timeout --kill-after=30s 25m node --import tsx scripts/run-oxlint-shards.mts --only=extensions --extension-stripe="$STRIPE/6" --threads=1
+      - name: Check tracked files
+        if: always() && steps.prepare.outcome == 'success'
+        shell: bash
+        run: |
+          git diff --exit-code HEAD -- .
+  formatting:
+    if: github.repository == 'fr-meyer/openclaw' && github.event.repository.id == 1309456040 && github.event.repository.private == false
+    name: Linux / ${{ matrix.suite }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [format]
+    env:
+      SOURCE: "5bf5550218d1533f5c90d990d40c655a4ab7d035"
+      TREE: "c44602251c512b2b067a61904127f4a2e9589056"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ env.SOURCE }}
+          persist-credentials: false
+          fetch-depth: 3
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version: "24.22.1"
+          package-manager-cache: false
+      - name: Check source and install locked packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "${{ env.SOURCE }}"
+          test "$(git rev-parse 'HEAD^{tree}')" = "${{ env.TREE }}"
+          git show -s --format='%H %T'
+          node --version
+          tools="$RUNNER_TEMP/locked-tools"
+          mkdir -p "$tools"
+          pkg="$(node -p 'require("./package.json").packageManager')"
+          root="$(node .github/actions/setup-pnpm-store-cache/seed-pnpm-from-image.mjs "$pkg")"
+          test -n "$root"
+          exe="$root/v1/pnpm/12.15.0/node_modules/@pnpm/exe.linux-x64/pnpm"
+          test -x "$exe"
+          ln -s "$exe" "$tools/pnpm"
+          echo "$tools" >> "$GITHUB_PATH"
+          export PATH="$tools:$PATH"
+          test "$(pnpm --version)" = "12.15.0"
+          pnpm install --frozen-lockfile --ignore-scripts --reporter=append-only
+      - name: Prepare validators and test launcher
+        id: prepare
+        shell: bash
+        run: |
+          set -euo pipefail
+          node scripts/prepare-protocol-validators.mjs
+          git diff --exit-code -- pnpm-lock.yaml
+          test "$(git rev-parse HEAD~2)" = b9f0b1c85aa3cb8198005f0806ec0a9cc8f08bef
+          test "$(git diff --no-renames --name-only HEAD~2 HEAD | wc -l)" = 215
+          git diff --check HEAD~2 HEAD
+      - name: Repository formatting and formatter parity
+        if: matrix.suite == 'format'
+        shell: bash
+        run: |
+          set -euo pipefail
+          timeout --kill-after=30s 15m pnpm format:check
+      - name: Check tracked files
+        if: always() && steps.prepare.outcome == 'success'
+        shell: bash
+        run: |
+          git diff --exit-code HEAD -- .
+  packaging:
+    if: github.repository == 'fr-meyer/openclaw' && github.event.repository.id == 1309456040 && github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    permissions:
+      contents: read
+    env:
+      DIAGNOSTIC_SOURCE: "5bf5550218d1533f5c90d990d40c655a4ab7d035"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ env.DIAGNOSTIC_SOURCE }}
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Build one local image and inspect static files
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REPOSITORY" = fr-meyer/openclaw
+          test "$GITHUB_REPOSITORY_ID" = 1309456040
+          test "$GITHUB_EVENT_NAME" = push
+          test "$GITHUB_REF" = refs/heads/verify/openclaw-1212-candidate
+          test "$RUNNER_OS" = Linux
+          test "$RUNNER_ARCH" = X64
+          source_sha="$DIAGNOSTIC_SOURCE"
+          [[ "$source_sha" =~ ^[0-9a-f]{40}$ ]]
+          test "$(git rev-parse HEAD)" = "$source_sha"
+          tree="$(git rev-parse 'HEAD^{tree}')"
+          test "$tree" = c44602251c512b2b067a61904127f4a2e9589056
+          test -z "$(git status --porcelain=v1 --untracked-files=all --ignored)"
+          echo '3c300b076e5882f985ffc4bc5563eeb6940a1542de51ef530c6213208a7b6864  Dockerfile' | sha256sum -c -
+          echo '011eae277f98de740a9601ccc5da1230e70ab48a474763487410d815d231b25d  vendor/npm/npm-12.2.3-local-ghsa-g3hv-75wg-m249.tgz' | sha256sum -c -
+          printf 'Diagnostic source %s tree %s\n' "$source_sha" "$tree"
+          tmp="$(mktemp -d "$RUNNER_TEMP/image-test.XXXXXXXX")"
+          tag="openclaw-local-diagnostic:$source_sha"
+          mkdir "$tmp/home"
+          created="$(date -u +%Y-%m-%dT%H:%M:%S.000Z)"
+          exec env -i PATH=/usr/local/bin:/usr/bin:/bin HOME="$tmp/home" TMPDIR="$tmp" bash -seu -- "$tmp" "$tag" "$source_sha" "$tree" "$created" <<'ISOLATED'
+          set -o pipefail
+          tmp=$1 tag=$2 revision=$3 tree=$4 created=$5
+          test "$(docker buildx inspect default | awk '$1 == "Driver:" {print $2}' )" = docker
+          test "$(docker info --format '{{.OSType}}')" = linux
+          df -B1 "$PWD" /var/lib
+          awk '/^(MemTotal|MemAvailable):/ {print}' /proc/meminfo
+          if docker image inspect "$tag" >/dev/null 2>&1; then exit 1; fi
+          trap 'docker image rm "$tag" >/dev/null 2>&1 || true' EXIT
+          docker buildx build --builder default --platform linux/amd64 --target openclaw-runtime \
+            --progress plain --no-cache --network default --metadata-file "$tmp/build.json" --tag "$tag" \
+            --build-arg GITHUB_ACTIONS=true --build-arg "GIT_COMMIT=$revision" \
+            --build-arg OPENCLAW_RUNTIME_ASSETS=runtime-assets --build-arg OPENCLAW_EXTENSIONS=codex,workboard \
+            --build-arg "OPENCLAW_BUILD_TIMESTAMP=$created" --build-arg OPENCLAW_DOCKER_BUILD_VERSION=2026.12.12 \
+            --label org.opencontainers.image.source=https://github.com/fr-meyer/openclaw \
+            --label "org.opencontainers.image.revision=$revision" --label org.opencontainers.image.version=2026.12.12 \
+            --label "org.opencontainers.image.created=$created" --label "io.openclaw.diagnostic.tree=$tree" \
+            --label io.openclaw.diagnostic.purpose=packaging-only .
+          python3 -IB - "$tmp" "$tag" "$revision" "$tree" "$created" <<'PY_INSPECT'
+          """Read only fixed regular files from a never-started local diagnostic container."""
+          import hashlib, io, json, os, re, subprocess, sys, tarfile
+          from pathlib import Path
+          def need(ok, why):
+              if not ok:
+                  raise SystemExit('Packaging check failed: ' + why)
+          def sha(data):
+              return hashlib.sha256(data).hexdigest()
+          def match(value, n=64):
+              return isinstance(value, str) and re.fullmatch(r'[a-f0-9]{%d}' % n, value)
+          def inspect_layout(read, image, commit, tree, created, source):
+              version='2026.12.12'
+              labels=image['Config']['Labels']
+              for name, expected in {
+                  'org.opencontainers.image.source':'https://github.com/fr-meyer/openclaw',
+                  'org.opencontainers.image.revision':commit,
+                  'org.opencontainers.image.version':version,
+                  'org.opencontainers.image.created':created,
+                  'io.openclaw.diagnostic.tree':tree,
+                  'io.openclaw.diagnostic.purpose':'packaging-only',
+              }.items():
+                  need(labels.get(name)==expected, 'label '+name)
+              need(image['Os']=='linux' and image['Architecture']=='amd64', 'platform')
+              need(type(image['Size']) is int and image['Size'] > 0 and len(image['RootFS']['Layers']) > 0, 'size and layers')
+              cfg=image['Config']
+              need(cfg['User']=='node' and cfg['WorkingDir']=='/app','runtime user and directory')
+              need(cfg['Entrypoint']==['tini','-s','--','node','/app/docker-entrypoint.mjs'],'entrypoint')
+              need(cfg['Cmd']==['node','openclaw.mjs','gateway'],'gateway default')
+              need(cfg['Healthcheck']['Test']==['CMD','node','dist/docker-healthcheck.js'],'health command')
+              def obj(f):
+                  return json.loads(read(f))
+              need(obj('package.json')['version']==version,'host version')
+              info=obj('dist/build-info.json')
+              need(info['version']==version and info['commit']==commit and info['builtAt']==created, 'build metadata')
+              for file in ['openclaw.mjs','docker-entrypoint.mjs','pnpm-lock.yaml','pnpm-workspace.yaml']:
+                  need(read(file)==source(file), 'bootstrap '+file)
+              for file in ['dist/docker-healthcheck.js','dist/control-ui/index.html','dist/config/publisher-pin-config.js',
+                           'dist/extensions/workboard/src/sqlite-store.worker.js','dist/extensions/workboard/index.js',
+                           'dist/extensions/codex/index.js']:
+                  need(len(read(file))>0,'compiled '+file)
+              ui=obj('dist/control-ui/asset-manifest.json')
+              need(ui['version']==1 and match(ui['generation']) and 0<len(ui['assets'])<=4096,'UI manifest')
+              for plugin in ['codex','workboard']:
+                  path='extensions/'+plugin+'/'
+                  pkg=obj(path+'package.json')
+                  built=obj('dist/'+path+'package.json')
+                  need(pkg['name']==built['name']=='@openclaw/'+plugin and pkg['version']==built['version']==version, plugin+' identity')
+                  need('./index.ts' in pkg['openclaw']['extensions'] and obj(path+'openclaw.plugin.json')['id']==plugin, plugin+' descriptor')
+                  if plugin=='codex':
+                      need(pkg['dependencies']['@openai/codex']=='0.177.4' and '@openai/codex-linux-x64' in pkg['openclaw']['install']['requiredPlatformPackages'],'Codex source pins')
+                  else:
+                      need('./src/sqlite-store.worker.ts' in pkg['openclaw']['build']['workerEntries'],'Workboard worker')
+              publisher='runtime-plugins/'
+              package='mergeguez-pr-lifecycle'
+              src='scripts/docker/runtime-plugins/'+package
+              manifest=obj(publisher+'publisher-source.json')
+              need(manifest['schema']=='openclaw-current-publisher-image-package-v1' and manifest['sourceCommit']==commit and manifest['sourcePath']==src,'Mergeguez source')
+              need(manifest['packageName']=='@fr-meyer/openclaw-mergeguez-pr-lifecycle' and manifest['packageVersion']=='0.1.1','Mergeguez version')
+              files=['README.md','index.mjs','openclaw.plugin.json','package.json','src/controller.mjs','src/http.mjs','src/runtime-pin-transition.mjs','src/runtime.mjs']
+              need(sorted(manifest['files'])==sorted(files),'publisher inventory')
+              for f in files:
+                  need(sha(read(publisher+package+'/'+f))==sha(source(src+'/'+f))==manifest['files'][f], 'publisher '+f)
+              need(read(publisher+'verify-package.mjs')==source('scripts/docker/package-current-publisher.mjs'),'publisher verifier')
+              return dict(kind='packaging-only',sourceCommit=commit,tree=tree,localConfig=image['Id'],sizeBytes=image['Size'],
+                          layers=len(image['RootFS']['Layers']),mergeguezFiles=len(files),version=version,started=False,releaseQualified=False)
+          def unpack(raw, path):
+              with tarfile.open(fileobj=io.BytesIO(raw), mode='r:') as archive:
+                  files=archive.getmembers()
+                  need(len(files)==1 and files[0].isreg() and files[0].name.split('/')[-1]==path.split('/')[-1], 'regular image file '+path)
+                  return archive.extractfile(files[0]).read()
+          def main():
+              work, tag, commit, tree, created=sys.argv[1:]
+              need(match(commit,40) and match(tree,40), 'Git ids')
+              metadata=json.loads((Path(work)/'build.json').read_text())
+              digest=metadata.get('containerimage.config.digest')
+              need(isinstance(digest,str) and re.fullmatch(r'sha256:[0-9a-f]{64}',digest),'BuildKit image config ID')
+              def docker(*args):
+                  return subprocess.check_output(['docker',*args],timeout=45)
+              image,=json.loads(docker('image','inspect',tag))
+              need(image['Id']==digest,'actual image ID')
+              cid=docker('create','--pull=never','--network=none','--read-only','--cap-drop=ALL','--security-opt=no-new-privileges','--entrypoint','/bin/false',digest).decode().strip()
+              need(match(cid),'container id')
+              try:
+                  def never_started():
+                      container,=json.loads(docker('container','inspect',cid))
+                      need(container['Image']==digest and container['State']['Status']=='created' and container['State']['Running'] is False,'never-started container')
+                  never_started()
+                  def read(path):
+                      raw=docker('cp',cid+':/app/'+path,'-')
+                      need(len(raw)<32*1024*1024, 'individual file transport limit')
+                      return unpack(raw,path)
+                  result=inspect_layout(read,image,commit,tree,created,lambda f:Path(f).read_bytes())
+                  # Independently check the manifest against the unstarted filesystem.
+                  inventory = json.loads(read('dist/control-ui/asset-manifest.json'))
+                  raw = docker('cp',cid+':/app/dist/control-ui/assets','-')
+                  need(len(raw) <= 128*1024*1024,'bounded asset tar')
+                  actual = {}
+                  with tarfile.open(fileobj=io.BytesIO(raw),mode='r:') as archive:
+                      for number,item in enumerate(archive):
+                          need(number <= 8192,'UI path count')
+                          name = item.name.removeprefix('./')
+                          need(name.split('/')[0]=='assets' and '..' not in name.split('/'),'UI path')
+                          if item.isdir():
+                              continue
+                          need(item.isreg() and name not in actual and item.size<=96*1024*1024,'UI asset')
+                          if not name.endswith('.map'):
+                              actual[name] = (item.size, sha(archive.extractfile(item).read()))
+                  generation = hashlib.sha256()
+                  size = 0
+                  for entry in inventory['assets']:
+                      name = entry['path']
+                      length = entry['size']
+                      checksum = entry['sha256']
+                      need(actual.pop(name,None) == (length,checksum),'UI file identity')
+                      size += length
+                      generation.update(f'{name}\0{length}\0{checksum}\n'.encode())
+                  need(not actual and 0 < size <= 96*1024*1024,'UI asset coverage')
+                  need(generation.hexdigest()==inventory['generation'],'UI generation')
+                  result.update(uiFiles=len(inventory['assets']),uiBytes=size,uiGeneration=generation.hexdigest())
+                  never_started()
+              finally:
+                  docker('container','rm','-v',cid)
+              print(json.dumps(result,sort_keys=True))
+          if __name__=='__main__':
+              main()
+          PY_INSPECT
+          docker image rm "$tag" >/dev/null
+          trap - EXIT
+          ISOLATED
+  packaging-mistral:
+    if: github.repository == 'fr-meyer/openclaw' && github.event.repository.id == 1309456040 && github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    permissions:
+      contents: read
+    env:
+      DIAGNOSTIC_SOURCE: "5bf5550218d1533f5c90d990d40c655a4ab7d035"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ env.DIAGNOSTIC_SOURCE }}
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Build one local image and inspect static files
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REPOSITORY" = fr-meyer/openclaw
+          test "$GITHUB_REPOSITORY_ID" = 1309456040
+          test "$GITHUB_EVENT_NAME" = push
+          test "$GITHUB_REF" = refs/heads/verify/openclaw-1212-candidate
+          test "$RUNNER_OS" = Linux
+          test "$RUNNER_ARCH" = X64
+          source_sha="$DIAGNOSTIC_SOURCE"
+          [[ "$source_sha" =~ ^[0-9a-f]{40}$ ]]
+          test "$(git rev-parse HEAD)" = "$source_sha"
+          tree="$(git rev-parse 'HEAD^{tree}')"
+          test "$tree" = c44602251c512b2b067a61904127f4a2e9589056
+          test -z "$(git status --porcelain=v1 --untracked-files=all --ignored)"
+          echo '3c300b076e5882f985ffc4bc5563eeb6940a1542de51ef530c6213208a7b6864  Dockerfile' | sha256sum -c -
+          echo '011eae277f98de740a9601ccc5da1230e70ab48a474763487410d815d231b25d  vendor/npm/npm-12.2.3-local-ghsa-g3hv-75wg-m249.tgz' | sha256sum -c -
+          printf 'Diagnostic source %s tree %s\n' "$source_sha" "$tree"
+          tmp="$(mktemp -d "$RUNNER_TEMP/image-test.XXXXXXXX")"
+          tag="openclaw-local-diagnostic:$source_sha"
+          mkdir "$tmp/home"
+          created="$(date -u +%Y-%m-%dT%H:%M:%S.000Z)"
+          exec env -i PATH=/usr/local/bin:/usr/bin:/bin HOME="$tmp/home" TMPDIR="$tmp" bash -seu -- "$tmp" "$tag" "$source_sha" "$tree" "$created" <<'ISOLATED'
+          set -o pipefail
+          tmp=$1 tag=$2 revision=$3 tree=$4 created=$5
+          test "$(docker buildx inspect default | awk '$1 == "Driver:" {print $2}' )" = docker
+          test "$(docker info --format '{{.OSType}}')" = linux
+          df -B1 "$PWD" /var/lib
+          awk '/^(MemTotal|MemAvailable):/ {print}' /proc/meminfo
+          if docker image inspect "$tag" >/dev/null 2>&1; then exit 1; fi
+          trap 'docker image rm "$tag" >/dev/null 2>&1 || true' EXIT
+          docker buildx build --builder default --platform linux/amd64 --target openclaw-runtime \
+            --progress plain --no-cache --network default --metadata-file "$tmp/build.json" --tag "$tag" \
+            --build-arg GITHUB_ACTIONS=true --build-arg "GIT_COMMIT=$revision" \
+            --build-arg OPENCLAW_RUNTIME_ASSETS=runtime-assets --build-arg OPENCLAW_EXTENSIONS=codex,workboard,mistral \
+            --build-arg "OPENCLAW_BUILD_TIMESTAMP=$created" --build-arg OPENCLAW_DOCKER_BUILD_VERSION=2026.12.12 \
+            --label org.opencontainers.image.source=https://github.com/fr-meyer/openclaw \
+            --label "org.opencontainers.image.revision=$revision" --label org.opencontainers.image.version=2026.12.12 \
+            --label "org.opencontainers.image.created=$created" --label "io.openclaw.diagnostic.tree=$tree" \
+            --label io.openclaw.diagnostic.purpose=packaging-only .
+          python3 -IB - "$tmp" "$tag" "$revision" "$tree" "$created" <<'PY_INSPECT'
+          """Read only fixed regular files from a never-started local diagnostic container."""
+          import hashlib, io, json, os, re, subprocess, sys, tarfile
+          from pathlib import Path
+          def need(ok, why):
+              if not ok:
+                  raise SystemExit('Packaging check failed: ' + why)
+          def sha(data):
+              return hashlib.sha256(data).hexdigest()
+          def match(value, n=64):
+              return isinstance(value, str) and re.fullmatch(r'[a-f0-9]{%d}' % n, value)
+          def inspect_layout(read, image, commit, tree, created, source):
+              version='2026.12.12'
+              labels=image['Config']['Labels']
+              for name, expected in {
+                  'org.opencontainers.image.source':'https://github.com/fr-meyer/openclaw',
+                  'org.opencontainers.image.revision':commit,
+                  'org.opencontainers.image.version':version,
+                  'org.opencontainers.image.created':created,
+                  'io.openclaw.diagnostic.tree':tree,
+                  'io.openclaw.diagnostic.purpose':'packaging-only',
+              }.items():
+                  need(labels.get(name)==expected, 'label '+name)
+              need(image['Os']=='linux' and image['Architecture']=='amd64', 'platform')
+              need(type(image['Size']) is int and image['Size'] > 0 and len(image['RootFS']['Layers']) > 0, 'size and layers')
+              cfg=image['Config']
+              need(cfg['User']=='node' and cfg['WorkingDir']=='/app','runtime user and directory')
+              need(cfg['Entrypoint']==['tini','-s','--','node','/app/docker-entrypoint.mjs'],'entrypoint')
+              need(cfg['Cmd']==['node','openclaw.mjs','gateway'],'gateway default')
+              need(cfg['Healthcheck']['Test']==['CMD','node','dist/docker-healthcheck.js'],'health command')
+              def obj(f):
+                  return json.loads(read(f))
+              need(obj('package.json')['version']==version,'host version')
+              info=obj('dist/build-info.json')
+              need(info['version']==version and info['commit']==commit and info['builtAt']==created, 'build metadata')
+              for file in ['openclaw.mjs','docker-entrypoint.mjs','pnpm-lock.yaml','pnpm-workspace.yaml']:
+                  need(read(file)==source(file), 'bootstrap '+file)
+              for file in ['dist/docker-healthcheck.js','dist/control-ui/index.html','dist/config/publisher-pin-config.js',
+                           'dist/extensions/workboard/src/sqlite-store.worker.js','dist/extensions/workboard/index.js',
+                           'dist/extensions/codex/index.js']:
+                  need(len(read(file))>0,'compiled '+file)
+              ui=obj('dist/control-ui/asset-manifest.json')
+              need(ui['version']==1 and match(ui['generation']) and 0<len(ui['assets'])<=4096,'UI manifest')
+              for plugin in ['codex','workboard']:
+                  path='extensions/'+plugin+'/'
+                  pkg=obj(path+'package.json')
+                  built=obj('dist/'+path+'package.json')
+                  need(pkg['name']==built['name']=='@openclaw/'+plugin and pkg['version']==built['version']==version, plugin+' identity')
+                  need('./index.ts' in pkg['openclaw']['extensions'] and obj(path+'openclaw.plugin.json')['id']==plugin, plugin+' descriptor')
+                  if plugin=='codex':
+                      need(pkg['dependencies']['@openai/codex']=='0.177.4' and '@openai/codex-linux-x64' in pkg['openclaw']['install']['requiredPlatformPackages'],'Codex source pins')
+                  else:
+                      need('./src/sqlite-store.worker.ts' in pkg['openclaw']['build']['workerEntries'],'Workboard worker')
+              mistral='extensions/mistral/'
+              model='mistral-ocr-4-1'
+              for directory in [mistral, 'dist/'+mistral]:
+                  package_info=obj(directory+'package.json')
+                  need(package_info['name']=='@openclaw/mistral-provider' and package_info['version']==version, 'Mistral package')
+                  descriptor=obj(directory+'openclaw.plugin.json')
+                  need(descriptor['id']=='mistral' and 'mistral' in descriptor['providers'], 'Mistral plugin ID and provider')
+                  need(descriptor['mediaUnderstandingProviderMetadata']['mistral']['documentExtractionModels']['pdf']==model, 'Mistral document model')
+              need('./index.ts' in obj(mistral+'package.json')['openclaw']['extensions'],'Mistral entry')
+              entry=read('dist/'+mistral+'index.js')
+              need(len(entry)>0,'Mistral built entry')
+              publisher='runtime-plugins/'
+              package='mergeguez-pr-lifecycle'
+              src='scripts/docker/runtime-plugins/'+package
+              manifest=obj(publisher+'publisher-source.json')
+              need(manifest['schema']=='openclaw-current-publisher-image-package-v1' and manifest['sourceCommit']==commit and manifest['sourcePath']==src,'Mergeguez source')
+              need(manifest['packageName']=='@fr-meyer/openclaw-mergeguez-pr-lifecycle' and manifest['packageVersion']=='0.1.1','Mergeguez version')
+              files=['README.md','index.mjs','openclaw.plugin.json','package.json','src/controller.mjs','src/http.mjs','src/runtime-pin-transition.mjs','src/runtime.mjs']
+              need(sorted(manifest['files'])==sorted(files),'publisher inventory')
+              for f in files:
+                  need(sha(read(publisher+package+'/'+f))==sha(source(src+'/'+f))==manifest['files'][f], 'publisher '+f)
+              need(read(publisher+'verify-package.mjs')==source('scripts/docker/package-current-publisher.mjs'),'publisher verifier')
+              return dict(kind='packaging-only',sourceCommit=commit,tree=tree,localConfig=image['Id'],sizeBytes=image['Size'],
+                          mistralEntrySHA256=sha(entry),pdfModel=model,layers=len(image['RootFS']['Layers']),mergeguezFiles=len(files),version=version,started=False,releaseQualified=False)
+          def unpack(raw, path):
+              with tarfile.open(fileobj=io.BytesIO(raw), mode='r:') as archive:
+                  files=archive.getmembers()
+                  need(len(files)==1 and files[0].isreg() and files[0].name.split('/')[-1]==path.split('/')[-1], 'regular image file '+path)
+                  return archive.extractfile(files[0]).read()
+          def main():
+              work, tag, commit, tree, created=sys.argv[1:]
+              need(match(commit,40) and match(tree,40), 'Git ids')
+              metadata=json.loads((Path(work)/'build.json').read_text())
+              digest=metadata.get('containerimage.config.digest')
+              need(isinstance(digest,str) and re.fullmatch(r'sha256:[0-9a-f]{64}',digest),'BuildKit image config ID')
+              def docker(*args):
+                  return subprocess.check_output(['docker',*args],timeout=45)
+              image,=json.loads(docker('image','inspect',tag))
+              need(image['Id']==digest,'actual image ID')
+              cid=docker('create','--pull=never','--network=none','--read-only','--cap-drop=ALL','--security-opt=no-new-privileges','--entrypoint','/bin/false',digest).decode().strip()
+              need(match(cid),'container id')
+              try:
+                  def never_started():
+                      container,=json.loads(docker('container','inspect',cid))
+                      need(container['Image']==digest and container['State']['Status']=='created' and container['State']['Running'] is False,'never-started container')
+                  never_started()
+                  def read(path):
+                      raw=docker('cp',cid+':/app/'+path,'-')
+                      need(len(raw)<32*1024*1024, 'individual file transport limit')
+                      return unpack(raw,path)
+                  result=inspect_layout(read,image,commit,tree,created,lambda f:Path(f).read_bytes())
+                  # Independently check the manifest against the unstarted filesystem.
+                  inventory = json.loads(read('dist/control-ui/asset-manifest.json'))
+                  raw = docker('cp',cid+':/app/dist/control-ui/assets','-')
+                  need(len(raw) <= 128*1024*1024,'bounded asset tar')
+                  actual = {}
+                  with tarfile.open(fileobj=io.BytesIO(raw),mode='r:') as archive:
+                      for number,item in enumerate(archive):
+                          need(number <= 8192,'UI path count')
+                          name = item.name.removeprefix('./')
+                          need(name.split('/')[0]=='assets' and '..' not in name.split('/'),'UI path')
+                          if item.isdir():
+                              continue
+                          need(item.isreg() and name not in actual and item.size<=96*1024*1024,'UI asset')
+                          if not name.endswith('.map'):
+                              actual[name] = (item.size, sha(archive.extractfile(item).read()))
+                  generation = hashlib.sha256()
+                  size = 0
+                  for entry in inventory['assets']:
+                      name = entry['path']
+                      length = entry['size']
+                      checksum = entry['sha256']
+                      need(actual.pop(name,None) == (length,checksum),'UI file identity')
+                      size += length
+                      generation.update(f'{name}\0{length}\0{checksum}\n'.encode())
+                  need(not actual and 0 < size <= 96*1024*1024,'UI asset coverage')
+                  need(generation.hexdigest()==inventory['generation'],'UI generation')
+                  result.update(uiFiles=len(inventory['assets']),uiBytes=size,uiGeneration=generation.hexdigest())
+                  never_started()
+              finally:
+                  docker('container','rm','-v',cid)
+              print(json.dumps(result,sort_keys=True))
+          if __name__=='__main__':
+              main()
+          PY_INSPECT
+          docker image rm "$tag" >/dev/null
+          trap - EXIT
+          ISOLATED

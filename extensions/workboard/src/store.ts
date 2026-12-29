@@ -120,6 +120,26 @@ function preparedLaunchMatchesCard(
   );
 }
 
+function associationMatchesAcceptedLaunch(
+  launch: Extract<WorkboardLaunchState, { phase: "accepted" }>,
+  association: WorkboardLifecycleAssociation,
+): boolean {
+  return (
+    launch.acceptedSessionKey === association.sessionKey &&
+    (!association.runId || launch.acceptedRunId === association.runId)
+  );
+}
+
+function associationMatchesCardLink(
+  card: WorkboardCard,
+  association: WorkboardLifecycleAssociation,
+): boolean {
+  return (
+    cardSessionKey(card) === association.expectedSessionKey &&
+    cardRunId(card) === association.expectedRunId
+  );
+}
+
 function acceptedLaunchForAssociation(
   card: WorkboardCard,
   association: WorkboardLifecycleAssociation,
@@ -141,11 +161,7 @@ function acceptedLaunchForAssociation(
       ...(association.runId ? { acceptedRunId: association.runId } : {}),
     };
   }
-  if (
-    launch?.phase !== "accepted" ||
-    (launch.acceptedSessionKey === association.sessionKey &&
-      (!association.runId || launch.acceptedRunId === association.runId))
-  ) {
+  if (launch?.phase !== "accepted" || associationMatchesAcceptedLaunch(launch, association)) {
     return undefined;
   }
   return {
@@ -159,10 +175,7 @@ function executionAssociationPatch(
   card: WorkboardCard,
   input: WorkboardExecutionAssociationPatchInput,
 ): WorkboardExecutionAssociationPatch | undefined {
-  if (
-    cardSessionKey(card) !== input.expectedSessionKey ||
-    cardRunId(card) !== input.expectedRunId
-  ) {
+  if (!associationMatchesCardLink(card, input)) {
     return undefined;
   }
   const attempts = [...(card.metadata?.attempts ?? [])];
@@ -204,8 +217,6 @@ function hasExactTerminalClaimAssociation(
   },
 ): boolean {
   const association = input.association;
-  const sessionKey = cardSessionKey(card);
-  const runId = cardRunId(card);
   const terminalStatusMatches =
     (input.targetStatus === "review" && input.executionStatus === "review") ||
     (input.targetStatus === "blocked" && input.executionStatus === "blocked");
@@ -214,13 +225,11 @@ function hasExactTerminalClaimAssociation(
     association?.runId &&
     claim &&
     launch?.phase === "accepted" &&
-    launch.acceptedSessionKey === association.sessionKey &&
-    launch.acceptedRunId === association.runId &&
+    associationMatchesAcceptedLaunch(launch, association) &&
     claimMatchesLaunch(claim, launch) &&
-    sessionKey &&
-    runId &&
-    association.expectedSessionKey === sessionKey &&
-    association.expectedRunId === runId,
+    association.expectedSessionKey &&
+    association.expectedRunId &&
+    associationMatchesCardLink(card, association),
   );
 }
 
@@ -443,8 +452,7 @@ export class WorkboardStore extends WorkboardNotificationStore {
             (launch?.phase !== "prepared" ||
               (input.association.acceptedAt !== undefined &&
                 input.association.acceptedAt >= launch.preparedAt)) &&
-            cardSessionKey(card) === input.association.expectedSessionKey &&
-            cardRunId(card) === input.association.expectedRunId);
+            associationMatchesCardLink(card, input.association));
         if (!associationIsCurrent) {
           return undefined;
         }

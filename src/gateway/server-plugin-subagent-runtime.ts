@@ -16,6 +16,7 @@ import type { AgentWaitResult } from "../agents/run-wait.types.js";
 import { resolveSessionModelRef } from "../agents/session-model-ref.js";
 import type { NormalizedUsage } from "../agents/usage.js";
 import { normalizeThinkLevel } from "../auto-reply/thinking.js";
+import { matchesManagedRunReceipt } from "../config/sessions/managed-task-run-custody.js";
 import { matchesSessionGeneration } from "../config/sessions/session-delivery-generation.types.js";
 import type { OpenClawConfig } from "../config/types.openclaw.js";
 import { normalizePluginsConfig } from "../plugins/config-state.js";
@@ -685,8 +686,13 @@ export function createGatewaySubagentRuntime(
       const sessionKey = payload?.sessionKey?.trim() || params.sessionKey;
       if (
         managedFlowDispatch &&
-        (managedFlowDispatch.acceptedRunId !== runId ||
-          managedFlowDispatch.claim.childSessionKey !== sessionKey)
+        !matchesManagedRunReceipt(
+          {
+            runId: managedFlowDispatch.acceptedRunId,
+            sessionKey: managedFlowDispatch.claim.childSessionKey,
+          },
+          { runId, sessionKey },
+        )
       ) {
         throw new Error("Gateway did not acknowledge the captured managed worker");
       }

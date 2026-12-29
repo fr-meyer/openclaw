@@ -1,4 +1,5 @@
 import { isRecord } from "@openclaw/normalization-core/record-coerce";
+import { matchesManagedRunReceipt } from "../config/sessions/managed-task-run-custody.js";
 import type { OpenClawConfig } from "../config/types.openclaw.js";
 import type { PluginRecord } from "../plugins/registry-types.js";
 import { parseAgentSessionKey, isIncognitoSessionKey } from "../routing/session-key.js";
@@ -100,6 +101,7 @@ export function createGatewayManagedTaskService(
           }
           return {
             access: scope.access,
+            ...(scope.report === undefined ? {} : { report: scope.report }),
             controllerId: scope.controllerId,
             ownerKey: scope.ownerKey,
             legacyOwnerObservation: false,
@@ -137,8 +139,10 @@ export function createGatewayManagedTaskService(
               result.found &&
               result.killed &&
               !result.error &&
-              result.runId === claim.runId &&
-              result.sessionKey === claim.childSessionKey,
+              matchesManagedRunReceipt(
+                { runId: claim.runId, sessionKey: claim.childSessionKey },
+                result,
+              ),
           };
         },
       };

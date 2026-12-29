@@ -143,6 +143,7 @@ export function prepareGatewayManagedTaskPublisher(params: Options) {
         throw new Error("Managed publisher services have not joined");
       }
       assertStarted();
+      selection.releaseWebhook();
       dispatch.release();
     },
     assertServiceReloadAllowed(serviceIds: ReadonlySet<string>) {

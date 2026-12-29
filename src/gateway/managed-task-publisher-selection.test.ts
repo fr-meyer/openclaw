@@ -25,6 +25,8 @@ import {
   continuationTag,
   continuationRuntimeDigest,
 } from "../tasks/managed-task-continuations.js";
+import type { ManagedTaskFlowRecord } from "../tasks/managed-task-flow-contract.js";
+import type { ManagedTaskWebhookTransport } from "../tasks/managed-task-flow-ingress.js";
 import { bindManagedTaskController } from "../tasks/managed-task-flow-service.js";
 import {
   createManagedPublisherStartupScheduler,
@@ -515,3 +517,239 @@ it.each(["joined", "failed", "scope stopped"])(
     await scheduler.stop();
   },
 );
+
+it("delivers all thirteen webhook operations only after verified startup and separate action admission", async () => {
+  const key = "agent:main:webhook";
+  const controllerId = "webhooks/review";
+  const d = coldOwner();
+  let receive: Parameters<ManagedTaskWebhookTransport["subscribe"]>[0] | undefined;
+  const detach = vi.fn();
+  let approved = true;
+  let readOnly = false;
+  let legacy = false;
+  let wrongController = false;
+  let retained: (() => void) | undefined;
+  const mockOwners: string[] = [];
+  const signed = new Map<symbol, string>();
+  const webhook: ManagedTaskWebhookTransport = {
+    subscribe(handler) {
+      receive = handler;
+      return detach;
+    },
+    async authenticate(token) {
+      if (typeof token !== "symbol") {
+        return undefined;
+      }
+      const body = signed.get(token);
+      if (!body) {
+        return undefined;
+      }
+      return {
+        body,
+        routeId: "review",
+        sender: "test",
+        deliveryId: token.description ?? "",
+        assertCurrent() {
+          if (!approved) {
+            throw new Error("revoked");
+          }
+        },
+        async authorize(action, guard) {
+          retained = guard;
+          if (action.action === "run_task" && action.runId !== "recorded") {
+            return undefined;
+          }
+          return {
+            authority: {
+              ownerKey: key,
+              controllerId: wrongController ? continuationController : controllerId,
+              access: readOnly ? "read" : "control",
+              legacyOwnerObservation: legacy,
+              assertCurrent() {
+                if (!approved) {
+                  throw new Error("inactive");
+                }
+              },
+              assertOwnerSelection() {
+                throw new Error("no capacity authority");
+              },
+            },
+            summarize(tasks) {
+              return tasks.length;
+            },
+            extension: {
+              ownerKey: key,
+              controllerId,
+              assertCurrent: guard,
+              async requestCancel({ flowId, expectedRevision }) {
+                guard();
+                if (recorded?.flowId !== flowId || expectedRevision !== recorded.revision) {
+                  throw new Error("wrong cancellation");
+                }
+                mockOwners.push("request");
+                return { applied: true, flow: { ...recorded, cancelRequestedAt: 123 } };
+              },
+              async cancel({ flowId }) {
+                guard();
+                if (recorded?.flowId !== flowId || !mockOwners.includes("request")) {
+                  throw new Error("wrong task");
+                }
+                mockOwners.push("cancel");
+                return { found: true, cancelled: true, flow: { ...recorded, status: "cancelled" } };
+              },
+              async recordRun(input) {
+                guard();
+                if (recorded?.flowId !== input.flowId || input.runId !== "recorded") {
+                  throw new Error("no receipt");
+                }
+                mockOwners.push("record");
+                return {
+                  created: true,
+                  flow: recorded,
+                  task: {
+                    id: "recorded-task",
+                    runtime: input.runtime,
+                    runId: input.runId,
+                    ownerKey: key,
+                    parentFlowId: input.flowId,
+                    task: input.task,
+                    status: "running",
+                    scopeKind: "session",
+                    notifyPolicy: "silent",
+                    deliveryStatus: "pending",
+                    createdAt: 123,
+                  },
+                };
+              },
+            },
+          };
+        },
+      };
+    },
+  };
+  const original = d.authorize.getMockImplementation();
+  if (!original) {
+    throw new Error("missing fixture");
+  }
+  d.authorize.mockImplementation((record) => {
+    const grant = original(record);
+    return grant && { ...grant, webhook };
+  });
+  const { lifecycle } = d.prepare();
+  d.publish();
+  await lifecycle.start(d.registry);
+  expect(receive).toBeUndefined();
+  expect(() => lifecycle.release()).toThrow();
+  await lifecycle.finish(Promise.resolve());
+  expect(receive).toBeUndefined();
+  lifecycle.release();
+  const request = async (action: unknown, deliveryId = "delivery-" + String(signed.size)) => {
+    if (!receive) {
+      throw new Error("no webhook");
+    }
+    const token = Symbol(deliveryId);
+    signed.set(token, JSON.stringify(action));
+    return await receive(token);
+  };
+  if (!receive) {
+    throw new Error("missing subscriber");
+  }
+  await expect(receive({ body: "{}", sender: "test" })).rejects.toThrow("unavailable");
+  const create = { action: "create_flow", goal: "synthetic" };
+  for (const body of [
+    { action: "unknown" },
+    { ...create, ownerKey: key },
+    { ...create, controllerId: continuationController },
+    { ...create, nativeWorkerGrant: {} },
+    { ...create, goal: "x".repeat(256 * 1024) },
+  ]) {
+    await expect(request(body)).rejects.toThrow("unavailable");
+  }
+  await expect(request(create, "")).rejects.toThrow("unavailable");
+  wrongController = true;
+  await expect(request(create)).rejects.toThrow("unavailable");
+  wrongController = false;
+  legacy = true;
+  await expect(request(create)).rejects.toThrow("unavailable");
+  legacy = false;
+  readOnly = true;
+  await expect(request(create)).rejects.toThrow("unavailable");
+  readOnly = false;
+  const initial = await request(create, "first");
+  expect(initial).toMatchObject({ controllerId, ownerKey: key, revision: 0 });
+  if (!initial || typeof initial !== "object" || !("flowId" in initial)) {
+    throw new Error("missing flow");
+  }
+  const { flowId } = initial;
+  await expect(request(create, "first")).resolves.toMatchObject({ flowId, deduplicated: true });
+  await expect(request({ ...create, goal: "changed" }, "first")).rejects.toThrow("unavailable");
+  readOnly = true;
+  expect(await request({ action: "get_flow", flowId })).toMatchObject({ flowId });
+  expect(await request({ action: "find_latest_flow" })).toMatchObject({ flowId });
+  expect(await request({ action: "list_flows" })).toHaveLength(1);
+  expect(await request({ action: "resolve_flow", token: key })).toMatchObject({ flowId });
+  expect(await request({ action: "get_task_summary", flowId })).toBe(0);
+  expect(retained).toThrow("unavailable");
+  await expect(request({ action: "cancel_flow", flowId })).rejects.toThrow("unavailable");
+  readOnly = false;
+  expect(await request({ action: "set_waiting", flowId, expectedRevision: 0 })).toMatchObject({
+    applied: true,
+    flow: { status: "waiting" },
+  });
+  expect(await request({ action: "resume_flow", flowId, expectedRevision: 0 })).toMatchObject({
+    applied: false,
+    code: "revision_conflict",
+  });
+  expect(await request({ action: "resume_flow", flowId, expectedRevision: 1 })).toMatchObject({
+    applied: true,
+    flow: { status: "queued" },
+  });
+  expect(
+    await request({ action: "resume_flow", flowId, expectedRevision: 2, status: "running" }),
+  ).toMatchObject({
+    applied: true,
+    flow: { status: "running" },
+  });
+  expect(await request({ action: "finish_flow", flowId, expectedRevision: 3 })).toMatchObject({
+    applied: true,
+    flow: { status: "succeeded" },
+  });
+  const second = await request(create);
+  if (!second || typeof second !== "object" || !("flowId" in second)) {
+    throw new Error("missing second flow");
+  }
+  expect(
+    await request({ action: "fail_flow", flowId: second.flowId, expectedRevision: 0 }),
+  ).toMatchObject({ applied: true, flow: { status: "failed" } });
+  const recorded = (await request(create)) as ManagedTaskFlowRecord;
+  const run = {
+    action: "run_task",
+    flowId: recorded.flowId,
+    runtime: "subagent",
+    task: "record only",
+  };
+  await expect(request(run)).rejects.toThrow("unavailable");
+  await expect(request({ ...run, runId: "not-approved" })).rejects.toThrow("unavailable");
+  expect(mockOwners).toHaveLength(0);
+  expect(await request({ ...run, runId: "recorded" })).toMatchObject({
+    created: true,
+    task: { taskId: "recorded-task" },
+  });
+  expect(
+    await request({ action: "request_cancel", flowId: recorded.flowId, expectedRevision: 0 }),
+  ).toMatchObject({ applied: true });
+  expect(await request({ action: "cancel_flow", flowId: recorded.flowId })).toMatchObject({
+    cancelled: true,
+  });
+  expect(mockOwners).toEqual(["record", "request", "cancel"]);
+  approved = false;
+  await expect(request(create)).rejects.toThrow("unavailable");
+  approved = true;
+  d.policy.enabled = false;
+  await expect(request(create)).rejects.toThrow("unavailable");
+  d.policy.enabled = true;
+  await expect(request(create)).rejects.toThrow("unavailable");
+  await lifecycle.stop();
+  expect(detach).toHaveBeenCalledTimes(1);
+  await expect(request(create)).rejects.toThrow("unavailable");
+});

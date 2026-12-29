@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 import path from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { expect, it, vi } from "vitest";
 import { mutateSubagentRuns } from "../agents/subagents/registry/subagent-registry-persistence.js";
 import {
@@ -20,6 +21,7 @@ import {
   continuationPluginId as id,
   continuationRuntimeDigest,
 } from "../tasks/managed-task-continuations.js";
+import type { ManagedTaskFlowSessionAuthority } from "../tasks/managed-task-flow-host.js";
 import type { ManagedFlowNativeKillClaim } from "../tasks/managed-task-flow-kill-claim.worker.js";
 import { takeManagedDispatch } from "../tasks/managed-task-flow-launch.js";
 import { bindManagedTaskController } from "../tasks/managed-task-flow-service.js";
@@ -57,7 +59,14 @@ function actor(agentId: string, sessionKey: string) {
   };
 }
 
-function controller() {
+function controller(acknowledgeLaunch = false) {
+  let assigned:
+    | {
+        actor: ReturnType<typeof actor>;
+        proof: NonNullable<ManagedTaskFlowSessionAuthority["report"]>;
+      }
+    | undefined;
+  const scheduleSessionTurn = vi.fn();
   const owner = actor("main", ownerKey);
   const reader = actor("status", "agent:status:main");
   const record = createPluginRecord({ id, source, rootDir, origin: "config" });
@@ -94,6 +103,30 @@ function controller() {
           assertCurrent,
           bindSessionAuthority({ sessionKey }, kind) {
             const client = getPluginRuntimeGatewayRequestScope()?.client;
+            if (
+              assigned &&
+              client === assigned.actor.client &&
+              sessionKey === ownerKey &&
+              kind === "flow"
+            ) {
+              const issued = assigned;
+              return {
+                access: "report",
+                report: issued.proof,
+                controllerId,
+                ownerKey,
+                legacyOwnerObservation: false,
+                assertCurrent() {
+                  issued.actor.abort.signal.throwIfAborted();
+                  if (assigned !== issued) {
+                    throw new Error("Assignment superseded");
+                  }
+                },
+                assertOwnerSelection() {
+                  throw new Error("No owner selection");
+                },
+              };
+            }
             const controls = client === owner.client;
             if (!client || (!controls && (client !== reader.client || kind !== "flow"))) {
               throw new Error("Missing caller grant");
@@ -173,6 +206,9 @@ function controller() {
       { context, runs: rows, assertCurrent: dispatch.assertCurrent.bind(dispatch) },
     );
     concurrent = await invoke(owner, { action: "continue", flowId: dispatch.claim.flowId });
+    if (acknowledgeLaunch) {
+      return { runId, sessionKey: params.sessionKey };
+    }
     throw new Error("Acknowledgement lost after native registration");
   });
   const runtime = createRequire(import.meta.url)(runtimePath) as {
@@ -187,7 +223,7 @@ function controller() {
     agent: { events: { registerAgentEventSubscription: vi.fn() } },
     runtime: { tasks, subagent: { run: launch } },
     testReadWorkspaceHead: async () => headSha,
-    session: { workflow: { scheduleSessionTurn: vi.fn(), unscheduleSessionTurnsByTag: vi.fn() } },
+    session: { workflow: { scheduleSessionTurn, unscheduleSessionTurnsByTag: vi.fn() } },
     registerTool: (factory: Factory) => tools.push(factory),
     registerService: (entry: (typeof services)[number]) => services.push(entry),
     registerHttpRoute: route,
@@ -215,6 +251,10 @@ function controller() {
     },
     recover: () => owner.invoke(() => serviceEntry.start()),
     concurrent: () => concurrent,
+    scheduleSessionTurn,
+    assign(next: NonNullable<typeof assigned>) {
+      assigned = next;
+    },
   };
 }
 
@@ -318,4 +358,127 @@ it("keeps the registered publisher root through a lost launch reply and an uncon
       }
     },
   );
+});
+
+it("checks a scoped reviewer report through the shipped publisher with an isolated scheduler", async () => {
+  await withOpenClawTestState({ label: "publisher-report", layout: "state-only" }, async () => {
+    const f = controller(true);
+    const { tasks, owner, invoke } = f;
+    const flows = owner.invoke(() => tasks.managedFlows.bindSession({ sessionKey: ownerKey }));
+    try {
+      await invoke(owner, {
+        action: "admit",
+        repo,
+        prNumber: 42,
+        baseRef: "dev",
+        baseSha: "b".repeat(40),
+        headSha,
+      });
+      const [created] = await flows.list();
+      assert(created);
+      const { flowId } = created;
+      await invoke(owner, { action: "continue", flowId });
+      const held = await flows.get(flowId);
+      assert(held);
+      const native = loadSubagentRegistryFromSqlite().get(runId);
+      assert(native);
+      const sessionKey = native.childSessionKey;
+      const state = held.stateJson;
+      assert(
+        state &&
+          typeof state === "object" &&
+          !Array.isArray(state) &&
+          typeof state.cycle === "number",
+      );
+      expect(held).toMatchObject({
+        status: "running",
+        stateJson: { activeWorker: { sessionKey, runId, nativeGeneration: 7 } },
+      });
+      const reviewer = actor("reviewer", sessionKey);
+      const report = {
+        action: "report",
+        flowId,
+        kind: "review",
+        outcome: "waiting_review",
+        cycle: state.cycle,
+        headSha,
+        claimRef: "synthetic-proof",
+      };
+      // Model the authenticated owner using an independently fixed report and original flow.
+      // The transition must match completely, including all nested controller state.
+      const { applyWorkerReport } = createRequire(import.meta.url)(
+        path.join(rootDir, "src/controller.mjs"),
+      ) as {
+        applyWorkerReport(
+          s: unknown,
+          r: unknown,
+          k: string,
+          now: number,
+        ): { state: { phase: string; wait: unknown }; effect: string };
+      };
+      f.assign({
+        actor: reviewer,
+        proof: {
+          flowId,
+          expectedRevision: held.revision,
+          worker: { runId, childSessionKey: sessionKey, taskId: runId, generation: 7 },
+          accepts(input) {
+            if (typeof input.updatedAt !== "number" || !Number.isSafeInteger(input.updatedAt)) {
+              return false;
+            }
+            const expected = applyWorkerReport(state, report, sessionKey, input.updatedAt);
+            return (
+              expected.effect === "wait" &&
+              isDeepStrictEqual(input, {
+                ownerKey,
+                controllerId,
+                flowId,
+                expectedRevision: held.revision,
+                mutation: "setWaiting",
+                currentStep: expected.state.phase,
+                stateJson: expected.state,
+                waitJson: expected.state.wait,
+                updatedAt: input.updatedAt,
+              })
+            );
+          },
+        },
+      });
+      await expect(invoke(actor("reviewer", sessionKey), report)).rejects.toThrow(
+        /Missing caller grant/,
+      );
+      await expect(invoke(reviewer, { ...report, cycle: report.cycle + 1 })).rejects.toThrow(
+        /cycle is stale/,
+      );
+      await expect(invoke(reviewer, { ...report, headSha: "f".repeat(40) })).rejects.toThrow(
+        /current exact head/,
+      );
+      await expect(invoke(reviewer, { ...report, claimRef: "wrong" })).rejects.toThrow(
+        /authenticated transition/,
+      );
+      expect(await flows.get(flowId)).toEqual(held);
+      f.scheduleSessionTurn.mockClear();
+      await expect(invoke(reviewer, report)).resolves.toMatchObject({
+        ok: true,
+        transition: "review_in_progress",
+      });
+      expect(await flows.get(flowId)).toMatchObject({
+        status: "waiting",
+        revision: held.revision + 1,
+        stateJson: {
+          activeWorker: null,
+          orphanedWorker: { runId },
+          wait: { claimRef: report.claimRef },
+        },
+      });
+      await expect(invoke(reviewer, report)).rejects.toThrow(/flow_not_found/);
+      expect(f.scheduleSessionTurn).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ sessionKey: ownerKey }),
+      );
+      expect(f.launch).toHaveBeenCalledOnce();
+      expect(f.cancel).not.toHaveBeenCalled();
+    } finally {
+      await flows.close();
+    }
+  });
 });

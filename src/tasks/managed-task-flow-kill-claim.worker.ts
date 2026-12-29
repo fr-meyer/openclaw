@@ -1,6 +1,13 @@
 import { isMainThread } from "node:worker_threads";
+import { asOptionalRecord } from "@openclaw/normalization-core/record-coerce";
 import { rowToSubagentRunRecord } from "../agents/subagents/registry/subagent-registry.store.codec.js";
 import type { SubagentRegistryWrite } from "../agents/subagents/registry/subagent-registry.store.types.js";
+import {
+  matchesManagedAssignment,
+  matchesManagedKillTarget,
+  matchesManagedRunReceipt,
+  selectManagedRegistration,
+} from "../config/sessions/managed-task-run-custody.js";
 import { getPostgresPhysicalFacts } from "../infra/database-engine/physical-facts.js";
 import { executeSqliteQuerySync, getNodeSqliteKysely } from "../infra/kysely-sync.js";
 import type { OpenClawStateDatabase } from "../state/openclaw-state-db-contract.js";
@@ -75,7 +82,7 @@ function bindManagedFlowNativeLaunchInWorker(
     flow.revision !== claim.revision ||
     !flow.state_json
   ) {
-    throw new Error("Managed flow launch claim changed before native registration");
+    throw new Error("Managed flow launch claim does not authorize native registration");
   }
   let state: unknown;
   try {
@@ -83,22 +90,9 @@ function bindManagedFlowNativeLaunchInWorker(
   } catch {
     throw new Error("Managed flow launch claim has unreadable state");
   }
-  const record =
-    state && typeof state === "object" && !Array.isArray(state)
-      ? (state as Record<string, unknown>)
-      : undefined;
-  const worker =
-    record?.activeWorker &&
-    typeof record.activeWorker === "object" &&
-    !Array.isArray(record.activeWorker)
-      ? (record.activeWorker as Record<string, unknown>)
-      : undefined;
-  const launch =
-    record?.launchOutcome &&
-    typeof record.launchOutcome === "object" &&
-    !Array.isArray(record.launchOutcome)
-      ? (record.launchOutcome as Record<string, unknown>)
-      : undefined;
+  const record = asOptionalRecord(state);
+  const worker = asOptionalRecord(record?.activeWorker);
+  const launch = asOptionalRecord(record?.launchOutcome);
   if (
     !worker ||
     worker.sessionKey !== claim.childSessionKey ||
@@ -170,7 +164,7 @@ function assertManagedFlowNativeKillClaimInWorker(
     flow.revision !== claim.revision ||
     !flow.state_json
   ) {
-    throw new Error("Managed flow kill claim changed before native admission");
+    throw new Error("Managed flow kill claim does not authorize native admission");
   }
   let state: unknown;
   try {
@@ -178,22 +172,8 @@ function assertManagedFlowNativeKillClaimInWorker(
   } catch {
     throw new Error("Managed flow kill claim has unreadable state");
   }
-  const record =
-    state && typeof state === "object" && !Array.isArray(state)
-      ? (state as Record<string, unknown>)
-      : undefined;
-  const matches = (value: unknown) => {
-    const worker =
-      value && typeof value === "object" && !Array.isArray(value)
-        ? (value as Record<string, unknown>)
-        : undefined;
-    return (
-      worker?.sessionKey === claim.childSessionKey &&
-      worker.runId === claim.runId &&
-      worker.taskId === claim.taskId &&
-      worker.nativeGeneration === claim.generation
-    );
-  };
+  const record = asOptionalRecord(state);
+  const matches = (value: unknown) => matchesManagedAssignment(claim, value, "kill");
   if (!record || (!matches(record.activeWorker) && !matches(record.orphanedWorker))) {
     throw new Error("Managed flow kill claim no longer names its worker");
   }
@@ -219,8 +199,13 @@ function assertManagedFlowNativeKillClaimInWorker(
     run.controllerSessionKey !== claim.ownerKey ||
     run.killIntent ||
     run.killReconciliation ||
-    (run.taskRunId ?? native.run_id) !== claim.taskId ||
-    run.generation !== claim.generation
+    !matchesManagedKillTarget(claim, {
+      runId: run.runId,
+      taskId: run.taskRunId ?? native.run_id,
+      generation: run.generation,
+      ownerKey: run.requesterSessionKey,
+      childSessionKey: run.childSessionKey,
+    })
   ) {
     throw new Error("Managed flow kill claim native generation changed");
   }
@@ -238,8 +223,7 @@ export function applyManagedFlowClaimInWorker(
   }
   const { claim } = action;
   const runId = action.kind === "launch" ? action.runId : action.claim.runId;
-  const candidates = input.values.filter((row) => row.run_id === runId);
-  const row = candidates.length === 1 ? candidates[0] : undefined;
+  const row = selectManagedRegistration(input.values, runId);
   const run = row && rowToSubagentRunRecord(row);
   const pluginId = claim.controllerId.replace(/\/v1$/u, "");
   if (
@@ -263,8 +247,13 @@ export function applyManagedFlowClaimInWorker(
   if (action.kind === "cancel") {
     if (
       !run.killIntent ||
-      action.claim.generation !== run.generation ||
-      action.claim.taskId !== (run.taskRunId ?? runId)
+      !matchesManagedKillTarget(action.claim, {
+        runId: run.runId,
+        taskId: run.taskRunId ?? runId,
+        generation: run.generation,
+        ownerKey: run.requesterSessionKey,
+        childSessionKey: run.childSessionKey,
+      })
     ) {
       throw new Error("Managed cancellation is missing its native intent");
     }
@@ -275,7 +264,10 @@ export function applyManagedFlowClaimInWorker(
   if (
     action.kind !== "launch" ||
     run.killIntent ||
-    run.taskRunId !== runId ||
+    !matchesManagedRunReceipt(
+      { runId, sessionKey: claim.childSessionKey },
+      { runId: run.taskRunId, sessionKey: run.childSessionKey },
+    ) ||
     executeSqliteQuerySync(
       database.db,
       query.selectFrom("subagent_runs").select("run_id").where("run_id", "=", runId),
