@@ -15,10 +15,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        suite: [gateway, workboard, tooling, packages, coverage, recovery, integrations, types, history-tools, history-build, history-runtime, history-gateway, history-agents, history-ui, cold, changed-types]
+        suite: [gateway, workboard, tooling, packages, coverage, recovery, integrations, types, pdf, ocr, providers, media, history-tools, history-build, history-runtime, history-gateway, history-agents, history-ui, cold, changed-types]
     env:
-      SOURCE: "5ca4657c0f4673750d429e31e70d2c485e580947"
-      TREE: "06e654e139e3036bf4a60a34773103f624378fc6"
+      SOURCE: "fea589a676277e94f682b0cd7036004f5d46b889"
+      TREE: "e0ac805016a1f49d89543c446090ade2119a6399"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -207,11 +207,29 @@ jobs:
         shell: bash
         run: |
           env -i PATH="$PATH" HOME="$RUNNER_TEMP" CI=true node --test --test-concurrency=1 --test-reporter=spec test/canvas-widget-input-regression.test.mjs test/mcp-nowistay-sdk-regression.test.mjs
+
+      - name: Check out the six historical widget inputs
+        if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'tooling'"
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: "30786562e236aab6a924981c62aa61b920132c76"
+          path: .artifacts/archived-widget-inputs
+          persist-credentials: false
+          fetch-depth: 1
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /package.json
+            /pnpm-lock.yaml
+            /pnpm-workspace.yaml
+            /patches/@a2ui__lit@0.12.0.patch
+            /patches/@a2ui__web_core@0.12.0.patch
+            /patches/zod@4.6.6.patch
       - name: Current and historical widgets with native test adapter
         if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'tooling'"
         shell: bash
         run: |
           set -euo pipefail
+          test "$(git -C .artifacts/archived-widget-inputs rev-parse HEAD)" = 30786562e236aab6a924981c62aa61b920132c76
           work=$(mktemp -d "$RUNNER_TEMP/widget.XXXXXXXX")
           parent=node_modules/.openclaw-test-fixtures
           fixture=$parent/a2ui-10.5
@@ -221,7 +239,6 @@ jobs:
           env -i PATH="$PATH" HOME="$work" TMPDIR="$work" GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null python3 -ISB - "$work" <<'PY'
           import base64, hashlib, http.client, io, json, pathlib, re, subprocess, sys, tarfile
           root = pathlib.Path(sys.argv[1])
-          revision = "30786562e236aab6a924981c62aa61b920132c76"
           def fetch(host, route):
               conn = http.client.HTTPSConnection(host, timeout=30)
               try:
@@ -243,7 +260,7 @@ jobs:
               "pnpm-workspace.yaml": "d34dce5064d8114504da5acf0b430f64a51033a907fd1490d3c60ca1233ea78c"
           }
           for file, digest in pins.items():
-              data = fetch("raw.githubusercontent.com", f"/fr-meyer/openclaw/{revision}/{file}")
+              data = (pathlib.Path(".artifacts/archived-widget-inputs")/file).read_bytes()
               assert hashlib.sha256(data).hexdigest() == digest, file
               (root/file).parent.mkdir(parents=True, exist_ok=True)
               (root/file).write_bytes(data)
@@ -401,7 +418,6 @@ jobs:
         run: |
           bash "$RUNNER_TEMP/launch.sh" plugins \
             src/plugins/openai-compatible-embedding-provider.test.ts \
-            src/plugins/openai-compatible-embedding-provider.http-error.test.ts \
             src/plugins/openai-compatible-embedding-provider.integration.test.ts
       - name: extension-database-workers regression tests
         if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'integrations'"
@@ -635,6 +651,56 @@ jobs:
               src/gateway/server-plugin-reload.recovery.test.ts \
               -t "keeps startup transcript capture owned across plugin replacement: commit" 2>&1 | tee "$dir/results"
           grep -E 'Tests +1 passed ' "$dir/results"
+      - name: Mistral extraction with local HTTP fixtures
+        if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'ocr'"
+        shell: bash
+        run: |
+          bash "$RUNNER_TEMP/launch.sh" extension-providers \
+            extensions/mistral/media-understanding-provider.observed.test.ts \
+            extensions/mistral/media-understanding-provider.ocr-response.test.ts \
+            extensions/mistral/media-understanding-provider.ocr.test.ts \
+            extensions/mistral/media-understanding-provider.test.ts
+      - name: Extraction configuration
+        if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'ocr'"
+        shell: bash
+        run: bash "$RUNNER_TEMP/launch.sh" runtime-config src/config/zod-schema.agent-defaults.test.ts
+      - name: PDF helpers and local adapter errors
+        if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'pdf'"
+        shell: bash
+        run: |
+          bash "$RUNNER_TEMP/launch.sh" unit-fast \
+            src/agents/tools/pdf-tool.helpers.test.ts \
+            src/plugins/openai-compatible-embedding-provider.http-error.test.ts
+      - name: PDF extraction and analysis
+        if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'pdf'"
+        shell: bash
+        run: |
+          bash "$RUNNER_TEMP/launch.sh" agents-tools \
+            src/agents/tools/pdf-tool.analysis-policy.test.ts \
+            src/agents/tools/pdf-tool.extract.test.ts \
+            src/agents/tools/pdf-tool.test.ts
+      - name: Provider registration
+        if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'providers'"
+        shell: bash
+        run: |
+          bash "$RUNNER_TEMP/launch.sh" plugins \
+            src/plugins/capability-provider-runtime.test.ts \
+            src/plugins/manifest-registry.test.ts
+      - name: Prepared model and document extraction
+        if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'providers'"
+        shell: bash
+        run: |
+          bash "$RUNNER_TEMP/launch.sh" agents-core \
+            src/agents/model-auth.document-extraction.test.ts \
+            src/agents/prepared-model-runtime.configured.test.ts
+      - name: Media registration
+        if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'media'"
+        shell: bash
+        run: bash "$RUNNER_TEMP/launch.sh" media-understanding src/media-understanding/provider-registry.test.ts
+      - name: Media validation
+        if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'media'"
+        shell: bash
+        run: bash "$RUNNER_TEMP/launch.sh" media src/media/image-ops.validation.test.ts
       - name: Type check changed TypeScript files
         if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'changed-types'"
         shell: bash
@@ -835,7 +901,7 @@ jobs:
     permissions:
       contents: read
     env:
-      DIAGNOSTIC_SOURCE: "5ca4657c0f4673750d429e31e70d2c485e580947"
+      DIAGNOSTIC_SOURCE: "fea589a676277e94f682b0cd7036004f5d46b889"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -856,7 +922,7 @@ jobs:
           [[ "$source_sha" =~ ^[0-9a-f]{40}$ ]]
           test "$(git rev-parse HEAD)" = "$source_sha"
           tree="$(git rev-parse 'HEAD^{tree}')"
-          test "$tree" = 06e654e139e3036bf4a60a34773103f624378fc6
+          test "$tree" = e0ac805016a1f49d89543c446090ade2119a6399
           test -z "$(git status --porcelain=v1 --untracked-files=all --ignored)"
           echo '3c300b076e5882f985ffc4bc5563eeb6940a1542de51ef530c6213208a7b6864  Dockerfile' | sha256sum -c -
           echo '011eae277f98de740a9601ccc5da1230e70ab48a474763487410d815d231b25d  vendor/npm/npm-12.2.3-local-ghsa-g3hv-75wg-m249.tgz' | sha256sum -c -
