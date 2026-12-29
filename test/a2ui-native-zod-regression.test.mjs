@@ -1,7 +1,7 @@
 // Historical package behavior and the current consumer are separate mandatory checks.
 // Keep the 10.5 fixture out of the application dependency graph.
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync } from "node:fs";
 import { createRequire } from "node:module";
@@ -138,6 +138,18 @@ test("10.5 requires the original patched 0.12.0 catalog and independent referenc
   assert.equal(digest(archive), "3f077772eca915629b174fff1c9083dd6078b7d7a46455d0393b191a8ba5ccf0");
   assert.ok(validator, "Use the native runner to resolve the frozen Ajv validator");
   const fixtureRoot = path.join(root, "node_modules/.openclaw-test-fixtures/a2ui-10.5");
+  if (process.env.CI === "true" && !existsSync(fixtureRoot)) {
+    execFileSync("python3", ["-ISB", "test/fixtures/a2ui-10.5/prepare.py"], {
+      cwd: root,
+      timeout: 45_000,
+      env: {
+        PATH: process.env.PATH,
+        SystemRoot: process.env.SystemRoot,
+        GIT_CONFIG_NOSYSTEM: "1",
+        GIT_CONFIG_GLOBAL: process.platform === "win32" ? "NUL" : "/dev/null",
+      },
+    });
+  }
   assert.ok(existsSync(fixtureRoot), "Required isolated 10.5 catalog installation is absent");
   const project = realpathSync(fixtureRoot);
   const fixtures = [
