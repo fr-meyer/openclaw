@@ -698,8 +698,17 @@ type PendingExtensionTestShard = {
   testFileCount: number;
 };
 
-function pickLeastLoadedShard(shards: PendingExtensionTestShard[]) {
-  return shards.reduce((best, shard) => {
+// Keep Discord and Knowledge in separate prerelease batches even as test counts change.
+const SEPARATE_BATCH_EXTENSIONS = new Set(["discord", "knowledge"]);
+
+function pickLeastLoadedShard(shards: PendingExtensionTestShard[], extensionId: string) {
+  const eligible = SEPARATE_BATCH_EXTENSIONS.has(extensionId)
+    ? shards.filter((shard) =>
+        shard.plans.every((plan) => !SEPARATE_BATCH_EXTENSIONS.has(plan.extensionId)),
+      )
+    : shards;
+  // The single-shard planner must still cover both extensions.
+  return (eligible.length > 0 ? eligible : shards).reduce((best, shard) => {
     if (shard.estimatedCost !== best.estimatedCost) {
       return shard.estimatedCost < best.estimatedCost ? shard : best;
     }
@@ -739,7 +748,7 @@ export function createExtensionTestShards(
   }));
 
   for (const plan of plans) {
-    const target = pickLeastLoadedShard(shards);
+    const target = pickLeastLoadedShard(shards, plan.extensionId);
     target.plans.push(plan);
     target.estimatedCost += plan.estimatedCost;
     target.testFileCount += plan.testFileCount;

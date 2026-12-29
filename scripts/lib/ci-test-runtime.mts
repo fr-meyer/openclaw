@@ -1,7 +1,6 @@
 import { createHash } from "node:crypto";
 import { globSync, readFileSync } from "node:fs";
 import path from "node:path";
-import { dependencyNodeOwner } from "../../test/helpers/dependency-node-suites.ts";
 import {
   loadPatternListFromEnv,
   matchesVitestCliSelection,
@@ -21,6 +20,7 @@ import {
   listWholeConfigFiles,
 } from "./ci-node-test-inventory.mts";
 import nativeBunQualification from "./ci-test-native-bun-qualification.json" with { type: "json" };
+import { dependencyNodeOwner } from "./dependency-node-suites.mts";
 import { vitestOptionConsumesNextArg } from "./vitest-cli-mode.mts";
 
 export type CiTestRuntimePolicy = "node" | "bun-all" | "dual-all";

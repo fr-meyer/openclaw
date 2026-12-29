@@ -2,7 +2,9 @@ import { afterEach, expect, it, vi } from "vitest";
 import { prepareDoctorCliStartup } from "./run-main-doctor-startup.js";
 
 const { bridge, preflight } = vi.hoisted(() => ({ bridge: vi.fn(), preflight: vi.fn() }));
+// mock-isolation: Model the transport parent without spawning Doctor or creating a result file.
 vi.mock("./run-main-doctor-result.js", () => ({ tryRunDoctorResultBridge: bridge }));
+// mock-isolation: Test startup ordering without opening state databases or running update migrations.
 vi.mock("../commands/doctor-update-schema-guard.js", () => ({
   preflightUpdateDoctorCli: preflight,
 }));

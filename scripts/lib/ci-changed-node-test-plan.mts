@@ -1,9 +1,5 @@
 import { existsSync, lstatSync, realpathSync } from "node:fs";
 import path from "node:path";
-import {
-  dependencyNodeOwner,
-  dependencyNodeTarget,
-} from "../../test/helpers/dependency-node-suites.ts";
 import { pluginContractPatterns } from "../../test/vitest/vitest.contracts-paths.mjs";
 import { tuiPtyTestFiles } from "../../test/vitest/vitest.test-shards.mjs";
 import {
@@ -82,6 +78,7 @@ import {
   readToolingFileTimings,
 } from "./ci-test-timings.mts";
 import { UI_REAL_GATEWAY_TEST_CONFIG } from "./ci-ui-test-plan.mts";
+import { dependencyNodeOwner, dependencyNodeTarget } from "./dependency-node-suites.mts";
 import {
   listExtensionTestFilesForRoots,
   resolveExtensionTestConfig,

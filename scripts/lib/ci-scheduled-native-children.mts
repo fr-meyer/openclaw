@@ -1,10 +1,6 @@
 import { lstatSync } from "node:fs";
 import { join } from "node:path";
 import {
-  dependencyNodeOwner,
-  dependencyNodeSuites,
-} from "../../test/helpers/dependency-node-suites.ts";
-import {
   mergeguezPublisherCatalog,
   mergeguezPublisherOwner,
   dockerPackageSuites,
@@ -14,6 +10,7 @@ import {
   NATIVE_SECURITY_TEST_FILES,
   listNativeSecurityTests,
 } from "../fork-release/native_security.mjs";
+import { dependencyNodeOwner, dependencyNodeSuites } from "./dependency-node-suites.mts";
 
 /** Mirror the scheduled native wrappers without running their child suites. */
 export function listScheduledNativeChildren(
