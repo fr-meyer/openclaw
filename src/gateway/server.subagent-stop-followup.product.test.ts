@@ -641,11 +641,11 @@ it("confirms a stopped child's kill without losing either of two overlapping con
   const parentRunId = "subagent-yielded-pair-parent-stop-parent";
   const parentSessionKey = `agent:main:${parentRunId}`;
   const confirmations = vi.mocked(sweepKill.reconcileProvisionalSubagentKill);
-  const reads = vi.mocked(sessionReconciliation.resolveSubagentSessionCompletion);
+  const reads = vi.mocked(sessionReconciliation.withSubagentSessionEntry);
   const { reconcileProvisionalSubagentKill: actualConfirm } = await vi.importActual<
     typeof sweepKill
   >("../agents/subagents/registry/subagent-registry-sweep-kill.js");
-  const { resolveSubagentSessionCompletion: actualRead } = await vi.importActual<
+  const { withSubagentSessionEntry: actualRead } = await vi.importActual<
     typeof sessionReconciliation
   >("../agents/subagents/registry/subagent-session-reconciliation.js");
   await withProof(script, "subagent-yielded-pair-parent-stop", async (client) => {
@@ -676,14 +676,15 @@ it("confirms a stopped child's kill without losing either of two overlapping con
           confirming -= params.runId === held!.runId ? 1 : 0;
         }
       });
-      reads.mockImplementation(async (params) => {
+      const holdRead: typeof actualRead = async (params, consume) => {
         if (holding && confirming > 0 && params.childSessionKey === held!.sessionKey) {
           holding = false;
           readHeld.resolve();
           await releaseRead.promise;
         }
-        return await actualRead(params);
-      });
+        return await actualRead(params, consume);
+      };
+      reads.mockImplementation(holdRead);
       // A requester-wide Stop kills both children; each kill confirms once its owner settles.
       await client.request("sessions.abort", { key: parentSessionKey, clearQueued: true });
       await readHeld.promise;
