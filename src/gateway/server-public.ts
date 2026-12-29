@@ -72,6 +72,7 @@ export type GatewayServerOptions = {
   >;
   /** Internal, closure-bound host authority. Direct servers have no native lifecycle owner. */
   hostLifecycle?: GatewayHostLifecycle;
+  managedTaskPublisher?: import("./managed-task-publisher-lifecycle.js").ManagedTaskPublisherOwner;
   /** Internal startup ownership; direct callers own their awaited startup work. */
   startupOperation?: GatewayStartupOperation;
   /** Host decision after startup fails; only process-exiting rollback may retain cleanup. */

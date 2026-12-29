@@ -4,12 +4,19 @@ import { DatabaseSync } from "node:sqlite";
 import { expect, it } from "vitest";
 import { SqliteBoardStore } from "../boards/sqlite-board-store.js";
 import {
+  captureDeletedAgentDatabaseFences,
+  installDeletedAgentDatabaseFences,
+} from "../infra/agent-database-readers.js";
+import { listExistingAgentDatabaseTargets } from "../infra/session-sqlite-migration-readers.js";
+import { withOpenClawAgentDatabaseReadOnly } from "../state/openclaw-agent-db-readonly.js";
+import {
   closeOpenClawAgentDatabasesAsync,
   openOpenClawAgentDatabase,
 } from "../state/openclaw-agent-db.js";
 import { createOpenClawDatabaseMaintenanceScope } from "../state/openclaw-state-db-async-lifecycle.js";
+import { resolveOpenClawStateSqlitePath } from "../state/openclaw-state-db.paths.js";
 import { withOpenClawTestState } from "../test-utils/openclaw-test-state.js";
-import { retireDoctorA2uiWidgets } from "./doctor-a2ui-widgets.js";
+import { checkDoctorA2uiWidgetsPending, retireDoctorA2uiWidgets } from "./doctor-a2ui-widgets.js";
 import { backupDoctorMigrationDatabases } from "./doctor-migration-backup.js";
 import { sessionSqlFixture } from "./doctor-session-sqlite.sql.test-support.js";
 
@@ -168,5 +175,257 @@ it("backs up legacy widgets, retires A2UI, and preserves other retired renderers
       document && "html" in document ? document.html : undefined,
     );
     expect(malformedPreview).toContain("unparseable &lt;source&gt;");
+  });
+});
+
+it("preserves a widget changed after the SQLite backup even when its revision is unchanged", async () => {
+  await withOpenClawTestState({ scenario: "minimal" }, async (state) => {
+    const sessionKey = "agent:main:dashboard:retirement";
+    const initial = JSON.stringify({ pluginKind: "canvas:a2ui", source: "before" });
+    const changed = JSON.stringify({ pluginKind: "canvas:a2ui", source: "after" });
+    let databasePath = "";
+    let firstBackup = "";
+    const maintenance = createOpenClawDatabaseMaintenanceScope({
+      schemaMaintenance: true,
+      assertOwnerCurrent: () => {
+        if (!databasePath || firstBackup) {
+          return;
+        }
+        const dir = path.dirname(databasePath);
+        const filename = fs
+          .readdirSync(dir)
+          .find(
+            (name) =>
+              name.startsWith(`${path.basename(databasePath)}.pre-startup-migration-`) &&
+              name.endsWith(".bak"),
+          );
+        if (!filename || fs.existsSync(path.join(dir, filename + ".capturing"))) {
+          return;
+        }
+        // Inject a committed write once publication finishes, before writer admission.
+        firstBackup = path.join(dir, filename);
+        using other = new DatabaseSync(databasePath);
+        sessionSqlFixture(other)`UPDATE board_widgets SET descriptor_json = ${changed}
+          WHERE session_key = ${sessionKey} AND name = 'legacy'`.run();
+      },
+    });
+    try {
+      await maintenance.run(async () => {
+        const database = openOpenClawAgentDatabase({ agentId: "main", env: state.env });
+        const sql = sessionSqlFixture(database.db);
+        sql`INSERT INTO session_nodes (session_key, current_session_id, entry_json, updated_at)
+          VALUES (${sessionKey}, 'widget-1', '{"sessionId":"widget-1","updatedAt":1}', 1)`.run();
+        sql`INSERT INTO board_tabs (session_key, tab_id, title, position, created_by, revision)
+          VALUES (${sessionKey}, 'main', 'Main', 0, 'user', 0)`.run();
+        sql`INSERT INTO board_widgets
+          (session_key, name, tab_id, content_kind, descriptor_json, sha256, revision, size_w, size_h, position, manifest, created_by, created_at, updated_at)
+          VALUES (${sessionKey}, 'legacy', 'main', 'plugin', ${initial}, 'hash', 1, 1, 1, 0, '{}', 'user', 1, 1)`.run();
+        const target = database.path;
+        await closeOpenClawAgentDatabasesAsync();
+        databasePath = target;
+        await expect(retireDoctorA2uiWidgets({ cfg: {}, env: state.env })).rejects.toThrow(
+          "Widget retirement refused because the SQLite backup does not match",
+        );
+        function readWidget(file: string) {
+          using db = new DatabaseSync(file, { readOnly: true });
+          return sessionSqlFixture(db)`SELECT descriptor_json, revision FROM board_widgets
+            WHERE session_key = ${sessionKey} AND name = 'legacy'`.get();
+        }
+        expect(firstBackup).not.toBe("");
+        expect(readWidget(firstBackup)).toMatchObject({ descriptor_json: initial, revision: 1 });
+        expect(readWidget(target)).toMatchObject({ descriptor_json: changed, revision: 1 });
+        const retried = await retireDoctorA2uiWidgets({ cfg: {}, env: state.env });
+        expect(retried.warnings).toContainEqual(expect.stringContaining("Deleted 1 stored widget"));
+        expect(readWidget(target)).toBeUndefined();
+        const other = fs
+          .readdirSync(path.dirname(target))
+          .filter(
+            (name) =>
+              name.startsWith(`${path.basename(target)}.pre-startup-migration-`) &&
+              name.endsWith(".bak") &&
+              name !== path.basename(firstBackup),
+          );
+        expect(other).toHaveLength(1);
+        expect(readWidget(path.join(path.dirname(target), other[0]!))).toMatchObject({
+          descriptor_json: changed,
+          revision: 1,
+        });
+      });
+    } finally {
+      await maintenance.close();
+    }
+  });
+});
+
+it("defers widget retirement before backup when a listed agent is withheld", async () => {
+  await withOpenClawTestState({ scenario: "minimal" }, async (state) => {
+    const params = { cfg: {}, env: state.env };
+    const maintenance = createOpenClawDatabaseMaintenanceScope({
+      schemaMaintenance: true,
+      assertOwnerCurrent: () => {},
+    });
+    try {
+      await maintenance.run(async () => {
+        function seed(agentId: string, pluginKind: string) {
+          const database = openOpenClawAgentDatabase({ agentId, env: state.env });
+          const sql = sessionSqlFixture(database.db);
+          const sessionKey = `agent:${agentId}:dashboard:withheld`;
+          const sessionId = `widget-${agentId}`;
+          sql`INSERT INTO session_nodes (session_key, current_session_id, entry_json, updated_at)
+            VALUES (${sessionKey}, ${sessionId}, ${JSON.stringify({ sessionId, updatedAt: 1 })}, 1)`.run();
+          sql`INSERT INTO board_tabs (session_key, tab_id, title, position, created_by, revision)
+            VALUES (${sessionKey}, 'main', 'Main', 0, 'user', 0)`.run();
+          sql`INSERT INTO board_widgets
+            (session_key, name, tab_id, content_kind, descriptor_json, sha256, revision, size_w, size_h, position, manifest, created_by, created_at, updated_at)
+            VALUES (${sessionKey}, 'card', 'main', 'plugin', ${JSON.stringify({ pluginKind })}, 'hash', 1, 1, 1, 0, '{}', 'user', 1, 1)`.run();
+          return database.path;
+        }
+        const main = seed("main", "canvas:a2ui");
+        const work = seed("work", "test:chart");
+        await closeOpenClawAgentDatabasesAsync();
+        function widgets(file: string) {
+          using db = new DatabaseSync(file, { readOnly: true });
+          return sessionSqlFixture(
+            db,
+          )`SELECT * FROM board_widgets ORDER BY session_key, name`.all();
+        }
+        const backups = () =>
+          [main, work, resolveOpenClawStateSqlitePath(state.env)]
+            .flatMap((file) =>
+              fs
+                .readdirSync(path.dirname(file))
+                .filter((name) => name.startsWith(`${path.basename(file)}.pre-startup-migration-`))
+                .map((name) => path.join(path.dirname(file), name)),
+            )
+            .toSorted();
+        const before = [widgets(main), widgets(work)];
+        const previous = backups();
+        const fences = captureDeletedAgentDatabaseFences();
+        try {
+          installDeletedAgentDatabaseFences([
+            ...fences,
+            [path.resolve(main), "main"],
+            [path.resolve(work), "work"],
+          ]);
+          expect(checkDoctorA2uiWidgetsPending(params)).toBe("undecidable");
+
+          // The work database still exists and participates in full-group backup discovery.
+          installDeletedAgentDatabaseFences([...fences, [path.resolve(work), "work"]]);
+          expect(listExistingAgentDatabaseTargets(params.cfg, state.env)).toEqual(
+            expect.arrayContaining([
+              expect.objectContaining({ agentId: "main", sqlitePath: main }),
+              expect.objectContaining({ agentId: "work", sqlitePath: work }),
+            ]),
+          );
+          expect(
+            withOpenClawAgentDatabaseReadOnly(() => true, {
+              agentId: "work",
+              env: state.env,
+              path: work,
+            }),
+          ).toEqual({
+            found: false,
+            reason: "database-missing",
+          });
+          const deferred = await retireDoctorA2uiWidgets(params);
+          expect(deferred).toMatchObject({ outcome: "deferred", changes: [] });
+          expect(deferred.warnings).toContainEqual(expect.stringContaining("work"));
+          expect(backups()).toEqual(previous);
+        } finally {
+          installDeletedAgentDatabaseFences(fences);
+        }
+        expect([widgets(main), widgets(work)]).toEqual(before);
+        expect(checkDoctorA2uiWidgetsPending(params)).toBe("work");
+        const retried = await retireDoctorA2uiWidgets(params);
+        expect(retried.warnings).toContainEqual(expect.stringContaining("Deleted 1 stored widget"));
+        expect(widgets(main)).toEqual([]);
+        expect(widgets(work)).toEqual(before[1]);
+        expect(checkDoctorA2uiWidgetsPending(params)).toBe("none");
+        expect(await retireDoctorA2uiWidgets(params)).toMatchObject({ changes: [], warnings: [] });
+      });
+    } finally {
+      await maintenance.close();
+    }
+  });
+});
+
+it("refuses a change to a nonpending agent's retained image before deleting widgets", async () => {
+  await withOpenClawTestState({ scenario: "minimal" }, async (state) => {
+    const params = { cfg: {}, env: state.env };
+    let disturb: (() => void) | undefined;
+    const maintenance = createOpenClawDatabaseMaintenanceScope({
+      schemaMaintenance: true,
+      assertOwnerCurrent: () => disturb?.(),
+    });
+    try {
+      await maintenance.run(async () => {
+        function seed(agentId: string, pluginKind: string) {
+          const database = openOpenClawAgentDatabase({ agentId, env: state.env });
+          const sql = sessionSqlFixture(database.db);
+          const sessionKey = `agent:${agentId}:dashboard:retained`;
+          const sessionId = `widget-${agentId}`;
+          sql`INSERT INTO session_nodes (session_key, current_session_id, entry_json, updated_at)
+            VALUES (${sessionKey}, ${sessionId}, ${JSON.stringify({ sessionId, updatedAt: 1 })}, 1)`.run();
+          sql`INSERT INTO board_tabs (session_key, tab_id, title, position, created_by, revision)
+            VALUES (${sessionKey}, 'main', 'Main', 0, 'user', 0)`.run();
+          sql`INSERT INTO board_widgets
+            (session_key, name, tab_id, content_kind, descriptor_json, sha256, revision, size_w, size_h, position, manifest, created_by, created_at, updated_at)
+            VALUES (${sessionKey}, 'card', 'main', 'plugin', ${JSON.stringify({ pluginKind })}, 'hash', 1, 1, 1, 0, '{}', 'user', 1, 1)`.run();
+          return database.path;
+        }
+        const main = seed("main", "canvas:a2ui");
+        const work = seed("work", "test:chart");
+        await closeOpenClawAgentDatabasesAsync();
+        function widgets(file: string) {
+          using db = new DatabaseSync(file, { readOnly: true });
+          return sessionSqlFixture(
+            db,
+          )`SELECT * FROM board_widgets ORDER BY session_key, name`.all();
+        }
+        function backups(file: string) {
+          const dir = path.dirname(file);
+          const prefix = `${path.basename(file)}.pre-startup-migration-`;
+          return fs
+            .readdirSync(dir)
+            .filter((name) => name.startsWith(prefix) && name.endsWith(".bak"))
+            .map((name) => path.join(dir, name));
+        }
+        const original = widgets(main);
+        const other = widgets(work);
+        expect(original).toHaveLength(1);
+        const shared = resolveOpenClawStateSqlitePath(state.env);
+        let changed = "";
+        disturb = () => {
+          const [anchor] = backups(shared);
+          const [image] = backups(work);
+          if (!anchor || !image || !backups(main).length || fs.existsSync(anchor + ".capturing")) {
+            return;
+          }
+          // Only the nonpending backup changes, after the group marker is removed.
+          disturb = undefined;
+          using db = new DatabaseSync(image);
+          const sql = sessionSqlFixture(db);
+          const update = sql`UPDATE board_tabs SET title = 'changed' WHERE title = 'Main'`.run();
+          expect(update.changes).toBe(1);
+          changed = image;
+        };
+        await expect(retireDoctorA2uiWidgets(params)).rejects.toThrow("retained backup group");
+        expect(changed).not.toBe("");
+        expect(widgets(changed)).toEqual(other);
+        expect(widgets(main)).toEqual(original);
+        expect(widgets(work)).toEqual(other);
+        const [first] = backups(main);
+        expect(widgets(first!)).toEqual(original);
+        const retried = await retireDoctorA2uiWidgets(params);
+        expect(retried.warnings).toContainEqual(expect.stringContaining("Deleted 1 stored widget"));
+        expect(widgets(main)).toEqual([]);
+        expect(widgets(work)).toEqual(other);
+        const fresh = backups(main).filter((file) => file !== first);
+        expect(fresh).toHaveLength(1);
+        expect(widgets(fresh[0]!)).toEqual(original);
+      });
+    } finally {
+      await maintenance.close();
+    }
   });
 });

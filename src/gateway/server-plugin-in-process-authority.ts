@@ -607,6 +607,7 @@ export function resolveInProcessGatewayDispatch(
       : {}),
     ...(nodeInvokeApprovalSessionKey ? { nodeInvokeApprovalSessionKey } : {}),
     pluginSubagentRequester: options?.pluginSubagentRequester,
+    managedFlowDispatch: options?.managedFlowDispatch,
     runtimePluginToolGrant: options?.runtimePluginToolGrant,
     pluginSubagentToolsAllow: options?.pluginSubagentToolsAllow,
     delegatedToolPolicyHandoffId,
@@ -632,6 +633,7 @@ export function resolveInProcessGatewayDispatch(
       ? {
           ...(options?.agentRunTracking ? { agentRunTracking: options.agentRunTracking } : {}),
           ...(pluginRuntimeOwnerId ? { pluginRuntimeOwnerId } : {}),
+          managedFlowDispatch: options?.managedFlowDispatch,
           ...(options?.pluginSubagentRequester
             ? { pluginSubagentRequester: options.pluginSubagentRequester }
             : {}),

@@ -192,6 +192,7 @@ export async function mutateSubagentRunForKill(
       let selected = currentEntry();
       for (let attempt = 0; selected && attempt < 2; attempt++) {
         const claim = await claimSubagentRunKill({
+          managedFlowKill: params.managedFlowKill,
           runId: selected.runId,
           expected: params.entry,
           sessionId,

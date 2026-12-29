@@ -5,8 +5,10 @@ import path from "node:path";
 import { DatabaseSync, constants } from "node:sqlite";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { executeSqliteQuerySync, getNodeSqliteKysely } from "../../../infra/kysely-sync.js";
+import { executeExistingOpenClawStateRead } from "../../../state/openclaw-state-db-readonly.js";
 import type { DB as OpenClawStateKyselyDatabase } from "../../../state/openclaw-state-db.generated.js";
 import {
+  closeOpenClawStateDatabaseAsync,
   closeOpenClawStateDatabaseForTest,
   openOpenClawStateDatabase,
   repairOpenClawStateDatabaseSchema,
@@ -80,6 +82,60 @@ describe("subagent registry sqlite store", () => {
     if (tempStateDir) {
       await fs.rm(tempStateDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
       tempStateDir = null;
+    }
+  });
+
+  it("keeps an unconfirmed terminal outcome and pending delivery intact across worker reads", async () => {
+    const controllerSessionKey = "agent:main:controller";
+    const run = createRun({
+      runId: "unknown-native-send",
+      childSessionKey: "agent:worker:subagent:unknown-native-send",
+      requesterSessionKey: "agent:main:publisher",
+      controllerSessionKey,
+      generation: 2,
+      execution: { status: "terminal", endedAt: 250 },
+      completion: { required: true },
+      delivery: { status: "pending" },
+    });
+    const other = createRun({ requesterSessionKey: "agent:main:other" });
+    saveRuns(run, other);
+    const before = readPayload(run.runId);
+    const read = async (
+      scope: { kind: "ids"; runIds: string[] } | { kind: "session"; sessionKey: string },
+    ) => {
+      const reply = await executeExistingOpenClawStateRead(
+        { path: openOpenClawStateDatabase().path },
+        { type: "subagents.runs", scope },
+        { current: true },
+      );
+      if (!reply || reply.projection === "maintenance") {
+        throw new Error("Expected full subagent rows");
+      }
+      return reply.runs;
+    };
+    try {
+      const byId = await read({ kind: "ids", runIds: [run.runId, "missing"] });
+      expect([...byId.keys()]).toEqual([run.runId]);
+      const observed = byId.get(run.runId);
+      expect(observed).toMatchObject({
+        runId: run.runId,
+        childSessionKey: run.childSessionKey,
+        requesterSessionKey: run.requesterSessionKey,
+        controllerSessionKey: run.controllerSessionKey,
+        generation: 2,
+        execution: { status: "terminal", endedAt: 250 },
+        delivery: { status: "pending" },
+      });
+      expect(observed?.execution.outcome).toBeUndefined();
+      await closeOpenClawStateDatabaseAsync();
+      for (const sessionKey of [run.requesterSessionKey, controllerSessionKey]) {
+        expect(await read({ kind: "session", sessionKey })).toEqual(byId);
+      }
+      const foreign = await read({ kind: "session", sessionKey: other.requesterSessionKey });
+      expect([...foreign.keys()]).toEqual([other.runId]);
+      expect(readPayload(run.runId)).toEqual(before);
+    } finally {
+      await closeOpenClawStateDatabaseAsync();
     }
   });
 

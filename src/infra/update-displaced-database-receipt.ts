@@ -7,7 +7,7 @@ import { writeTextAtomic } from "./json-files.js";
 
 /** Update run ids as the run ledger issues them; also names capture and receipt files. */
 export const UPDATE_RUN_ID_PATTERN = /^[a-zA-Z0-9_-]{1,128}$/u;
-const SUFFIXES = ["", "-wal", "-shm", "-journal"] as const;
+export const DISPLACED_DATABASE_SUFFIXES = ["", "-wal", "-shm", "-journal"] as const;
 const RECEIPT_SUFFIX = ".receipt.json";
 
 const ReceiptSchema = z
@@ -26,12 +26,12 @@ const ReceiptSchema = z
           mtimeNs: z.string(),
         }),
       )
-      .max(SUFFIXES.length),
+      .max(DISPLACED_DATABASE_SUFFIXES.length),
   })
   // A receipt can only name its own family; it never authorizes any other path.
   .refine((receipt) =>
     receipt.files.every((file, index, files) =>
-      SUFFIXES.some(
+      DISPLACED_DATABASE_SUFFIXES.some(
         (suffix) =>
           file.path === displacedDatabasePath(receipt.databasePath, receipt.runId, suffix) &&
           files.findIndex((other) => other.path === file.path) === index,
@@ -61,7 +61,7 @@ export function parseDisplacedDatabaseName(
   let runId = match[2]!;
   if (!receipt) {
     // A sidecar suffix is ambiguous with a run id ending in "-wal"; prefer the family.
-    for (const suffix of SUFFIXES.slice(1)) {
+    for (const suffix of DISPLACED_DATABASE_SUFFIXES.slice(1)) {
       if (runId.endsWith(suffix) && runId.length > suffix.length) {
         runId = runId.slice(0, -suffix.length);
         break;

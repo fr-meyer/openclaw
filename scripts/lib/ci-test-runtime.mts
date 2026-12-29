@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { globSync, readFileSync } from "node:fs";
 import path from "node:path";
+import { dependencyNodeOwner } from "../../test/helpers/dependency-node-suites.ts";
 import {
   loadPatternListFromEnv,
   matchesVitestCliSelection,
@@ -95,6 +96,8 @@ const nodeRequiredProcessFiles = new Set([
 ]);
 // Bun policies retain Node/V8 contracts and known fork defects on Node.
 const nodeRequiredFiles = new Set([
+  dependencyNodeOwner,
+  "test/scripts/native-runner.test.ts",
   ...nodeRequiredProcessFiles,
   // Bun reports peer ECONNRESET when destroying a socket with a pending reply; fork compat review pending.
   "src/infra/exec-host.socket.test.ts",

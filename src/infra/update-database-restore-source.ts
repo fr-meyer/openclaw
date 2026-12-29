@@ -12,6 +12,7 @@ import { executeSqliteQuerySync, getNodeSqliteKysely } from "./kysely-sync.js";
 import { openNodeSqliteDatabase } from "./node-sqlite.js";
 import { copySqliteFile } from "./sqlite-file-copy.js";
 import { assertSqliteIntegrity } from "./sqlite-integrity.js";
+import { copySqliteRowsPreservingText } from "./sqlite-migration-scoped-snapshot.js";
 import { withPreparedSqliteSnapshot } from "./sqlite-readonly-location-cleanup.js";
 import { prepareSqliteReadOnlyCopyInProcess } from "./sqlite-readonly-location.js";
 import {
@@ -81,19 +82,23 @@ export async function prepareUpdateDatabaseRestoreSourceInProcess(params: {
               }
               const columns = [...contract.definition.columns.keys()];
               const selected = columns.map(quoteSqliteIdentifier).join(", ");
-              const rows = current.prepare(
-                `SELECT rowid AS restore_rowid, ${selected} FROM update_runs`,
-              );
-              rows.setReadBigInts(true);
-              const placeholders = Array.from({ length: columns.length + 1 }, () => "?").join(", ");
-              const insert = target.prepare(
-                `INSERT INTO update_runs (rowid, ${selected}) VALUES (${placeholders})`,
-              );
-              // Copy raw history, including rowids and opaque JSON; bounded readers/codecs lose facts.
-              target.exec("DELETE FROM update_runs");
-              for (const row of rows.iterate()) {
-                insert.run(row.restore_rowid!, ...columns.map((column) => row[column]!));
+              const encoding = current.prepare("PRAGMA encoding").get()?.encoding;
+              if (
+                typeof encoding !== "string" ||
+                encoding !== target.prepare("PRAGMA encoding").get()?.encoding
+              ) {
+                throw new Error(
+                  "Cannot preserve update history across different SQLite encodings.",
+                );
               }
+              target.exec("DELETE FROM update_runs");
+              copySqliteRowsPreservingText(
+                current,
+                `SELECT rowid AS restore_rowid, ${selected} FROM update_runs`,
+                ["restore_rowid", ...columns],
+                target,
+                `INSERT INTO update_runs (rowid, ${selected})`,
+              );
             }
             if (params.pluginCohortRecovery) {
               assertSqliteSchemaContains(current, params.currentPath, cohortStorageSchema);

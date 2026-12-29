@@ -52,6 +52,7 @@ export async function startGatewaySidecars(params: {
   getCronService?: () => PluginServiceCronHost | null | undefined;
   onPluginServices?: (services: PluginServicesHandle | null) => void;
   shouldStartPluginServices?: () => boolean;
+  requirePluginServices?: boolean;
   broadcastPluginEvent?: GatewayPluginEventBroadcastFn;
   startupTrace?: GatewayStartupTrace;
   log: { warn: (message: string) => void };
@@ -205,7 +206,13 @@ export async function startGatewaySidecars(params: {
     try {
       const { startPluginServices } = await import("../plugins/services.js");
       if (params.shouldStartPluginServices?.() === false) {
+        if (params.requirePluginServices) {
+          throw new Error("Required publisher services cannot start");
+        }
         return;
+      }
+      if (params.requirePluginServices && !params.onPluginServices) {
+        throw new Error("Required publisher services need a shutdown owner");
       }
       await startPluginServices({
         registry: params.pluginRegistry,
@@ -215,9 +222,14 @@ export async function startGatewaySidecars(params: {
         broadcastPluginEvent: params.broadcastPluginEvent,
         getCronService: params.getCronService,
         scheduler: params.scheduler,
-        onHandle: params.onPluginServices,
+        ...(params.requirePluginServices && params.onPluginServices
+          ? { throwOnStartError: true as const, onHandle: params.onPluginServices }
+          : { onHandle: params.onPluginServices }),
       });
     } catch (err) {
+      if (params.requirePluginServices) {
+        throw err;
+      }
       params.log.warn(`plugin services failed to start: ${String(err)}`);
     }
   });

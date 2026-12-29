@@ -21,34 +21,35 @@ replacement for private-operation assessment.
 For the PR's **actual `main` base**, assessment accepts only the existing native
 upstream `.github/workflows/ci.yml` named `CI`, its exact run/attempt/check URL,
 current PR/head/base association, and current head or current synthetic merge
-commit. Every observed job must have completed without failure/cancellation;
-the exact bound check must succeed. This does not accept any arbitrary green
+commit. Supply the complete job inventory for one attempt. Each job must
+belong to that run, attempt, branch and commit. Every job must have completed
+without failure or cancellation. The unique `preflight`, `security-fast` and
+`openclaw/ci-gate` jobs must succeed. Bind the check ID to the last of these
+and require its successful lane and workflow revision checks. Partial reruns
+without all three jobs do not qualify. For offline main assessment, pass
+`--jobs` a JSON object containing the API's `total_count` and the combined
+`jobs` array from every page of the same attempt. A bare array has no count.
+The CI job and the Security Review commit status are separate records even
+when their names match. This does not accept any arbitrary green
 workflow or relabel historical image-producer attestations. This API currently
 accepts the native `pull_request` route, not arbitrary manual/scheduled runs.
 
-Main assessment additionally requires genuine native Pullfrog evidence:
-App ID `1768019`/slug `pullfrog`, latest successful exact-head `pullfrog` check;
-Bot ID `226033991`/login `pullfrog[bot]`, latest complete clean exact-head review;
-no inline findings on that latest review; complete bounded real GraphQL thread
-observations, with no unresolved Pullfrog thread and exact repository/PR/head/
-base identity. Existing formal current-head approval remains independently
-required. No review is requested by these read-only functions. A clean review
-is not invented from a local boolean, receipt or a different reviewer.
+**The fork does not use Pullfrog.** Assessment never requests its check, review,
+comments or thread data. The compatibility fields report that the app is
+inapplicable. They do not indicate a successful review. Every branch requires
+a current human approval by someone other than the PR author. On main the
+assessment also verifies the repository ID on both refs and enforces native
+CI. Outstanding change requests block approval. Comments and pending
+reviews leave the last formal decision in force. Dismissal clears it.
 
-For **non-main** targets neither native main PR CI nor Pullfrog is invoked or
-required. Ownership, intent, current-head formal approval and dependency checks
-remain. The result explicitly does not establish final main integration or
-merge authorization. An actual target change is refused before review reads.
+For **non-main** targets the native main PR workflow is inapplicable. Ownership,
+intent, current-head formal approval and dependency checks remain. An actual
+target change is refused before review reads.
 
-`assess_live` accepts supported read-only REST and GraphQL reader callables for
-embedding into the existing authenticated route. Its standalone HTTP reader
-uses only the ordinary operator/Actions `GH_TOKEN` or `GITHUB_TOKEN` when
-provided, never discovers/refreshes credentials or writes configuration. It
-has fixed GitHub endpoints, bounded reads/pages/deadline and redacted access
-failures. `assess --pullfrog FILE` consumes the raw native App/comment/GraphQL
-observations, not a precomputed approval. No credentials were read or configured
-during this source-only implementation. The broker remains the publication and
-final mutation authority; these outputs always say `mergeAuthorized: false`.
+`assess_live` reads the fork's REST endpoints using the supplied reader or the
+existing operator token. Reads and pagination remain bounded. No reviewer
+is requested and neither assessment command authorizes a merge. The broker
+retains final mutation authority.
 
 ## Exact-base opening preflight
 
@@ -75,7 +76,7 @@ commit/path/blob/size/SHA256 pins. `historical_sources.py` verifies those bytes.
 No file is installed under `.github` and no old callable action is introduced.
 Historical caller assertions are explicitly labeled historical. All original
 assertions are retained; old synthetic assessment tests run only against the
-pinned original historical owner and do not fabricate native-CI/Pullfrog success.
+pinned original historical owner and provide no current review or CI evidence.
 Current runtime, seal, version-selection, source-ancestry and exact supported
 preflight assertions continue to use actual candidate modules/source. There
 are no skips, xfails, FileNotFound fallbacks or claimed passing historical CI.
@@ -147,6 +148,5 @@ consumer migration and stock-generated dependency delta under the exact
 owner-approved tar exception. No older whole candidate is transplanted over
 newer source. No other age exemption, merge, runtime activation or deployment
 is authorized by this composition.
-Native upstream CI, real main-only Pullfrog and broker-only final mutation
-authority are unchanged.
+Native upstream CI and broker-only final mutation authority remain in effect.
 No release/programme/functionality qualification is claimed from source syntax.

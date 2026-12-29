@@ -7,6 +7,7 @@ import type {
 } from "@openclaw/workboard-contract";
 import { resolveSessionAgentId } from "openclaw/plugin-sdk/agent-scope-runtime";
 import { formatErrorMessage } from "openclaw/plugin-sdk/error-runtime";
+import { isGatewayClientRequestError } from "openclaw/plugin-sdk/gateway-runtime";
 import {
   isFutureDateTimestampMs,
   resolveNonNegativeIntegerOption,
@@ -21,12 +22,14 @@ import {
   type ResolveAgentWorkspaceRuntime,
 } from "./dispatcher-workspace.js";
 import { workboardSessionKeyForCard } from "./session-link.js";
-import { cardBoardId } from "./store-card-helpers.js";
+import { assertCanMutateClaimedCard, cardBoardId } from "./store-card-helpers.js";
 import {
   workboardBoardOwnerSlotLimit,
   workboardCardConsumesOwnerSlot,
   workboardCardSlotOwner,
 } from "./store-constants.js";
+import type { WorkboardMutationScope } from "./store-inputs.js";
+import { normalizeBoardId } from "./store-normalizers.js";
 import { WorkboardStore, type WorkboardDispatchResult } from "./store.js";
 import {
   assertCanonicalWorkboardRootAccess,
@@ -45,6 +48,8 @@ type WorkboardWorktreeRuntime = PluginRuntime["worktrees"];
 
 type WorkboardDispatchStartOptions = {
   cardId?: string;
+  intentRunId?: string;
+  targetMode?: "start" | "dispatch";
   maxStarts?: number;
   model?: string;
   provider?: string;
@@ -87,6 +92,11 @@ type WorkboardDispatchStartParams = {
 };
 
 const pendingWorkboardDispatches = new WeakMap<WorkboardStore, Promise<void>>();
+const startingCardByStore = new WeakMap<WorkboardStore, string>();
+
+export function isWorkboardCardStarting(store: WorkboardStore, cardId: string): boolean {
+  return startingCardByStore.get(store) === cardId;
+}
 
 function cardHasActiveClaim(card: WorkboardCard, now: number): boolean {
   const claim = card.metadata?.claim;
@@ -135,24 +145,80 @@ async function runWorkboardDispatch(
 ): Promise<WorkboardDispatchAndStartResult> {
   const now = params.options?.now ?? Date.now();
   const boardId = params.options?.boardId;
-  const directCardId = params.options?.cardId;
+  const rawCardId = params.options?.cardId;
   const assertOwnerCurrent = params.options?.assertOwnerCurrent;
-  const directCard = directCardId
-    ? await params.store.prepareStart(directCardId, now, assertOwnerCurrent)
-    : undefined;
-  const dispatch = directCard
-    ? { promoted: [], reclaimed: [], blocked: [], orchestrated: [], count: 0 }
-    : await params.store.dispatch({ now, boardId, assertOwnerCurrent });
+  if (rawCardId !== undefined && (typeof rawCardId !== "string" || !rawCardId.trim())) {
+    throw new Error("cardId must be a non-empty string.");
+  }
+  const directCardId = rawCardId?.trim();
+  if (
+    params.options?.targetMode !== undefined &&
+    params.options.targetMode !== "start" &&
+    params.options.targetMode !== "dispatch"
+  ) {
+    throw new Error("Unknown Workboard target mode.");
+  }
+  if (
+    params.options?.targetMode === "dispatch" &&
+    boardId !== undefined &&
+    (typeof boardId !== "string" || !normalizeBoardId(boardId))
+  ) {
+    throw new Error("boardId must be a non-empty string.");
+  }
+  const targetMode = directCardId ? (params.options?.targetMode ?? "start") : undefined;
+  if (params.options?.targetMode && !directCardId) {
+    throw new Error("targetMode requires one exact card.");
+  }
+  if (directCardId && params.options?.maxStarts !== undefined && params.options.maxStarts !== 1) {
+    throw new Error("maxStarts must be 1 when cardId is provided.");
+  }
+  const intentRunId = params.options?.intentRunId;
+  if (intentRunId !== undefined) {
+    if (targetMode !== "dispatch") {
+      throw new Error("intentRunId requires exact-card dispatch.");
+    }
+    if (
+      typeof intentRunId !== "string" ||
+      intentRunId.length !== 43 ||
+      !/^wb-[0-9a-f]{40}$/.test(intentRunId)
+    ) {
+      throw new Error("intentRunId must be a wb-<40 lowercase hex> dispatch intent id.");
+    }
+  }
+  let directCard: WorkboardCard | undefined;
+  let dispatch: WorkboardDispatchResult;
+  if (directCardId && targetMode === "start") {
+    directCard = await params.store.prepareStart(directCardId, now, assertOwnerCurrent);
+    dispatch = { promoted: [], reclaimed: [], blocked: [], orchestrated: [], count: 0 };
+  } else {
+    dispatch = await params.store.dispatch({
+      now,
+      boardId,
+      ...(directCardId ? { cardId: directCardId } : {}),
+      ...(intentRunId ? { intentRunId } : {}),
+      assertOwnerCurrent,
+    });
+    if (directCardId) {
+      directCard = await params.store.get(directCardId);
+      if (!directCard || directCard.id !== directCardId) {
+        throw new Error(`card not found: ${directCardId}`);
+      }
+      if (boardId !== undefined && cardBoardId(directCard) !== normalizeBoardId(boardId)) {
+        throw new Error("The dispatch target is no longer on the requested board.");
+      }
+    }
+  }
   const maxStarts = resolveNonNegativeIntegerOption(
     params.options?.maxStarts,
     DEFAULT_DISPATCH_MAX_STARTS,
   );
   const started: WorkboardStartedRun[] = [];
   const startFailures: WorkboardStartFailure[] = [];
-  const cards = await params.store.list();
+  // An exact dispatch uses the atomic cross-board owner limit at claim time.
+  const cards = targetMode === "dispatch" ? [] : await params.store.list();
   const candidates = directCard ? [directCard] : await params.store.list({ boardId });
   const ownerOverride = params.options?.ownerId?.trim() || undefined;
-  const { boards } = await params.store.listBoards();
+  const boards = targetMode === "dispatch" ? [] : (await params.store.listBoards()).boards;
   const boardsById = new Map(boards.map((board) => [board.id, board]));
   const ownerSlotLimit = (card: WorkboardCard) =>
     workboardBoardOwnerSlotLimit(boardsById.get(cardBoardId(card)));
@@ -188,14 +254,16 @@ async function runWorkboardDispatch(
           ? `Card is already claimed by ${card.metadata?.claim?.ownerId ?? "another worker"}.`
           : mode === "scheduled" && card.status !== "ready"
             ? ""
-            : mode === "exact" &&
-                card.status !== "backlog" &&
-                card.status !== "todo" &&
-                card.status !== "ready"
-              ? `Card cannot start from ${card.status}; move it to backlog, todo, or ready first.`
-              : !ownerHasRoom(owner, card)
-                ? `Owner ${owner} already has ${activeByOwner.get(owner)} active Workboard card(s); this board allows ${ownerSlotLimit(card)}. Complete or stop one before starting another card.`
-                : undefined;
+            : targetMode === "dispatch" && card.status !== "ready"
+              ? `Card cannot dispatch from ${card.status}. The schedule, dependencies and status must allow it to become ready first.`
+              : targetMode === "start" &&
+                  card.status !== "backlog" &&
+                  card.status !== "todo" &&
+                  card.status !== "ready"
+                ? `Card cannot start from ${card.status}; move it to backlog, todo, or ready first.`
+                : !ownerHasRoom(owner, card)
+                  ? `Owner ${owner} already has ${activeByOwner.get(owner)} active Workboard card(s); this board allows ${ownerSlotLimit(card)}. Complete or stop one before starting another card.`
+                  : undefined;
       if (rejection !== undefined) {
         if (mode === "exact") {
           return {
@@ -228,10 +296,13 @@ async function runWorkboardDispatch(
     }
     const sessionKey = workboardSessionKeyForCard(card);
     let claimValue = "";
+    let claimScope: WorkboardMutationScope | undefined;
     let implicitWorkspaceCwd: string | undefined;
     let runStarted = false;
+    let handedOff = false;
     let workspaceMutation: { before: WorkboardCard; after: WorkboardCard } | undefined;
     let preparedLaunch: WorkboardPreparedLaunch | undefined;
+    let admissionGuard: { expectedBoardId: string; expectedClaimRevision: number } | undefined;
     const requestedWorkspace = card.metadata?.automation?.workspace;
     let workspaceAccess: WorkboardWorkspaceAccess;
     let targetWorkspace: string | undefined;
@@ -331,9 +402,11 @@ async function runWorkboardDispatch(
       assertOwnerCurrent?.();
       if (worker?.archivedAt !== undefined) {
         const message = `The worker session for this card is archived. Restore it, or run openclaw sessions delete ${sessionKey} to start a fresh worker on the next dispatch.`;
-        await params.store
-          .addWorkerLog(card.id, { level: "warning", message, sessionKey })
-          .catch(() => undefined);
+        if (targetMode !== "dispatch") {
+          await params.store
+            .addWorkerLog(card.id, { level: "warning", message, sessionKey })
+            .catch(() => undefined);
+        }
         throw new Error(message);
       }
     } catch (error) {
@@ -358,6 +431,8 @@ async function runWorkboardDispatch(
         card.id,
         { ownerId, ttlSeconds: card.metadata?.automation?.maxRuntimeSeconds },
         {
+          ...(intentRunId ? { intentRunId } : {}),
+          ...(targetMode === "dispatch" ? { exactDispatch: true } : {}),
           expectedAuthority: {
             boardId: cardBoardId(card),
             status: card.status,
@@ -370,6 +445,20 @@ async function runWorkboardDispatch(
         },
       );
       claimValue = claimed.token;
+      claimScope = {
+        ownerId,
+        token: claimValue,
+        ...(targetMode === "dispatch"
+          ? {
+              expectedBoardId: cardBoardId(card),
+              expectedClaimRevision: claimed.card.updatedAt,
+              expectedClaimGeneration: claimed.card.metadata?.claim?.claimedAt,
+            }
+          : {}),
+      };
+      if (targetMode === "dispatch") {
+        assertCanMutateClaimedCard(claimed.card, claimScope);
+      }
       // Racing card changes never reached a worker and must not consume the
       // provider-outage budget or starve a later healthy candidate.
       attemptedStarts += 1;
@@ -460,23 +549,43 @@ async function runWorkboardDispatch(
         if (!workspaceBase) {
           throw new Error(`card not found: ${card.id}`);
         }
+        if (targetMode === "dispatch") {
+          assertOwnerCurrent?.();
+          assertCanMutateClaimedCard(workspaceBase, claimScope);
+        }
         const materializedCard = await params.store.update(
           card.id,
           { workspace: materializedWorkspace, workspaceAccess },
-          { expectedUpdatedAt: workspaceBase.updatedAt },
+          {
+            expectedUpdatedAt: workspaceBase.updatedAt,
+            ...(targetMode === "dispatch" && assertOwnerCurrent ? { assertOwnerCurrent } : {}),
+          },
         );
+        if (targetMode === "dispatch") {
+          claimScope = { ...claimScope, expectedClaimRevision: materializedCard.updatedAt };
+          assertCanMutateClaimedCard(materializedCard, claimScope);
+        }
         workspaceMutation = { before: workspaceBase, after: materializedCard };
       }
+      startingCardByStore.set(params.store, card.id);
       const prepared = await params.store.prepareExecutionLaunch(card.id, {
         requestedSessionKey: sessionKey,
         now,
-        scope: { ownerId, token: claimValue },
+        scope: claimScope,
+        ...(intentRunId ? { intentRunId } : {}),
         assertOwnerCurrent,
       });
       const launched = prepared.card;
       preparedLaunch = prepared.launch;
+      if (targetMode === "dispatch") {
+        admissionGuard = {
+          expectedBoardId: cardBoardId(card),
+          expectedClaimRevision: prepared.card.updatedAt,
+        };
+      }
       const runId = prepared.launch.provisionalRunId;
       assertOwnerCurrent?.();
+      handedOff = true;
       const run = await params.subagent.run({
         sessionKey,
         ...(assertOwnerCurrent ? { assertCurrent: assertOwnerCurrent } : {}),
@@ -522,24 +631,37 @@ async function runWorkboardDispatch(
         startedAt: now,
         updatedAt: now,
       };
-      const acceptedCard = {
-        ...launched,
-        sessionKey: acceptedSessionKey,
-        runId: run.runId,
-        execution: acceptedExecution,
-      };
-      const updated =
-        (await params.store
-          .acceptExecutionLaunch(card.id, {
-            expectedLaunch: prepared.launch,
-            acceptedAt: Math.max(Date.now(), prepared.launch.preparedAt),
-            expectedSessionKey: sessionKey,
-            expectedRunId: runId,
-            sessionKey: acceptedSessionKey,
-            runId: run.runId,
-            execution: acceptedExecution,
-          })
-          .catch(() => undefined)) ?? acceptedCard;
+      const associated = await params.store
+        .acceptExecutionLaunch(card.id, {
+          expectedLaunch: prepared.launch,
+          ...admissionGuard,
+          acceptedAt: Math.max(Date.now(), prepared.launch.preparedAt),
+          expectedSessionKey: sessionKey,
+          expectedRunId: runId,
+          sessionKey: acceptedSessionKey,
+          runId: run.runId,
+          execution: acceptedExecution,
+        })
+        .catch(() => undefined);
+      const logged =
+        targetMode === "dispatch" && !associated
+          ? undefined
+          : await params.store
+              .addWorkerLog(
+                card.id,
+                {
+                  level: "info",
+                  message: `Dispatcher started subagent run ${run.runId}.`,
+                  sessionKey: acceptedSessionKey,
+                  runId: run.runId,
+                },
+                targetMode === "dispatch"
+                  ? { ...claimScope, expectedClaimRevision: associated?.updatedAt }
+                  : claimScope,
+                assertOwnerCurrent,
+              )
+              .catch(() => undefined);
+      const updated = logged ?? associated ?? launched;
       activeByOwner.set(ownerId, (activeByOwner.get(ownerId) ?? 0) + 1);
       started.push({
         cardId: updated.id,
@@ -548,46 +670,56 @@ async function runWorkboardDispatch(
         runId: run.runId,
         ...(directCardId ? { card: updated } : {}),
       });
-      // A worker already accepted this run. Logging must never revoke its
-      // claim, block live execution, or reopen the owner's capacity slot.
-      await params.store
-        .addWorkerLog(
-          updated.id,
-          {
-            level: "info",
-            message: `Dispatcher started subagent run ${run.runId}.`,
-            sessionKey: acceptedSessionKey,
-            runId: run.runId,
-          },
-          { ownerId, token: claimValue },
-        )
-        .catch(() => undefined);
     } catch (error) {
       const message = formatErrorMessage(error);
       startFailures.push({ cardId: card.id, title: card.title, error: message });
-      if (!claimValue || runStarted) {
+      if (!claimValue || !claimScope || runStarted) {
         continue;
       }
       try {
         const reason = `Dispatcher could not start worker: ${message}`;
+        const failureGuard = targetMode === "dispatch" ? assertOwnerCurrent : undefined;
+        failureGuard?.();
         if (preparedLaunch) {
-          await params.store.failPreparedLaunch(card.id, {
+          const declined =
+            isGatewayClientRequestError(error) &&
+            typeof error.details === "object" &&
+            error.details !== null &&
+            "mutationAccepted" in error.details &&
+            error.details.mutationAccepted === false;
+          const uncertain = targetMode === "dispatch" && handedOff && !declined;
+          const failed = await params.store.failPreparedLaunch(card.id, {
+            ...(uncertain ? { admissionUnknown: true } : {}),
             expectedLaunch: preparedLaunch,
+            assertOwnerCurrent: failureGuard,
+            ...admissionGuard,
             reason,
             failedAt: Date.now(),
           });
+          if (!failed && targetMode === "dispatch") {
+            continue;
+          }
         } else {
-          await params.store.block(
-            card.id,
-            { ownerId, token: claimValue, reason },
-            { ownerId, token: claimValue },
-          );
+          await params.store.block(card.id, { ownerId, token: claimValue, reason }, claimScope, {
+            assertOwnerCurrent: failureGuard,
+          });
         }
       } catch {
+        if (targetMode === "dispatch") {
+          continue;
+        }
         // Leave the original start failure visible; dispatch will diagnose stale claims later.
       }
       if (params.worktrees) {
         const failedCard = await params.store.get(card.id).catch(() => undefined);
+        if (
+          targetMode === "dispatch" &&
+          (failedCard?.status !== "blocked" ||
+            failedCard.metadata?.claim ||
+            cardBoardId(failedCard) !== cardBoardId(card))
+        ) {
+          continue;
+        }
         if (failedCard) {
           await cleanupWorkboardCardWorktree({
             store: params.store,
@@ -597,6 +729,8 @@ async function runWorkboardDispatch(
           }).catch(() => undefined);
         }
       }
+    } finally {
+      startingCardByStore.delete(params.store);
     }
   }
 

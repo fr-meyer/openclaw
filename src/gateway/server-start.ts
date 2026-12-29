@@ -136,6 +136,15 @@ async function startGatewayServerWithSdkHost(
     });
     startupSettled = startup.startupSettled;
     signal?.throwIfAborted();
+    if (opts.managedTaskPublisher && !gatewayKernel.lifecycle.closePreludeStarted) {
+      if (
+        !("releaseManagedPublisher" in startup) ||
+        typeof startup.releaseManagedPublisher !== "function"
+      ) {
+        throw new Error("Managed publisher startup did not complete");
+      }
+      startup.releaseManagedPublisher();
+    }
   } catch (err) {
     // Failed startup must release work whose normal timer was never armed.
     releasePostReadyWork();

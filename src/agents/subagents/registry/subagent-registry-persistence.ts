@@ -365,6 +365,7 @@ async function commitRows<T>(
       : [value];
   });
   const write: SubagentRegistryWrite = {
+    ...(planned.managedFlow ? { managedFlow: structuredClone(planned.managedFlow) } : {}),
     writeId: randomUUID(),
     values,
     deleteRunIds: [...postimages].flatMap(([id, row]) => (row ? [] : [id])),

@@ -82,6 +82,7 @@ export type SubagentRunKillResult = {
 };
 
 export type SubagentRunKillParams = {
+  managedFlowKill?: import("../../../tasks/managed-task-flow-kill-claim.worker.js").ManagedFlowNativeKillClaim;
   entry: SubagentRunRecord;
   session: SubagentKillSession;
   stateContext: OpenClawStateWorkerContext;

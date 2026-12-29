@@ -156,6 +156,13 @@ export async function needsSharedStateMigrationBackup(sharedPath: string): Promi
   );
 }
 
+type DoctorMigrationRepair = {
+  key: string;
+  validate?: (database: DatabaseSync) => void;
+  /** Opt in only for a fresh full-image group. Never serialize the publication guards. */
+  retainGroupCheck?: (assertCurrent: () => void) => void;
+};
+
 /** Preserve the old database generation before Doctor advances its schemas. */
 export async function backupDoctorMigrationDatabases(params: {
   env: NodeJS.ProcessEnv;
@@ -168,11 +175,13 @@ export async function backupDoctorMigrationDatabases(params: {
   /** Only the version-phase owner may select a table-scoped checkpoint. */
   versionMigrationsOnly?: boolean;
   check?: "quick" | "full";
-  repair?: { key: string; validate?: (database: DatabaseSync) => void };
+  requireSnapshots?: true;
+  repair?: DoctorMigrationRepair;
 }): Promise<
   MigrationMessages & {
     versionMigrations?: NonNullable<OpenClawDatabaseSchemaPreflight["pendingMigrations"]>;
     postgresGenerations?: Record<string, string>;
+    snapshots?: readonly { sourcePath: string; path: string }[];
   }
 > {
   const sharedPath = resolveOpenClawStateSqlitePath(params.env);
@@ -375,7 +384,7 @@ export async function backupDoctorSqliteDatabases(params: {
   pendingDatabasePaths: readonly string[];
   databasePaths: readonly string[];
   authority: DoctorSqliteMaintenanceAuthority;
-  repair?: { key: string; validate?: (database: DatabaseSync) => void };
+  repair?: DoctorMigrationRepair;
   verifiedSnapshots?: readonly BackupSqliteSnapshotFact[];
   migrationTables?: ReadonlyMap<string, readonly string[]>;
   integrityChecks?: ReadonlyMap<string, SqliteIntegrityCheckOptions>;
@@ -590,9 +599,17 @@ export async function backupDoctorSqliteDatabases(params: {
     }
   }
   const verification: MigrationArtifactVerification = new Map();
-  const afterPublish = (guard: PublishedSqliteFileGuard) => {
+  const retainGroupCheck = params.repair?.retainGroupCheck;
+  const publications = new Map<
+    string,
+    ReturnType<PublishedSqliteFileGuard["assertTargetUnchanged"]>["stat"]
+  >();
+  const afterPublish = (guard: PublishedSqliteFileGuard, fullTarget?: string) => {
     const verified = guard.assertTargetUnchanged();
     verification.set(`${verified.stat.dev}:${verified.stat.ino}`, verified);
+    if (retainGroupCheck && fullTarget) {
+      publications.set(fullTarget, verified.stat);
+    }
     return verified.content.sha256;
   };
   for (const { path: sourcePath } of inventory) {
@@ -669,7 +686,7 @@ export async function backupDoctorSqliteDatabases(params: {
           afterPublish: (guard) =>
             recordDoctorMigrationFullBackup(sourcePath, {
               path: targetPath,
-              generation: afterPublish(guard),
+              generation: afterPublish(guard, targetPath),
             }),
           validate: params.repair?.validate,
         });
@@ -702,6 +719,41 @@ export async function backupDoctorSqliteDatabases(params: {
     warnings.push(
       `Migration backups remain protected; cleanup registration failed: ${formatErrorMessage(error)}`,
     );
+  }
+  if (retainGroupCheck) {
+    const assertGroupCurrent = () => {
+      assertInventory();
+      const identities = new Set(
+        inventory.map(({ identity }) => `${identity.dev}:${identity.ino}`),
+      );
+      for (const { path: sourcePath } of inventory) {
+        const path = targetFor(sourcePath);
+        const published = publications.get(path);
+        const current = lstatSync(path, { bigint: true, throwIfNoEntry: false });
+        if (
+          !published ||
+          !current?.isFile() ||
+          published.nlink !== 1n ||
+          current.nlink !== 1n ||
+          current.dev === 0n ||
+          current.ino === 0n ||
+          current.ctimeNs === 0n ||
+          identities.has(`${current.dev}:${current.ino}`) ||
+          !sameFileMutationFingerprint(published, current) ||
+          ["-wal", "-shm", "-journal"].some(
+            (suffix) => lstatSync(path + suffix, { throwIfNoEntry: false }) !== undefined,
+          )
+        ) {
+          throw new DoctorMaintenanceRefusalError(
+            `Cannot confirm the retained backup group for ${sourcePath}. Preserve all images before retrying.`,
+            { kind: "data-at-risk", reason: "incomplete-migration" },
+          );
+        }
+        identities.add(`${current.dev}:${current.ino}`);
+      }
+    };
+    assertGroupCurrent();
+    retainGroupCheck(assertGroupCurrent);
   }
   return {
     changes,

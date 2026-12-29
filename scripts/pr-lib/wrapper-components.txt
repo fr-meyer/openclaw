@@ -2519,6 +2519,7 @@ src/utils/zod-parse.ts
 src/version.ts
 src/worker/device-folder.ts
 src/worker/protocol-record.ts
+test/helpers/dependency-node-suites.ts
 test/helpers/temp-dir.ts
 test/test-home-context.mts
 test/test-home-policy.mts

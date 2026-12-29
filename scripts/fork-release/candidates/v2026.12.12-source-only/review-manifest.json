@@ -1,0 +1,46 @@
+{
+  "schema": "openclaw.fork-source-review.v1",
+  "repository": "fr-meyer/openclaw",
+  "candidate": "v2026.12.12-main-400429c1",
+  "productionEligible": false,
+  "upstream": {
+    "tag": "v2026.12.12",
+    "tagObject": "6eeab6a9d44c6b6f671ac2514e32d4d0b3670ba2",
+    "commit": "7ee53dbe2ecd10dd503a769da5d1395b4fa25e36",
+    "tree": "d65c0755fe7ede31a013f1238ca1931c146b5472"
+  },
+  "main": {
+    "commit": "400429c12d9bccb6096591cf3660bddd6a1c9407",
+    "tree": "e9f4d172ac19fdc942ec0680fca32efc8f383152"
+  },
+  "history": {
+    "commits": 1311,
+    "merges": 101,
+    "boundaries": [
+      "3dac10b958665ecd0b84a6ef5dadbbda4fd5a15d",
+      "7ee53dbe2ecd10dd503a769da5d1395b4fa25e36",
+      "cbcd4df569ebe7533fae3b5622d049542b445986"
+    ],
+    "orderedCommitDigests": "9dcc321ff02f769bbec014ad2ac65e2da458b8696ed63f8ed5bebbf326476e18",
+    "changedPaths": 659,
+    "originCommits": 123,
+    "originLinks": 689
+  },
+  "predecessor": {
+    "commit": "30786562e236aab6a924981c62aa61b920132c76",
+    "tree": "2c7d245a5abe5b4ecfd4477f7890f00aaa3deeff",
+    "changedPaths": 238,
+    "manifestSha256": "014164429307daba11e5929d600aa7d8d0a034eb985e520b6ec6d112aa70afec",
+    "inventorySha256": "f9b067c697b41f1513de802e826fbe6901cb3a36207c374a99364c7f9cfe6fb6",
+    "directTests": 34,
+    "allTests": 79
+  },
+  "pending": [
+    "Independent verification of upstream signature and final commit ancestry",
+    "Disposition and regression ownership for all fork and candidate changes",
+    "Compatibility or approved retirement of each predecessor behavior",
+    "Reconciliation and execution of all direct and inventory-only tests",
+    "Independent review, dependency and security checks, native CI and owner approval",
+    "Immutable image verification, coordinated backup, isolated restore and rollback"
+  ]
+}

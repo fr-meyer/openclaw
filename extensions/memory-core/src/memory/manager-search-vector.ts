@@ -65,7 +65,7 @@ export async function searchVector(params: {
 export async function searchChunksByEmbedding(
   params: MemoryVectorWorkerQuery & { db: DatabaseSync; signal?: AbortSignal },
 ): Promise<SearchRowResult[]> {
-  if (params.limit <= 0 || params.candidateIds?.length === 0) {
+  if (params.queryVec.length === 0 || params.limit <= 0 || params.candidateIds?.length === 0) {
     return [];
   }
   const providerModels = resolveProviderModels(params.providerModel, params.providerModelAliases);
@@ -95,6 +95,7 @@ export async function searchChunksByEmbedding(
   const payloadStmt = params.db.prepare(
     `SELECT id, path, start_line, end_line, ${snippet.sql} AS text, source FROM memory_index_chunks WHERE rowid = ?`,
   );
+  const embeddingBytes = params.queryVec.length * Float64Array.BYTES_PER_ELEMENT;
   const scoreEmbedding = createEmbeddingScorer(params.queryVec);
   const topResults: SearchRowResult[] = [];
   let lastRowid: bigint | undefined;
@@ -112,6 +113,10 @@ export async function searchChunksByEmbedding(
     for (const row of batch) {
       batchSize += 1;
       lastRowid = row.rowid;
+      // A shared prefix can score as a perfect match across incompatible dimensions.
+      if (row.embedding.byteLength !== embeddingBytes) {
+        continue;
+      }
       const score = scoreEmbedding(row.embedding);
       const lowest = topResults.at(-1);
       if (

@@ -1,4 +1,5 @@
 import { randomBytes, randomUUID } from "node:crypto";
+import { realpathSync } from "node:fs";
 import { asOptionalRecord } from "@openclaw/normalization-core/record-coerce";
 import {
   createBoardWidgetContentFields,
@@ -12,9 +13,14 @@ import {
   listExistingAgentDatabaseTargets,
   resolveTargetSqliteOptions,
 } from "../infra/session-sqlite-migration-readers.js";
-import type { EngineConnection } from "../infra/sql-connection.js";
+import { isPostgresSqlConnection, type EngineConnection } from "../infra/sql-connection.js";
+import { scopedMigrationTablesMatchFullBackup } from "../infra/sqlite-migration-scoped-snapshot.js";
+import { readDatabasePathIdentitySync } from "../infra/sqlite-worker-identity.js";
 import type { MigrationMessages } from "../infra/state-migrations.types.js";
+import { DoctorMaintenanceRefusalError } from "../infra/update-doctor-result.js";
 import { escapeHtml } from "../shared/html-escape.js";
+import { agentEngineInput } from "../state/openclaw-agent-db-engine.js";
+import { assertOpenClawAgentDatabaseIdentity } from "../state/openclaw-agent-db-identity.js";
 import { withOpenClawAgentDatabaseReadOnly } from "../state/openclaw-agent-db-readonly.js";
 import type { DB } from "../state/openclaw-agent-db.generated.js";
 import {
@@ -84,7 +90,14 @@ function inspectLegacyWidgetTargets(cfg: OpenClawConfig, env: NodeJS.ProcessEnv)
         (database) => listLegacyWidgets(database.db).length,
         resolveTargetSqliteOptions(target, env),
       );
-      return inspected.found && inspected.value > 0;
+      if (!inspected.found) {
+        // A listed store can be withheld even while its file still exists.
+        warnings.push(
+          `Could not confirm retired widgets in agent ${target.agentId}. Resolve database access before retrying openclaw doctor --fix.`,
+        );
+        return false;
+      }
+      return inspected.value > 0;
     } catch (error) {
       warnings.push(
         `Could not inspect retired board widgets in agent ${target.agentId}: ${formatErrorMessage(error)}. Run openclaw doctor --fix after resolving the database warning.`,
@@ -104,6 +117,45 @@ export function checkDoctorA2uiWidgetsPending(params: {
   return pending.length > 0 ? "work" : warnings.length > 0 ? "undecidable" : "none";
 }
 
+function widgetRetirementRefusal(message: string) {
+  return new DoctorMaintenanceRefusalError(message, {
+    kind: "data-at-risk",
+    reason: "incomplete-migration",
+  });
+}
+
+// The initial read and backup finish before this agent's writer transaction starts.
+function assertWidgetBackup(
+  db: EngineConnection,
+  targetPath: string,
+  openedPath: string,
+  snapshots: Awaited<ReturnType<typeof backupDoctorMigrationDatabases>>["snapshots"],
+) {
+  if (isPostgresSqlConnection(db)) {
+    return;
+  }
+  const source = realpathSync.native(targetPath);
+  const matches = snapshots?.filter((entry) => entry.sourcePath === source);
+  const saved = matches?.length === 1 ? matches[0] : undefined;
+  const location = db.location();
+  if (
+    !db.isTransaction ||
+    !saved ||
+    !location ||
+    realpathSync.native(location) !== source ||
+    realpathSync.native(openedPath) !== source
+  ) {
+    throw widgetRetirementRefusal(
+      "Widget retirement refused without a unique backup for the active SQLite writer.",
+    );
+  }
+  if (!scopedMigrationTablesMatchFullBackup(db, source, saved.path, ["board_widgets"])) {
+    throw widgetRetirementRefusal(
+      "Widget retirement refused because the SQLite backup does not match the current widgets.",
+    );
+  }
+}
+
 /** Retire A2UI and preserve other removed renderers as inert HTML before canonical board reads. */
 export async function retireDoctorA2uiWidgets(params: {
   cfg: OpenClawConfig;
@@ -116,6 +168,11 @@ export async function retireDoctorA2uiWidgets(params: {
     warnings,
     warningDisposition: "recoverable",
   };
+  if (warnings.length > 0) {
+    // An unreadable agent cannot count as a completed retirement.
+    result.outcome = "deferred";
+    return result;
+  }
   if (pending.length === 0) {
     return result;
   }
@@ -124,26 +181,65 @@ export async function retireDoctorA2uiWidgets(params: {
     throw new Error("A2UI widget retirement requires Doctor maintenance ownership.");
   }
   maintenance.assertAdmission();
+  const targetsToRetire = pending.map((target) => ({
+    target,
+    expectedIdentity: agentEngineInput()
+      ? undefined
+      : readDatabasePathIdentitySync(target.sqlitePath),
+  }));
+  const native = targetsToRetire.some(({ expectedIdentity }) => expectedIdentity !== undefined);
+  let checkGroup: (() => void) | undefined;
+  const assertCurrent = () => {
+    maintenance.assertAdmission();
+    if (native) {
+      if (!checkGroup) {
+        throw widgetRetirementRefusal(
+          "Widget retirement requires a verified retained backup group.",
+        );
+      }
+      checkGroup();
+    }
+  };
   const backup = await backupDoctorMigrationDatabases({
     env: params.env,
     pendingDatabasePaths: pending.map((target) => target.sqlitePath),
     databasePaths: targets.map((target) => target.sqlitePath),
     check: params.integrityCheck,
+    requireSnapshots: true,
     // A same-version Doctor backup can predate newly created widgets.
-    repair: { key: `retire-a2ui-widgets:${randomUUID()}` },
+    repair: {
+      key: `retire-a2ui-widgets:${randomUUID()}`,
+      retainGroupCheck: native
+        ? (check) => {
+            checkGroup = check;
+          }
+        : undefined,
+    },
   });
   result.changes.push(...backup.changes);
   result.warnings.push(...backup.warnings);
-  maintenance.assertAdmission();
+  assertCurrent();
   let removed = 0;
   let converted = 0;
-  for (const target of pending) {
+  for (const { target, expectedIdentity } of targetsToRetire) {
     const wasOpen = isOpenClawAgentDatabaseOpen(target.sqlitePath);
     try {
       const migrated = runOpenClawAgentWriteTransaction(
         (database) => {
           maintenance.assertAdmission();
+          if (!isPostgresSqlConnection(database.db)) {
+            if (!expectedIdentity) {
+              throw widgetRetirementRefusal(
+                "Widget retirement refused without the original SQLite file identity.",
+              );
+            }
+            assertOpenClawAgentDatabaseIdentity(database, expectedIdentity);
+          }
           const rows = listLegacyWidgets(database.db);
+          if (rows.length > 0) {
+            assertWidgetBackup(database.db, target.sqlitePath, database.path, backup.snapshots);
+            assertCurrent();
+          }
           const db = getNodeSqliteKysely<Pick<DB, "board_widgets">>(database.db);
           for (const row of rows) {
             if (row.retire) {
@@ -199,7 +295,18 @@ export async function retireDoctorA2uiWidgets(params: {
           };
         },
         resolveTargetSqliteOptions(target, params.env),
-        { operationLabel: "doctor.retire-a2ui-widgets" },
+        {
+          operationLabel: "doctor.retire-a2ui-widgets",
+          ...(expectedIdentity
+            ? {
+                repairAdmission: {
+                  integrityCheck: "full" as const,
+                  expectedIdentity,
+                  assertCurrent,
+                },
+              }
+            : {}),
+        },
       );
       removed += migrated.removed;
       converted += migrated.converted;

@@ -5,6 +5,7 @@ import {
 } from "../commands/doctor-session-sqlite-recovery-inventory.js";
 import { retireOwnedSessionSqliteRecovery } from "../commands/doctor-session-sqlite-retirement.js";
 import { cleanupCompletedUpdateRecovery } from "../commands/update-automatic-cleanup.js";
+import { recoveryCleanupSelection } from "../commands/update-cleanup-selection.js";
 import { createConfigIO } from "../config/io.js";
 import { withSqliteSnapshotReuse } from "./sqlite-snapshot-reuse.js";
 import {
@@ -17,6 +18,7 @@ import { serveWorkerTasks } from "./worker-task-server.js";
 export type AutomaticCleanupInput = {
   runId?: string;
   dryRun?: boolean;
+  expectedSelection?: string;
   env: NodeJS.ProcessEnv;
   authority: MessagePort;
 };
@@ -30,7 +32,7 @@ serveWorkerTasks<UpdateStepResult | RecoveryCleanupReport | undefined, Automatic
       withSqliteWorkerOperationAdmission({ port: input.authority }, () =>
         requestSqliteWorkerOperationAdmission({
           stage: "transaction",
-          facts: undefined,
+          facts: input.expectedSelection,
           deadlineMs: 30_000,
         }),
       );
@@ -38,6 +40,13 @@ serveWorkerTasks<UpdateStepResult | RecoveryCleanupReport | undefined, Automatic
     try {
       return await control.runNativeSection(() =>
         withSqliteSnapshotReuse(async () => {
+          const { expectedSelection } = input;
+          if (
+            expectedSelection !== undefined &&
+            (input.dryRun !== false || input.runId !== undefined)
+          ) {
+            throw new Error("A recovery selection requires an explicit cleanup request.");
+          }
           if (input.runId) {
             return cleanupCompletedUpdateRecovery(input.runId, input.env, assertCurrent);
           }
@@ -53,6 +62,12 @@ serveWorkerTasks<UpdateStepResult | RecoveryCleanupReport | undefined, Automatic
             env: input.env,
           });
           assertCurrent();
+          if (
+            expectedSelection !== undefined &&
+            recoveryCleanupSelection(preview) !== expectedSelection
+          ) {
+            return { ...preview, status: "refused" as const };
+          }
           return input.dryRun
             ? preview
             : retireOwnedSessionSqliteRecovery(
@@ -60,7 +75,13 @@ serveWorkerTasks<UpdateStepResult | RecoveryCleanupReport | undefined, Automatic
                   env: input.env,
                   preview,
                   readConfig,
-                  confirm: async () => true,
+                  confirm: async (verified) => {
+                    if (expectedSelection === undefined) {
+                      return true;
+                    }
+                    assertCurrent();
+                    return recoveryCleanupSelection(verified) === expectedSelection;
+                  },
                   // Manual retirement shares the serving owner's ordinary destination writes.
                   allowOwnedDestinationMutation: true,
                 },

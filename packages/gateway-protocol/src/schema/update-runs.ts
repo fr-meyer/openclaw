@@ -280,6 +280,11 @@ export const UpdateRunRecordSchema = closedObject({
 export const UpdateRecoveryCleanupParamsSchema = Type.Union([
   closedObject({ runId, expectedOwnerId: Type.String({ minLength: 1 }) }),
   closedObject({
+    dryRun: Type.Literal(false),
+    expectedOwnerId: Type.String({ minLength: 1 }),
+    expectedSelection: Type.String({ minLength: 64, maxLength: 64, pattern: "^[a-f0-9]{64}$" }),
+  }),
+  closedObject({
     dryRun: Type.Optional(Type.Boolean()),
     expectedOwnerId: Type.String({ minLength: 1 }),
   }),

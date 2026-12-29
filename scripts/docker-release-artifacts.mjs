@@ -315,10 +315,15 @@ function smokeImage(directory, architecture, variant, configDigest) {
     variant === "browser"
       ? String.raw`set -eu; browser="$(find /home/node/.cache/ms-playwright -maxdepth 5 -type f \( -name chrome -o -name chromium -o -name chrome-headless-shell \) -print | head -1)"; test -n "$browser"; "$browser" --version`
       : WORKSPACE_SMOKE;
-  run("docker", ["run", "--rm", "--entrypoint", "/bin/sh", image, "-lc", script], {
-    timeout: 120_000,
-    stdio: "inherit",
-  });
+  // The import tag is only for locating the copy. Run exactly the verified local image.
+  run(
+    "docker",
+    ["run", "--rm", "--pull=never", "--entrypoint", "/bin/sh", configDigest, "-lc", script],
+    {
+      timeout: 120_000,
+      stdio: "inherit",
+    },
+  );
 }
 
 function releaseContext(env) {

@@ -108,6 +108,7 @@ async function settleSubagentKill(
 }
 
 async function killLatestSubagentRun(params: {
+  managedFlowKill?: import("../../../tasks/managed-task-flow-kill-claim.worker.js").ManagedFlowNativeKillClaim;
   tree: KillTree;
   scope: KillScope;
   exactRunSelection?: boolean;
@@ -416,7 +417,12 @@ async function killSubagentRoot(params: Parameters<typeof killLatestSubagentRun>
     for (let pending = params.tree.prepareRead(); pending; pending = params.tree.prepareRead()) {
       await pending;
     }
-    if (!stopped.result.superseded && !stopped.result.declined && params.tree.canTraverse()) {
+    if (
+      !params.managedFlowKill &&
+      !stopped.result.superseded &&
+      !stopped.result.declined &&
+      params.tree.canTraverse()
+    ) {
       // Exact admin constraints belong only to its selected root, not each descendant.
       cascade = await killSubagentRunTree({
         exactRunSelection: params.exactRunSelection,
@@ -586,6 +592,7 @@ async function killSelectedSubagentRuns(
 export async function killSubagentRunAdmin(
   params: SubagentAdminKillParams,
   control?: {
+    managedFlowKill?: import("../../../tasks/managed-task-flow-kill-claim.worker.js").ManagedFlowNativeKillClaim;
     assertCurrent: () => void;
     prepareRead?: () => Promise<void> | undefined;
     beforeSessionKill?: () => boolean | Promise<boolean>;
@@ -624,6 +631,20 @@ export async function killSubagentRunAdmin(
     return publish({ found: false as const, killed: false as const });
   }
 
+  const claim = control?.managedFlowKill;
+  if (
+    claim &&
+    (!exactRunSelection ||
+      claim.runId !== expectedRunId ||
+      claim.taskId !== expectedTaskRunId ||
+      claim.generation !== params.expectedGeneration ||
+      claim.ownerKey !== params.expectedOwnerKey ||
+      claim.childSessionKey !== targetSessionKey ||
+      entry.execution.status !== "running")
+  ) {
+    return publish({ found: false as const, killed: false as const });
+  }
+
   const authority = resolveSubagentChildAuthority(entry);
   if (authority.status === "mismatch") {
     return publish({
@@ -643,6 +664,7 @@ export async function killSubagentRunAdmin(
       cfg: params.cfg,
       runs: [entry],
       exactRunSelection,
+      managedRootOnly: Boolean(control?.managedFlowKill),
       assertCurrent: control?.assertCurrent,
       prepareRead: control?.prepareRead,
       ownsRoot:
@@ -665,6 +687,7 @@ export async function killSubagentRunAdmin(
         tree,
         scope,
         exactRunSelection,
+        managedFlowKill: control?.managedFlowKill,
         beforeSessionKill: control?.beforeSessionKill,
         requiredSessionId: control?.requiredSessionId,
         expectedGeneration: params.expectedGeneration,

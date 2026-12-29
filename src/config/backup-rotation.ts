@@ -10,6 +10,8 @@ import { createConfigWriteAuthorityGuard } from "./write-authority.js";
 
 export const CONFIG_BACKUP_COUNT = 5;
 
+export const REQUIRED_CONFIG_BACKUP_CAPABILITIES = Object.freeze({ requireDurableBackup: 1 });
+
 /** Prepare backup bytes without blocking unrelated Gateway requests. */
 export async function prepareConfigFileWrite(
   params: {

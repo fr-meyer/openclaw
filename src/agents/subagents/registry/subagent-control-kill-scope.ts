@@ -73,6 +73,8 @@ export type KillSelection = {
   cfg: OpenClawConfig;
   runs: Iterable<SubagentRunRecord>;
   exactRunSelection?: boolean;
+  /** A managed task grant covers one native root, never its children. */
+  managedRootOnly?: boolean;
   assertCurrent?: () => void;
   prepareRead?: () => Promise<void> | undefined;
   ownsRoot?: (entry: SubagentRunRecord) => boolean;
@@ -290,6 +292,9 @@ export async function withSubagentKillScope<T>(
     }
   };
   const captureResidentDescendants = (pending: PendingKillTree[]) => {
+    if (params.managedRootOnly) {
+      return;
+    }
     // Resident reservations can dispatch on the first await. Capture all known roots and
     // descendants first; persisted-only discovery below remains worker-owned.
     const hasRetainedWork = captureSubagentRetainedWork();
@@ -372,6 +377,9 @@ export async function withSubagentKillScope<T>(
       }
       if (tree.isCurrent(tree.entry)) {
         hold(tree);
+        if (params.managedRootOnly) {
+          return;
+        }
         const controller = controllerFor(tree);
         // Retirement preserves captured work, not discovery beneath a missing ancestor.
         const candidates = await withSubagentRunReadSnapshot(

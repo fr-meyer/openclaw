@@ -42,9 +42,14 @@ import {
   resolveIntegerOption,
   resolveOptionalIntegerOption,
 } from "openclaw/plugin-sdk/number-runtime";
-import { isRecord, normalizeOptionalString } from "openclaw/plugin-sdk/string-coerce-runtime";
+import {
+  asPositiveSafeInteger,
+  isRecord,
+  normalizeOptionalString,
+} from "openclaw/plugin-sdk/string-coerce-runtime";
 import { truncateUtf16Safe } from "openclaw/plugin-sdk/text-utility-runtime";
 import { definedFields } from "../record-fields.js";
+import { dispatchIntentReservations } from "./dispatch-intent.js";
 import {
   MAX_ATTACHMENT_BYTES,
   MAX_CARD_ARTIFACTS,
@@ -273,6 +278,20 @@ export function normalizeWorkspace(
   });
 }
 
+export function hasValidLaunchClaim(launch: WorkboardLaunchState): boolean {
+  if (!Object.hasOwn(launch, "claimOwnerId") && !Object.hasOwn(launch, "claimGeneration")) {
+    return true;
+  }
+  const owner = launch.claimOwnerId;
+  return (
+    typeof owner === "string" &&
+    owner.length > 0 &&
+    owner.length <= 120 &&
+    owner.trim() === owner &&
+    asPositiveSafeInteger(launch.claimGeneration) !== undefined
+  );
+}
+
 export function normalizeAutomation(
   value: unknown,
   fallback: WorkboardAutomation = {},
@@ -283,6 +302,7 @@ export function normalizeAutomation(
     Object.hasOwn(record, key) ? normalizeTimestamp(record[key], 0) : fallback[key];
   const strings = (key: "skills" | "createdCardIds", name: string, limit = 80) =>
     Object.hasOwn(record, key) ? normalizeStringList(record[key], name, limit) : fallback[key];
+  const launch = options.launch ?? fallback.launch;
   const next = {
     tenant: normalizeBoundedString(record.tenant, fallback.tenant, 80, "tenant"),
     boardId: Object.hasOwn(record, "boardId")
@@ -317,7 +337,8 @@ export function normalizeAutomation(
     createdCardIds: strings("createdCardIds", "created card ids", 120),
     dispatchCount: timestamp("dispatchCount") || undefined,
     lastDispatchAt: timestamp("lastDispatchAt") || undefined,
-    launch: options.launch ?? fallback.launch,
+    reservedIntentDigests: dispatchIntentReservations(fallback, options.launch),
+    launch: launch && hasValidLaunchClaim(launch) ? launch : undefined,
   };
   // Legacy imports can retain empty workspace or authority objects.
   for (const [key, entry] of Object.entries(next)) {
@@ -606,6 +627,7 @@ function normalizeClaim(record: unknown, fallback?: WorkboardClaim): WorkboardCl
     return undefined;
   }
   return definedFields({
+    ...(record.exactDispatch === true ? { exactDispatch: true as const } : {}),
     ownerId,
     token,
     claimedAt,

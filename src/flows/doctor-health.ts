@@ -1,5 +1,6 @@
 import { collectNestedErrorCandidates } from "@openclaw/normalization-core/error-coercion";
 import type { BackupSqliteSnapshotFact } from "../commands/backup-resource-inventory.js";
+import { assertNoLegacyDoctorBackupReuse } from "../commands/doctor-backup-reuse-guard.js";
 import type { DoctorDatabasePreflight } from "../commands/doctor-database-preflight.js";
 import {
   traceDoctorMaintenancePending,
@@ -56,6 +57,7 @@ export async function runDoctorHealthFlow(
   delegatedAuthority?: UpdateDoctorWriteAuthority,
   databasePreflight?: DoctorDatabasePreflight,
 ) {
+  assertNoLegacyDoctorBackupReuse();
   const signal = resolveCommandProcessSignal(getAsyncWorkSignal());
   signal?.throwIfAborted();
   const writeAuthority = delegatedAuthority && createDoctorWriteAuthority(delegatedAuthority);

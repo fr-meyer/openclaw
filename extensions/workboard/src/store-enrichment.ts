@@ -97,7 +97,7 @@ export class WorkboardEnrichmentStore extends WorkboardCoreStore {
         }
         return metadata;
       },
-      { preserveProofId: proof?.id },
+      { preserveProofId: proof?.id, workerProgress: scope },
     );
   }
 
@@ -126,14 +126,18 @@ export class WorkboardEnrichmentStore extends WorkboardCoreStore {
       try {
         const updated = await this.withMutationAuthority(
           async () =>
-            this.updateCard(existing, {
-              metadata: {
-                ...clearDiagnostics(existing.metadata, ["missing_proof"]),
-                attachments: [...(existing.metadata?.attachments ?? []), attachment].slice(
-                  -MAX_CARD_ATTACHMENTS,
-                ),
+            this.updateCard(
+              existing,
+              {
+                metadata: {
+                  ...clearDiagnostics(existing.metadata, ["missing_proof"]),
+                  attachments: [...(existing.metadata?.attachments ?? []), attachment].slice(
+                    -MAX_CARD_ATTACHMENTS,
+                  ),
+                },
               },
-            }),
+              { workerProgress: scope },
+            ),
           assertCurrent,
         );
         if (!updated.metadata?.attachments?.some((entry) => entry.id === attachment.id)) {
@@ -173,12 +177,16 @@ export class WorkboardEnrichmentStore extends WorkboardCoreStore {
         throw new Error(`attachment not found: ${attachmentId}`);
       }
       await this.attachmentStore.delete(attachmentId);
-      return await this.updateCard(existing, {
-        metadata: {
-          ...existing.metadata,
-          attachments: attachments.filter((attachment) => attachment.id !== attachmentId),
+      return await this.updateCard(
+        existing,
+        {
+          metadata: {
+            ...existing.metadata,
+            attachments: attachments.filter((attachment) => attachment.id !== attachmentId),
+          },
         },
-      });
+        { workerProgress: scope },
+      );
     });
   }
 
@@ -186,6 +194,7 @@ export class WorkboardEnrichmentStore extends WorkboardCoreStore {
     id: string,
     input: WorkboardWorkerLogInput,
     scope?: WorkboardMutationScope,
+    assertOwnerCurrent?: () => void,
   ): Promise<WorkboardCard> {
     const now = Date.now();
     const message = normalizeBoundedString(input.message, undefined, 800, "worker log message");
@@ -193,13 +202,18 @@ export class WorkboardEnrichmentStore extends WorkboardCoreStore {
       throw new Error("worker log message is required.");
     }
     const log = workerLogEntry(input, message, now);
-    return await this.updateMetadata(id, (existing) => {
-      assertCanMutateClaimedCard(existing, scope);
-      return {
-        ...existing.metadata,
-        workerLogs: [...(existing.metadata?.workerLogs ?? []), log].slice(-MAX_CARD_WORKER_LOGS),
-      };
-    });
+    return await this.updateMetadata(
+      id,
+      (existing) => {
+        assertCanMutateClaimedCard(existing, scope);
+        return {
+          ...existing.metadata,
+          workerLogs: [...(existing.metadata?.workerLogs ?? []), log].slice(-MAX_CARD_WORKER_LOGS),
+        };
+      },
+      { workerProgress: scope },
+      assertOwnerCurrent,
+    );
   }
 
   async recordProtocolViolation(

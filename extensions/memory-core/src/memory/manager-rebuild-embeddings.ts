@@ -26,6 +26,7 @@ const rebuildIdentitySchema = Type.Object({
 export type MemoryRebuildEmbeddingQuery = {
   chunks: Array<{ source: MemorySource; path: string; hash: string }>;
   dimensions?: number;
+  exact?: { serialized: string; revision: number; texts: Array<[string, string]> };
 };
 
 type MemoryPublishedVectorMeta = {
@@ -95,7 +96,9 @@ export function loadMemoryRebuildEmbeddings(params: {
   }
   const db = getNodeSqliteKysely<{
     memory_index_meta: { key: string; value: string };
+    memory_index_state: { id: number; revision: number };
     memory_index_chunks: {
+      text: string;
       source: MemorySource;
       path: string;
       hash: string;
@@ -105,10 +108,12 @@ export function loadMemoryRebuildEmbeddings(params: {
   }>(params.db);
   const { query } = params;
   const published = readMemoryPublishedVectorMeta(params.db, params.identities, query.dimensions);
-  if (!published) {
+  if (!published || (query.exact && query.exact.serialized !== published.serialized)) {
     return;
   }
   const { meta, serialized } = published;
+  const exact = query.exact;
+  const texts = exact ? new Map(exact.texts) : undefined;
   // Do not choose a vector until all published rows in the requested scope agree.
   const vectors = new Map<string, Uint8Array>();
   const ambiguous = new Set<string>();
@@ -118,6 +123,19 @@ export function loadMemoryRebuildEmbeddings(params: {
       const rows = db
         .selectFrom("memory_index_chunks")
         .select(["hash", "embedding"])
+        .$if(exact !== undefined, (q) =>
+          q
+            .select("text")
+            .where((eb) =>
+              eb.exists(
+                eb
+                  .selectFrom("memory_index_state")
+                  .select("id")
+                  .where("id", "=", 1)
+                  .where("revision", "=", exact!.revision),
+              ),
+            ),
+        )
         .where("source", "=", source.source)
         .where("path", "=", source.path)
         .where("model", "=", meta.model)
@@ -133,6 +151,10 @@ export function loadMemoryRebuildEmbeddings(params: {
           ),
         );
       for (const chunk of iterateSqliteQuerySync(params.db, rows)) {
+        if (texts && texts.get(chunk.hash) !== chunk.text) {
+          ambiguous.add(chunk.hash);
+          continue;
+        }
         const previous = vectors.get(chunk.hash);
         if (previous && Buffer.compare(previous, chunk.embedding) !== 0) {
           ambiguous.add(chunk.hash);

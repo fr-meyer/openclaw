@@ -108,6 +108,7 @@ export async function runEngineStoreOperation<Operations extends SqliteWorkerOpe
   operation: (scope: Pick<SqliteWorkerStore<Operations>, "execute">) => Promise<T>,
   assertCurrent: (() => void) | undefined,
   databasePath: string,
+  admission?: { sqliteWriteAdmission: boolean },
 ): Promise<T> {
   const current: SqliteWorkerStore<Operations> =
     store instanceof EngineWorkerStore ? await store.current() : store;
@@ -118,7 +119,7 @@ export async function runEngineStoreOperation<Operations extends SqliteWorkerOpe
           scope.execute(command, options),
         ),
     });
-  if (input && writes) {
+  if (writes && (input || admission?.sqliteWriteAdmission)) {
     return runSqliteWorkerStoreWrite(current, observed, assertCurrent ?? (() => {}), [
       databasePath,
     ]);

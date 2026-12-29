@@ -1232,10 +1232,11 @@ def validation_node_version(inventory):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("identity", "source-check", "gates", "status", "run", "approve"))
+    parser.add_argument("command", choices=("identity", "source-check", "review-graph", "gates", "status", "run", "approve"))
     parser.add_argument("--manifest", required=True, type=Path)
     parser.add_argument("--source-dir", type=Path)
     parser.add_argument("--inventory", required=True, type=Path)
+    parser.add_argument("--candidate-tree", help="Explicit Git tree for the offline review-graph report only")
     parser.add_argument("--baseline", type=Path)
     parser.add_argument("--backup-policy", type=Path)
     parser.add_argument("--private-root", type=Path)
@@ -1246,6 +1247,14 @@ def main():
     parser.add_argument("--shared-deploy-lock", type=Path)
     parser.add_argument("--challenge")
     args = parser.parse_args()
+    if args.command == "review-graph":
+        from review_graph import audit
+
+        need(args.source_dir is not None, "local source repository required")
+        report = audit(args.manifest, args.inventory, args.source_dir, args.candidate_tree)
+        print(json.dumps(report, sort_keys=True, indent=2))
+        raise SystemExit(2)
+    need(args.candidate_tree is None, "--candidate-tree requires review-graph")
     manifest, manifest_hash = manifest_at(args.manifest)
     import preflight
     inventory, inventory_hash = preflight.inventory_at(args.inventory, manifest, manifest_hash)

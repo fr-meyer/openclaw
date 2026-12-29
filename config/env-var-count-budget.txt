@@ -38,4 +38,6 @@
 # OPENCLAW_GITHUB_LAUNCH (#218703) identifies a managed command's launch credential by checksum, so its gh and git can use a rotated token without overriding one the command chose.
 # The private MCP bridge retains OPENCLAW_AUTHORIZATION_CAPTURE_PATH from main.
 # The retired integration sentinel retains its four OPENCLAW_RETIRED_INTEGRATION_* settings from main.
+# Doctor rejects the legacy OPENCLAW_DOCTOR_BACKUP_REUSE_PROOF input before preflight.
+# The upstream worktree lock pattern rename removes a private identifier from this count.
 479

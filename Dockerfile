@@ -238,6 +238,10 @@ RUN node scripts/postinstall-bundled-plugins.mjs && \
     cp scripts/docker/verify-fs-safe-native.mjs /app/.runtime-bootstrap/scripts/docker/ && \
     cp scripts/lib/guard-inventory-utils.mjs /app/.runtime-bootstrap/scripts/lib/
 
+ARG GIT_COMMIT=""
+RUN --network=none node scripts/docker/package-current-publisher.mjs \
+    --out /app/.runtime-bootstrap/runtime-plugins --commit "$GIT_COMMIT"
+
 # Only installed assets and pinned helpers feed this route, never source builds.
 FROM ${OPENCLAW_NODE_TRIXIE_IMAGE} AS installed-runtime-directory-input
 WORKDIR /app
@@ -257,6 +261,7 @@ FROM ${OPENCLAW_INSTALLED_RUNTIME_INPUT} AS installed-runtime-assets
 ARG OPENCLAW_EXTENSIONS
 COPY pnpm-lock.yaml docker-entrypoint.mjs /app/
 RUN --network=none cp -R .runtime-bootstrap/scripts/. scripts/ && \
+    mkdir .runtime-bootstrap/runtime-plugins && \
     mkdir -p qa && \
     node .runtime-bootstrap/scripts/finalize-installed-runtime.mjs /app
 
@@ -360,11 +365,18 @@ COPY --from=selected-runtime-assets --chown=node:node /app/node-compile-cache.mj
 COPY --from=selected-runtime-assets --chown=node:node /app/docker-entrypoint.mjs .
 COPY --from=selected-runtime-assets --chown=node:node /app/openclaw.mjs /app/release-launcher-forward.mjs ./
 COPY --from=selected-runtime-assets --chown=node:node /app/.runtime-bootstrap/scripts ./scripts
+COPY --from=selected-runtime-assets /app/.runtime-bootstrap/runtime-plugins ./runtime-plugins
 COPY --from=selected-runtime-assets --chown=node:node /app/${OPENCLAW_BUNDLED_PLUGIN_DIR} ./${OPENCLAW_BUNDLED_PLUGIN_DIR}
 COPY --from=selected-runtime-assets --chown=node:node /app/skills ./skills
 COPY --from=selected-runtime-assets --chown=node:node /app/docs ./docs
 COPY --from=selected-runtime-assets --chown=node:node /app/qa ./qa
 RUN node /app/scripts/docker/verify-fs-safe-native.mjs --package-root /app --mode require
+
+ARG OPENCLAW_RUNTIME_ASSETS
+ARG GIT_COMMIT=""
+RUN --network=none if [ "$OPENCLAW_RUNTIME_ASSETS" = "runtime-assets" ]; then \
+      node runtime-plugins/verify-package.mjs --verify-installed "$GIT_COMMIT"; \
+    fi
 
 # Validate the three version surfaces in every release-built runtime variant.
 ARG OPENCLAW_DOCKER_BUILD_VERSION

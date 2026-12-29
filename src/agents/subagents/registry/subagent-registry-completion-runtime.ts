@@ -216,7 +216,10 @@ export function createSubagentRegistryCompletionRuntime(config: {
     expectedEntry: SubagentRunRecord,
   ) {
     const expectedGeneration = expectedEntry.generation;
-    const ownedParams = { ...params, expectedEntry };
+    const ownedParams = {
+      ...params,
+      expectedEntry: params.restartResult ? (params.expectedEntry ?? expectedEntry) : expectedEntry,
+    };
     const timer = setTimeout(() => {
       retryTimers.delete(timer);
       const current = getCurrentSubagentRunOwner(runs, expectedEntry);
@@ -244,6 +247,36 @@ export function createSubagentRegistryCompletionRuntime(config: {
     const generation = entry.generation;
     const stateContext = captureOpenClawStateWorkerContext();
     let settledYielded: SubagentRunRecord | undefined;
+    let restartPublished = false;
+    // Do not replace an earlier observation with a fresh row after the saved-reply read.
+    let restartObservation = params.restartResult ? (params.expectedEntry ?? entry) : undefined;
+    const isRestartCurrent = (current: SubagentRunRecord) => {
+      if (!restartObservation) {
+        return true;
+      }
+      // Terminal effects may persist suppression after custody changes. Only
+      // allow that one-way change on our own terminal and keep it latched.
+      const expected =
+        restartPublished &&
+        restartObservation.execution.suppressSessionEffects !== true &&
+        current.execution.suppressSessionEffects === true
+          ? {
+              ...restartObservation,
+              execution: { ...restartObservation.execution, suppressSessionEffects: true as const },
+            }
+          : restartObservation;
+      if (
+        !subagentTerminalTransition.isRestartObservationCurrent(
+          expected,
+          current,
+          restartPublished ? undefined : params.restartResult,
+        )
+      ) {
+        return false;
+      }
+      restartObservation = expected;
+      return true;
+    };
     const isHostCurrent = () => {
       try {
         assertSubagentRegistryWriteSourceCurrent(stateContext);
@@ -254,6 +287,7 @@ export function createSubagentRegistryCompletionRuntime(config: {
       return (
         current !== undefined &&
         entry.generation === generation &&
+        isRestartCurrent(current) &&
         params.recoveryCurrent?.isHostCurrent() !== false &&
         // Once our settle commits, retries may drain effects only for that terminal.
         (!settledYielded ||
@@ -271,11 +305,20 @@ export function createSubagentRegistryCompletionRuntime(config: {
       isHostCurrent() && (await params.recoveryCurrent?.prepare()) !== false && isHostCurrent();
     const ownedParams: SubagentCompletionRequest = {
       ...params,
-      expectedEntry: entry,
+      expectedEntry: restartObservation ?? entry,
       recoveryCurrent: {
         prepare: isCurrent,
         isHostCurrent,
         onPublished: (published: SubagentRunRecord) => {
+          if (ownedParams.restartResult) {
+            // Only this publication may advance the observation. Retry its remaining
+            // effects with the recorded time, without settling the restart again.
+            restartPublished = true;
+            restartObservation = published;
+            ownedParams.expectedEntry = published;
+            ownedParams.endedAt ??= published.execution.endedAt;
+            ownedParams.restartResult = undefined;
+          }
           if (ownedParams.settleYielded) {
             if (entry.waitForMessage) {
               closedMessageWaits.add(getSubagentRunRuntimeKey(entry));

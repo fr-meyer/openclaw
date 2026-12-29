@@ -1,10 +1,6 @@
 // Compose scheduled coverage outside the plan modules so they remain independent.
 import { readFileSync } from "node:fs";
 import { matchesGlob, resolve } from "node:path";
-import {
-  dependencyNodeOwner,
-  dependencyNodeSuites,
-} from "../../test/helpers/dependency-node-suites.ts";
 import { BUNDLED_PLUGIN_E2E_TEST_GLOB } from "../../test/vitest/vitest.bundled-plugin-paths.ts";
 import { coreChannelTestInclude } from "../../test/vitest/vitest.channel-paths.mjs";
 import { cliProcessTestFiles } from "../../test/vitest/vitest.cli-process-paths.mjs";
@@ -42,6 +38,7 @@ import {
   type NodeTestShardGroup,
 } from "./ci-node-test-plan.mts";
 import { NODE_WORKER_E2E_TEST_FILES } from "./ci-node-worker-e2e-inventory.mts";
+import { listScheduledNativeChildren } from "./ci-scheduled-native-children.mts";
 import { createUiTestShardGroups } from "./ci-ui-test-plan.mts";
 import { createWindowsTestShards } from "./ci-windows-test-plan.mts";
 import {
@@ -326,8 +323,10 @@ export function listScheduledTestFiles(): string[] {
     }
   }
   // These scheduled Vitest wrappers execute standalone Node/Python child tests.
+  for (const child of listScheduledNativeChildren(selected, tracked, process.cwd())) {
+    selected.add(child);
+  }
   const delegated: Array<[string, (file: string) => boolean]> = [
-    [dependencyNodeOwner, (file) => dependencyNodeSuites.some((suite) => suite === file)],
     [
       "test/scripts/telegram-e2e-userbot-skill.test.ts",
       (file) =>
