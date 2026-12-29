@@ -664,11 +664,13 @@ jobs:
         if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'ocr'"
         shell: bash
         run: bash "$RUNNER_TEMP/launch.sh" runtime-config src/config/zod-schema.agent-defaults.test.ts
-      - name: PDF helpers and local adapter errors
+      - name: PDF helpers, model selection and adapter errors
         if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'pdf'"
         shell: bash
         run: |
           bash "$RUNNER_TEMP/launch.sh" unit-fast \
+            src/agents/model-auth.document-extraction.test.ts \
+            src/agents/tools/pdf-tool.analysis-policy.test.ts \
             src/agents/tools/pdf-tool.helpers.test.ts \
             src/plugins/openai-compatible-embedding-provider.http-error.test.ts
       - name: PDF extraction and analysis
@@ -676,7 +678,6 @@ jobs:
         shell: bash
         run: |
           bash "$RUNNER_TEMP/launch.sh" agents-tools \
-            src/agents/tools/pdf-tool.analysis-policy.test.ts \
             src/agents/tools/pdf-tool.extract.test.ts \
             src/agents/tools/pdf-tool.test.ts
       - name: Provider registration
@@ -686,12 +687,11 @@ jobs:
           bash "$RUNNER_TEMP/launch.sh" plugins \
             src/plugins/capability-provider-runtime.test.ts \
             src/plugins/manifest-registry.test.ts
-      - name: Prepared model and document extraction
+      - name: Prepared model configuration
         if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'providers'"
         shell: bash
         run: |
           bash "$RUNNER_TEMP/launch.sh" agents-core \
-            src/agents/model-auth.document-extraction.test.ts \
             src/agents/prepared-model-runtime.configured.test.ts
       - name: Media registration
         if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'media'"
@@ -700,7 +700,8 @@ jobs:
       - name: Media validation
         if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'media'"
         shell: bash
-        run: bash "$RUNNER_TEMP/launch.sh" media src/media/image-ops.validation.test.ts
+        run: |
+          bash "$RUNNER_TEMP/launch.sh" unit-fast src/media/image-ops.validation.test.ts
       - name: Type check changed TypeScript files
         if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'changed-types'"
         shell: bash
