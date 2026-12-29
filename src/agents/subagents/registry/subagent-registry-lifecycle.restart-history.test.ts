@@ -56,14 +56,16 @@ it.each(["unconfirmed", "confirmed", "failed", "unverified"] as const)(
       const { runId } = entry;
       if (result === "confirmed") {
         const transcript = await SessionManager.openAsync(scope);
-        await transcript.appendMessageAsync({
+        // The persisted terminal record extends the assistant message with run metadata.
+        const terminalMessage = {
           ...makeAgentAssistantMessage({
             content: [{ type: "text", text: "Done" }],
             stopReason: "stop",
             timestamp: 3_000,
           }),
           __openclaw: { runId, runTerminal: true },
-        });
+        };
+        await transcript.appendMessageAsync(terminalMessage);
       }
       // A failed history read can return an empty page. Anchor both sessions before settlement.
       const [start, parentStart] = await recordSessionStateEventsAsync(

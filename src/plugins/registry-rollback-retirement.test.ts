@@ -1,3 +1,4 @@
+import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
 import { setImmediate as nextTurn } from "node:timers/promises";
 import { expect, it, vi } from "vitest";
@@ -53,6 +54,7 @@ it.each([false, true])(
         throw failure;
       }
     });
+    assert(api.lifecycle.onDispose, "Expected a disposal hook on the registration API");
     api.lifecycle.onDispose(close);
     try {
       rollback();
@@ -97,6 +99,7 @@ it("waits for inspection work and its disposer before retiring a failed instance
       order.push("registration");
     },
   });
+  assert(api.lifecycle.onDispose, "Expected a disposal hook on the registration API");
   api.lifecycle.onDispose(() => {
     order.push("instance");
   });
@@ -123,6 +126,7 @@ it.each(["borrowed", "published", "other registry", "ambiguous id"] as const)(
     const { cache, builder, record, api, instance, rollback } = createOwner();
     const registry = builder.registry;
     const close = vi.fn();
+    assert(api.lifecycle.onDispose, "Expected a disposal hook on the registration API");
     api.lifecycle.onDispose(close);
     try {
       if (kind === "published") {
@@ -154,9 +158,11 @@ it("joins repeated retirement without disposing a distinct loaded sibling", asyn
   const siblingApi = builder.createApi(sibling, { config: {} });
   builder.registry.plugins.push(sibling);
   const closeSibling = vi.fn();
+  assert(siblingApi.lifecycle.onDispose, "Expected a disposal hook on the registration API");
   siblingApi.lifecycle.onDispose(closeSibling);
   const pending = createDeferredCore();
   const close = vi.fn(() => pending.promise);
+  assert(api.lifecycle.onDispose, "Expected a disposal hook on the registration API");
   api.lifecycle.onDispose(close);
   try {
     rollback();

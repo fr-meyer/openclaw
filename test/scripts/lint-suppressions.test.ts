@@ -170,6 +170,11 @@ describe("production lint suppressions", () => {
         "scripts/bench-control-ui-talk.ts|typescript/unbound-method|1",
         // Node MessagePort and Worker postMessage have no Window target-origin parameter.
         "scripts/diagnostics/windows-link-service.mjs|unicorn/require-post-message-target-origin|5",
+        // The pinned Mergeguez controller preserves event argument order and rejects control bytes.
+        "scripts/docker/runtime-plugins/mergeguez-pr-lifecycle/src/controller.mjs|default-param-last|1",
+        "scripts/docker/runtime-plugins/mergeguez-pr-lifecycle/src/controller.mjs|no-control-regex|1",
+        // The pinned runtime exposes __testing only for internal tests.
+        "scripts/docker/runtime-plugins/mergeguez-pr-lifecycle/src/runtime.mjs|no-underscore-dangle|1",
         // The retained-runtime observer calls captured native Set.forEach with its real receiver.
         "scripts/e2e/lib/upgrade-survivor/installed-terminal-directory-watch.mjs|typescript/unbound-method|1",
         // The fault observer preserves methods for restoration and supplies each database receiver through .call.
