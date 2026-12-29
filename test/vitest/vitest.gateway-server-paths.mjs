@@ -149,6 +149,8 @@ export const gatewayDatabaseWorkerTestFiles = [
   "src/gateway/managed-image-attachments.test.ts",
   "src/gateway/managed-image-record-store.test.ts",
   "src/gateway/managed-outgoing-gc-availability.test.ts",
+  "src/gateway/managed-task-continuations.test.ts",
+  "src/gateway/managed-task-publisher-selection.test.ts",
   "src/gateway/mcp-http.completion-lineage.test.ts",
   "src/gateway/mcp-http.configured-mcp-authority.test.ts",
   "src/gateway/mcp-http.exec-completion.test.ts",

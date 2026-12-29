@@ -862,6 +862,27 @@ await assert.rejects(setup.loadPrivate(), { code: "ERR_PACKAGE_PATH_NOT_EXPORTED
       sourceLockSha256: digest(runtimeLock),
       availableFiles: [],
     };
+    const dockerfile = await fs.readFile(path.join(tools, "Dockerfile"), "utf8");
+    const publisher = ".runtime-bootstrap/runtime-plugins";
+    const copy = `COPY --from=selected-runtime-assets /app/${publisher} ./runtime-plugins`;
+    for (const invalid of [
+      dockerfile.replace(copy, `${copy}-other`),
+      dockerfile.replace(copy, `${copy}\n${copy}`),
+      dockerfile.replace(`mkdir ${publisher}`, `mkdir -p ${publisher}`),
+      dockerfile.replace("--chown=node:node /app/dist ./dist", "/app/dist ./dist"),
+    ]) {
+      await write(tools, "Dockerfile", invalid);
+      await expect(verifyInstalledRuntimeImageInputs(input)).rejects.toThrow(/Unsupported/);
+    }
+    await write(tools, "Dockerfile", dockerfile);
+    await expect(
+      verifyInstalledRuntimeImageInputs({ ...input, availableFiles: [publisher + "/index.mjs"] }),
+    ).rejects.toThrow(/must not supply the publisher directory/);
+    await fs.mkdir(path.join(input.appRoot, publisher));
+    await expect(verifyInstalledRuntimeImageInputs(input)).rejects.toThrow(
+      /must not supply the publisher directory/,
+    );
+    await fs.rmdir(path.join(input.appRoot, publisher));
     await write(tools, "pnpm-lock.yaml", "wrong lock\n");
     await expect(verifyInstalledRuntimeImageInputs(input)).rejects.toThrow(
       /source lock identity mismatch/,
