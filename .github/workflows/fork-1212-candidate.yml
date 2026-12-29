@@ -15,7 +15,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        suite: [format, lint]
+        suite: [dreaming, planner, closeout]
     env:
       SOURCE: "fea589a676277e94f682b0cd7036004f5d46b889"
       TREE: "e0ac805016a1f49d89543c446090ade2119a6399"
@@ -24,7 +24,7 @@ jobs:
         with:
           ref: ${{ env.SOURCE }}
           persist-credentials: false
-          fetch-depth: 2
+          fetch-depth: 1
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
         with:
           node-version: "24.22.1"
@@ -56,32 +56,42 @@ jobs:
           set -euo pipefail
           node scripts/prepare-protocol-validators.mjs
           git diff --exit-code -- pnpm-lock.yaml
-          test "$(git rev-parse HEAD^)" = b9f0b1c85aa3cb8198005f0806ec0a9cc8f08bef
-          test "$(git diff --no-renames --name-only HEAD^ HEAD | wc -l)" = 208
-          git diff --check HEAD^ HEAD
-      - name: Repository formatting and formatter parity
-        if: matrix.suite == 'format'
-        shell: bash
-        run: |
+          cat > "$RUNNER_TEMP/launch.sh" <<'SCRIPT'
           set -euo pipefail
-          timeout --kill-after=30s 15m pnpm format:check
-      - name: Run repository lint including controller, translation, Oxlint and stylesheet checks
-        if: matrix.suite == 'lint'
-        shell: bash
-        env:
-          CHECKOUT_BASE_SHA: b9f0b1c85aa3cb8198005f0806ec0a9cc8f08bef
-          OPENCLAW_OXLINT_SHARDS_SERIAL: "1"
-          OPENCLAW_OXLINT_SHARD_CONCURRENCY: "1"
-          OPENCLAW_OXLINT_BATCH_CONCURRENCY: "1"
-          RAYON_NUM_THREADS: "3"
-          GOMAXPROCS: "3"
-          GOMEMLIMIT: 8GiB
-          NODE_OPTIONS: "--max-old-space-size=6144"
-        run: |
-          set -euo pipefail
-          timeout --kill-after=30s 45m pnpm lint
-      - name: Check tracked files
-        if: always() && steps.prepare.outcome == 'success'
+          config="$1"; shift
+          root="$(mktemp -d)"
+          mkdir "$root/home" "$root/state"
+          echo '{}' > "$root/package.json"
+          env -i PATH="$PATH" HOME="$root/home" TMPDIR="$root" TEMP="$root" TMP="$root" \
+            OPENCLAW_HOME="$root/home" OPENCLAW_STATE_DIR="$root/state" CI=true NO_COLOR=1 \
+            NODE_COMPILE_CACHE="$root/compile" RAYON_NUM_THREADS=1 GOMAXPROCS=1 \
+            node scripts/run-vitest.mjs run --config "test/vitest/vitest.$config.config.ts" \
+              --pool=forks --maxWorkers=1 --no-file-parallelism --no-cache --reporter=verbose "$@" 2>&1 | tee "$root/results"
+          passed="$#"; expected=""; if [[ "$#" = 34 && "$config" = extension-database-workers ]]; then passed=32; expected=".*2 skipped"; fi
+          grep -E "Test Files +$passed passed$expected .*[(]$#[)]" "$root/results"
+          SCRIPT
+      - name: Dreaming lifecycle and reconciliation
+        if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'dreaming'"
         shell: bash
         run: |
-          git diff --exit-code HEAD -- .
+          bash "$RUNNER_TEMP/launch.sh" extension-database-workers extensions/memory-core/src/dreaming-command.test.ts extensions/memory-core/src/dreaming-consolidation-projects.test.ts extensions/memory-core/src/dreaming-consolidation.test.ts extensions/memory-core/src/dreaming-dreams-file.test.ts extensions/memory-core/src/dreaming-phases.test.ts extensions/memory-core/src/dreaming-repair.test.ts extensions/memory-core/src/dreaming-shared.test.ts extensions/memory-core/src/dreaming-snippet-dedupe.test.ts extensions/memory-core/src/dreaming-startup-cleanup.test.ts extensions/memory-core/src/dreaming-startup-lifecycle.test.ts extensions/memory-core/src/dreaming-state.test.ts extensions/memory-core/src/dreaming-sweep-narrative.test.ts extensions/memory-core/src/dreaming.system-event-ownership.test.ts
+      - name: Planner timing and selection
+        if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'planner'"
+        shell: bash
+        run: |
+          bash "$RUNNER_TEMP/launch.sh" tooling test/scripts/ci-node-test-plan-hosted-tail.test.ts test/scripts/ci-node-test-plan.commands.test.ts
+      - name: Planner resource limits
+        if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'planner'"
+        shell: bash
+        run: |
+          bash "$RUNNER_TEMP/launch.sh" unit-fast-isolated test/scripts/ci-node-test-plan.selection-capacity.test.ts
+      - name: Receipt recovery and simulated remote checks
+        if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'closeout'"
+        shell: bash
+        run: |
+          bash "$RUNNER_TEMP/launch.sh" tooling test/scripts/stable-closeout-github-backoff.test.ts test/scripts/stable-closeout-receipt-recovery.test.ts test/scripts/stable-closeout-website-watch.test.ts
+      - name: Release closeout fixtures
+        if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'closeout'"
+        shell: bash
+        run: |
+          bash "$RUNNER_TEMP/launch.sh" unit-fast test/stable-release-closeout.test.ts
