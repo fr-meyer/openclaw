@@ -8,10 +8,6 @@ import os from "node:os";
 import path from "node:path";
 import adaptiveMarkdownQualification from "../config/ci-adaptive-markdown.json" with { type: "json" };
 import {
-  dependencyNodeOwner,
-  dependencyNodeTarget,
-} from "../test/helpers/dependency-node-suites.ts";
-import {
   agentVitestProjectOwners,
   embeddedAgentVitestProjectOwners,
   isAgentsCoreIsolatedTestFile,
@@ -109,6 +105,7 @@ import {
   isTestSupportFileTarget,
 } from "./lib/changed-path-facts.mjs";
 import { createAdaptiveMarkdownFilter } from "./lib/ci-adaptive-markdown.mjs";
+import { dependencyNodeOwner, dependencyNodeTarget } from "./lib/dependency-node-suites.mts";
 import {
   createExtensionTestProcessTargetChunks,
   listTrackedTestPlanFiles,
