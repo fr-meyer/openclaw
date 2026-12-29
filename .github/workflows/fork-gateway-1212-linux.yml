@@ -67,7 +67,7 @@ jobs:
           exec env -i PATH="$PATH" HOME="$root/home" TMPDIR="$root" TEMP="$root" TMP="$root" \
             OPENCLAW_HOME="$root/home" OPENCLAW_STATE_DIR="$root/state" CI=true NO_COLOR=1 \
             NODE_COMPILE_CACHE="$root/compile" RAYON_NUM_THREADS=1 GOMAXPROCS=1 \
-            node node_modules/vitest/vitest.mjs run --config test/vitest/vitest.gateway-server.config.ts \
+            node scripts/run-vitest.mjs run --config test/vitest/vitest.gateway-server.config.ts \
               --pool=forks --maxWorkers=1 --no-file-parallelism --no-cache --reporter=verbose "$@"
           SCRIPT
       - name: Cold transcript replacement
