@@ -70,12 +70,16 @@ describe("Native dependency ownership", () => {
   it.each(["node", "bun-all", "dual-all"] as const)(
     "keeps the wrapper on Node in mixed and whole-shard selections under %s",
     (policy) => {
-      const peer = "test/scripts/ci-scheduled-coverage.test.ts";
+      // Use a Bun-compatible peer in the same project as the native wrapper.
+      const peer = "test/scripts/native-security-ownership.test.ts";
       const files = [owner, peer];
-      const [plan] = buildVitestRunPlans(files, cwd);
+      const plans = buildVitestRunPlans(files, cwd);
+      expect(plans).toHaveLength(1);
+      const [plan] = plans;
       assert(plan);
       expect(plan.includePatterns).toEqual(files);
       const config = plan.config;
+      expect(listNodeTestVolumeConfigFiles(config)).toContain(peer);
       const shard = fullSuiteVitestShards.find((entry) => entry.projects.includes(config));
       assert(shard);
       for (const execution of [
@@ -111,12 +115,15 @@ describe("Native dependency ownership", () => {
           runnerBackend: "github",
           selectedTestTargets,
         });
-        const selected = shards?.flatMap((shard) => [
-          ...(shard.targets ?? []),
-          ...(shard.includePatterns ?? []),
-          ...(shard.groups ?? []).flatMap((group) => group.includePatterns ?? []),
-        ]);
-        expect(selected?.filter((item) => item === owner)).toEqual([owner]);
+        assert(shards);
+        const selected: string[] = [];
+        for (const shard of shards) {
+          selected.push(...(shard.targets ?? []), ...(shard.includePatterns ?? []));
+          for (const group of shard.groups ?? []) {
+            selected.push(...(group.includePatterns ?? []));
+          }
+        }
+        expect(selected.filter((item) => item === owner)).toEqual([owner]);
         expect(selected).not.toContain(file);
       }
       rmSync(target);

@@ -83,6 +83,7 @@ RUN --network=default --mount=type=cache,id=openclaw-trixie-apt-cache,target=/va
 
 # Acquire one pinned pnpm distribution for both runtime inputs. This stage has
 # no source files, private tools, installed assets or candidate lifecycle hooks.
+# Corepack installs only the wrapper. Pin the same native archives as the CI seed.
 WORKDIR /app
 ENV COREPACK_HOME=/usr/local/share/corepack
 RUN --network=default set -eu; \
@@ -98,6 +99,22 @@ RUN --network=default set -eu; \
       fi; \
       sleep $((attempt * 2)); \
     done; \
+    pnpm_arch="$(node -p 'process.arch')"; \
+    case "$pnpm_arch" in \
+      x64) pnpm_sha512=c9cf9095947ef7e9ebdbd2787d1ce13286a98314c10e776affea5eca8ab55d4b9f9d01677db5d4305b9d0c82b31e2e78e658a71aa98e9977e7d0da2e7cd81c3a ;; \
+      arm64) pnpm_sha512=a8c2fff1a097b2587cb5dff0e14f8724da94719dbe9ba11f4db592708cd9466c8fb1114dfb10782cfd54fe1ca6c5cd6248988ab46e7a1c9c767ef504ad61481b ;; \
+      *) echo "Unsupported pnpm architecture: $pnpm_arch" >&2; exit 1 ;; \
+    esac; \
+    pnpm_platform="exe.linux-${pnpm_arch}"; \
+    pnpm_dest="$COREPACK_HOME/v1/pnpm/12.15.0/node_modules/@pnpm/$pnpm_platform"; \
+    curl --fail --location --proto '=https' --tlsv1.2 --connect-timeout 10 --max-time 120 --retry 3 \
+      "https://registry.npmjs.org/@pnpm/$pnpm_platform/-/$pnpm_platform-12.15.0.tgz" \
+      --output /tmp/pnpm-native.tgz; \
+    printf '%s  %s\n' "$pnpm_sha512" /tmp/pnpm-native.tgz | sha512sum -c -; \
+    install -d -m 0755 "$pnpm_dest"; \
+    tar -xzf /tmp/pnpm-native.tgz --no-same-owner --strip-components=1 -C "$pnpm_dest"; \
+    rm /tmp/pnpm-native.tgz; \
+    test -x "$pnpm_dest/pnpm"; \
     COREPACK_ENABLE_NETWORK=0 corepack "$pnpm_spec" --version; \
     chmod -R a+rX "$COREPACK_HOME"; \
     npm install --global npm@latest --ignore-scripts && \
