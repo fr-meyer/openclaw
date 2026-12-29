@@ -15,6 +15,7 @@ import { assertSqliteIntegrity } from "./sqlite-integrity.js";
 import { copySqliteRowsPreservingText } from "./sqlite-migration-scoped-snapshot.js";
 import { withPreparedSqliteSnapshot } from "./sqlite-readonly-location-cleanup.js";
 import { prepareSqliteReadOnlyCopyInProcess } from "./sqlite-readonly-location.js";
+import { readSqliteTextEncoding } from "./sqlite-schema-admission.js";
 import {
   assertSqliteSchemaContains,
   createSqliteTableContractReader,
@@ -82,11 +83,7 @@ export async function prepareUpdateDatabaseRestoreSourceInProcess(params: {
               }
               const columns = [...contract.definition.columns.keys()];
               const selected = columns.map(quoteSqliteIdentifier).join(", ");
-              const encoding = current.prepare("PRAGMA encoding").get()?.encoding;
-              if (
-                typeof encoding !== "string" ||
-                encoding !== target.prepare("PRAGMA encoding").get()?.encoding
-              ) {
+              if (readSqliteTextEncoding(current) !== readSqliteTextEncoding(target)) {
                 throw new Error(
                   "Cannot preserve update history across different SQLite encodings.",
                 );

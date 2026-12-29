@@ -29,15 +29,19 @@ const ports = vi.hoisted(() => ({
   capture: vi.fn(),
   enqueue: vi.fn(),
 }));
+// mock-isolation: Use a fixture digest without consulting the process-wide plugin instance registry.
 vi.mock("../plugins/plugin-instance-scope.js", () => ({
   getPluginInstanceSourceDigest: ports.code,
 }));
+// mock-isolation: The test supplies its own operator and must not restore live operator authority.
 vi.mock("./operator-run-recovery.js", () => ({
   restoreScheduledAutomationOperator: ports.restore,
 }));
+// mock-isolation: Resolve the target from the fixture without consulting configured agents or sessions.
 vi.mock("../auto-reply/reply/session-event-target.js", () => ({
   captureSessionEventTargetForHost: ports.capture,
 }));
+// mock-isolation: Record accepted wakes without delivering turns to an actual session.
 vi.mock("../auto-reply/reply/session-event-handoff.js", () => ({
   enqueueSessionEventForHost: ports.enqueue,
 }));

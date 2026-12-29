@@ -410,6 +410,7 @@ it("checks a scoped reviewer report through the shipped publisher with an isolat
         path.join(rootDir, "src/controller.mjs"),
       ) as {
         applyWorkerReport(
+          this: void,
           s: unknown,
           r: unknown,
           k: string,
