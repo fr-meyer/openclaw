@@ -604,6 +604,8 @@ export function prepareMediaCapabilityProviders(params: {
   cfg?: OpenClawConfig;
   pluginMetadataSnapshot: Pick<PluginMetadataSnapshot, "index" | "plugins">;
   registry?: PluginRegistry;
+  /** Resolve just this declared provider when unrelated media owners were not prepared. */
+  mediaUnderstandingProviderId?: string;
 }) {
   const resolvePluginIds = prepareCapabilityPluginResolution(params);
   const providers = <K extends CapabilityProviderRegistryKey>(
@@ -612,7 +614,9 @@ export function prepareMediaCapabilityProviders(params: {
     if (shouldSkipCapabilityResolution({ key, cfg: params.cfg })) {
       return [];
     }
-    const resolution = resolvePluginIds(key);
+    const providerId =
+      key === "mediaUnderstandingProviders" ? params.mediaUnderstandingProviderId : undefined;
+    const resolution = resolvePluginIds(key, providerId);
     const requiredPluginIds = resolution.runtimePluginIds;
     if (
       requiredPluginIds.length === 0 &&
@@ -636,11 +640,15 @@ export function prepareMediaCapabilityProviders(params: {
       key,
       bundledPluginIds: new Set(resolution.bundledCompatPluginIds),
     });
-    if (availableEntries.some((entry) => !eligiblePluginIds.has(entry.pluginId))) {
+    const selected =
+      providerId === undefined
+        ? availableEntries
+        : availableEntries.filter((entry) => entry.provider.id === providerId);
+    if (selected.some((entry) => !eligiblePluginIds.has(entry.pluginId))) {
       return undefined;
     }
     return Object.freeze(
-      availableEntries.map((entry) => entry.provider),
+      selected.map((entry) => entry.provider),
     ) as readonly CapabilityProviderFor<K>[];
   };
   return Object.freeze({

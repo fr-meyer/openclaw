@@ -542,7 +542,7 @@ void test("ingress transitions retain every unsettled exact worker identity", ()
     coverageComplete: true,
     findings,
   });
-  const cases = [
+  const cases = /** @type {const} */ ([
     [
       "new head",
       () => applyPullRequestEvent(state, prEvent({ eventId: "head", headSha: SHA_B }), policy),
@@ -568,7 +568,7 @@ void test("ingress transitions retain every unsettled exact worker identity", ()
         ),
     ],
     ["review terminal failure", () => applyReviewResult(state, review("failed_terminal"))],
-  ];
+  ]);
   for (const [name, transition] of cases) {
     const next = transition().state;
     assert.equal(
@@ -995,10 +995,10 @@ void test("async PR ingress awaits creation and preserves state, workflow and ow
 void test("concurrent Promise ingress converges in the inert native transaction without state overwrite", async () => {
   const older = "2026-10-09T00:00:00Z";
   const newer = "2026-10-09T00:00:01Z";
-  for (const [action, changed, expected] of [
+  for (const [action, changed, expected] of /** @type {const} */ ([
     ["synchronize", { headSha: "c".repeat(40) }, { headSha: "c".repeat(40) }],
     ["edited", { baseSha: "c".repeat(40) }, { baseSha: "c".repeat(40) }],
-  ]) {
+  ])) {
     const f = fixture();
     // Both lookups suspend before their empty result, reproducing the original create race.
     const outcomes = await Promise.all([

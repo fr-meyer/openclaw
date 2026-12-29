@@ -28,7 +28,7 @@ export type ManagedContinuationService = {
 
 export const continuationPluginId = "mergeguez-pr-lifecycle";
 export const continuationRuntimeDigest =
-  "31377ee1c1873d1496e75973e25fc3b0f85c1ff4a83943da23955fada02ecaf9";
+  "a14051c7000ecfc4320bdae503d4d9f7d87aa93af99c9013767a952e09e3d907";
 export const continuationController = continuationPluginId + "/v1";
 export const receiptDigest = (facts: unknown[]) =>
   createHash("sha256").update(JSON.stringify(facts)).digest("hex");

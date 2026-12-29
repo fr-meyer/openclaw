@@ -109,6 +109,7 @@ export function resolveExternalCliAuthScopeFromConfig(
   addProviderScopeFromModelConfig(providerIds, defaults?.mediaModels?.music);
   addProviderScopeFromModelConfig(providerIds, defaults?.voiceModel);
   addProviderScopeFromModelConfig(providerIds, defaults?.pdfModel);
+  addProviderScopeFromModelRef(providerIds, defaults?.pdfExtractionModel);
   addExternalCliRuntimeScopeFromModelMap(providerIds, defaults?.models);
   for (const provider of Object.values(cfg.models?.providers ?? {})) {
     addExternalCliRuntimeScope(providerIds, provider?.agentRuntime?.id);

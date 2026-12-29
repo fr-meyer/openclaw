@@ -55,7 +55,7 @@ const files = {
   "src/controller.mjs": "378c1a80618b93c0c6721bd71a6fe846d5b08d21eb90b6eeeac53621cae2a648",
   "src/http.mjs": "4561d649093cb3ba50f0e971c908eb949a4e1671bba1b12a550b689b17276498",
   "src/runtime-pin-transition.mjs":
-    "1c38f1c6e8bf60b4d400cd09023a4431b150c1a1a216dfcb32d2f1e36d685587",
+    "23439a97aef32297b4c3d245ec3944991da0c65b0a98f85fd87748689740a092",
   "src/runtime.mjs": continuationRuntimeDigest,
 };
 function check(value: unknown): asserts value {

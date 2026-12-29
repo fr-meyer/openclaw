@@ -71,7 +71,7 @@ function checkRow(key: string, row: Receipt) {
     row.at <= 0 ||
     !["pending", "accepted", "failed"].includes(row.status) ||
     (row.dispatchPending !== undefined &&
-      (row.dispatchPending !== true || row.status !== "failed")) ||
+      (!Object.is(row.dispatchPending, true) || row.status !== "failed")) ||
     !/^[a-f0-9]{64}$/u.test(row.binding) ||
     row.id !== eventId(row.binding, row.wake) ||
     key !== slot(row.sessionKey, continuationTag(row.wake.flowId))

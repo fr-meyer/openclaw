@@ -1,3 +1,4 @@
+import { parseProviderModelRef } from "@openclaw/model-catalog-core/model-catalog-refs";
 import { z } from "zod";
 import { ALL_THINKING_LEVELS } from "../auto-reply/thinking.shared.js";
 import { isValidNonNegativeByteSizeString } from "./byte-size.js";
@@ -59,6 +60,12 @@ export const AgentDefaultsBaseSchema = z.strictObject({
     .optional(),
   voiceModel: AgentToolModelSchema.optional(),
   pdfModel: AgentToolModelSchema.optional(),
+  pdfExtractionModel: z
+    .string()
+    .trim()
+    .max(512)
+    .refine((value) => parseProviderModelRef(value) !== null, "Expected OCR provider/model.")
+    .optional(),
   pdfMaxMb: z.number().positive().optional(),
   pdfMaxPages: z.number().int().positive().optional(),
   models: AgentModelMapSchema.optional(),

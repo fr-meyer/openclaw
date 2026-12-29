@@ -271,6 +271,41 @@ describe("resolvePluginCapabilityProviders", () => {
     }
   });
 
+  it("resolves a prepared media owner without loading unrelated plugins or reviving denied owners", () => {
+    const registry = createEmptyPluginRegistry();
+    const pluginMetadataSnapshot = createPluginMetadataSnapshotFixture({
+      plugins: ["reader", "other", "missing"].map((id) => ({
+        id,
+        origin: "global",
+        contracts: { mediaUnderstandingProviders: [id] },
+      })),
+    });
+    for (const id of ["reader", "other"]) {
+      registry.plugins.push(createPluginRecord({ id, origin: "global" }));
+      addCapabilityProvider(registry, "mediaUnderstandingProviders", { id });
+    }
+    const cfg = {
+      plugins: {
+        entries: {
+          reader: { enabled: true },
+          other: { enabled: true },
+          missing: { enabled: true },
+        },
+      },
+    };
+    const context = { cfg, registry, pluginMetadataSnapshot };
+    expect(prepareMediaCapabilityProviders(context).mediaUnderstandingProviders).toBeUndefined();
+    const read = (mediaUnderstandingProviderId: string) =>
+      prepareMediaCapabilityProviders({ ...context, mediaUnderstandingProviderId })
+        .mediaUnderstandingProviders;
+    expect(read("reader")?.map((provider) => provider.id)).toEqual(["reader"]);
+    expect(read("missing")).toBeUndefined();
+    expect(read("unknown")).toEqual([]);
+    cfg.plugins.entries.reader.enabled = false;
+    expect(read("reader")).toEqual([]);
+    expect(mocks.resolveRuntimePluginRegistry).not.toHaveBeenCalled();
+  });
+
   it("shares installed policy across external owners and refreshes it on the next selection", () => {
     const ids = Array.from({ length: 8 }, (_, index) => `external-${index}`);
     const registry = createEmptyPluginRegistry();

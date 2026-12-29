@@ -14,7 +14,7 @@ export function issueManagedDispatch(dispatch: ManagedDispatch): object {
   const key = Object.freeze({});
   launches.set(key, {
     claim: Object.freeze({ ...dispatch.claim }),
-    assertCurrent: dispatch.assertCurrent,
+    assertCurrent: dispatch.assertCurrent.bind(dispatch),
   });
   return key;
 }

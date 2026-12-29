@@ -82,10 +82,9 @@ export async function runWithVerifiedMatrixCryptoAsset(asset, command, args) {
   const onTerminate = () => forward("SIGTERM");
   try {
     await new Promise((resolve, reject) => {
-      const fail = (error) => reject(error);
-      server.once("error", fail);
+      server.once("error", reject);
       server.listen(0, "127.0.0.1", () => {
-        server.off("error", fail);
+        server.off("error", reject);
         resolve();
       });
     });

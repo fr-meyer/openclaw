@@ -606,7 +606,7 @@ function executeManagedTaskFlowReadCommand(
       ).rows.map(decodeFlow);
     case "tasks.runs.get":
     case "tasks.runs.list": {
-      if (command.input.legacyOwnerObservation !== false) {
+      if (!Object.is(command.input.legacyOwnerObservation, false)) {
         throw new Error("Unscoped legacy task reads are disabled");
       }
       const controllerId = required(command.input.controllerId, "Flow controller ID");

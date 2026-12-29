@@ -143,9 +143,11 @@ export const AGENT_FIELD_HELP: Record<string, string> = {
   "agents.defaults.pdfModel.primary":
     "Optional PDF model (provider/model) for the PDF analysis tool. Defaults to imageModel, then session model.",
   "agents.defaults.pdfModel.fallbacks": "Ordered fallback PDF models (provider/model).",
+  "agents.defaults.pdfExtractionModel":
+    "Optional PDF extraction provider/model. For example, mistral/mistral-ocr-4-1 sends the entire PDF to Mistral before separate analysis with pdfModel. Explicit OCR failures stop the request.",
   "agents.defaults.pdfMaxMb": "Maximum PDF file size in megabytes for the PDF tool (default: 10).",
   "agents.defaults.pdfMaxPages":
-    "Maximum number of PDF pages to process for the PDF tool (default: 20).",
+    "Maximum local page count and highest selectable PDF page number for provider extraction (default 20).",
   "agents.defaults.imageMaxDimensionPx":
     "Max image side length in pixels when sanitizing chat and tool-result image payloads (default: 1200).",
   "agents.defaults.imageQuality":

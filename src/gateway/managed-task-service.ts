@@ -95,7 +95,7 @@ export function createGatewayManagedTaskService(
           // policy. A configured session is never enough to issue authority.
           const owners = configuredManagedFlowOwners(config, record.id, input.sessionKey);
           const scope = grant.bindSessionAuthority(input, kind);
-          if (scope.legacyOwnerObservation !== false) {
+          if (!Object.is(scope.legacyOwnerObservation, false)) {
             throw new Error("Managed task access requires a scoped owner");
           }
           return {

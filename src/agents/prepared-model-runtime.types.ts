@@ -99,7 +99,9 @@ export type PreparedModelRuntimeSnapshot = Omit<PublishedModelCatalogOwnerCandid
     messageToolCatalog?: PreparedMessageToolCatalog;
     mediaCapabilityProviders?: ReturnType<typeof prepareMediaCapabilityProviders>;
     /** Borrows an inspected source; raw prepared hosts retain their existing external ownership. */
-    acquireMediaCapabilityProviders?: () => PreparedMediaCapabilityProviderAcquisition;
+    acquireMediaCapabilityProviders?: (options?: {
+      mediaUnderstandingProviderId?: string;
+    }) => PreparedMediaCapabilityProviderAcquisition;
     allowGatewaySubagentBinding: boolean;
     /** Reads accepted inventory without scheduling discovery or expiry renewal. */
     readFullModelCatalog?: () => ModelCatalogSnapshot | undefined;

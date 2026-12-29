@@ -101,6 +101,17 @@ export async function getImageMetadata(buffer: Buffer): Promise<ImageMetadata | 
   return resolveDisplayImageMetadata(await createImageProcessor().probe(buffer));
 }
 
+/** Fully decodes bounded raster input without altering the caller's original bytes. */
+export async function validateRasterBuffer(buffer: Buffer, signal?: AbortSignal): Promise<void> {
+  signal?.throwIfAborted();
+  await createImageProcessor().encode(buffer, {
+    format: "png",
+    resize: { maxSide: 1 },
+    signal,
+  });
+  signal?.throwIfAborted();
+}
+
 /** Resizes or encodes image bytes as JPEG through the shared image processor. */
 export async function resizeToJpeg(params: ResizeToJpegParams): Promise<Buffer> {
   return (

@@ -18,6 +18,31 @@ function expectSchemaFailurePath(result: SchemaParseResult, prefix: string): voi
 const validateAgents = (agents: OpenClawConfig["agents"]) => validateConfigObject({ agents });
 
 describe("agent defaults schema", () => {
+  it("keeps PDF extraction opt-in and distinct from the analysis model", () => {
+    expect(AgentDefaultsSchema.parse({})?.pdfExtractionModel).toBeUndefined();
+    const defaults = {
+      pdfExtractionModel: "mistral/mistral-ocr-4-1",
+      pdfModel: { primary: "openai/gpt-5.4-mini" },
+    };
+    const result = validateAgents({ defaults });
+    assert(result.ok);
+    expect(result.config.agents?.defaults).toMatchObject(defaults);
+    for (const pdfExtractionModel of [
+      "",
+      "   ",
+      "mistral",
+      "/mistral-ocr-4-1",
+      "mistral/",
+      { primary: defaults.pdfExtractionModel },
+      42,
+    ]) {
+      expectSchemaFailurePath(
+        AgentDefaultsSchema.safeParse({ pdfExtractionModel }),
+        "pdfExtractionModel",
+      );
+    }
+  });
+
   it("accepts only nonnegative whole MiB for the CLI memory floor", () => {
     for (const cliLiveSessionMinFreeMiB of [0, 512]) {
       expect(AgentDefaultsSchema.parse({ cliLiveSessionMinFreeMiB })).toMatchObject({

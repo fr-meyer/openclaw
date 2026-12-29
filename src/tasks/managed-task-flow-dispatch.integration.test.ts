@@ -164,7 +164,7 @@ async function registerWorker() {
         managedFlow: { kind: "launch" as const, claim: { ...dispatch.claim, revision }, runId },
         postimages: new Map([[runId, row]]),
       }),
-      { context, runs: rows, assertCurrent: dispatch.assertCurrent },
+      { context, runs: rows, assertCurrent: dispatch.assertCurrent.bind(dispatch) },
     );
   await expect(register(0)).rejects.toThrow();
   expect(rows.size).toBe(0);
@@ -275,7 +275,7 @@ it("commits the generation with the registered worker, rejects stale cancellatio
           [runId, { ...row, killIntent: { reason: "killed", requestedAt: 232 } }],
         ]),
       }),
-      { context, runs: stale, assertCurrent: dispatch.assertCurrent },
+      { context, runs: stale, assertCurrent: dispatch.assertCurrent.bind(dispatch) },
     ),
   ).rejects.toThrow(/native generation changed/);
   expect(stale.get(runId)?.killIntent).toBeUndefined();

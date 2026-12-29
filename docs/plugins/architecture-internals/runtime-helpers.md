@@ -75,11 +75,13 @@ media-understanding provider instead of a generic key/value bag:
 
 ```ts
 api.registerMediaUnderstandingProvider({
-  id: "google",
+  id: "example",
   capabilities: ["image", "audio", "video"],
   describeImage: async (req) => ({ text: "..." }),
   transcribeAudio: async (req) => ({ text: "..." }),
   describeVideo: async (req) => ({ text: "..." }),
+  documentExtractionModels: { pdf: "example-ocr-latest" },
+  extractDocumentText: (req) => exampleProvider.extractDocumentText(req),
 });
 ```
 
@@ -89,6 +91,12 @@ Notes:
 - Keep vendor behavior in the provider plugin.
 - Additive expansion should stay typed: new optional methods, new optional
   result fields, new optional capabilities.
+- `extractDocumentText` owns provider-native OCR or text extraction only. The
+  caller owns any separate LLM analysis step and records extraction and analysis
+  provenance independently. Import `DocumentTextExtractionRequest` and
+  `DocumentTextExtractionResult` from `openclaw/plugin-sdk/media-understanding`.
+  Use `validateImageBuffer` from the same entry point to check
+  embedded raster data before handing it to a vision model.
 - Video generation already follows the same pattern:
   - core owns the capability contract and runtime helper
   - vendor plugins register `api.registerVideoGenerationProvider(...)`

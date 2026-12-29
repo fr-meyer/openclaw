@@ -23,6 +23,10 @@ function mergeProviderIntoRegistry(
         autoPriority: provider.autoPriority ?? existing.autoPriority,
         nativeDocumentInputs: provider.nativeDocumentInputs ?? existing.nativeDocumentInputs,
         documentModels: provider.documentModels ?? existing.documentModels,
+        documentExtractionModels:
+          provider.documentExtractionModels ?? existing.documentExtractionModels,
+        documentExtractionLimits:
+          provider.documentExtractionLimits ?? existing.documentExtractionLimits,
       }
     : provider;
   // Own undefined hooks reset earlier owners; absent hooks inherit. Dispatch

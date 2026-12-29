@@ -984,6 +984,8 @@ export default definePluginEntry({
       describeImage: (req) => exampleAiMedia.describeImage(req),
       transcribeAudio: (req) => exampleAiMedia.transcribeAudio(req),
       describeVideo: (req) => exampleAiMedia.describeVideo(req),
+      documentExtractionModels: { pdf: "example-ocr-latest" },
+      extractDocumentText: (req) => exampleAiMedia.extractDocumentText(req),
     });
 
     api.registerWebSearchProvider({
@@ -1010,7 +1012,7 @@ OpenClaw already treats image/audio/video understanding as one shared capability
 
 <Steps>
   <Step title="Core defines the contract">
-    Core defines the media-understanding contract.
+    Core defines the media-understanding contract, including optional standalone document extraction whose output can feed a separate analysis model.
   </Step>
   <Step title="Vendor plugins register">
     Vendor plugins register `describeImage`, `transcribeAudio`, and `describeVideo` as applicable.

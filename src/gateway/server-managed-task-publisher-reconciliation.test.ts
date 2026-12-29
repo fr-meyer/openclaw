@@ -170,7 +170,7 @@ function controller() {
         managedFlow: { kind: "launch" as const, claim: dispatch.claim, runId },
         postimages: new Map([[runId, row]]),
       }),
-      { context, runs: rows, assertCurrent: dispatch.assertCurrent },
+      { context, runs: rows, assertCurrent: dispatch.assertCurrent.bind(dispatch) },
     );
     concurrent = await invoke(owner, { action: "continue", flowId: dispatch.claim.flowId });
     throw new Error("Acknowledgement lost after native registration");

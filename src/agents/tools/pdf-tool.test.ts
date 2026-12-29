@@ -18,6 +18,7 @@ import { makeAssistantMessageFixture } from "../test-helpers/assistant-message-f
 import { createContainerWorkspaceSandboxFsBridge } from "../test-helpers/host-sandbox-fs-bridge.js";
 import { createMediaModelPolicyFixture } from "./media-model-policy.test-support.js";
 import * as pdfNative from "./pdf-native-providers.js";
+import * as providerExtraction from "./pdf-tool.extract.js";
 import { createPdfTool } from "./pdf-tool.js";
 import * as pdfModelConfig from "./pdf-tool.model-config.js";
 import {
@@ -626,5 +627,165 @@ it.each(["runtime acquisition", "model resolution"])(
       pending.reject(cancelled);
       await assertion;
     }
+  },
+);
+
+const OCR = "mistral/mistral-ocr-4-1";
+function ocrConfig(primary = OPENAI, fallbacks: string[] = []): OpenClawConfig {
+  return { agents: { defaults: { pdfExtractionModel: OCR, pdfModel: { primary, fallbacks } } } };
+}
+
+async function setupOcr(config = ocrConfig(), baseUrl = "https://api.openai.com/v1") {
+  const infra = await stubPdfToolInfra({ provider: "openai", baseUrl, input: ["text", "image"] });
+  const extract = vi
+    .spyOn(pdfExtract, "extractPdfContent")
+    .mockResolvedValue({ text: "Local extraction", images: [] });
+  vi.spyOn(providerExtraction, "findPreparedDocumentExtractor").mockReturnValue({
+    extractDocumentText: vi.fn(),
+    limits: undefined,
+  });
+  vi.spyOn(providerExtraction, "prepareProviderPdf").mockImplementation(
+    async ({ buffer, fileName }) => ({
+      buffer,
+      filename: fileName,
+      documentPageCount: 1,
+      pageNumbers: [1],
+    }),
+  );
+  const ocr = vi.spyOn(providerExtraction, "extractPdfWithProvider").mockResolvedValue({
+    text: "Verified OCR text",
+    pages: [
+      {
+        index: 0,
+        markdown: "Verified OCR text",
+        images: [{ id: "img-1", imageBase64: "Y3JvcA==", imageMimeType: "image/png" }],
+      },
+    ],
+    cacheHit: false,
+    documentPageCount: 1,
+    model: "mistral-ocr-4-1",
+    usage: { pagesProcessed: 1 },
+  });
+  completeMock.mockResolvedValue(summary());
+  return { ...infra, ocr, extract, pdf: tool({ config }) };
+}
+
+it("passes labeled OCR evidence to a separate analysis model and excludes image bytes from metadata", async () => {
+  const { ocr, extract, pdf } = await setupOcr();
+  const result = await pdf.execute("pdf", { pdf: "https://example.org/doc.pdf", pages: "1" });
+  expect(ocr).toHaveBeenCalledWith(
+    expect.objectContaining({
+      pageNumbers: [1],
+      route: { kind: "provider", provider: "mistral", model: "mistral-ocr-4-1", source: "config" },
+    }),
+  );
+  expect(extract).not.toHaveBeenCalled();
+  expect(completeMock).toHaveBeenCalledOnce();
+  expect(contextText()).toContain("Verified OCR text");
+  expect(contextText()).toContain("[PDF 1 page 1 image img-1]");
+  expect(context()?.messages?.[0]?.content).toContainEqual({
+    type: "image",
+    data: "Y3JvcA==",
+    mimeType: "image/png",
+  });
+  expect(getInternalToolResultContentSource(result)).toBe("network");
+  expect(result.details).toMatchObject({
+    native: false,
+    analysisModel: OPENAI,
+    extraction: [
+      {
+        source: "config",
+        backend: "provider",
+        observedModel: "mistral-ocr-4-1",
+        cacheHit: false,
+        pages: [{ index: 0, images: [{ id: "img-1" }] }],
+      },
+    ],
+  });
+  expect(JSON.stringify(result.details)).not.toContain("Y3JvcA==");
+});
+
+it("terminates on provider failure without a local retry or reupload for analysis fallback", async () => {
+  const { ocr, extract, pdf } = await setupOcr(ocrConfig(OPENAI, [FALLBACK]));
+  ocr.mockRejectedValue(new Error("OCR timeout"));
+  await expect(pdf.execute("pdf", { pdf: "/tmp/doc.pdf" })).rejects.toThrow("OCR timeout");
+  expect(ocr).toHaveBeenCalledOnce();
+  expect(extract).not.toHaveBeenCalled();
+  expect(completeMock).not.toHaveBeenCalled();
+});
+
+it("does not upload to OCR for an unverified fallback or analysis proxy", async () => {
+  for (const [config, url] of [
+    [ocrConfig(OPENAI, ["google/gemini-2.5-pro"]), undefined],
+    [ocrConfig(), "https://proxy.invalid/v1"],
+  ] as const) {
+    const { ocr, pdf } = await setupOcr(config, url);
+    await expect(pdf.execute("pdf", { pdf: "/tmp/doc.pdf" })).rejects.toThrow(
+      "canonical vendor endpoint",
+    );
+    expect(ocr).not.toHaveBeenCalled();
+    expect(completeMock).not.toHaveBeenCalled();
+  }
+});
+
+it("rejects a password and unsafe OCR selections before loading any PDF", async () => {
+  const { loadSpy, ocr, pdf } = await setupOcr();
+  for (const args of [
+    { password: "fixture" },
+    { pages: "21" },
+    { pages: "1,1" },
+    { pages: "  " },
+    { pages: "1,,2" },
+    { pages: "," },
+    { pages: 4 },
+  ]) {
+    await expect(pdf.execute("pdf", { pdf: "/tmp/doc.pdf", ...args })).rejects.toThrow(
+      /password|pdfMaxPages|duplicate|pages/,
+    );
+  }
+  expect(loadSpy).not.toHaveBeenCalled();
+  expect(ocr).not.toHaveBeenCalled();
+});
+
+it("honors explicit local extraction with an otherwise native PDF provider", async () => {
+  await stubPdfToolInfra({
+    provider: "anthropic",
+    baseUrl: "https://api.anthropic.com",
+    input: ["text", "image"],
+  });
+  const extract = vi
+    .spyOn(pdfExtract, "extractPdfContent")
+    .mockResolvedValue({ text: "Local PDF", images: [] });
+  const ocr = vi.spyOn(providerExtraction, "extractPdfWithProvider");
+  const analyze = vi.spyOn(pdfNative, "anthropicAnalyzePdf");
+  completeMock.mockResolvedValue(summary());
+  const result = await tool({ config: ocrConfig(ANTHROPIC) }).execute("pdf", {
+    pdf: "/tmp/doc.pdf",
+    password: "fixture",
+    pages: "21",
+    extraction: "local",
+  });
+  expect(analyze).not.toHaveBeenCalled();
+  expect(ocr).not.toHaveBeenCalled();
+  expect(extract).toHaveBeenCalledWith(
+    expect.objectContaining({ password: "fixture", pageNumbers: [21] }),
+  );
+  expect(result.details).toMatchObject({
+    analysisModel: ANTHROPIC,
+    extraction: [{ backend: "local", source: "tool" }],
+  });
+});
+
+it.each([OCR, "example/document-reader"])(
+  "defers a missing analysis primary for %s until execution, including a local override",
+  async (pdfExtractionModel) => {
+    const { loadSpy } = await stubPdfToolInfra();
+    const pdf = tool({ config: { agents: { defaults: { pdfExtractionModel } } } });
+    for (const mode of ["auto", "local"]) {
+      await expect(pdf.execute("pdf", { pdf: "/tmp/doc.pdf", extraction: mode })).rejects.toThrow(
+        "explicit agents.defaults.pdfModel.primary",
+      );
+    }
+    expect(loadSpy).not.toHaveBeenCalled();
   },
 );

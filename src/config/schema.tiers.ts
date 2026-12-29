@@ -23,7 +23,7 @@ agents.defaults.elevatedDefault agents.defaults.embeddedAgent.projectSettingsPol
 agents.defaults.fastModeDefault
 agents.defaults.imageModel.primary agents.defaults.model
 agents.defaults.mediaModels agents.defaults.model.primary agents.defaults.modelPolicy.allow
-agents.defaults.pdfModel.primary agents.defaults.sandbox.browser.enabled
+agents.defaults.pdfExtractionModel agents.defaults.pdfModel.primary agents.defaults.sandbox.browser.enabled
 agents.defaults.sandbox.docker.network agents.defaults.sandbox.mode
 agents.defaults.sandbox.sessionToolsVisibility agents.defaults.sandbox.workspaceAccess
 agents.defaults.skills agents.defaults.subagents.allowAgents agents.defaults.subagents.requireAgentId
