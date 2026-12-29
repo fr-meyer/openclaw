@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { captureManagedWebhookRun } from "../config/sessions/managed-task-run-custody.js";
 import type {
   BoundManagedTaskFlows,
   BoundManagedTaskRuns,
@@ -230,8 +231,9 @@ export function bindWebhookOperations<Summary>({
     },
     runTask: async (input: Run) => {
       current();
-      const { flowId, runId, runtime, task: description, childSessionKey } = input;
-      if (!runId || runId.trim() !== runId) {
+      const { flowId } = input;
+      const requested = captureManagedWebhookRun(input);
+      if (!requested) {
         const flow = await get(flowId);
         return {
           created: false,
@@ -240,19 +242,14 @@ export function bindWebhookOperations<Summary>({
           reason: "A confirmed run ID is required.",
         };
       }
-      const result = await extension.recordRun({ ...input, runId });
+      const result = await extension.recordRun({ ...input, runId: requested.runId });
       scoped(result.flow, flowId);
       if (!result.created) {
         current();
         return result;
       }
       const row = task(result.task, flowId);
-      if (
-        row.runId !== runId ||
-        row.runtime !== runtime ||
-        row.task !== description ||
-        (childSessionKey !== undefined && row.childSessionKey !== childSessionKey)
-      ) {
+      if (!requested.matches(row)) {
         throw new Error("Mismatched task identity");
       }
       return { ...result, task: row };

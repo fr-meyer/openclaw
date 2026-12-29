@@ -10,6 +10,14 @@ import {
 import { rowToSubagentRunRecord } from "../agents/subagents/registry/subagent-registry.store.codec.js";
 import type { SubagentRunRecord } from "../agents/subagents/registry/subagent-registry.types.js";
 import {
+  isManagedLaunchRegistration,
+  matchesManagedAssignment,
+  matchesManagedLaunchAcknowledgment,
+  matchesManagedParent,
+  matchesManagedRunReceipt,
+  selectManagedNativeTask,
+} from "../config/sessions/managed-task-run-custody.js";
+import {
   executeSqliteQuerySync,
   getNodeSqliteKysely,
   sqliteStringSet,
@@ -342,8 +350,10 @@ function scopedRuns(
     if (
       prior &&
       (prior.observationSource !== "legacy-task" ||
-        prior.runId !== runId ||
-        prior.childSessionKey !== record.childSessionKey ||
+        !matchesManagedRunReceipt(
+          { runId, sessionKey: record.childSessionKey },
+          { runId: prior.runId, sessionKey: prior.childSessionKey },
+        ) ||
         (prior.status !== record.status &&
           prior.status !== "queued" &&
           !(prior.status === "running" && record.status !== "queued")))
@@ -352,12 +362,7 @@ function scopedRuns(
     }
     const parent = parents.get(runId);
     if (record.observationSource === "native-subagent" && parent) {
-      if (
-        record.generation !== parent.generation ||
-        record.childSessionKey !== parent.child ||
-        (parent.taskId !== undefined && taskId !== parent.taskId) ||
-        (prior?.parentFlowId !== undefined && prior.parentFlowId !== parent.flowId)
-      ) {
+      if (!matchesManagedParent(record, parent, prior?.parentFlowId)) {
         throw new Error("Managed task worker generation or parent changed");
       }
       record.parentFlowId = parent.flowId;
@@ -426,24 +431,17 @@ function preserveRegisteredTaskId(
     worker?.taskId !== null ||
     !registered ||
     typeof registered.taskId !== "string" ||
-    registered.taskId !== registered.runId ||
-    typeof registered.nativeGeneration !== "number"
+    !isManagedLaunchRegistration(registered)
   ) {
     return next;
   }
   if (
     launch.sessionKey !== registered.sessionKey ||
-    worker.sessionKey !== registered.sessionKey ||
-    worker.runId !== registered.runId ||
-    worker.nativeGeneration !== registered.nativeGeneration ||
-    !scopedRuns(database, current.ownerKey, controllerId).some(
-      (task) =>
-        task.observationSource === "native-subagent" &&
-        task.parentFlowId === current.flowId &&
-        task.id === registered.taskId &&
-        task.runId === registered.runId &&
-        task.childSessionKey === registered.sessionKey &&
-        task.generation === registered.nativeGeneration,
+    !matchesManagedLaunchAcknowledgment(
+      registered,
+      worker,
+      current.flowId,
+      scopedRuns(database, current.ownerKey, controllerId),
     )
   ) {
     throw new Error("Managed launch acknowledgement does not match its registered task");
@@ -468,31 +466,24 @@ function assertNativeWorkerFlowMutation(
   }
   const state = flow.stateJson;
   const source = state && typeof state === "object" && !Array.isArray(state) ? state : undefined;
-  const matchesWorker = (value: ManagedTaskJson | undefined): boolean =>
-    value !== null &&
-    typeof value === "object" &&
-    !Array.isArray(value) &&
-    value?.sessionKey === grant.childSessionKey &&
-    value.runId === grant.runId &&
-    value.nativeGeneration === grant.generation &&
-    (value.taskId == null || value.taskId === grant.taskId);
-  if (!source || (!matchesWorker(source.activeWorker) && !matchesWorker(source.orphanedWorker))) {
+  const matchesWorker = (value: ManagedTaskJson | undefined) =>
+    matchesManagedAssignment(grant, value, "observe");
+  if (
+    !source ||
+    !matchesWorker(source.activeWorker) ||
+    flow.status !== "running" ||
+    flow.cancelRequestedAt != null
+  ) {
     throw new Error("Worker flow mutation no longer targets its claimed active run");
   }
-  const native = scopedRuns(database, flow.ownerKey, controllerId).filter(
-    (task) => task.runId === grant.runId,
-  );
+  const native = selectManagedNativeTask(scopedRuns(database, flow.ownerKey, controllerId), grant);
   if (
-    native.length !== 1 ||
-    native[0]?.observationSource !== "native-subagent" ||
-    native[0].label !== `plugin:${controllerId.replace(/\/v1$/, "")}` ||
-    native[0].requesterSessionKey !== flow.ownerKey ||
-    native[0].parentFlowId !== flow.flowId ||
-    native[0].childSessionKey !== grant.childSessionKey ||
-    native[0].runId !== grant.runId ||
-    native[0].id !== grant.taskId ||
-    native[0].generation !== grant.generation ||
-    native[0].status !== "running"
+    !native ||
+    native.observationSource !== "native-subagent" ||
+    native.label !== `plugin:${controllerId.replace(/\/v1$/, "")}` ||
+    native.requesterSessionKey !== flow.ownerKey ||
+    native.parentFlowId !== flow.flowId ||
+    native.status !== "running"
   ) {
     throw new Error("Worker flow mutation native run generation has retired");
   }
@@ -584,13 +575,25 @@ function executeManagedTaskFlowReadCommand(
       return snapshot;
     }
     case "tasks.managedFlows.get": {
-      const row = selectFlow(
-        database,
-        ownerKey,
-        required(command.input.controllerId, "Flow controller ID"),
-        required(command.input.flowId, "Flow ID"),
-      );
-      return row ? decodeFlow(row) : undefined;
+      const controllerId = required(command.input.controllerId, "Flow controller ID");
+      const flowId = required(command.input.flowId, "Flow ID");
+      const read = () => {
+        const row = selectFlow(database, ownerKey, controllerId, flowId);
+        return row ? decodeFlow(row) : undefined;
+      };
+      const scope = command.input.reportScope;
+      if (scope === undefined) {
+        return read();
+      }
+      // A report must observe its assignment and its live subagent in one snapshot.
+      return runSqliteReadSnapshotSync(database.db, () => {
+        const flow = read();
+        if (!flow || flow.revision !== scope.expectedRevision) {
+          return undefined;
+        }
+        assertNativeWorkerFlowMutation(database, flow, controllerId, scope.worker);
+        return flow;
+      });
     }
     case "tasks.managedFlows.list":
       return executeSqliteQuerySync(
@@ -797,6 +800,9 @@ function executeManagedTaskFlowWriteCommand(
       const current = decodeFlow(currentRow);
       if (current.revision !== expectedRevision) {
         requestSqliteWorkerOperationAdmission({ stage: "commit", facts: undefined });
+        if (command.type === "tasks.managedFlows.mutate" && command.input.nativeWorkerGrant) {
+          return { applied: false, code: "revision_conflict" };
+        }
         return { applied: false, code: "revision_conflict", current };
       }
       if (command.type === "tasks.managedFlows.mutate" && command.input.nativeWorkerGrant) {
@@ -927,6 +933,18 @@ export const managedTaskReadOperations = {
       { type: "tasks.managedFlows.capacitySnapshot", input },
     ),
   }),
+  "managedTasks.observeReport": (
+    input: ManagedTaskFlowReadOperations["tasks.managedFlows.get"]["input"],
+    db: EngineConnection,
+  ) => {
+    if (!input.reportScope) {
+      throw new Error("Managed report observation requires a native assignment");
+    }
+    return {
+      type: "managedTasks.observeReport" as const,
+      value: executeManagedTaskFlowReadCommand({ db }, { type: "tasks.managedFlows.get", input }),
+    };
+  },
   "managedTasks.get": (
     input: ManagedTaskFlowReadOperations["tasks.managedFlows.get"]["input"],
     db: EngineConnection,

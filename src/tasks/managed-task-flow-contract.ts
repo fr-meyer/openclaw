@@ -132,7 +132,13 @@ export type ManagedTaskFlowReadOperations = {
     output: ManagedTaskCapacitySnapshot;
   };
   "tasks.managedFlows.get": {
-    input: FlowOwner & { flowId: string };
+    input: FlowOwner & {
+      flowId: string;
+      reportScope?: {
+        expectedRevision: number;
+        worker: Required<ManagedTaskFlowNativeWorkerGrant>;
+      };
+    };
     output: ManagedTaskFlowRecord | undefined;
   };
   "tasks.managedFlows.list": { input: FlowOwner; output: ManagedTaskFlowRecord[] };

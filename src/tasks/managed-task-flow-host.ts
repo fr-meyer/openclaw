@@ -4,6 +4,7 @@ import type {
   ManagedTaskFlowCreate,
   ManagedTaskFlowExecute,
   ManagedTaskFlowMutation,
+  ManagedTaskFlowNativeWorkerGrant,
   ManagedTaskFlowResume,
   ManagedTaskFlowWorkerOperations,
 } from "./managed-task-flow-contract.js";
@@ -16,7 +17,20 @@ export type ManagedTaskFlowSessionAuthority = {
   assertCurrent(): void;
   assertOwnerSelection(ownerSessionKeys: readonly string[]): void;
   readonly legacyOwnerObservation: boolean;
-  readonly access: "read" | "control";
+  readonly access: "read" | "control" | "report";
+  // Only the in-process deployment authority may offer this exact report.
+  // It verifies actor, signature, head, cycle, action and the full intended mutation.
+  readonly report?: {
+    flowId: string;
+    expectedRevision: number;
+    worker: Required<ManagedTaskFlowNativeWorkerGrant>;
+    accepts(
+      input: Omit<
+        ManagedTaskFlowWorkerOperations["tasks.managedFlows.mutate"]["input"],
+        "nativeWorkerGrant"
+      >,
+    ): boolean;
+  };
 };
 
 /**
@@ -76,7 +90,7 @@ export function createManagedTaskFlowHost(options: {
       kind,
     );
     const access = authority.access;
-    if (access !== "read" && access !== "control") {
+    if (access !== "read" && access !== "control" && access !== "report") {
       throw new Error("Managed task-flow binding requires explicit access");
     }
     function assertControl() {
@@ -99,12 +113,23 @@ export function createManagedTaskFlowHost(options: {
     };
     assertCurrent();
 
+    const report = authority.report;
+    if (
+      (access === "report") !== (report !== undefined) ||
+      (report && (kind !== "flow" || !Object.is(authority.legacyOwnerObservation, false)))
+    ) {
+      throw new Error("Managed report requires a dedicated flow binding");
+    }
+
     const execute = async <Key extends keyof ManagedTaskFlowWorkerOperations>(command: {
       type: Key;
       input: ManagedTaskFlowWorkerOperations[Key]["input"];
     }): Promise<ManagedTaskFlowWorkerOperations[Key]["output"]> => {
       assertCurrent();
       // Capture payload bytes before an asynchronous transport can yield.
+      if (access === "report") {
+        throw new Error("Managed report is limited to one flow");
+      }
       const captured = structuredClone(command);
       switch (captured.type) {
         case "tasks.managedFlows.list":
@@ -152,6 +177,7 @@ export function createManagedTaskFlowHost(options: {
       execute,
       assertCurrent,
       authority: boundAuthority,
+      report,
       assertControl,
     };
   };
@@ -165,8 +191,128 @@ export function createManagedTaskFlowHost(options: {
         execute,
         assertCurrent,
         authority,
+        report,
         assertControl,
       } = bind(input, "flow");
+      if (report) {
+        const { flowId, expectedRevision } = report;
+        const worker = Object.freeze(structuredClone(report.worker));
+        const accepts = report.accepts.bind(report);
+        if (
+          !Number.isSafeInteger(expectedRevision) ||
+          expectedRevision < 0 ||
+          !Number.isSafeInteger(worker.generation) ||
+          worker.generation < 1 ||
+          worker.childSessionKey === ownerKey ||
+          [flowId, worker.childSessionKey, worker.runId, worker.taskId].some(
+            (id) => typeof id !== "string" || !id || id.trim() !== id,
+          )
+        ) {
+          throw new Error("Invalid managed report identity");
+        }
+        const refuse = async (): Promise<never> => {
+          throw new Error("Managed report cannot control a task or inspect other work");
+        };
+        let observed = false;
+        let spent = false;
+        const track = async <T>(run: () => Promise<T>) => {
+          assertCurrent();
+          const operation = Promise.resolve().then(() => {
+            assertCurrent();
+            return run();
+          });
+          pending.add(operation);
+          try {
+            return await operation;
+          } finally {
+            pending.delete(operation);
+          }
+        };
+        const mutate = async (
+          mutation: "finish" | "fail" | "setWaiting" | "resume",
+          fields: ManagedTaskFlowResume,
+        ) => {
+          assertCurrent();
+          const value = structuredClone(fields);
+          if (
+            Object.hasOwn(value, "nativeWorkerGrant") ||
+            !observed ||
+            spent ||
+            value.flowId !== flowId ||
+            value.expectedRevision !== expectedRevision
+          ) {
+            throw new Error("Managed report lacks its exact current native flow");
+          }
+          // Consume before calling the verifier or yielding. A lost acknowledgement
+          // must be reconciled with the owner before another authorization is issued.
+          spent = true;
+          const transition = { ...value, ownerKey, controllerId, mutation };
+          if (!Object.is(accepts(structuredClone(transition)), true)) {
+            throw new Error("Managed report does not match its authenticated transition");
+          }
+          return track(async () => {
+            const result = await dispatch(
+              {
+                type: "tasks.managedFlows.mutate",
+                input: { ...transition, nativeWorkerGrant: worker },
+              },
+              { assertCurrent },
+            );
+            if (!result.applied) {
+              assertCurrent();
+              throw new Error("Managed report claim changed");
+            }
+            return result;
+          });
+        };
+        return {
+          sessionKey,
+          assertCurrent,
+          close,
+          captureNativeLaunch: refuse,
+          capacitySnapshot: refuse,
+          reserve: refuse,
+          list: refuse,
+          createManaged: refuse,
+          get: async (requested) => {
+            assertCurrent();
+            if (requested !== flowId || spent) {
+              return undefined;
+            }
+            return track(async () => {
+              const flow = await dispatch(
+                {
+                  type: "tasks.managedFlows.get",
+                  input: {
+                    ownerKey,
+                    controllerId,
+                    flowId,
+                    reportScope: { worker, expectedRevision },
+                  },
+                },
+                { assertCurrent },
+              );
+              assertCurrent();
+              if (
+                !flow ||
+                spent ||
+                flow.flowId !== flowId ||
+                flow.revision !== expectedRevision ||
+                flow.ownerKey !== ownerKey ||
+                flow.controllerId !== controllerId
+              ) {
+                return undefined;
+              }
+              observed = true;
+              return flow;
+            });
+          },
+          finish: (fields) => mutate("finish", fields),
+          fail: (fields) => mutate("fail", fields),
+          setWaiting: (fields) => mutate("setWaiting", fields),
+          resume: (fields) => mutate("resume", fields),
+        };
+      }
       const mutate = (
         mutation: "finish" | "fail" | "setWaiting" | "resume",
         fields: ManagedTaskFlowResume,

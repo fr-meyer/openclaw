@@ -5,7 +5,13 @@ import type {
 } from "@openclaw/workboard-contract";
 import { isFutureDateTimestampMs } from "openclaw/plugin-sdk/number-runtime";
 import { asPositiveSafeInteger } from "openclaw/plugin-sdk/string-coerce-runtime";
-import { cardBoardId, cardRunId, cardSessionKey } from "./store-card-helpers.js";
+import {
+  cardBoardId,
+  cardHasRunAttempt,
+  cardMatchesLaunchRun,
+  cardRunId,
+  cardSessionKey,
+} from "./store-card-helpers.js";
 import { DEFAULT_WORKBOARD_DISPATCH_OWNER } from "./store-constants.js";
 import { hasValidLaunchClaim } from "./store-normalizers.js";
 
@@ -110,33 +116,22 @@ export function workboardCardMatchesLifecycleLink(
       ? sessionKeyMatchesCard(source.sessionKey, linkedSessionKey)
       : sessionKeyMatchesCard(source.sessionKey, workboardSessionKeyForCard(card))),
   );
-  const linkedRunId = cardRunId(card);
   const launch = card.metadata?.automation?.launch;
   if (launch && isExactDispatchLaunch(launch)) {
     // A card reuses its session across launches. The bounded attempt log cannot
     // establish which worker finished, even when it contains no conflicting ID.
-    const runId =
-      launch.phase === "accepted"
-        ? (launch.acceptedRunId ?? launch.provisionalRunId)
-        : launch.provisionalRunId;
-    return (
-      launch.phase !== "failed" &&
-      sessionMatches &&
-      Boolean(runId) &&
-      linkedRunId === runId &&
-      source.runId === runId
-    );
+    return sessionMatches && cardMatchesLaunchRun(card, launch, source.runId);
   }
+  const linkedRunId = cardRunId(card);
   if (linkedRunId && source.runId) {
     if (source.runId !== linkedRunId) {
-      const sourceBelongsToPriorAttempt = card.metadata?.attempts?.some(
-        (attempt) => attempt.runId === source.runId && attempt.runId !== linkedRunId,
-      );
+      // The observed run already differs from the link, so a recorded attempt
+      // must be historical. Never backfill an accepted alias over that receipt.
       const mayBackfillProvisionalRun =
-        !sourceBelongsToPriorAttempt &&
-        launch?.provisionalRunId === linkedRunId &&
-        (launch.phase === "prepared" ||
-          (launch.phase === "accepted" && launch.acceptedRunId === undefined));
+        !cardHasRunAttempt(card, source.runId) &&
+        (launch?.phase === "prepared" ||
+          (launch?.phase === "accepted" && launch.acceptedRunId === undefined)) &&
+        cardMatchesLaunchRun(card, launch, linkedRunId);
       if (!mayBackfillProvisionalRun) {
         return false;
       }

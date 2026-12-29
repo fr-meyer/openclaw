@@ -1,6 +1,7 @@
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import {
   createSubagentStoreRunFixture,
@@ -16,6 +17,7 @@ import {
 } from "../state/openclaw-state-db.js";
 import { captureOpenClawStateWorkerContext } from "../state/openclaw-state-worker-context.js";
 import { runOpenClawStateWorkerOperation } from "../state/openclaw-state-worker-store.js";
+import { createManagedTaskFlowHost } from "./managed-task-flow-host.js";
 import { createManagedTaskFlowExecute } from "./managed-task-flow-transport.js";
 
 let tempStateDir: string;
@@ -227,6 +229,136 @@ it("does not commit a revoked operation or settle an observation after closure",
   });
   closed = true;
   await expect(pending).rejects.toThrow("Session expired");
+});
+
+it("limits a trusted report to one observed native run and one approved transition", async () => {
+  const run = createSubagentStoreRunFixture({
+    runId: "worker-1",
+    taskRunId: "task-1",
+    generation: 7,
+    label: "plugin:publisher",
+    requesterSessionKey: owner.ownerKey,
+    execution: { status: "running", startedAt: 90 },
+    completion: { required: true },
+    delivery: { status: "pending" },
+  });
+
+  saveSubagentRegistryToSqlite(new Map([[run.runId, run]]));
+  const { execute, authority } = open();
+  const worker = {
+    childSessionKey: run.childSessionKey,
+    runId: run.runId,
+    taskId: "task-1",
+    generation: 7,
+  };
+  const { flowId } = await execute(
+    {
+      type: "tasks.managedFlows.create",
+      input: {
+        ...owner,
+        goal: "Review",
+        status: "running",
+        stateJson: {
+          activeWorker: {
+            sessionKey: worker.childSessionKey,
+            runId: worker.runId,
+            nativeGeneration: 7,
+            taskId: worker.taskId,
+          },
+        },
+      },
+    },
+    authority,
+  );
+  const expected = { flowId, expectedRevision: 0, stateJson: { phase: "waiting_review" } };
+  const approved = { ...expected, ...owner, mutation: "setWaiting" };
+  const bind = (generation = 7) => {
+    let live = true;
+    const host = createManagedTaskFlowHost({
+      assertCurrent: authority.assertCurrent,
+      execute,
+      cancel: async () => {
+        throw new Error("Unexpected cancellation");
+      },
+      bindSessionAuthority: () => ({
+        ...owner,
+        access: "report",
+        legacyOwnerObservation: false,
+        assertOwnerSelection() {
+          throw new Error("Unexpected owner selection");
+        },
+        assertCurrent() {
+          if (!live) {
+            throw new Error("Reviewer retired");
+          }
+        },
+        report: {
+          flowId,
+          expectedRevision: 0,
+          worker: { ...worker, generation },
+          accepts: (input) => isDeepStrictEqual(input, approved),
+        },
+      }),
+    });
+    const session = { sessionKey: owner.ownerKey };
+    expect(() => host.runs.bindSession(session)).toThrow(/dedicated flow binding/);
+    return {
+      flows: host.managedFlows.bindSession(session),
+      retire: () => {
+        live = false;
+      },
+    };
+  };
+  const { flows } = bind();
+  const other = bind();
+  const stale = bind(6);
+  const revoked = bind();
+  const changed = bind();
+  try {
+    await expect(stale.flows.get(flowId)).rejects.toThrow(/claimed active run/);
+    await expect(flows.get("other")).resolves.toBeUndefined();
+    await expect(flows.setWaiting(expected)).rejects.toThrow(/exact current native flow/);
+    await expect(flows.list()).rejects.toThrow(/cannot control/);
+    await expect(flows.capacitySnapshot({ ownerSessionKeys: [owner.ownerKey] })).rejects.toThrow(
+      /cannot control/,
+    );
+    await expect(
+      flows.createManaged({ controllerId: owner.controllerId, goal: "different" }),
+    ).rejects.toThrow(/cannot control/);
+    await expect(
+      flows.captureNativeLaunch({ ...expected, childSessionKey: worker.childSessionKey }),
+    ).rejects.toThrow(/cannot control/);
+    await expect(
+      flows.reserve({
+        ...expected,
+        capacitySnapshot: { ownerSessionKeys: [owner.ownerKey], snapshot: [], flows: [] },
+      }),
+    ).rejects.toThrow(/cannot control/);
+    for (const current of [flows, other.flows, revoked.flows, changed.flows]) {
+      await expect(current.get(flowId)).resolves.toMatchObject({ flowId, revision: 0 });
+    }
+    const injected = { ...expected, nativeWorkerGrant: worker };
+    await expect(flows.setWaiting(injected)).rejects.toThrow(/exact current native flow/);
+    await expect(flows.setWaiting({ ...expected, expectedRevision: 1 })).rejects.toThrow(
+      /exact current native flow/,
+    );
+    await expect(changed.flows.finish(expected)).rejects.toThrow(/authenticated transition/);
+    const expired = revoked.flows.setWaiting(expected);
+    revoked.retire();
+    await expect(expired).rejects.toThrow(/Reviewer retired/);
+    const accepted = flows.setWaiting(expected);
+    await expect(flows.setWaiting(expected)).rejects.toThrow(/exact current native flow/);
+    await expect(accepted).resolves.toMatchObject({ applied: true, flow: { flowId, revision: 1 } });
+    await expect(flows.get(flowId)).resolves.toBeUndefined();
+    await expect(other.flows.setWaiting(expected)).rejects.toThrow(/claim changed/);
+    await expect(
+      execute({ type: "tasks.managedFlows.get", input: { ...owner, flowId } }, authority),
+    ).resolves.toMatchObject({ revision: 1, stateJson: expected.stateJson });
+  } finally {
+    await Promise.all(
+      [flows, other.flows, stale.flows, revoked.flows, changed.flows].map((f) => f.close()),
+    );
+  }
 });
 
 it("binds the exact parent and generation, preserves uncertain results and rejects competing native identities", async () => {

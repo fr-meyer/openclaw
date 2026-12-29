@@ -1,4 +1,5 @@
 import { resolveSubagentLabel } from "../../../auto-reply/reply/subagents-utils.js";
+import { matchesManagedKillTarget } from "../../../config/sessions/managed-task-run-custody.js";
 import {
   acquireTranscriptLease,
   type TranscriptLease,
@@ -635,11 +636,13 @@ export async function killSubagentRunAdmin(
   if (
     claim &&
     (!exactRunSelection ||
-      claim.runId !== expectedRunId ||
-      claim.taskId !== expectedTaskRunId ||
-      claim.generation !== params.expectedGeneration ||
-      claim.ownerKey !== params.expectedOwnerKey ||
-      claim.childSessionKey !== targetSessionKey ||
+      !matchesManagedKillTarget(claim, {
+        runId: expectedRunId,
+        taskId: expectedTaskRunId,
+        generation: params.expectedGeneration,
+        ownerKey: params.expectedOwnerKey,
+        childSessionKey: targetSessionKey,
+      }) ||
       entry.execution.status !== "running")
   ) {
     return publish({ found: false as const, killed: false as const });

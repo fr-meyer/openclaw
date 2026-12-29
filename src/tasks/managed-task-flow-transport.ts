@@ -45,11 +45,19 @@ export function createManagedTaskFlowExecute(
       return reply.value;
     },
     "tasks.managedFlows.get": async (input) => {
-      const reply = await executeExistingOpenClawStateRead(
-        source,
-        { type: "managedTasks.get", input },
-        options,
-      );
+      // A stale worker must reject the scoped operation instead of ignoring its extra fields.
+      const reply =
+        input.reportScope === undefined
+          ? await executeExistingOpenClawStateRead(
+              source,
+              { type: "managedTasks.get", input },
+              options,
+            )
+          : await executeExistingOpenClawStateRead(
+              source,
+              { type: "managedTasks.observeReport", input },
+              options,
+            );
       if (!reply) {
         throw new Error("Managed task state unavailable");
       }

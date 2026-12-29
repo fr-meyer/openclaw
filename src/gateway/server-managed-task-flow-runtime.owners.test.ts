@@ -25,7 +25,7 @@ afterEach(async () => {
   vi.unstubAllEnvs();
   await fs.rm(dir, { recursive: true, force: true, maxRetries: 5 });
 });
-function setup(config: Record<string, unknown>, legacy = false) {
+function setup(config: Record<string, unknown>, legacy = false, reporting = false) {
   let current = true;
   const context = captureOpenClawStateWorkerContext({ path: openOpenClawStateDatabase().path });
   function assertCurrent() {
@@ -41,7 +41,22 @@ function setup(config: Record<string, unknown>, legacy = false) {
           assertCurrent,
           bindSessionAuthority({ sessionKey }, kind) {
             return {
-              access: kind === "run" ? "read" : "control",
+              access: reporting ? "report" : kind === "run" ? "read" : "control",
+              ...(reporting
+                ? {
+                    report: {
+                      flowId: "assigned",
+                      expectedRevision: 1,
+                      worker: {
+                        childSessionKey: "agent:worker:subagent:one",
+                        runId: "worker",
+                        taskId: "task",
+                        generation: 1,
+                      },
+                      accepts: () => false,
+                    },
+                  }
+                : {}),
               ownerKey: sessionKey,
               controllerId: "publisher/v1",
               assertCurrent,
@@ -85,6 +100,27 @@ it("requires the admitted plugin instance and a configured owner for every bindi
   expect(() => setup(roster, true).controller.runs.bindSession({ sessionKey: ownerKey })).toThrow(
     /scoped owner/u,
   );
+});
+it("keeps authenticated reporting separate from configured owner control and run access", async () => {
+  const { controller, retire } = setup(roster, false, true);
+  const session = { sessionKey: ownerKey };
+  expect(() => controller.managedFlows.bindSession({ sessionKey: "agent:main:other" })).toThrow(
+    /canonical bound set/u,
+  );
+  expect(() => controller.runs.bindSession(session)).toThrow(/dedicated flow/u);
+  const flows = controller.managedFlows.bindSession(session);
+  try {
+    await expect(flows.get("other")).resolves.toBeUndefined();
+    await expect(flows.list()).rejects.toThrow(/cannot control/u);
+    await expect(flows.get("assigned")).resolves.toBeUndefined();
+    await expect(flows.finish({ flowId: "assigned", expectedRevision: 1 })).rejects.toThrow(
+      /exact current/u,
+    );
+    retire();
+    await expect(flows.get("assigned")).rejects.toThrow(/retired publisher/u);
+  } finally {
+    await flows.close();
+  }
 });
 it("rejects malformed, oversized and incognito owner rosters", () => {
   for (const keys of [

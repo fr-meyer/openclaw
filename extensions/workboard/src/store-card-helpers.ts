@@ -6,6 +6,7 @@ import {
   type WorkboardDiagnostic,
   type WorkboardEvent,
   type WorkboardExecution,
+  type WorkboardLaunchState,
   type WorkboardMetadata,
   type WorkboardNotification,
   type WorkboardRunAttempt,
@@ -49,6 +50,28 @@ export function cardRunId(card: WorkboardCard): string | undefined {
   return card.runId ?? card.execution?.runId;
 }
 
+// Lifecycle reports and worker writes must agree with both the card link and
+// the launch receipt. An accepted worker may have replaced its provisional ID.
+export function cardMatchesLaunchRun(
+  card: WorkboardCard,
+  launch: WorkboardLaunchState,
+  runId: string | undefined,
+): boolean {
+  return (
+    launch.phase !== "failed" &&
+    Boolean(runId) &&
+    cardRunId(card) === runId &&
+    runId ===
+      (launch.phase === "accepted"
+        ? (launch.acceptedRunId ?? launch.provisionalRunId)
+        : launch.provisionalRunId)
+  );
+}
+
+function attemptForRun(runId: string) {
+  return (attempt: WorkboardRunAttempt) => attempt.runId === runId;
+}
+
 function executionAttemptStatus(execution: WorkboardExecution): WorkboardAttemptStatus {
   if (execution.status === "running") {
     return "running";
@@ -72,13 +95,13 @@ export function syncExecutionAttemptMetadata(
   }
   const attemptStatus = executionAttemptStatus(execution);
   const attempts = [...(metadata.attempts ?? [])];
-  const existingIndex = attempts.findIndex((attempt) =>
-    execution.runId
-      ? attempt.runId === execution.runId
-      : execution.sessionKey
-        ? !attempt.runId && attempt.sessionKey === execution.sessionKey
-        : !attempt.runId && !attempt.sessionKey,
-  );
+  const existingIndex = execution.runId
+    ? attempts.findIndex(attemptForRun(execution.runId))
+    : attempts.findIndex((attempt) =>
+        execution.sessionKey
+          ? !attempt.runId && attempt.sessionKey === execution.sessionKey
+          : !attempt.runId && !attempt.sessionKey,
+      );
   const existingAttempt = existingIndex >= 0 ? attempts[existingIndex] : undefined;
   const nextAttempt: WorkboardRunAttempt = {
     id: existingAttempt?.id ?? randomUUID(),
@@ -315,7 +338,7 @@ export function updateEvent(
 }
 
 export function cardHasRunAttempt(card: WorkboardCard, runId: string): boolean {
-  return Boolean(card.metadata?.attempts?.some((attempt) => attempt.runId === runId));
+  return Boolean(card.metadata?.attempts?.some(attemptForRun(runId)));
 }
 
 export function assertExactDispatchWorker(
@@ -347,12 +370,7 @@ export function assertExactDispatchWorker(
         card.status !== "running" ||
         card.metadata?.archivedAt ||
         !isFutureDateTimestampMs(claim.expiresAt))) ||
-    (runId &&
-      (runId !== cardRunId(card) ||
-        runId !==
-          (launch.phase === "accepted"
-            ? (launch.acceptedRunId ?? launch.provisionalRunId)
-            : launch.provisionalRunId))) ||
+    (runId && !cardMatchesLaunchRun(card, launch, runId)) ||
     ((!runId || token) && !safeEqualSecret(token, claim.token))
   ) {
     throw new Error("Worker does not own the current exact dispatch run or claim.");

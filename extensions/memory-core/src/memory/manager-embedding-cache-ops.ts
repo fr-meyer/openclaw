@@ -53,11 +53,7 @@ export abstract class MemoryManagerEmbeddingCacheOps extends MemoryManagerSyncOp
       return;
     }
     const database = this.database;
-    const assertCurrent = () => {
-      if (this.closed || !database.isOpen || this.database !== database) {
-        throw new Error("Memory database owner closed or changed before write admission");
-      }
-    };
+    const assertCurrent = () => this.assertDatabaseMutationCurrent(database);
     const unreferencedFirst = {
       identities: this.syncProviderGeneration?.identities ?? this.resolveProviderIndexIdentities(),
     };
@@ -88,11 +84,7 @@ export abstract class MemoryManagerEmbeddingCacheOps extends MemoryManagerSyncOp
       return;
     }
     const database = this.database;
-    const assertCurrent = () => {
-      if (this.closed || !database.isOpen || this.database !== database) {
-        throw new Error("Memory database owner closed or changed before write admission");
-      }
-    };
+    const assertCurrent = () => this.assertDatabaseMutationCurrent(database);
     try {
       let after: Awaited<ReturnType<typeof database.retireEmbeddingCache>> = null;
       do {
@@ -366,14 +358,10 @@ export abstract class MemoryManagerEmbeddingCacheOps extends MemoryManagerSyncOp
         return;
       }
       const assertCurrent = () => {
-        if (
-          this.closed ||
-          generation.database.closed ||
-          !generation.database.isOpen ||
-          this.database !== generation.database
-        ) {
+        if (generation.database.closed) {
           throw new Error("Memory database owner closed or changed before write admission");
         }
+        this.assertDatabaseMutationCurrent(generation.database);
       };
       // Rebuilds use a shadow index; cache writes retain the captured published owner.
       await generation.database.mutateEmbeddingCache(mutation, assertCurrent, () => {
