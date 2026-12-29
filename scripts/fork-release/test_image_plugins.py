@@ -397,6 +397,49 @@ export function renderMarkdownWithMarkers(ir, options) {
     def inspect(self, expected=None):
         return self.run_js(f'console.log(JSON.stringify(await inspectImageRuntime({json.dumps(str(self.root))}, {json.dumps(expected or self.expected)})));')
 
+    def test_docker_manifest_writer_matches_runtime_and_covers_compression(self):
+        writer = HERE.parent / "docker" / "write-control-ui-asset-manifest.mjs"
+        manifest = self.root / "dist/control-ui/asset-manifest.json"
+        manifest.unlink()
+        self.write("dist/control-ui/assets/nested/style.css", "body {}")
+        sidecar = self.write("dist/control-ui/assets/nested/style.css.br", "fixture")
+        self.write("dist/control-ui/assets/app.js.map", "{}")
+        self.assertNotEqual(self.inspect().returncode, 0)
+        command = ["node", str(writer)]
+        subprocess.run(command, cwd=self.root, check=True, timeout=5)
+        result = self.inspect()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["controlUi"]["assetCount"], 3)
+        original = manifest.read_bytes()
+        self.assertNotEqual(subprocess.run(command, cwd=self.root, capture_output=True,
+                                           timeout=5).returncode, 0)
+        self.assertEqual(manifest.read_bytes(), original)
+        sidecar.write_text("changed")
+        self.assertNotEqual(self.inspect().returncode, 0)
+
+    def test_docker_manifest_writer_rejects_bad_trees_and_html(self):
+        writer = HERE.parent / "docker" / "write-control-ui-asset-manifest.mjs"
+        ui = self.root / "dist/control-ui"
+        manifest = ui / "asset-manifest.json"
+        manifest.unlink()
+        def refused():
+            result = subprocess.run(["node", str(writer)], cwd=self.root, capture_output=True, timeout=5)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertFalse(manifest.exists())
+        link = ui / "assets/linked"
+        link.symlink_to(ui / "assets/app.js")
+        refused()
+        link.unlink()
+        oversized = ui / "assets/oversized"
+        with oversized.open("wb") as handle:
+            handle.truncate(96 * 1024 * 1024 + 1)
+        refused()
+        oversized.unlink()
+        (ui / "index.html").write_text('<script src="./assets/missing.js"></script>')
+        refused()
+        (ui / "index.html").write_text('<p>no application reference</p>')
+        refused()
+
     def test_production_store_survives_pruned_root_dev_link_and_runs_compiled_consumer(self):
         self.assertFalse((self.root / "node_modules/markdown-it").exists())
         result = self.inspect()
