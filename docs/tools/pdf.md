@@ -7,7 +7,7 @@ read_when:
   - You are debugging native PDF mode vs extraction fallback
 ---
 
-`pdf` analyzes one or more PDF documents and returns text. It uses native document input on Anthropic and Google models, and falls back to text/image extraction for every other provider.
+`pdf` analyzes one or more PDF documents and returns text. By default it uses native input on Anthropic and Google models and local text and image extraction for other providers. You can select a separate OCR model for scanned files.
 
 ## Availability
 
@@ -49,6 +49,14 @@ Password for encrypted PDFs. Applies to every PDF in the request; only used by e
 Optional model override in `provider/model` form.
 </ParamField>
 
+<ParamField path="extraction" type='"auto" | "local"' default="auto">
+Use the configured extraction route, or choose `local` to extract on this host. Local extraction still sends extracted material to the analysis model.
+</ParamField>
+
+<ParamField path="extractionModel" type="string">
+Override the configured extraction provider and model for this call. Cannot be combined with `extraction: "local"`.
+</ParamField>
+
 <ParamField path="maxBytesMb" type="number">
 Per-PDF size cap in MB. Defaults to `agents.defaults.pdfMaxMb`, or `10` if unset.
 </ParamField>
@@ -56,7 +64,8 @@ Per-PDF size cap in MB. Defaults to `agents.defaults.pdfMaxMb`, or `10` if unset
 Notes:
 
 - `pdf` and `pdfs` are merged and deduplicated before loading; at least one is required.
-- `pages` is parsed as 1-based page numbers, deduped, and sorted. `agents.defaults.pdfMaxPages` (default `20`) limits the number of selected pages, not their page numbers; if a larger selection is shortened, both the PDF model and the calling model receive a partial-document notice.
+- `pages` uses page numbers starting at 1. Local extraction sorts and deduplicates them. `agents.defaults.pdfMaxPages` (default `20`) limits how many pages local extraction processes. If it shortens a selection, both the PDF model and the calling model receive a partial-document notice.
+- With provider extraction, `pdfMaxPages` also limits the highest page number you can request. For example, to request page 25, set the limit to at least 25. Every file must contain each selected page.
 
 ## Supported PDF references
 
@@ -76,9 +85,38 @@ worktrees. Local reads use the session's approved filesystem root; see
 
 ## Execution modes
 
+### Provider extraction
+
+Use this route for scans that need OCR before analysis. The extractor reads
+the file and the analysis model answers your prompt using the resulting text,
+tables and images. Both services need their own configured access.
+
+**The OCR provider receives the entire PDF.** Selecting pages limits the pages
+to process, but the request still includes the full file. Use this route only
+for documents you can send to both providers. Each service may charge for its work.
+
+This example opts into Mistral OCR and specifies a separate vision model:
+
+```json5
+{
+  agents: {
+    defaults: {
+      pdfExtractionModel: "mistral/mistral-ocr-4-1",
+      pdfModel: { primary: "openai/gpt-5.4-mini" },
+    },
+  },
+}
+```
+
+- Set `extractionModel` on one call or `agents.defaults.pdfExtractionModel` for a default. Explicit extraction runs before the native PDF path.
+- The Mistral plugin uses the direct OCR endpoint with the pinned model above. It accepts files of up to 50,000,000 bytes and 1,000 pages. The tool's own size limit still applies.
+- Set an explicit `pdfModel` with a direct Mistral, OpenAI or Anthropic route. The same rule applies to analysis fallbacks and overrides. If you configure Mistral OCR as the default and select `extraction: "local"` for one call, the analysis restrictions still apply.
+- Password-protected files and invalid page selections fail before upload. Explicit OCR errors stop the request. OpenClaw does not silently switch to local extraction or a different PDF provider.
+- Inspect the original page for incomplete equations and the images for chart values. A high OCR confidence score cannot guarantee correct transcription.
+
 ### Native provider mode
 
-Used for provider `anthropic` and `google` (the only providers that currently declare native PDF document support). Raw PDF bytes go directly to the provider API as a native document/inline-PDF part per file.
+Used by default for providers `anthropic` and `google` (the only providers that currently declare native PDF document support). Raw PDF bytes go directly to the provider API as a native document/inline-PDF part per file.
 
 Limits:
 
@@ -87,7 +125,7 @@ Limits:
 
 ### Extraction fallback mode
 
-Used for every other provider.
+Used by default for other providers, or when you request local extraction.
 
 1. Extract text from the selected pages (up to `agents.defaults.pdfMaxPages`, default `20`) via the bundled `document-extract` plugin, which uses the `clawpdf` package (PDFium WebAssembly) for text and image extraction.
 2. For each selected page with fewer than `200` characters of extracted text, render that page to a PNG image. A text-rich page does not suppress image fallback for other selected pages. The render budget is `4,000,000` pixels total, shared across all pages needing images (allocated proportionally per remaining page, not per page), so text pages that already have enough text skip rendering entirely.
@@ -99,7 +137,7 @@ Details:
 - Encrypted PDFs open with the top-level `password` parameter.
 - If the model has no image input and there is no extractable text, the tool errors.
 - If image rendering fails, OpenClaw drops the images and continues with the extracted text.
-- If the target model is text-only and extraction produced images, OpenClaw drops the images and sends text only.
+- For ordinary local extraction, a text-only model receives just the text. If Mistral OCR is configured, analysis requires a vision model whenever extraction produces images, even with a local override.
 - If page, text, or image limits make extraction partial, OpenClaw includes a short partial-document notice in the analysis context and tool result.
 
 ## Config
@@ -119,11 +157,12 @@ Details:
 }
 ```
 
-| Key                           | Default | Meaning                                                                                   |
-| ----------------------------- | ------- | ----------------------------------------------------------------------------------------- |
-| `agents.defaults.pdfModel`    | unset   | Explicit primary/fallback PDF models; falls back to `imageModel`, then the session model. |
-| `agents.defaults.pdfMaxMb`    | `10`    | Per-PDF size cap in MB.                                                                   |
-| `agents.defaults.pdfMaxPages` | `20`    | Max pages processed per PDF.                                                              |
+| Key                                  | Default | Meaning                                                                                   |
+| ------------------------------------ | ------- | ----------------------------------------------------------------------------------------- |
+| `agents.defaults.pdfModel`           | unset   | Explicit primary/fallback PDF models; falls back to `imageModel`, then the session model. |
+| `agents.defaults.pdfExtractionModel` | unset   | Optional separate OCR provider and model.                                                 |
+| `agents.defaults.pdfMaxMb`           | `10`    | Per-PDF size cap in MB.                                                                   |
+| `agents.defaults.pdfMaxPages`        | `20`    | Page count limit for local extraction and highest page number for provider extraction.    |
 
 See [Configuration Reference](/gateway/config-agents#agent-defaults) for full field details.
 
@@ -135,7 +174,9 @@ Common `details` fields:
 
 - `text`: the analysis text
 - `model`: resolved model ref (`provider/model`)
-- `native`: `true` for native provider mode, `false` for fallback
+- `native`: `true` for native PDF input and `false` for an extraction route
+- `analysisModel`: resolved model used to answer the prompt after extraction
+- `extraction`: per-file extraction details, including requested and observed OCR models, page metadata and usage where reported. Embedded image bytes stay out of this field.
 - `attempts`: fallback attempts that failed before success
 
 Path fields:

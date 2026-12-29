@@ -342,31 +342,47 @@ export function listConfiguredOwnerInputs(
         agentId,
         includeAgentPrimary: false,
       });
+      const runtimePluginSelections = resolveModelCandidateChain({
+        cfg: config,
+        agentId,
+        manifestPlugins: [],
+        provider: configured?.provider,
+        model: configured?.model,
+        requestedRouteResolution: "resolved",
+        // Session policy can narrow either configured chain after admission waits. Prepare
+        // their owners once so nested execution never expands an already frozen generation.
+        fallbacksOverride: [
+          ...resolveConfiguredModelFallbacks({ cfg: config, agentId }),
+          ...(subagentModel ? [subagentModel] : []),
+          ...(resolveSubagentSpawnModelFallbacksOverride(config, agentId) ?? []),
+        ],
+      }).map((candidate) => ({
+        provider: candidate.provider,
+        modelId: candidate.model,
+        agentId,
+      }));
+      const ocr = config.agents?.defaults?.pdfExtractionModel?.trim();
+      const extraction = ocr ? parseModelCatalogRef(ocr) : null;
+      if (
+        extraction &&
+        !runtimePluginSelections.some(
+          ({ provider, modelId }) =>
+            provider === extraction.provider && modelId === extraction.modelId,
+        )
+      ) {
+        runtimePluginSelections.push({
+          provider: extraction.provider,
+          modelId: extraction.modelId,
+          agentId,
+        });
+      }
       const input: PreparedModelRuntimeInput = {
         agentId,
         agentDir,
         config,
         inheritedAuthDir,
         workspaceDir,
-        runtimePluginSelections: resolveModelCandidateChain({
-          cfg: config,
-          agentId,
-          manifestPlugins: [],
-          provider: configured?.provider,
-          model: configured?.model,
-          requestedRouteResolution: "resolved",
-          // Session policy can narrow either configured chain after admission waits. Prepare
-          // their owners once so nested execution never expands an already frozen generation.
-          fallbacksOverride: [
-            ...resolveConfiguredModelFallbacks({ cfg: config, agentId }),
-            ...(subagentModel ? [subagentModel] : []),
-            ...(resolveSubagentSpawnModelFallbacksOverride(config, agentId) ?? []),
-          ],
-        }).map((candidate) => ({
-          provider: candidate.provider,
-          modelId: candidate.model,
-          agentId,
-        })),
+        runtimePluginSelections,
       };
       if (allowGatewaySubagentBinding === true) {
         input.allowGatewaySubagentBinding = true;

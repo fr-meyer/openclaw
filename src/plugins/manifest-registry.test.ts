@@ -873,6 +873,7 @@ describe("loadPluginManifestRegistry", () => {
       autoPriority: { image: 10, audio: 20 },
       nativeDocumentInputs: ["pdf"],
       documentModels: { pdf: { textExtraction: "gpt-5.4-mini", image: false } },
+      documentExtractionModels: { pdf: "test-ocr" },
     };
     const tools = {
       image_generate: {
@@ -904,6 +905,7 @@ describe("loadPluginManifestRegistry", () => {
           defaultModels: { ...media.defaultModels, unknown: "ignored" },
           autoPriority: { ...media.autoPriority, video: "ignored" },
           nativeDocumentInputs: ["pdf", "docx"],
+          documentExtractionModels: { pdf: " test-ocr ", docx: "ignored" },
           documentModels: {
             pdf: { ...media.documentModels.pdf, unsupported: "ignored" },
             docx: { textExtraction: "ignored" },

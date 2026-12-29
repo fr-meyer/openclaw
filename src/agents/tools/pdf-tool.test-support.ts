@@ -31,6 +31,7 @@ export function withPreparedRuntimeFacts(snapshot: {
 }) {
   return {
     ...snapshot,
+    isCurrent: () => true,
     metadataSnapshot: createEmptyPluginMetadataSnapshot(snapshot.workspaceDir),
     configuredRuntimeModels: [],
     findConfiguredRuntimeModel: () => undefined,
@@ -75,6 +76,7 @@ export function createPdfToolInfraStub(completeMock: Mock) {
       provider?: string;
       input?: string[];
       api?: string;
+      baseUrl?: string;
     } = {},
   ) {
     const { provider = "anthropic", input: modalities = ["text", "document"] } = params;
@@ -88,7 +90,7 @@ export function createPdfToolInfraStub(completeMock: Mock) {
 
     const authStorage = { setRuntimeApiKey: vi.fn() };
     const model = {
-      baseUrl: "https://pdf-fixture.invalid/v1",
+      baseUrl: params.baseUrl ?? "https://pdf-fixture.invalid/v1",
       provider,
       api: params.api ?? (provider === "openai" ? "openai-responses" : "anthropic-messages"),
       maxTokens: 8192,

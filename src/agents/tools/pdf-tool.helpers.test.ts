@@ -34,3 +34,36 @@ it("bounds large selections only after sorting their ranges", () => {
 it.each(["5-3", "1-9007199254740992"])("rejects invalid range %s", (range) => {
   expect(() => parsePageRange(range, 20)).toThrow("Invalid page range");
 });
+
+it("rejects duplicate or excessive OCR indexes without changing local range selection", () => {
+  expect(() => parsePageRange("3,1-3", 20, true)).toThrow("duplicate page 3");
+  expect(() => parsePageRange("20-20000000", 20, true)).toThrow("exceeds pdfMaxPages");
+  expect(parsePageRange("21-22", 2)).toEqual({ pages: [21, 22], truncated: false });
+});
+
+it("keeps downloaded PDF image labels inside the external content boundary", () => {
+  const { context } = buildPdfExtractionContext(
+    "Read the figure",
+    [
+      {
+        text: "",
+        images: [
+          {
+            type: "image",
+            data: "YQ==",
+            mimeType: "image/png",
+            pageNumber: 3,
+            imageId: "figure-2",
+          },
+        ],
+      },
+    ],
+    undefined,
+    undefined,
+    true,
+  );
+  const wire = JSON.stringify(context.messages);
+  expect(wire).toMatch(
+    /EXTERNAL_UNTRUSTED_CONTENT.*PDF 1 page 3 image figure-2.*END_EXTERNAL_UNTRUSTED_CONTENT.*Read the figure/,
+  );
+});

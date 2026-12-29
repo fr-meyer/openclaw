@@ -215,6 +215,9 @@
       },
       "autoPriority": {
         "audio": 50
+      },
+      "documentExtractionModels": {
+        "pdf": "mistral-ocr-4-1"
       }
     }
   },

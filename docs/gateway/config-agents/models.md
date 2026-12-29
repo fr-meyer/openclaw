@@ -115,8 +115,9 @@ Leaving `agents.defaults.timeoutSeconds` unset gives each model attempt the 48-h
 - `pdfModel`: accepts either a string (`"provider/model"`) or an object (`{ primary, fallbacks }`).
   - Used by the `pdf` tool for model routing.
   - If omitted, the PDF tool falls back to `imageModel`, then to the resolved session/default model.
+- `pdfExtractionModel` (optional): selects a separate OCR provider and model for the [PDF tool](/tools/pdf#provider-extraction). Setting `mistral/mistral-ocr-4-1` sends the full file to Mistral, even for a page selection. Configure `pdfModel` separately for analysis. Leave extraction unset for the existing PDF routing.
 - `pdfMaxMb`: default PDF size limit for the `pdf` tool when `maxBytesMb` is not passed at call time.
-- `pdfMaxPages`: default maximum pages considered by extraction fallback mode in the `pdf` tool.
+- `pdfMaxPages`: page count limit for local extraction and highest selectable page number for provider extraction in the `pdf` tool.
 - `fastModeDefault`: default fast mode for agents. Values: `"auto"`, `true`, `false`. Per-agent `agents.entries.*.fastModeDefault` overrides it when no per-message or session fast-mode override is set.
 - `verboseDefault`: default verbose level for agents. Values: `"off"`, `"on"`, `"full"`. Default: `"off"`. Per-agent `agents.entries.*.verboseDefault` overrides it when no per-message or session verbose override is set.
 - `toolProgressDetail`: detail mode for `/verbose` tool summaries and progress-draft tool lines. Values: `"explain"` (default, compact human labels) or `"raw"` (append raw command/detail when available). Per-agent `agents.entries.*.toolProgressDetail` overrides this default.

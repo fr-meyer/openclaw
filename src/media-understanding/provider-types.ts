@@ -15,6 +15,8 @@ import type { OpenClawConfig } from "../config/types.openclaw.js";
 import type { ProviderResolveSyntheticAuthContext } from "../plugins/provider-external-auth.types.js";
 import type {
   AudioTranscriptionRequest,
+  DocumentTextExtractionRequest,
+  DocumentTextExtractionResult,
   MediaUnderstandingProviderAuthResult,
   MediaUnderstandingProviderSyntheticAuthResult,
   VideoDescriptionRequest,
@@ -100,5 +102,13 @@ export type MediaUnderstandingProvider = MediaUnderstandingProviderMetadata & {
   describeVideo?: (req: VideoDescriptionRequest) => Promise<VideoDescriptionResult>;
   describeImage?: (req: ImageDescriptionRequest) => Promise<ImageDescriptionResult>;
   describeImages?: (req: ImagesDescriptionRequest) => Promise<ImagesDescriptionResult>;
+  /** Full document limits for preflighting all inputs before the first provider call. */
+  documentExtractionLimits?: {
+    pdf?: { maxPages: number; maxBytes: number };
+  };
+  /** Extract document contents for a separate analysis step. */
+  extractDocumentText?: (
+    req: DocumentTextExtractionRequest,
+  ) => Promise<DocumentTextExtractionResult>;
   extractStructured?: (req: StructuredExtractionRequest) => Promise<StructuredExtractionResult>;
 };

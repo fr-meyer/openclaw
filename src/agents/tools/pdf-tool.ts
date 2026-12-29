@@ -13,7 +13,6 @@ import {
   classifyMediaReferenceSource,
   normalizeMediaReferenceSource,
 } from "../../media/media-reference.js";
-import { extractPdfContent, type PdfExtractedContent } from "../../media/pdf-extract.js";
 import { loadWebMediaRaw } from "../../media/web-media.js";
 import { runWithAsyncWorkResources } from "../../shared/async-work-resources.js";
 import { trackAsyncWork } from "../../shared/async-work-scope.js";
@@ -60,6 +59,13 @@ import {
   prepareToolAuthProfileStore,
 } from "./model-config.helpers.js";
 import { anthropicAnalyzePdf, geminiAnalyzePdf } from "./pdf-native-providers.js";
+import {
+  assertMistralPdfAnalysisPrimary,
+  resolveMistralPdfAnalysisCandidates,
+  assertMistralPdfAnalysisModel,
+} from "./pdf-tool.analysis-policy.js";
+import { extractPdfBatch } from "./pdf-tool.batch.js";
+import { resolvePdfExtractionRoute } from "./pdf-tool.extract.js";
 import { buildPdfExtractionContext, parsePageRange, resolvePdfInputs } from "./pdf-tool.helpers.js";
 import {
   coercePdfModelConfig,
@@ -75,9 +81,6 @@ const DEFAULT_MAX_PDFS = 10;
 const DEFAULT_MAX_BYTES_MB = 10;
 const DEFAULT_MAX_PAGES = 20;
 
-const PDF_MIN_TEXT_CHARS = 200;
-const PDF_MAX_PIXELS = 4_000_000;
-
 const PdfToolSchema = Type.Object({
   prompt: Type.Optional(Type.String()),
   pdf: Type.Optional(Type.String({ description: "One PDF path/URL." })),
@@ -92,6 +95,18 @@ const PdfToolSchema = Type.Object({
     }),
   ),
   password: Type.Optional(Type.String({ description: "Password for encrypted PDFs." })),
+  extraction: Type.Optional(
+    Type.Union([Type.Literal("auto"), Type.Literal("local")], {
+      description:
+        "Use configured PDF extraction (auto), or force local extraction. Extracted content still goes to the analysis model.",
+    }),
+  ),
+  extractionModel: Type.Optional(
+    Type.String({
+      description:
+        "Explicit PDF extraction provider/model. The provider receives the entire PDF, even for selected pages.",
+    }),
+  ),
   model: Type.Optional(Type.String()),
   maxBytesMb: optionalFiniteNumberSchema({ exclusiveMinimum: 0 }),
 });
@@ -116,8 +131,10 @@ export function createPdfTool(options?: {
   mediaHostReadAllowed?: boolean;
   activeModel?: PdfToolActiveModel;
 }): AnyAgentTool | null {
-  const agentDir = options?.agentDir?.trim();
-  const hasExplicitModelConfig = hasExplicitPdfToolModelConfig(options?.config);
+  const agentDir = (options?.preparedModelRuntime?.agentDir ?? options?.agentDir)?.trim();
+  const config = options?.preparedModelRuntime?.config ?? options?.config;
+  const toolWorkspaceDir = options?.preparedModelRuntime?.workspaceDir ?? options?.workspaceDir;
+  const hasExplicitModelConfig = hasExplicitPdfToolModelConfig(config);
   if (!agentDir) {
     if (hasExplicitModelConfig) {
       throw new Error("createPdfTool requires agentDir when enabled");
@@ -127,8 +144,8 @@ export function createPdfTool(options?: {
 
   const resolveInitialModelConfig = (authStore: AuthProfileStore | undefined) =>
     resolvePdfModelConfigForTool({
-      cfg: options?.config,
-      workspaceDir: options?.workspaceDir,
+      cfg: config,
+      workspaceDir: toolWorkspaceDir,
       authStore,
       activeModel: options?.activeModel,
     });
@@ -139,14 +156,14 @@ export function createPdfTool(options?: {
     return null;
   }
 
-  const maxBytesMbDefault = options?.config?.agents?.defaults?.pdfMaxMb;
-  const maxPagesDefault = options?.config?.agents?.defaults?.pdfMaxPages;
+  const maxBytesMbDefault = config?.agents?.defaults?.pdfMaxMb;
+  const maxPagesDefault = config?.agents?.defaults?.pdfMaxPages;
   const configuredMaxBytesMb = asFiniteNumber(maxBytesMbDefault) ?? DEFAULT_MAX_BYTES_MB;
   const configuredMaxPages = Math.floor(asFiniteNumber(maxPagesDefault) ?? DEFAULT_MAX_PAGES);
 
   const description =
-    'Analyze PDF(s): Anthropic/Google native when supported, else text/image extraction. pdf one; pdfs max 10; prompt says inspection. `pages` selects up to the configured page limit from a range ("1-5", "1,3,5-7"); `password` opens encrypted PDFs (both non-native only).';
-  const remoteMediaSsrfPolicy = options?.config?.tools?.web?.fetch?.ssrfPolicy;
+    'Analyze PDF(s): Explicit OCR or local extraction takes precedence over native Anthropic/Google PDF input. pdf one; pdfs max 10; prompt says inspection. `pages` selects up to the configured page limit from a range ("1-5", "1,3,5-7"); `password` opens encrypted PDFs (local extraction only).';
+  const remoteMediaSsrfPolicy = config?.tools?.web?.fetch?.ssrfPolicy;
 
   const executePdf = async (
     record: Record<string, unknown>,
@@ -171,8 +188,38 @@ export function createPdfTool(options?: {
     } = resolveMediaAnalysisParams(record, DEFAULT_PROMPT);
     const maxBytes = Math.floor((maxBytesMb ?? configuredMaxBytesMb) * 1024 * 1024);
 
+    const configuredRoute = resolvePdfExtractionRoute({ args: {}, config });
+    const configuredMistral =
+      configuredRoute.kind === "provider" && configuredRoute.provider === "mistral";
+    const route = resolvePdfExtractionRoute({ args: record, config });
+    const requireDirectAnalysis =
+      configuredMistral || (route.kind === "provider" && route.provider === "mistral");
+    if (requireDirectAnalysis) {
+      assertMistralPdfAnalysisPrimary(config);
+    }
+    const extractionSelection =
+      route.kind === "provider"
+        ? {
+            provider: route.provider,
+            model: route.model,
+            configuredDefault: route.source === "config",
+          }
+        : undefined;
+    if (extractionSelection) {
+      assertOperatorModelAllowed(operatorAuthority, extractionSelection);
+      if (record.password !== undefined) {
+        throw new ToolInputError(
+          'password is not supported with provider PDF extraction. Use extraction="local" for encrypted PDFs.',
+        );
+      }
+    }
     const pagesRaw = normalizeOptionalString(record.pages);
-    const pageSelection = pagesRaw ? parsePageRange(pagesRaw, configuredMaxPages) : undefined;
+    if (route.kind === "provider" && record.pages !== undefined && !pagesRaw) {
+      throw new ToolInputError("pages must select at least one PDF page.");
+    }
+    const pageSelection = pagesRaw
+      ? parsePageRange(pagesRaw, configuredMaxPages, route.kind === "provider")
+      : undefined;
     const pageNumbers = pageSelection?.pages;
     const password = typeof record.password === "string" ? record.password : undefined;
 
@@ -186,8 +233,8 @@ export function createPdfTool(options?: {
     if (!pdfModelConfig) {
       throw new ToolInputError("No PDF model configured.");
     }
-    resolveAllowedImageFallbackCandidates({
-      cfg: applyAgentDefaultModelConfig(options?.config, "imageModel", pdfModelConfig),
+    const selectedAnalysis = resolveAllowedImageFallbackCandidates({
+      cfg: applyAgentDefaultModelConfig(config, "imageModel", pdfModelConfig),
       modelOverride,
       manifestPlugins: options?.preparedModelRuntime?.metadataSnapshot,
       operatorAuthority,
@@ -201,6 +248,7 @@ export function createPdfTool(options?: {
     const loadedPdfs: Array<{
       buffer: Buffer;
       resolvedInput: string;
+      fileName: string;
       rewrittenFrom?: string;
     }> = [];
     // A downloaded PDF is web content: its analysis taints the turn like web_fetch.
@@ -228,7 +276,7 @@ export function createPdfTool(options?: {
       const { resolvedPath, localRoots, rewrittenFrom } = await resolveMediaToolReferenceAccess({
         input: trimmed,
         isDataUrl: false,
-        workspaceDir: options?.workspaceDir,
+        workspaceDir: toolWorkspaceDir,
         cwd: options?.cwd,
         fsPolicy: options?.fsPolicy,
         mediaHostReadAllowed: options?.mediaHostReadAllowed,
@@ -247,7 +295,7 @@ export function createPdfTool(options?: {
             }
           : {
               localRoots,
-              ...(options?.workspaceDir ? { workspaceDir: options.workspaceDir } : {}),
+              ...(toolWorkspaceDir ? { workspaceDir: toolWorkspaceDir } : {}),
               ...(isHttpUrl ? { readIdleTimeoutMs: REMOTE_MEDIA_READ_IDLE_TIMEOUT_MS } : {}),
               ssrfPolicy: remoteMediaSsrfPolicy,
               // An aborted run must disconnect its in-flight download.
@@ -262,56 +310,20 @@ export function createPdfTool(options?: {
       loadedPdfs.push({
         buffer: media.buffer,
         resolvedInput: resolvedPath,
+        fileName: media.fileName || "document.pdf",
         ...(rewrittenFrom ? { rewrittenFrom } : {}),
       });
       loadedRemotePdf ||= isHttpUrl;
     }
 
-    let extractionCache: PdfExtractedContent[] | undefined;
-    const getExtractions = async (): Promise<PdfExtractedContent[]> => {
-      if (extractionCache) {
-        return extractionCache;
-      }
-      const extractedAll: PdfExtractedContent[] = [];
-      for (const pdf of loadedPdfs) {
-        // Extraction is sequential and can be CPU-heavy. Do not start the next
-        // document after the owning agent run has been cancelled.
-        signal?.throwIfAborted();
-        const extracted = await extractPdfContent({
-          ...(signal ? { signal } : {}),
-          buffer: pdf.buffer,
-          maxPages: configuredMaxPages,
-          maxPixels: PDF_MAX_PIXELS,
-          minTextChars: PDF_MIN_TEXT_CHARS,
-          ...(password ? { password } : {}),
-          pageNumbers,
-          config: options?.config,
-        });
-        extractedAll.push(extracted);
-      }
-      extractionCache = extractedAll;
-      return extractionCache;
-    };
-
     // Do not issue a paid PDF-model call for an already-aborted run.
     signal?.throwIfAborted();
-    const {
-      config: requestedConfig,
-      agentId,
-      workspaceDir: configuredWorkspaceDir,
-      authProfileStore,
-      activeModel,
-      preparedModelRuntime,
-    } = options ?? {};
-    const workspaceDir = configuredWorkspaceDir || undefined;
+    const { agentId, authProfileStore, activeModel, preparedModelRuntime } = options ?? {};
+    const workspaceDir = toolWorkspaceDir || undefined;
     const explicitSelectionLimit = pageSelection?.truncated
       ? pageSelection.pages.length
       : undefined;
-    const requestedCfg = applyAgentDefaultModelConfig(
-      requestedConfig,
-      "imageModel",
-      pdfModelConfig,
-    );
+    const requestedCfg = applyAgentDefaultModelConfig(config, "imageModel", pdfModelConfig);
 
     let acquiredRuntime = preparedModelRuntime;
     let runtimeLease: PreparedModelRuntimeLease | undefined;
@@ -322,6 +334,18 @@ export function createPdfTool(options?: {
             agentDir,
             ...(agentId ? { agentId } : {}),
             config: requestedCfg ?? {},
+            ...(route.kind === "provider"
+              ? {
+                  runtimePluginSelections: [
+                    ...selectedAnalysis.map(({ provider, model }) => ({
+                      provider,
+                      modelId: model,
+                      agentId,
+                    })),
+                    { provider: route.provider, modelId: route.model, agentId },
+                  ],
+                }
+              : {}),
             ...(workspaceDir ? { workspaceDir } : {}),
           },
           { abortSignal: signal },
@@ -335,6 +359,14 @@ export function createPdfTool(options?: {
     }
     const preparedRuntime = acquiredRuntime;
     const analyze = async () => {
+      if (
+        config?.agents?.defaults?.pdfExtractionModel?.trim() !==
+        preparedRuntime.config.agents?.defaults?.pdfExtractionModel?.trim()
+      ) {
+        throw new ToolInputError(
+          "PDF extraction settings changed in the active runtime generation. Retry the PDF request.",
+        );
+      }
       const runtimeAgentDir = preparedRuntime.agentDir;
       const runtimeWorkspaceDir = preparedRuntime.workspaceDir ?? workspaceDir;
       const runtimeAuthProfileStore = hasExplicitPdfToolModelConfig(preparedRuntime.config)
@@ -359,8 +391,47 @@ export function createPdfTool(options?: {
         "imageModel",
         committedPdfModelConfig,
       );
+      if (requireDirectAnalysis) {
+        const candidates = resolveMistralPdfAnalysisCandidates({
+          cfg: effectiveCfg ?? preparedRuntime.config,
+          modelOverride,
+          manifestPlugins: preparedRuntime.metadataSnapshot,
+        });
+        const stores = preparedRuntime.createStores();
+        for (const candidate of candidates) {
+          signal?.throwIfAborted();
+          assertResourcesOpen?.();
+          const resolved = await resolveModelAsync(
+            candidate.provider,
+            candidate.model,
+            runtimeAgentDir,
+            effectiveCfg,
+            {
+              ...stores,
+              preparedModelRuntime: preparedRuntime,
+              workspaceDir: runtimeWorkspaceDir,
+              agentId,
+              abortSignal: signal,
+              modelIdSource: "selected",
+              allowBundledStaticCatalogFallback: true,
+              skipAgentDiscovery: true,
+            },
+          );
+          if (resolved.error || !resolved.model) {
+            throw new ToolInputError(
+              resolved.error ??
+                `Unknown PDF analysis model: ${candidate.provider}/${candidate.model}`,
+            );
+          }
+          assertMistralPdfAnalysisModel({
+            candidate,
+            model: resolved.model,
+            request: getModelProviderRequestTransport(resolved.model),
+          });
+        }
+      }
       let nativePdfs: Array<{ base64: string }> | undefined;
-
+      let extractionBatch: Awaited<ReturnType<typeof extractPdfBatch>> | undefined;
       const fallbackResult = await runWithImageModelFallback({
         cfg: effectiveCfg,
         manifestPlugins: preparedRuntime.metadataSnapshot,
@@ -382,6 +453,13 @@ export function createPdfTool(options?: {
           const resolveAuthorizedModel: typeof resolveModelAsync = async (...args) => {
             const resolved = await resolveModelAsync(...args);
             if (resolved.model) {
+              if (requireDirectAnalysis) {
+                assertMistralPdfAnalysisModel({
+                  candidate: { provider, model: modelId },
+                  model: resolved.model,
+                  request: getModelProviderRequestTransport(resolved.model),
+                });
+              }
               const logicalRef = resolved.logicalRef;
               if (
                 !modelForAuthorization ||
@@ -439,7 +517,11 @@ export function createPdfTool(options?: {
               ? (auth.apiKey ?? "")
               : requireApiKey(auth, model.provider);
 
-          if (providerSupportsNativePdfDocument({ providerId: provider })) {
+          if (
+            route.kind === "local" &&
+            route.source === "default" &&
+            providerSupportsNativePdfDocument({ providerId: provider })
+          ) {
             if (password) {
               throw new Error(
                 `password is not supported with native PDF providers (${provider}/${modelId}). Remove password, or use a non-native model for encrypted PDFs.`,
@@ -485,10 +567,44 @@ export function createPdfTool(options?: {
             }
           }
 
-          const extractions = await getExtractions();
+          if (requireDirectAnalysis) {
+            assertMistralPdfAnalysisModel({
+              candidate: { provider, model: modelId },
+              model,
+              request: getModelProviderRequestTransport(model),
+            });
+          }
+          assertModelCurrent();
+          extractionBatch ??= await extractPdfBatch({
+            route,
+            loadedPdfs,
+            preparedRuntime,
+            workspaceDir: runtimeWorkspaceDir,
+            operatorAuthority,
+            signal: modelSignal,
+            maxPages: configuredMaxPages,
+            pageNumbers,
+            password,
+            onAcquired,
+            assertModelCurrent,
+          });
+          const extractions = extractionBatch.contents;
           let effectiveExtractions = extractions;
           const hasImages = extractions.some((e) => e.images.length > 0);
           if (hasImages && !model.input?.includes("image")) {
+            if (requireDirectAnalysis) {
+              assertMistralPdfAnalysisModel({
+                candidate: { provider, model: modelId },
+                model,
+                request: getModelProviderRequestTransport(model),
+                requiresImages: true,
+              });
+            }
+            if (route.kind === "provider") {
+              throw new ToolInputError(
+                `PDF OCR contains images; ${provider}/${modelId} must declare image input to preserve visual analysis.`,
+              );
+            }
             const hasText = extractions.some((e) => e.text.trim().length > 0);
             if (!hasText) {
               throw new Error(
@@ -560,7 +676,12 @@ export function createPdfTool(options?: {
       const text = [...truncationNotices, result.text].join("\n");
       const toolResult = buildTextToolResult(
         { ...result, text },
-        { native: result.native, ...pdfDetails },
+        {
+          native: result.native,
+          analysisModel: `${result.provider}/${result.model}`,
+          ...(!result.native && extractionBatch ? { extraction: extractionBatch.provenance } : {}),
+          ...pdfDetails,
+        },
       );
       return loadedRemotePdf
         ? attachInternalToolResultContentSource(toolResult, "network")

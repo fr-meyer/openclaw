@@ -61,6 +61,7 @@ function buildMediaUnderstandingManifestMetadataRegistry(
         autoPriority: metadata.autoPriority,
         nativeDocumentInputs: metadata.nativeDocumentInputs,
         documentModels: metadata.documentModels,
+        documentExtractionModels: metadata.documentExtractionModels,
       });
     }
   }

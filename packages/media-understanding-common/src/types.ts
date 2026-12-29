@@ -10,6 +10,8 @@ export type MediaUnderstandingProviderMetadata = {
   defaultModels?: Partial<Record<MediaUnderstandingCapability, string>>;
   autoPriority?: Partial<Record<MediaUnderstandingCapability, number>>;
   nativeDocumentInputs?: Array<"pdf">;
+  /** Provider-native text extraction without an analysis model. */
+  documentExtractionModels?: Partial<Record<"pdf", string>>;
   documentModels?: Partial<
     Record<
       "pdf",

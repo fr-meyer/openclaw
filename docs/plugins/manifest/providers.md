@@ -131,6 +131,9 @@ Use `mediaUnderstandingProviderMetadata` when a media-understanding provider has
           "textExtraction": "example-doc-text-latest",
           "image": "example-doc-vision-latest"
         }
+      },
+      "documentExtractionModels": {
+        "pdf": "example-ocr-latest"
       }
     }
   }
@@ -139,13 +142,14 @@ Use `mediaUnderstandingProviderMetadata` when a media-understanding provider has
 
 Each provider entry can include:
 
-| Field                  | Type                                                             | What it means                                                                                                   |
-| ---------------------- | ---------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------- |
-| `capabilities`         | `("image" \| "audio" \| "video")[]`                              | Media capabilities exposed by this provider.                                                                    |
-| `defaultModels`        | `Record<string, string>`                                         | Capability-to-model defaults used when config does not specify a model.                                         |
-| `autoPriority`         | `Record<string, number>`                                         | Lower numbers sort earlier for automatic credential-based provider fallback.                                    |
-| `nativeDocumentInputs` | `"pdf"[]`                                                        | Native document inputs supported by the provider.                                                               |
-| `documentModels`       | `{ pdf?: { textExtraction?: string; image?: string \| false } }` | Per-document-type model overrides. Set `image: false` to disable image-based extraction for that document type. |
+| Field                      | Type                                                             | What it means                                                                                                                      |
+| -------------------------- | ---------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
+| `capabilities`             | `("image" \| "audio" \| "video")[]`                              | Media capabilities exposed by this provider.                                                                                       |
+| `defaultModels`            | `Record<string, string>`                                         | Capability-to-model defaults used when config does not specify a model.                                                            |
+| `autoPriority`             | `Record<string, number>`                                         | Lower numbers sort earlier for automatic credential-based provider fallback.                                                       |
+| `nativeDocumentInputs`     | `"pdf"[]`                                                        | Native document inputs supported by the provider.                                                                                  |
+| `documentModels`           | `{ pdf?: { textExtraction?: string; image?: string \| false } }` | Per-document-type model overrides. Set `image: false` to disable image-based extraction for that document type.                    |
+| `documentExtractionModels` | `{ pdf?: string }`                                               | Standalone document-extraction endpoint defaults. Runtime execution still requires the provider to register `extractDocumentText`. |
 
 ## providerEndpoints reference
 
