@@ -45,6 +45,7 @@ import {
   completeConfiguredRuntimeModels,
   prepareConfiguredModelAliases,
 } from "./prepared-model-runtime.configured-completion.js";
+import { selectPreparedMediaUnderstandingProviders } from "./prepared-model-runtime.media.js";
 import { acquirePreparedMediaCapabilityProviders } from "./prepared-model-runtime.plugin-generation.js";
 import type {
   PreparedRuntimeCapabilityModel,
@@ -422,12 +423,30 @@ export function createPreparedModelRuntimeSnapshot(
     ...(mediaCapabilityProviders ? { mediaCapabilityProviders } : {}),
     ...(mediaCapabilityProviderSource && mediaCapabilityProviders
       ? {
-          acquireMediaCapabilityProviders: () =>
-            acquirePreparedMediaCapabilityProviders(
+          acquireMediaCapabilityProviders: (options?: {
+            mediaUnderstandingProviderId?: string;
+          }) => {
+            const providerId = options?.mediaUnderstandingProviderId;
+            const providers =
+              providerId && mediaCapabilityProviders.mediaUnderstandingProviders === undefined
+                ? {
+                    ...mediaCapabilityProviders,
+                    mediaUnderstandingProviders: selectPreparedMediaUnderstandingProviders(
+                      {
+                        config: publishedConfig,
+                        metadataSnapshot: pluginMetadataSnapshot,
+                        pluginRegistry,
+                      },
+                      providerId,
+                    ),
+                  }
+                : mediaCapabilityProviders;
+            return acquirePreparedMediaCapabilityProviders(
               mediaCapabilityProviderSource,
-              mediaCapabilityProviders,
+              providers,
               pluginRegistry ?? mediaCapabilityProviderSource.registry,
-            ),
+            );
+          },
         }
       : {}),
     modelCatalog: catalogAccess.withRefreshStatus(modelCatalog),

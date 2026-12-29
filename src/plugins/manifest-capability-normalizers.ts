@@ -313,6 +313,13 @@ function normalizeMediaUnderstandingDocumentModels(
   return pdf ? { pdf } : undefined;
 }
 
+function normalizeMediaUnderstandingDocumentExtractionModels(
+  value: unknown,
+): MediaUnderstandingProviderMetadata["documentExtractionModels"] | undefined {
+  const pdf = isRecord(value) ? normalizeOptionalString(value.pdf) : undefined;
+  return pdf ? { pdf } : undefined;
+}
+
 export function normalizeMediaUnderstandingProviderMetadata(
   value: unknown,
 ): Record<string, MediaUnderstandingProviderMetadata> | undefined {
@@ -330,6 +337,9 @@ export function normalizeMediaUnderstandingProviderMetadata(
         rawMetadata.nativeDocumentInputs,
       ),
       documentModels: normalizeMediaUnderstandingDocumentModels(rawMetadata.documentModels),
+      documentExtractionModels: normalizeMediaUnderstandingDocumentExtractionModels(
+        rawMetadata.documentExtractionModels,
+      ),
     }),
   );
 }

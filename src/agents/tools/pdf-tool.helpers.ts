@@ -30,11 +30,15 @@ function readPageNumber(value: string, errorLabel: string): number {
 export function parsePageRange(
   range: string,
   maxPages: number,
+  exact = false,
 ): { pages: number[]; truncated: boolean } {
   const ranges: [number, number][] = [];
   const parts = range.split(",").map((p) => p.trim());
   for (const part of parts) {
     if (!part) {
+      if (exact) {
+        throw new Error("Invalid PDF pages selection: empty page entry.");
+      }
       continue;
     }
     const dashMatch = /^(\d+)\s*-\s*(\d+)$/.exec(part);
@@ -56,6 +60,14 @@ export function parsePageRange(
   ranges.sort(([left], [right]) => left - right);
   const pages: number[] = [];
   for (const [start, end] of ranges) {
+    if (exact && end > maxPages) {
+      throw new Error(
+        `PDF page selection includes page ${Math.max(start, maxPages + 1)}, which exceeds pdfMaxPages (${maxPages}).`,
+      );
+    }
+    if (exact && start <= (pages.at(-1) ?? 0)) {
+      throw new Error(`PDF page selection includes duplicate page ${start}.`);
+    }
     for (let page = Math.max(start, (pages.at(-1) ?? 0) + 1); page <= end; page++) {
       if (pages.length >= maxPages) {
         return { pages, truncated: true };
@@ -72,9 +84,13 @@ export function parsePageRange(
 const CODEX_PDF_INSTRUCTIONS =
   "Analyze the provided PDF content and answer the user's request accurately.";
 
+export type PdfAnalysisContent = Omit<PdfExtractedContent, "images"> & {
+  images: Array<PdfExtractedContent["images"][number] & { pageNumber?: number; imageId?: string }>;
+};
+
 export function buildPdfExtractionContext(
   prompt: string,
-  extractions: PdfExtractedContent[],
+  extractions: PdfAnalysisContent[],
   explicitSelectionLimit?: number,
   model?: { api?: string },
   /** Text from a downloaded PDF is web content; a local PDF is the owner's own file. */
@@ -84,6 +100,8 @@ export function buildPdfExtractionContext(
     { type: "text"; text: string } | { type: "image"; data: string; mimeType: string }
   > = [];
   const truncationNotices: string[] = [];
+  const frame = (text: string) =>
+    downloaded ? wrapExternalContent(text, { source: "web_fetch", includeWarning: false }) : text;
 
   for (const [i, extraction] of extractions.entries()) {
     const notice = renderDocumentTruncationNotice(extraction.metadata, explicitSelectionLimit);
@@ -92,17 +110,19 @@ export function buildPdfExtractionContext(
     }
     if (extraction.text.trim() || notice) {
       const label = extractions.length > 1 ? `[PDF ${i + 1} text]\n` : "[PDF text]\n";
-      const text = !extraction.text.trim()
-        ? undefined
-        : downloaded
-          ? wrapExternalContent(extraction.text, { source: "web_fetch", includeWarning: false })
-          : extraction.text;
+      const text = extraction.text.trim() ? frame(extraction.text) : undefined;
       content.push({
         type: "text",
         text: label + [notice, text].filter(Boolean).join("\n"),
       });
     }
     for (const img of extraction.images) {
+      if (img.pageNumber !== undefined) {
+        content.push({
+          type: "text",
+          text: frame(`[PDF ${i + 1} page ${img.pageNumber} image ${img.imageId ?? ""}]`),
+        });
+      }
       content.push({ type: "image", data: img.data, mimeType: img.mimeType });
     }
   }

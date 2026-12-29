@@ -10,6 +10,7 @@ import type { ModelCatalogEntry } from "./model-catalog.types.js";
 import { prepareModelCatalogPublication } from "./prepared-model-runtime.catalog-publication.js";
 import { prepareCapturedRuntimeFacts } from "./prepared-model-runtime.configured-catalog.js";
 import {
+  listConfiguredOwnerInputs,
   collectPreparedModelRuntimeConfiguredRefs as collectRefs,
   collectPreparedModelRuntimeProviderIds as providerIds,
 } from "./prepared-model-runtime.configured.js";
@@ -354,5 +355,18 @@ describe("configured catalog authority", () => {
       inference: { chat: false },
     });
     expect(rows[0]!.inference).not.toHaveProperty("decision");
+  });
+});
+
+it("prepares a configured PDF extraction model alongside the analysis owner", () => {
+  const config: OpenClawConfig = {
+    agents: {
+      defaults: { model: "openai/gpt-5.4-mini", pdfExtractionModel: "mistral/mistral-ocr-4-1" },
+    },
+  };
+  expect(listConfiguredOwnerInputs(config)[0]?.runtimePluginSelections).toContainEqual({
+    agentId: "main",
+    provider: "mistral",
+    modelId: "mistral-ocr-4-1",
   });
 });

@@ -20,6 +20,7 @@ exports[`config tier coverage > keeps the curated common leaf set reviewable 1`]
   "agents.defaults.model.fallbacks.*",
   "agents.defaults.model.primary",
   "agents.defaults.modelPolicy.allow.*",
+  "agents.defaults.pdfExtractionModel",
   "agents.defaults.pdfModel.primary",
   "agents.defaults.sandbox.browser.enabled",
   "agents.defaults.sandbox.docker.network",

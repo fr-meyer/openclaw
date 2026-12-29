@@ -34,6 +34,26 @@ describe("media-understanding provider registry", () => {
     expect(getMediaUnderstandingProvider("acme", registry)?.describeImages).toBeUndefined();
   });
 
+  it("keeps document extraction separate from native model PDF support", () => {
+    const extractDocumentText = vi.fn(async () => ({ text: "scanned", pages: [] }));
+    const provider = {
+      id: "acme",
+      documentExtractionModels: { pdf: "test-ocr" },
+      documentExtractionLimits: { pdf: { maxPages: 10, maxBytes: 20_000 } },
+      extractDocumentText,
+    };
+    const registry = buildMediaUnderstandingRegistry(
+      { acme: { id: "acme", capabilities: ["audio"], documentExtractionModels: undefined } },
+      undefined,
+      [provider],
+    );
+    const merged = getMediaUnderstandingProvider("acme", registry);
+    expect(merged?.documentExtractionModels?.pdf).toBe("test-ocr");
+    expect(merged?.documentExtractionLimits).toEqual(provider.documentExtractionLimits);
+    expect(merged?.extractDocumentText).toBe(extractDocumentText);
+    expect(merged?.nativeDocumentInputs).toBeUndefined();
+  });
+
   it("auto-registers media-understanding for config providers with image-capable models (#51392)", () => {
     const imageConfig: OpenClawConfig = {
       models: {

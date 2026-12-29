@@ -358,7 +358,9 @@ export function readPluginSdkSurfaceBudgets(env: NodeJS.ProcessEnv = process.env
       // +1: required-caller question resolver V2 type; legacy operator/reaction contracts stay public.
       // +7: approved channel command-source types and projection helpers (#214012).
       // +2: resolveVendorModelRow and VendorModelRow on vendor-model-row-runtime.
-      3973,
+      // +2: PDF extraction request and result contracts on media-understanding.
+      // +1: bounded raster validation on media-understanding.
+      3976,
       env,
     ),
     publicFunctionExports: readPluginSdkSurfaceBudgetEnv(
@@ -433,7 +435,8 @@ export function readPluginSdkSurfaceBudgets(env: NodeJS.ProcessEnv = process.env
       // +1: resolveSubagentCapabilities, so the Codex harness applies the subagent depth cap.
       // +5: the same channel command-source projection helpers (#214012).
       // +1: resolveVendorModelRow for hosted vendor models.
-      2285,
+      // +1: bounded raster validation for document extraction providers.
+      2286,
       env,
     ),
     publicDeprecatedExports: readPluginSdkSurfaceBudgetEnv(
