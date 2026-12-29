@@ -1,21 +1,22 @@
 import { devNull } from "node:os";
 import { fileURLToPath } from "node:url";
 import { expect, it } from "vitest";
-import { mergeguezPublisherSuites } from "../helpers/mergeguez-publisher-suites.js";
+import { dockerPackageSuites, matrixCacheSuite } from "../helpers/mergeguez-publisher-suites.js";
 import { runNodeScript } from "../helpers/run-node-script.js";
 
 const root = fileURLToPath(new URL("../../", import.meta.url));
 
 // An empty Node file can report a filename-only pass. Require the reviewed case floors.
 const minimumPasses = {
+  [matrixCacheSuite]: 4,
   "scripts/docker/package-current-publisher.test.mjs": 4,
   "scripts/docker/runtime-plugins/mergeguez-pr-lifecycle/test/capture-integrity.test.mjs": 2,
   "scripts/docker/runtime-plugins/mergeguez-pr-lifecycle/test/current-parity.test.mjs": 71,
   "scripts/docker/runtime-plugins/mergeguez-pr-lifecycle/test/runtime-pin-transition.test.mjs": 43,
-} satisfies Record<(typeof mergeguezPublisherSuites)[number], number>;
+} satisfies Record<(typeof dockerPackageSuites)[number], number>;
 
-it.for(mergeguezPublisherSuites)(
-  "runs the Mergeguez publisher suite %s",
+it.for(dockerPackageSuites)(
+  "runs the native Docker package suite %s",
   async (suite, { signal }) => {
     const { error, status, stdout, stderr } = await runNodeScript(
       ["--test", "--test-reporter=tap", suite],
@@ -40,9 +41,17 @@ it.for(mergeguezPublisherSuites)(
     expect(summary, stdout).toHaveLength(6);
     const counts = new Map(summary.map(([, key, value]) => [key, Number(value)] as const));
     const passed = counts.get("pass");
-    expect(passed, suite).toBeGreaterThanOrEqual(minimumPasses[suite]);
-    expect(counts.get("tests")).toBe(passed);
-    for (const key of ["fail", "cancelled", "skipped", "todo"]) {
+    const windowsSignalCase = suite === matrixCacheSuite && process.platform === "win32";
+    const skipped = windowsSignalCase ? 1 : 0;
+    if (windowsSignalCase) {
+      expect(stdout).toMatch(
+        /^ok \d+ - SIGTERM reaches the native child and cannot become a successful install # SKIP$/m,
+      );
+    }
+    expect(counts.get("skipped")).toBe(skipped);
+    expect(passed, suite).toBeGreaterThanOrEqual(minimumPasses[suite] - skipped);
+    expect(counts.get("tests")).toBe((passed ?? 0) + skipped);
+    for (const key of ["fail", "cancelled", "todo"]) {
       expect(counts.get(key), key).toBe(0);
     }
   },

@@ -21,7 +21,7 @@ import { dependencyNodeOwner, dependencyNodeSuites } from "../helpers/dependency
 import {
   mergeguezPublisherCatalog,
   mergeguezPublisherOwner,
-  mergeguezPublisherSuites,
+  dockerPackageSuites,
 } from "../helpers/mergeguez-publisher-suites.js";
 
 function listTrackedTests(): string[] {
@@ -70,38 +70,34 @@ describe("scheduled test coverage", () => {
     });
   });
 
-  it("delegates all four Mergeguez publisher suites once to the selected tooling owner", () => {
-    const native = new Set<string>(mergeguezPublisherSuites);
+  it("delegates the Matrix and four Mergeguez suites once to the selected tooling owner", () => {
+    const native = new Set<string>(dockerPackageSuites);
+    expect(native.size).toBe(5);
+    expect(native.has("scripts/docker/run-with-matrix-crypto-cache.test.mjs")).toBe(true);
     const scheduled = listScheduledTestFiles();
     expect(scheduled).toContain(mergeguezPublisherOwner);
     expect(scheduled.filter((file) => native.has(file)).toSorted()).toEqual(
-      mergeguezPublisherSuites.toSorted(),
+      dockerPackageSuites.toSorted(),
     );
     expect(listUnscheduledTestFiles().filter((file) => native.has(file))).toEqual([]);
-    const tracked = [
-      mergeguezPublisherOwner,
-      ...mergeguezPublisherSuites,
-      ...mergeguezPublisherSuites,
-    ];
+    const tracked = [mergeguezPublisherOwner, ...dockerPackageSuites, ...dockerPackageSuites];
     expect(
       listScheduledNativeChildren(new Set([dependencyNodeOwner]), tracked, process.cwd()),
     ).toEqual([]);
     expect(
       listScheduledNativeChildren(new Set([mergeguezPublisherOwner]), tracked, process.cwd()),
-    ).toEqual(mergeguezPublisherSuites);
+    ).toEqual(dockerPackageSuites);
   });
 
-  it("refuses Mergeguez coverage when the catalog, owner or a native child is missing", async () => {
+  it("refuses Docker package coverage when the catalog, owner or a native child is missing", async () => {
     await withTempDir("scheduled-publisher-coverage-", async (root) => {
-      const tracked = [mergeguezPublisherOwner, ...mergeguezPublisherSuites];
+      const tracked = [mergeguezPublisherOwner, ...dockerPackageSuites];
       const selected = new Set([mergeguezPublisherOwner]);
       for (const file of [mergeguezPublisherCatalog, ...tracked]) {
         await mkdir(dirname(resolve(root, file)), { recursive: true });
         await copyFile(resolve(file), resolve(root, file));
       }
-      expect(listScheduledNativeChildren(selected, tracked, root)).toEqual(
-        mergeguezPublisherSuites,
-      );
+      expect(listScheduledNativeChildren(selected, tracked, root)).toEqual(dockerPackageSuites);
       for (const missing of [mergeguezPublisherCatalog, ...tracked]) {
         await rm(resolve(root, missing));
         expect(() => listScheduledNativeChildren(selected, tracked, root)).toThrow(missing);

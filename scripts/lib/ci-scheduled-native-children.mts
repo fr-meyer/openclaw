@@ -7,7 +7,7 @@ import {
 import {
   mergeguezPublisherCatalog,
   mergeguezPublisherOwner,
-  mergeguezPublisherSuites,
+  dockerPackageSuites,
 } from "../../test/helpers/mergeguez-publisher-suites.ts";
 import {
   NATIVE_SECURITY_ADAPTER,
@@ -41,17 +41,17 @@ export function listScheduledNativeChildren(
     for (const file of [
       mergeguezPublisherCatalog,
       mergeguezPublisherOwner,
-      ...mergeguezPublisherSuites,
+      ...dockerPackageSuites,
     ]) {
       // The tracked test inventory omits helpers. The wrapper still needs its actual catalog.
       if (
         (file !== mergeguezPublisherCatalog && !tracked.includes(file)) ||
         !lstatSync(join(sourceRoot, file), { throwIfNoEntry: false })?.isFile()
       ) {
-        throw new Error(`Missing scheduled Mergeguez publisher input: ${file}`);
+        throw new Error(`Missing scheduled Docker package input: ${file}`);
       }
     }
-    for (const file of mergeguezPublisherSuites) {
+    for (const file of dockerPackageSuites) {
       children.add(file);
     }
   }

@@ -131,6 +131,8 @@ ENV COREPACK_HOME=/usr/local/share/corepack COREPACK_ENABLE_NETWORK=0
 COPY --from=base-runtime /usr/local/share/corepack /usr/local/share/corepack
 RUN --network=none corepack enable
 
+# The worker deployment bundle includes both lock-pinned Darwin native archives.
+# Seed the cache keyed by integrity before disabling network access.
 # Fetch from locked, manifest-only inputs. Native lifecycle code arrives only
 # after acquisition. No later step can gain network access from the builder.
 FROM dependency-toolchain AS dependency-inputs
@@ -159,6 +161,23 @@ RUN --network=default --mount=type=cache,id=openclaw-pnpm-store,target=/root/.lo
       --config.supportedArchitectures.cpu="$(node -p 'process.arch')" \
       --config.supportedArchitectures.libc=glibc; \
     sha256sum -c /tmp/openclaw-fetch-inputs.sha256; \
+    worker_cache=/app/.artifacts/worker-native-assets; \
+    install -d -m 0700 "$worker_cache"; \
+    worker_version="$(node -p "require('./package.json').dependencies['@openclaw/fs-safe']")"; \
+    test "$worker_version" = "0.28.2"; \
+    for worker_arch in arm64 x64; do \
+      case "$worker_arch" in \
+        arm64) integrity='sha512-cixGTQu9nZkX1AdnII4MZzoywINyH7/BG9Pix0AJoE22U7lak3VVEeGKrJ7G9/8Os3SYSvtzk6eipVqNcX087Q==' ;; \
+        x64) integrity='sha512-+eGmrPB0xysts7HrPDi62Fu6gi69uNLNhJLYOXl/iJQxE2U9ubZWixSaY5bjlXjVSTGQii3qUU7+iDaKPIARVw==' ;; \
+      esac; \
+      worker_slug="fs-safe-darwin-$worker_arch"; \
+      worker_key="$(printf '%s' "$integrity" | sha256sum | cut -d' ' -f1)"; \
+      worker_archive="$worker_cache/darwin-$worker_arch-$worker_version-$worker_key.tgz"; \
+      curl --fail --proto '=https' --tlsv1.2 --connect-timeout 10 --max-time 60 --max-filesize 33554432 --retry 3 \
+        "https://registry.npmjs.org/@openclaw/$worker_slug/-/$worker_slug-$worker_version.tgz" \
+        --output "$worker_archive"; \
+      test "sha512-$(openssl dgst -sha512 -binary "$worker_archive" | openssl base64 -A)" = "$integrity"; \
+    done; \
     matrix_arch="$(node -p 'process.arch')"; \
     case "$matrix_arch" in \
       x64) matrix_sha256=aeb21029ac6bb29cd06493f67b19a5a75b3d0371a1ab452fe59f78249350f0f7 ;; \
