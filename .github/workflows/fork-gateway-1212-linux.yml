@@ -1,0 +1,93 @@
+name: Fork Gateway 12.12 Linux diagnostic
+on:
+  push:
+    branches: [verify/gateway-1212-linux]
+
+permissions:
+  contents: read
+
+jobs:
+  gateway:
+    if: github.repository == 'fr-meyer/openclaw' && github.event.repository.private == false
+    name: Gateway ${{ matrix.source }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - source: baseline
+            revision: "400429c12d9bccb6096591cf3660bddd6a1c9407"
+            tree: "e9f4d172ac19fdc942ec0680fca32efc8f383152"
+          - source: six-file
+            revision: "a7085e6d58957dc3224d1cedf6530c66f43a79ad"
+            tree: "55b94b6efe1574e2c2d82e1e222679f4aa0c2fb6"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ matrix.revision }}
+          persist-credentials: false
+          fetch-depth: 1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version: "24.22.1"
+          package-manager-cache: false
+      - name: Check source and install locked packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "${{ matrix.revision }}"
+          test "$(git rev-parse 'HEAD^{tree}')" = "${{ matrix.tree }}"
+          git show -s --format='%H %T'
+          node --version
+          tools="$RUNNER_TEMP/locked-tools"
+          mkdir -p "$tools"
+          pkg="$(node -p 'require("./package.json").packageManager')"
+          root="$(node .github/actions/setup-pnpm-store-cache/seed-pnpm-from-image.mjs "$pkg")"
+          test -n "$root"
+          exe="$root/v1/pnpm/12.15.0/node_modules/@pnpm/exe.linux-x64/pnpm"
+          test -x "$exe"
+          ln -s "$exe" "$tools/pnpm"
+          echo "$tools" >> "$GITHUB_PATH"
+          export PATH="$tools:$PATH"
+          test "$(pnpm --version)" = "12.15.0"
+          pnpm install --frozen-lockfile --ignore-scripts --reporter=append-only
+      - name: Prepare validators and test launcher
+        id: prepare
+        shell: bash
+        run: |
+          set -euo pipefail
+          node scripts/prepare-protocol-validators.mjs
+          git diff --exit-code -- pnpm-lock.yaml
+          cat > "$RUNNER_TEMP/launch.sh" <<'SCRIPT'
+          set -euo pipefail
+          root="$(mktemp -d)"
+          mkdir "$root/home" "$root/state"
+          echo '{}' > "$root/package.json"
+          exec env -i PATH="$PATH" HOME="$root/home" TMPDIR="$root" TEMP="$root" TMP="$root" \
+            OPENCLAW_HOME="$root/home" OPENCLAW_STATE_DIR="$root/state" CI=true NO_COLOR=1 \
+            NODE_COMPILE_CACHE="$root/compile" RAYON_NUM_THREADS=1 GOMAXPROCS=1 \
+            node node_modules/vitest/vitest.mjs run --config test/vitest/vitest.gateway-server.config.ts \
+              --pool=forks --maxWorkers=1 --no-file-parallelism --no-cache --reporter=verbose "$@"
+          SCRIPT
+      - name: Cold transcript replacement
+        shell: bash
+        run: |
+          bash "$RUNNER_TEMP/launch.sh" src/gateway/server-plugin-reload.recovery.test.ts \
+            -t "keeps startup transcript capture owned across plugin replacement: commit"
+      - name: All eleven Gateway files
+        if: "!cancelled() && steps.prepare.outcome == 'success'"
+        shell: bash
+        run: |
+          bash "$RUNNER_TEMP/launch.sh" \
+            src/gateway/server-plugin-reload-lifecycle.test.ts \
+            src/gateway/server-plugin-reload-recovery.test.ts \
+            src/gateway/server-plugin-reload.prepared-borrow.test.ts \
+            src/gateway/server-plugin-reload.recovery.test.ts \
+            src/gateway/server-plugin-reload.retention.test.ts \
+            src/gateway/server-reload-handlers.test.ts \
+            src/gateway/server-reload-hot.cron-lazy.test.ts \
+            src/gateway/server-reload-hot.published-plugin-metadata.test.ts \
+            src/gateway/server-start.boot-id.test.ts \
+            src/gateway/server-startup-lifetime.test.ts \
+            src/gateway/server-startup-minimal-boot.test.ts
