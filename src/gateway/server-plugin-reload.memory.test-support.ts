@@ -47,11 +47,41 @@ const { createMemoryRuntime, configureMemoryCoreDreamingState } = await vi.impor
   }),
 );
 
+// The memory service starts session catch-up in the background, including when
+// only workspace files were requested. Observe the established owner before replacing it.
+async function joinMemoryStartup(
+  fixture: Awaited<ReturnType<typeof createPluginReloadRecoveryFixture>>,
+  signal: AbortSignal,
+) {
+  await fixture.instance("sibling").waitForRetainedWork(signal, {
+    includeConsumers: false,
+    includeCalls: true,
+  });
+}
+
+// A failed provider close must not mask the original reload or assertion failure.
+async function finishMemoryFixture(failures: unknown[], ...steps: Array<() => unknown>) {
+  for (const step of steps) {
+    try {
+      await step();
+    } catch (error) {
+      failures.push(error);
+    }
+  }
+  if (failures.length > 1) {
+    throw new AggregateError(failures, "Memory reload and cleanup failed", { cause: failures[0] });
+  }
+  if (failures.length) {
+    throw failures[0];
+  }
+}
+
 export async function verifyGatewayMemoryReplacement(
   createRecoveryFixture: (
     options: Parameters<typeof createPluginReloadRecoveryFixture>[1],
   ) => ReturnType<typeof createPluginReloadRecoveryFixture>,
   mode: "held-close" | "failed-close",
+  signal: AbortSignal,
 ) {
   const state = await createOpenClawTestState({
     scenario: "minimal",
@@ -131,13 +161,15 @@ export async function verifyGatewayMemoryReplacement(
   });
   const runtime = fixture.previousRegistry.memoryCapabilities[0]?.capability.runtime;
   assert(runtime);
+  const failures: unknown[] = [];
   let reloading: Promise<unknown> | undefined;
   try {
     const old = await runtime.getMemorySearchManager({ cfg: config, agentId: "main" });
     assert(old.manager, old.error ?? "Expected a memory manager");
     await old.manager.probeEmbeddingAvailability();
+    await joinMemoryStartup(fixture, signal);
     expect(created).toEqual([1]);
-    reloading = fixture.reload().catch((error: unknown) => error);
+    reloading = fixture.reload();
     // The pre-fix Gateway can finish without entering memory cleanup; race that
     // outcome so its missing owner produces an assertion rather than a deadlock.
     await Promise.race([
@@ -175,25 +207,29 @@ export async function verifyGatewayMemoryReplacement(
     expect(created).toEqual([1, generations]);
     expect(fixture.siblingStop).toHaveBeenCalledTimes(generations - 1);
     expect(fixture.siblingStart).toHaveBeenCalledTimes(generations);
+  } catch (error) {
+    failures.push(error);
   } finally {
     refuseClose = false;
     release.resolve();
     await Promise.allSettled([reloading]);
     const closeCalls = close.mock.calls.length;
-    try {
-      const closing = runtime.closeAllMemorySearchManagers?.();
-      if (mode === "failed-close") {
-        await expect(closing).rejects.toThrow(PluginInstanceUnavailableError);
-        await expect(closing).rejects.toThrow(
-          "Plugin first was reloaded or disabled; use its current tools.",
-        );
-      } else {
-        await expect(closing).resolves.toBeUndefined();
-      }
-      expect(close).toHaveBeenCalledTimes(closeCalls);
-    } finally {
-      await state.cleanup();
-    }
+    await finishMemoryFixture(
+      failures,
+      async () => {
+        const closing = runtime.closeAllMemorySearchManagers?.();
+        if (mode === "failed-close") {
+          await expect(closing).rejects.toThrow(PluginInstanceUnavailableError);
+          await expect(closing).rejects.toThrow(
+            "Plugin first was reloaded or disabled; use its current tools.",
+          );
+        } else {
+          await expect(closing).resolves.toBeUndefined();
+        }
+        expect(close).toHaveBeenCalledTimes(closeCalls);
+      },
+      () => state.cleanup(),
+    );
   }
 }
 
@@ -258,6 +294,7 @@ export async function verifyGatewayMemoryWatcherRestart(
   const releaseStartup = createDeferredCore();
   let reloading: Promise<unknown> | undefined;
   let independent: ReturnType<typeof createPluginRegistry> | undefined;
+  const failures: unknown[] = [];
   const recoveryFailure = new Error("memory reload checkpoint failed");
   const registerProvider = (api: OpenClawPluginApi, current: number) =>
     api.registerEmbeddingProvider({
@@ -365,6 +402,7 @@ export async function verifyGatewayMemoryWatcherRestart(
     } else if (providerState !== "pending") {
       await first.probeEmbeddingAvailability();
     }
+    await joinMemoryStartup(fixture, signal);
     expect(embeddings).toEqual(
       providerState === "pending" ? [] : [providerState === "separate-registry" ? 0 : 1],
     );
@@ -425,6 +463,7 @@ export async function verifyGatewayMemoryWatcherRestart(
     }
     expect(subscriptions).toHaveLength(recovery?.failure === "before-drain" ? 1 : 2);
     if (providerState === "initialized" && !recovery) {
+      await joinMemoryStartup(fixture, signal);
       await fixture.reload();
       expect(subscriptions).toHaveLength(3);
     }
@@ -455,16 +494,19 @@ export async function verifyGatewayMemoryWatcherRestart(
     });
     expect(managers.at(-1)!.status().chunks).toBeGreaterThan(0);
     expect(embeddings).toEqual([generation]);
+  } catch (error) {
+    failures.push(error);
   } finally {
     releaseStartup.resolve();
     await Promise.allSettled([reloading]);
-    await memory?.closeAllMemorySearchManagers?.();
-    if (independent) {
-      await disposePluginRegistryInstances(independent.registry);
-    }
-    vi.restoreAllMocks();
-    releaseWorkspace();
-    await state.cleanup();
+    await finishMemoryFixture(
+      failures,
+      () => memory?.closeAllMemorySearchManagers?.(),
+      () => independent && disposePluginRegistryInstances(independent.registry),
+      () => vi.restoreAllMocks(),
+      releaseWorkspace,
+      () => state.cleanup(),
+    );
   }
 }
 

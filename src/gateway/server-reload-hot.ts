@@ -92,6 +92,9 @@ export function createGatewayReloadHandlers(
     let nextConfig = preparedConfig;
     publication?.assertInvokerOwned?.();
     assertIrreversibleReloadPlanHasRecoveryOwner(plan, restartRecoveryAvailable);
+    if (plan.restartServices?.size) {
+      params.assertPluginServiceReloadAllowed?.(plan.restartServices);
+    }
     const isCurrent = () => !isRestartRetryStopped() && (publication?.isCurrent?.() ?? true);
     const state = params.getState();
     const nextState = { ...state };
