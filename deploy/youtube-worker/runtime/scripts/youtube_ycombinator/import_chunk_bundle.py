@@ -249,6 +249,26 @@ def validate_archive(folder: Path, video_id: str) -> dict[str, Any]:
     return manifest
 
 
+def archive_contents_match(source: Path, destination: Path) -> bool:
+    pending = [(source, destination)]
+    while pending:
+        left, right = pending.pop()
+        if left.is_symlink() or right.is_symlink():
+            return False
+        if left.is_dir() and right.is_dir():
+            names = {child.name for child in left.iterdir()}
+            if names != {child.name for child in right.iterdir()}:
+                return False
+            pending.extend((left / name, right / name) for name in names)
+        elif not (
+            left.is_file() and right.is_file()
+            and left.stat().st_size == right.stat().st_size
+            and sha256_file(left) == sha256_file(right)
+        ):
+            return False
+    return True
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--bundle", required=True)
@@ -398,6 +418,23 @@ def main() -> int:
             or prior_transaction.get("bundle_sha256") != actual_sha
         ):
             raise ValueError("existing import transaction does not match this chunk bundle")
+        recorded_moves = list((prior_transaction or {}).get("moved_video_ids") or [])
+        if prior_transaction is not None and prior_transaction.get("phase") != "committed":
+            for video_id in recorded_moves:
+                if video_id in reused and not archive_contents_match(source_archive / video_id, archive_root / video_id):
+                    raise ValueError("recorded archive move differs from the validated bundle")
+        if prior_transaction is not None and "pending_move_video_id" in prior_transaction:
+            pending = prior_transaction["pending_move_video_id"]
+            if (prior_transaction.get("phase") not in {"prepared", "moving"}
+                or prior_transaction.get("planned_video_ids") != archived_video_ids
+                or pending not in archived_video_ids or pending in recorded_moves):
+                raise ValueError("invalid pending archive move")
+            if pending in reused:
+                if not archive_contents_match(source_archive / pending, archive_root / pending):
+                    raise ValueError("pending archive move differs from the validated bundle")
+                fsync_directory(archive_root)
+                recorded_moves.append(pending)
+        remaining = [video_id for video_id in archived_video_ids if video_id not in reused]
         if prior_transaction is not None and prior_transaction.get("phase") == "committed":
             evidence_path = project_root / "imports" / f"chunk-{args.chunk_id}.json"
             evidence = json.loads(evidence_path.read_text()) if evidence_path.is_file() else {}
@@ -428,25 +465,31 @@ def main() -> int:
             "phase": "prepared",
             "updated_at": now(),
             "planned_video_ids": archived_video_ids,
-            "moved_video_ids": list((prior_transaction or {}).get("moved_video_ids") or []),
+            "moved_video_ids": sorted(set(recorded_moves) & set(reused)),
             "same_filesystem": True,
         }
+        if remaining:
+            transaction["pending_move_video_id"] = remaining[0]
         atomic_json(transaction_path, transaction)
 
         imported = []
         moved_this_run: list[str] = []
         try:
-            for video_id in archived_video_ids:
+            for index, video_id in enumerate(remaining):
                 source = source_archive / video_id
                 destination = archive_root / video_id
-                if destination.exists():
-                    continue
+                if os.path.lexists(destination):
+                    raise ValueError(f"{video_id}: destination appeared after import planning")
                 if source.stat().st_dev != archive_root.stat().st_dev:
                     raise ValueError(f"{video_id}: staging crossed the archive filesystem boundary")
+                moved_this_run.append(video_id)
                 os.rename(source, destination)
                 fsync_directory(archive_root)
                 imported.append(video_id)
-                moved_this_run.append(video_id)
+                if index + 1 < len(remaining):
+                    transaction["pending_move_video_id"] = remaining[index + 1]
+                else:
+                    transaction.pop("pending_move_video_id")
                 transaction["phase"] = "moving"
                 transaction["updated_at"] = now()
                 transaction["moved_video_ids"] = sorted(
@@ -462,6 +505,7 @@ def main() -> int:
                     os.rename(destination, source)
                     fsync_directory(archive_root)
                     rolled_back.append(video_id)
+            transaction.pop("pending_move_video_id", None)
             transaction.update({
                 "phase": "failed_rolled_back",
                 "updated_at": now(),

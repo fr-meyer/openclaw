@@ -64,6 +64,112 @@ class ImportReplayTests(unittest.TestCase):
         self.assertTrue(receipt["validated"])
         self.assertEqual(set(receipt["video_ids"]), set(IDS))
 
+    def test_archive_sync_failure_rolls_back_the_just_moved_archive(self):
+        sync = module.fsync_directory
+        def fail_once(path):
+            if path == self.archive and (self.archive / IDS[0]).is_dir():
+                raise OSError("archive publication sync failed")
+            sync(path)
+        with patch.object(module, "fsync_directory", side_effect=fail_once):
+            with self.assertRaisesRegex(OSError, "publication sync failed"):
+                self.invoke()
+        transaction = json.loads((self.project / "imports/chunk-0001.transaction.json").read_bytes())
+        self.assertEqual(transaction["phase"], "failed_rolled_back")
+        self.assertEqual(transaction["rolled_back_video_ids"], IDS[:1])
+        self.assertNotIn("pending_move_video_id", transaction)
+        self.assert_no_import()
+        self.assertEqual(self.invoke(), 0)
+
+    def test_each_move_is_announced_and_committed_without_pending_work(self):
+        journal = self.project / "imports/chunk-0001.transaction.json"
+        rename = module.os.rename
+        announced = []
+        def observe(source, destination):
+            intent = json.loads(journal.read_bytes()).get("pending_move_video_id")
+            self.assertEqual(intent, destination.name)
+            announced.append(intent)
+            return rename(source, destination)
+        with patch.object(module.os, "rename", side_effect=observe):
+            self.assertEqual(self.invoke(), 0)
+        self.assertEqual(announced, IDS)
+        self.assertNotIn("pending_move_video_id", json.loads(journal.read_bytes()))
+
+    def test_matching_unrecorded_move_is_durable_and_preexisting_archive_is_reused(self):
+        import shutil
+        for video in IDS:
+            shutil.copytree(self.bundle.parent / "bundle-source/archive" / video, self.archive / video)
+        old = self.archive / IDS[1] / "report.md"
+        old.write_text("original older archive")
+        journal = self.project / "imports/chunk-0001.transaction.json"
+        journal.write_text(json.dumps({
+            "schema": "franck.youtube-catalog-chunk-import-transaction.v1",
+            "chunk_id": "0001", "bundle_sha256": self.digest, "phase": "prepared",
+            "planned_video_ids": IDS, "pending_move_video_id": IDS[0], "moved_video_ids": [],
+        }))
+        with patch.object(module, "fsync_directory", wraps=module.fsync_directory) as sync:
+            self.assertEqual(self.invoke(), 0)
+            sync.assert_any_call(self.archive)
+        record = json.loads(journal.read_bytes())
+        self.assertEqual(record["moved_video_ids"], IDS[:1])
+        self.assertEqual(record["phase"], "committed")
+        self.assertNotIn("pending_move_video_id", record)
+        self.assertEqual(old.read_text(), "original older archive")
+
+    def test_pending_move_with_changed_bytes_or_wrong_binding_blocks_replay(self):
+        import shutil
+        folder = self.archive / IDS[0]
+        shutil.copytree(self.bundle.parent / "bundle-source/archive" / IDS[0], folder)
+        report = folder / "report.md"
+        report.write_text("mismatched archive")
+        journal = self.project / "imports/chunk-0001.transaction.json"
+        for pending in (IDS[0], "unknown", None):
+            with self.subTest(pending=pending):
+                journal.write_text(json.dumps({
+                    "schema": "franck.youtube-catalog-chunk-import-transaction.v1",
+                    "chunk_id": "0001", "bundle_sha256": self.digest, "phase": "prepared",
+                    "planned_video_ids": IDS, "pending_move_video_id": pending, "moved_video_ids": [],
+                }))
+                before = journal.read_bytes()
+                with self.assertRaisesRegex(ValueError, "pending archive move"):
+                    self.invoke()
+                self.assertEqual(journal.read_bytes(), before)
+                self.assertEqual(report.read_text(), "mismatched archive")
+                self.assertFalse((self.archive / IDS[1]).exists())
+                self.assertFalse((self.project / "imports/chunk-0001.json").exists())
+
+    def test_interruption_after_rename_before_next_instruction_rolls_back(self):
+        rename = module.os.rename
+        def stop_after_publish(source, destination):
+            rename(source, destination)
+            if destination.parent == self.archive:
+                raise KeyboardInterrupt()
+        with patch.object(module.os, "rename", side_effect=stop_after_publish):
+            with self.assertRaises(KeyboardInterrupt):
+                self.invoke()
+        journal = self.project / "imports/chunk-0001.transaction.json"
+        self.assertEqual(json.loads(journal.read_bytes())["rolled_back_video_ids"], IDS[:1])
+        self.assert_no_import()
+        self.assertEqual(self.invoke(), 0)
+        self.assertEqual(json.loads(journal.read_bytes())["moved_video_ids"], IDS)
+
+    def test_changed_recorded_archive_stops_uncommitted_recovery(self):
+        import shutil
+        folder = self.archive / IDS[0]
+        shutil.copytree(self.bundle.parent / "bundle-source/archive" / IDS[0], folder)
+        (folder / "report.md").write_text("mismatched archive")
+        journal = self.project / "imports/chunk-0001.transaction.json"
+        journal.write_text(json.dumps({
+            "schema": "franck.youtube-catalog-chunk-import-transaction.v1",
+            "chunk_id": "0001", "bundle_sha256": self.digest, "phase": "moving",
+            "planned_video_ids": IDS, "pending_move_video_id": IDS[1], "moved_video_ids": IDS[:1],
+        }))
+        before = journal.read_bytes()
+        with self.assertRaisesRegex(ValueError, "recorded archive move"):
+            self.invoke()
+        self.assertEqual(journal.read_bytes(), before)
+        self.assertEqual((folder / "report.md").read_text(), "mismatched archive")
+        self.assertFalse((self.archive / IDS[1]).exists())
+
     def test_wrong_bundle_digest_does_not_touch_archive(self):
         self.digest = "0" * 64
         with self.assertRaises(SystemExit): self.invoke()

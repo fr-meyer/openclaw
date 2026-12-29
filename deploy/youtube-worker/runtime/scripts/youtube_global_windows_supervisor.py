@@ -140,23 +140,32 @@ def completed_canary_evidence() -> list[dict[str, Any]]:
         manifest = read_json(root / "manifest.json", {}) or {}
         summary = manifest.get("remote_summary") if isinstance(manifest.get("remote_summary"), dict) else {}
         chunk = read_json(POOL_ROOT / "chunks" / f"{canary_id}.json", {}) or {}
-        finalization = read_json(root / "finalization.json", {}) or {}
-        import_evidence = read_json(root / "imports" / "chunk-0001.json", {}) or {}
-        bundle_sha = (
-            manifest.get("bundle_sha256")
-            or import_evidence.get("bundle_sha256")
-            or finalization.get("bundle_sha256")
-        )
+        ids = manifest.get("video_ids")
+        lease_id = manifest.get("lease_id")
+        try:
+            finalization = WC._read_import_record(root / "finalization.json") or {}
+            bundle_sha = manifest.get("bundle_sha256") or finalization.get("bundle_sha256")
+            if (not isinstance(ids, list) or not 1 <= len(ids) <= WC.MAX_CANARY_ITEMS
+                or any(not isinstance(video, str) or not VIDEO_ID.fullmatch(video) for video in ids)
+                or len(ids) != len(set(ids))
+                or manifest.get("expected_item_count", len(ids)) != len(ids)
+                or not isinstance(lease_id, str) or not lease_id
+                or not isinstance(bundle_sha, str) or not re.fullmatch(r"[0-9a-f]{64}", bundle_sha)):
+                raise GP.PoolError(f"Windows canary identity is invalid: {canary_id}")
+            WC.LC.validate_journal(finalization, canary_id, lease_id, bundle_sha, set(ids))
+            receipt = WC._committed_import_receipt(root, bundle_sha, ids, finalization_replay=True)
+        except (WC.GP.PoolError, OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
+            raise GP.PoolError(f"Windows canary import evidence is invalid: {canary_id}") from exc
         if (
             manifest.get("canary_id") != canary_id
             or manifest.get("run_kind") != "windows_canary"
             or manifest.get("state") != "completed"
-            or int(manifest.get("archived_count") or 0) != expected_counts[canary_id]
-            or int(manifest.get("incomplete_count") or 0) != 0
+            or type(manifest.get("archived_count")) is not int
+            or manifest["archived_count"] != expected_counts[canary_id]
+            or type(manifest.get("incomplete_count")) is not int or manifest["incomplete_count"] != 0
             or manifest.get("cookies_used") is not False
             or int(manifest.get("media_files") or 0) != 0
             or (manifest.get("node") or {}).get("node_id") != NODE_ID
-            or not bundle_sha
             or manifest.get("worker_alive") is not False
             or summary.get("worker_alive") is not False
             or str(manifest.get("remote_state") or "") not in {"complete", "complete_with_blocked"}
@@ -165,9 +174,13 @@ def completed_canary_evidence() -> list[dict[str, Any]]:
             or chunk.get("worker_alive") is not False
             or str(chunk.get("remote_state") or "") not in {"complete", "complete_with_blocked"}
             or finalization.get("state") != "committed"
-            or finalization.get("bundle_sha256") != bundle_sha
-            or import_evidence.get("validated") is not True
-            or import_evidence.get("bundle_sha256") != bundle_sha
+            or finalization["target_lease"]["state"] != "completed"
+            or receipt is None or receipt.get("incomplete_items")
+            or not isinstance(receipt.get("video_ids"), list)
+            or len(receipt["video_ids"]) != expected_counts[canary_id]
+            or set(receipt["video_ids"]) != {
+                video for video, row in finalization["target_items"].items() if row.get("status") == "archived"
+            }
         ):
             raise GP.PoolError(f"Windows canary evidence is incomplete: {canary_id}")
         evidence.append({
