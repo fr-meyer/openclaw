@@ -26,6 +26,16 @@ function run(file: string, args: string[], env: NodeJS.ProcessEnv, cwd?: string)
   execFileSync(file, args, { cwd, env: { PATH: process.env.PATH, ...env }, stdio: "pipe" });
 }
 
+function offlineCommands(stage: string) {
+  return Array.from(stage.matchAll(/^RUN (.+)$/gm), ([, command]) => {
+    assert(
+      command && command.startsWith("--network=none "),
+      "Fixture commands must explicitly be offline",
+    );
+    return command.slice("--network=none ".length);
+  });
+}
+
 function expectInOrder(text: string, ...fragments: string[]) {
   let previous = -1;
   for (const fragment of fragments) {
@@ -92,8 +102,7 @@ describe("Dockerfile", () => {
       assert(workspaceBody && dependencyBody, "Docker dependency input stages are missing");
       const fixture = tempDirs.make("openclaw-docker-workspace-manifests-");
       const workspaceRoot = await stageManifests(workspaceBody, fixture, "workspace-deps");
-      const extraction = [...workspaceBody.matchAll(/^RUN (.+)$/gm)]
-        .map(([, command]) => command)
+      const extraction = offlineCommands(workspaceBody)
         .join("\n")
         .replace(/\/(tmp|out)(?=\/|["\s]|$)/g, `${workspaceRoot}/$1`);
       expect(extraction).not.toBe("");
@@ -137,7 +146,7 @@ describe("Dockerfile", () => {
       const dockerfile = await readDockerfile("Dockerfile", true);
       const stage = dockerfile.match(/^FROM build AS runtime-build-output\n([\s\S]*?)(?=^FROM )/m);
       assert(stage?.[1], "Missing runtime build output stage");
-      const commands = Array.from(stage[1].matchAll(/^RUN (.+)$/gm), ([, command]) => command);
+      const commands = offlineCommands(stage[1]);
       const fixture = tempDirs.make("docker-runtime-plugin-tests-");
       const plugin = join(fixture, pluginRoot, "fixture");
       await mkdir(plugin, { recursive: true });
@@ -219,7 +228,7 @@ describe("Dockerfile", () => {
     const dockerfile = await readDockerfile();
     expectContains(
       dockerfile,
-      "RUN for dir in /app/${OPENCLAW_BUNDLED_PLUGIN_DIR} /app/.agent /app/.agents; do \\",
+      "RUN --network=none for dir in /app/${OPENCLAW_BUNDLED_PLUGIN_DIR} /app/.agent /app/.agents; do \\",
       'find "$dir" -type d -exec chmod 755 {} +',
       'find "$dir" -type f -exec chmod 644 {} +',
     );
@@ -248,8 +257,8 @@ describe("Dockerfile", () => {
     expectInOrder(
       runtime,
       "FROM base-runtime",
-      "RUN chmod 0755 /home/node",
-      "RUN install -d -m 0755 -o node -g node /home/node/.config",
+      "RUN --network=none chmod 0755 /home/node",
+      "RUN --network=none install -d -m 0755 -o node -g node /home/node/.config",
       "install -d -m 0700 -o node -g node \\",
       "USER node",
     );
