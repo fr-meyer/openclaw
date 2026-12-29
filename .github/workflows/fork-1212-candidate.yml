@@ -15,16 +15,16 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        suite: [gateway, workboard, coverage, integrations, types, ratchets, authority, receipts, followup, planners]
+        suite: [gateway, workboard, coverage, integrations, types, ratchets, authority, receipts, followup, planners, runtime]
     env:
-      SOURCE: "485a84ff3182ee2e6f093aa6f5afb4baf7699e6e"
-      TREE: "6875bc50b275fa5562fb92ab7df8d4134a5c96d1"
+      SOURCE: "eee53fee68336f11857e9da532e5ff665d3a82f7"
+      TREE: "da10c72a0de59dc5404244703cf96b46dc96a3c9"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           ref: ${{ env.SOURCE }}
           persist-credentials: false
-          fetch-depth: 5
+          fetch-depth: 6
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
         with:
           node-version: "24.22.1"
@@ -303,7 +303,7 @@ jobs:
         run: |
           set -euo pipefail
           base=b9f0b1c85aa3cb8198005f0806ec0a9cc8f08bef
-          test "$(git rev-parse 'HEAD~4')" = "$base"
+          test "$(git rev-parse 'HEAD~5')" = "$base"
           if ! command -v rg >/dev/null; then
             sudo apt-get -o Acquire::Retries=3 update -qq
             sudo apt-get -o Acquire::Retries=3 install --no-install-recommends -qy ripgrep
@@ -362,6 +362,27 @@ jobs:
         shell: bash
         run: |
           bash "$RUNNER_TEMP/launch.sh" tooling test/scripts/ci-scheduled-coverage.test.ts test/scripts/pr-wrapper-source-closure.test.ts
+
+      - name: Verify installed package and Gateway database workers under Node
+        if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'runtime'"
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash "$RUNNER_TEMP/launch.sh" tooling test/scripts/compose-installed-runtime.test.ts
+          bash "$RUNNER_TEMP/launch.sh" gateway-database-workers src/gateway/managed-task-continuations.test.ts src/gateway/managed-task-publisher-selection.test.ts
+      - name: Verify installed package and Gateway database workers under pinned Bun
+        if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'runtime'"
+        shell: bash
+        run: |
+          set -euo pipefail
+          dest="$(mktemp -d "$RUNNER_TEMP/bun.XXXXXXXX")"
+          /bin/bash scripts/stage-openclaw-bun.sh "$dest" linux x64
+          "$dest/bin/bun" --revision
+          export PATH="$dest/bin:$PATH" OPENCLAW_BUN_PATH="$dest/bin/bun"
+          sed 's|env -i PATH=|env -i OPENCLAW_VITEST_RUNTIME=bun OPENCLAW_BUN_PATH="$OPENCLAW_BUN_PATH" PATH=|;s|--pool=forks ||' "$RUNNER_TEMP/launch.sh" > "$RUNNER_TEMP/pinned-bun.sh"
+          grep -q 'OPENCLAW_VITEST_RUNTIME=bun' "$RUNNER_TEMP/pinned-bun.sh"
+          bash "$RUNNER_TEMP/pinned-bun.sh" tooling test/scripts/compose-installed-runtime.test.ts
+          bash "$RUNNER_TEMP/pinned-bun.sh" gateway-database-workers src/gateway/managed-task-continuations.test.ts src/gateway/managed-task-publisher-selection.test.ts
   quality:
     if: github.repository == 'fr-meyer/openclaw' && github.event.repository.id == 1309456040 && github.event.repository.private == false
     name: Linux / lint-${{ matrix.suite }}
@@ -372,14 +393,14 @@ jobs:
       matrix:
         suite: [1, 2, 3, 4, 5, 6]
     env:
-      SOURCE: "485a84ff3182ee2e6f093aa6f5afb4baf7699e6e"
-      TREE: "6875bc50b275fa5562fb92ab7df8d4134a5c96d1"
+      SOURCE: "eee53fee68336f11857e9da532e5ff665d3a82f7"
+      TREE: "da10c72a0de59dc5404244703cf96b46dc96a3c9"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           ref: ${{ env.SOURCE }}
           persist-credentials: false
-          fetch-depth: 5
+          fetch-depth: 6
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
         with:
           node-version: "24.22.1"
@@ -411,9 +432,9 @@ jobs:
           set -euo pipefail
           node scripts/prepare-protocol-validators.mjs
           git diff --exit-code -- pnpm-lock.yaml
-          test "$(git rev-parse HEAD~4)" = b9f0b1c85aa3cb8198005f0806ec0a9cc8f08bef
-          test "$(git diff --no-renames --name-only HEAD~4 HEAD | wc -l)" = 218
-          git diff --check HEAD~4 HEAD
+          test "$(git rev-parse HEAD~5)" = b9f0b1c85aa3cb8198005f0806ec0a9cc8f08bef
+          test "$(git diff --no-renames --name-only HEAD~5 HEAD | wc -l)" = 221
+          git diff --check HEAD~5 HEAD
       - name: Core lint using the five repository partitions
         if: matrix.suite != 6
         shell: bash
@@ -477,14 +498,14 @@ jobs:
       matrix:
         suite: [format]
     env:
-      SOURCE: "485a84ff3182ee2e6f093aa6f5afb4baf7699e6e"
-      TREE: "6875bc50b275fa5562fb92ab7df8d4134a5c96d1"
+      SOURCE: "eee53fee68336f11857e9da532e5ff665d3a82f7"
+      TREE: "da10c72a0de59dc5404244703cf96b46dc96a3c9"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           ref: ${{ env.SOURCE }}
           persist-credentials: false
-          fetch-depth: 5
+          fetch-depth: 6
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
         with:
           node-version: "24.22.1"
@@ -516,9 +537,9 @@ jobs:
           set -euo pipefail
           node scripts/prepare-protocol-validators.mjs
           git diff --exit-code -- pnpm-lock.yaml
-          test "$(git rev-parse HEAD~4)" = b9f0b1c85aa3cb8198005f0806ec0a9cc8f08bef
-          test "$(git diff --no-renames --name-only HEAD~4 HEAD | wc -l)" = 218
-          git diff --check HEAD~4 HEAD
+          test "$(git rev-parse HEAD~5)" = b9f0b1c85aa3cb8198005f0806ec0a9cc8f08bef
+          test "$(git diff --no-renames --name-only HEAD~5 HEAD | wc -l)" = 221
+          git diff --check HEAD~5 HEAD
       - name: Repository formatting and formatter parity
         if: matrix.suite == 'format'
         shell: bash
@@ -537,7 +558,7 @@ jobs:
     permissions:
       contents: read
     env:
-      DIAGNOSTIC_SOURCE: "485a84ff3182ee2e6f093aa6f5afb4baf7699e6e"
+      DIAGNOSTIC_SOURCE: "eee53fee68336f11857e9da532e5ff665d3a82f7"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -558,7 +579,7 @@ jobs:
           [[ "$source_sha" =~ ^[0-9a-f]{40}$ ]]
           test "$(git rev-parse HEAD)" = "$source_sha"
           tree="$(git rev-parse 'HEAD^{tree}')"
-          test "$tree" = 6875bc50b275fa5562fb92ab7df8d4134a5c96d1
+          test "$tree" = da10c72a0de59dc5404244703cf96b46dc96a3c9
           test -z "$(git status --porcelain=v1 --untracked-files=all --ignored)"
           echo '3c300b076e5882f985ffc4bc5563eeb6940a1542de51ef530c6213208a7b6864  Dockerfile' | sha256sum -c -
           echo '011eae277f98de740a9601ccc5da1230e70ab48a474763487410d815d231b25d  vendor/npm/npm-12.2.3-local-ghsa-g3hv-75wg-m249.tgz' | sha256sum -c -
@@ -722,7 +743,7 @@ jobs:
     permissions:
       contents: read
     env:
-      DIAGNOSTIC_SOURCE: "485a84ff3182ee2e6f093aa6f5afb4baf7699e6e"
+      DIAGNOSTIC_SOURCE: "eee53fee68336f11857e9da532e5ff665d3a82f7"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -743,7 +764,7 @@ jobs:
           [[ "$source_sha" =~ ^[0-9a-f]{40}$ ]]
           test "$(git rev-parse HEAD)" = "$source_sha"
           tree="$(git rev-parse 'HEAD^{tree}')"
-          test "$tree" = 6875bc50b275fa5562fb92ab7df8d4134a5c96d1
+          test "$tree" = da10c72a0de59dc5404244703cf96b46dc96a3c9
           test -z "$(git status --porcelain=v1 --untracked-files=all --ignored)"
           echo '3c300b076e5882f985ffc4bc5563eeb6940a1542de51ef530c6213208a7b6864  Dockerfile' | sha256sum -c -
           echo '011eae277f98de740a9601ccc5da1230e70ab48a474763487410d815d231b25d  vendor/npm/npm-12.2.3-local-ghsa-g3hv-75wg-m249.tgz' | sha256sum -c -

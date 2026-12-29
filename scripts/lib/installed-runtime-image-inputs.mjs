@@ -1,9 +1,9 @@
 // Only the maintained final-runtime COPY declaration syntax is supported here;
 // Docker remains the stage/graph owner. The installed adapter supplies two files
-// from its pinned tooling context and creates the omitted package qa directory.
+// from its pinned tooling context and creates the omitted qa and empty publisher directories.
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { lstatSync, readFileSync } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
 import {
@@ -32,13 +32,38 @@ export async function verifyInstalledRuntimeImageInputs({
   }
   const sourceInputs = new Set(["pnpm-lock.yaml", "docker-entrypoint.mjs"]);
   const prefix = "COPY --from=selected-runtime-assets --chown=node:node ";
-  const declarations = (await fs.readFile(path.join(nativeToolRoot, "Dockerfile"), "utf8"))
+  const dockerfile = await fs.readFile(path.join(nativeToolRoot, "Dockerfile"), "utf8");
+  const declarations = dockerfile
     .split("\n")
     .filter((line) => line.startsWith("COPY --from=selected-runtime-assets "));
   if (!declarations.length) {
     throw new Error("Missing maintained final-runtime COPY declarations");
   }
+  // Only the source build supplies the root-owned publisher. The installed
+  // stage creates an empty directory and must fail if the package supplies it.
+  const publisher = ".runtime-bootstrap/runtime-plugins";
+  const publisherCopy = `COPY --from=selected-runtime-assets /app/${publisher} ./runtime-plugins`;
+  const installed = dockerfile
+    .split("\nFROM ")
+    .find((stage) =>
+      stage.startsWith("${OPENCLAW_INSTALLED_RUNTIME_INPUT} AS installed-runtime-assets\n"),
+    );
+  if (
+    declarations.filter((line) => line === publisherCopy).length !== 1 ||
+    !installed?.split("\n").includes(`    mkdir ${publisher} && \\`)
+  ) {
+    throw new Error("Unsupported installed runtime publisher declaration");
+  }
+  if (
+    availableFiles.some((file) => file === publisher || file.startsWith(publisher + "/")) ||
+    lstatSync(path.join(appRoot, publisher), { throwIfNoEntry: false })
+  ) {
+    throw new Error("Installed runtime must not supply the publisher directory");
+  }
   for (const line of declarations) {
+    if (line === publisherCopy) {
+      continue;
+    }
     if (!line.startsWith(prefix)) {
       throw new Error("Unsupported final-runtime COPY declaration");
     }
