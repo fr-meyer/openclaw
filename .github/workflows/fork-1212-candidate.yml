@@ -7,140 +7,515 @@ permissions:
   contents: read
 
 jobs:
-  release-records:
+  layer-links:
     if: github.repository == 'fr-meyer/openclaw' && github.event.repository.id == 1309456040 && github.event.repository.private == false
-    name: Linux / Review commit and release inventory
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 100
+    permissions:
+      contents: read
     env:
-      REVIEW_HEAD: "0fcdf9cbd3045c25c84ea6b2671075428ab68ba0"
+      DIAGNOSTIC_SOURCE: "ed11413181a40bdbd60153394bf2a5634c7ae1db"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: ${{ env.REVIEW_HEAD }}
+          ref: ${{ env.DIAGNOSTIC_SOURCE }}
+          fetch-depth: 1
           persist-credentials: false
-          fetch-depth: 13
-      - name: Verify both release records and the complete product diff against main
+      - name: Check all layers and report link metadata by public file digest
         shell: bash
-        env:
-          GIT_ALLOW_PROTOCOL: file
-          GIT_CONFIG_NOSYSTEM: "1"
-          GIT_CONFIG_GLOBAL: /dev/null
-          GIT_NO_LAZY_FETCH: "1"
         run: |
           set -euo pipefail
-          python3 -IB - <<'PY'
-          """Verify the two release records against their exact Git objects. This grants no release authority."""
-          import hashlib
-          import json
-          import os
-          import re
-          import subprocess
-          import sys
-
-          assert not sys.flags.optimize
-          base = "b9f0b1c85aa3cb8198005f0806ec0a9cc8f08bef"
-          product = "ed11413181a40bdbd60153394bf2a5634c7ae1db"
-          product_tree = "93bc7cb1e831c25eb4b74c0c0e85de242d43d74f"
-          head = os.environ["REVIEW_HEAD"]
-          head_tree = "16451ac48f40aeac03fe86f0d71255e7ef317b54"
-          manifest = "scripts/fork-release/manifest.json"
-          inventory = "scripts/fork-release/patch-inventory.json"
-          assert re.fullmatch("[0-9a-f]{40}", head)
-
-          def git(*args):
-              return subprocess.check_output(["git", "--no-replace-objects", *args], timeout=90)
-
-          def obj(rev):
-              return git("rev-parse", "--verify", rev).decode().strip()
-
+          test "$GITHUB_REPOSITORY" = fr-meyer/openclaw
+          test "$GITHUB_REPOSITORY_ID" = 1309456040
+          test "$GITHUB_EVENT_NAME" = push
+          test "$GITHUB_REF" = refs/heads/verify/openclaw-1212-candidate
+          test "$RUNNER_OS" = Linux
+          test "$RUNNER_ARCH" = X64
+          source_sha="$DIAGNOSTIC_SOURCE"
+          [[ "$source_sha" =~ ^[0-9a-f]{40}$ ]]
+          test "$(git rev-parse HEAD)" = "$source_sha"
+          tree="$(git rev-parse 'HEAD^{tree}')"
+          test "$tree" = 93bc7cb1e831c25eb4b74c0c0e85de242d43d74f
+          test -z "$(git status --porcelain=v1 --untracked-files=all --ignored)"
+          echo '811e9a4f053dd6d9cc8828039d49d3b2ae76fc7099c79500c103ab513f95b6f2  Dockerfile' | sha256sum -c -
+          echo '011eae277f98de740a9601ccc5da1230e70ab48a474763487410d815d231b25d  vendor/npm/npm-12.2.3-local-ghsa-g3hv-75wg-m249.tgz' | sha256sum -c -
+          printf 'Diagnostic source %s tree %s\n' "$source_sha" "$tree"
+          tmp="$(mktemp -d "$RUNNER_TEMP/image-test.XXXXXXXX")"
+          tag="openclaw-local-diagnostic:$source_sha"
+          mkdir "$tmp/home"
+          created="$(date -u +%Y-%m-%dT%H:%M:%S.000Z)"
+          node_bin="$(command -v node)"
+          test -x "$node_bin"
+          exec env -i NODE_BINARY="$node_bin" PATH=/usr/local/bin:/usr/bin:/bin HOME="$tmp/home" TMPDIR="$tmp" bash -seu -- "$tmp" "$tag" "$source_sha" "$tree" "$created" <<'ISOLATED'
+          set -o pipefail
+          tmp=$1 tag=$2 revision=$3 tree=$4 created=$5
+          test "$(docker buildx inspect default | awk '$1 == "Driver:" {print $2}' )" = docker
+          test "$(docker info --format '{{.OSType}}')" = linux
+          df -B1 "$PWD" /var/lib
+          awk '/^(MemTotal|MemAvailable):/ {print}' /proc/meminfo
+          if docker image inspect "$tag" >/dev/null 2>&1; then exit 1; fi
+          trap 'docker image rm "$tag" >/dev/null 2>&1 || true' EXIT
+          docker buildx build --builder default --platform linux/amd64 --target openclaw-runtime \
+            --progress plain --no-cache --network default --metadata-file "$tmp/build.json" --tag "$tag" \
+            --build-arg GITHUB_ACTIONS=true --build-arg "GIT_COMMIT=$revision" \
+            --build-arg OPENCLAW_RUNTIME_ASSETS=runtime-assets --build-arg OPENCLAW_EXTENSIONS=codex,workboard,mistral \
+            --build-arg "OPENCLAW_BUILD_TIMESTAMP=$created" --build-arg OPENCLAW_DOCKER_BUILD_VERSION=2026.12.12 \
+            --label org.opencontainers.image.source=https://github.com/fr-meyer/openclaw \
+            --label "org.opencontainers.image.revision=$revision" --label org.opencontainers.image.version=2026.12.12 \
+            --label "org.opencontainers.image.created=$created" --label "io.openclaw.diagnostic.tree=$tree" \
+            --label io.openclaw.diagnostic.purpose=packaging-only .
+          python3 -IB - "$tmp" <<'ACORN_SETUP'
+          """Prepare the same Acorn parser as the public product, using only locked bytes."""
+          import base64, hashlib, io, os, tarfile, sys, subprocess, http.client
+          from pathlib import Path
+          def need(ok):
+              if not ok:
+                  raise SystemExit('Parser preparation failed')
+          root = Path(sys.argv[1]).resolve()
+          patch = Path('patches/acorn@8.19.0.patch').resolve()
+          pin = 'oJlA3XiRm7Cyk6qFD2Jn8ak9B7jSy0qy00ADO3+8dpT0LSjFihQYv4C02LFCSYJV3Q37xYwwRy5m+IpIiUzqWw=='
+          need('sha512-' + pin in Path('pnpm-lock.yaml').read_text())
+          need(hashlib.sha256(patch.read_bytes()).hexdigest() == '2abf815a7e66bb39548d0a14081a6fde06f22eb1f6b5bd5f242d4c11a66db77a')
+          conn = http.client.HTTPSConnection('registry.npmjs.org',timeout=45)
+          conn.request('GET','/acorn/-/acorn-8.19.0.tgz')
+          resp = conn.getresponse()
+          need(resp.status == 200)
+          archive = resp.read(2 << 20)
+          conn.close()
+          need(hashlib.sha512(archive).digest() == base64.b64decode(pin))
+          with tarfile.open(fileobj=io.BytesIO(archive),mode='r:gz') as stream:
+              item, = [f for f in stream if f.name == 'package/dist/acorn.js']
+              need(item.isreg() and 0 < item.size < 1 << 20)
+              raw = stream.extractfile(item).read()
+              need(len(raw) == item.size)
+          (root/'dist').mkdir(mode=0o700)
+          target = root/'dist/acorn.js'
+          with target.open('xb') as f:
+              f.write(raw)
+          subprocess.run(['git','apply','--include=dist/acorn.js',str(patch)],cwd=root,check=True)
+          need(hashlib.sha256(target.read_bytes()).hexdigest() == '31913109325741386772ce3470877ba1ecc3d0ffb95211e34cab7c9a504c8543')
+          ACORN_SETUP
+          python3 -IB - "$tmp" "$tag" "$revision" "$tree" "$created" <<'PY_INSPECT'
+          """Read only fixed regular files from a never-started local diagnostic container."""
+          import hashlib, io, json, os, re, subprocess, sys, tarfile
+          from pathlib import Path
+          def need(ok, why):
+              if not ok:
+                  raise SystemExit('Packaging check failed: ' + why)
           def sha(data):
               return hashlib.sha256(data).hexdigest()
+          def match(value, n=64):
+              return isinstance(value, str) and re.fullmatch(r'[a-f0-9]{%d}' % n, value)
+          def inspect_layout(read, image, commit, tree, created, source):
+              version='2026.12.12'
+              labels=image['Config']['Labels']
+              for name, expected in {
+                  'org.opencontainers.image.source':'https://github.com/fr-meyer/openclaw',
+                  'org.opencontainers.image.revision':commit,
+                  'org.opencontainers.image.version':version,
+                  'org.opencontainers.image.created':created,
+                  'io.openclaw.diagnostic.tree':tree,
+                  'io.openclaw.diagnostic.purpose':'packaging-only',
+              }.items():
+                  need(labels.get(name)==expected, 'label '+name)
+              need(image['Os']=='linux' and image['Architecture']=='amd64', 'platform')
+              need(type(image['Size']) is int and image['Size'] > 0 and len(image['RootFS']['Layers']) > 0, 'size and layers')
+              cfg=image['Config']
+              need(cfg['User']=='node' and cfg['WorkingDir']=='/app','runtime user and directory')
+              need(cfg['Entrypoint']==['tini','-s','--','node','/app/docker-entrypoint.mjs'],'entrypoint')
+              need(cfg['Cmd']==['node','openclaw.mjs','gateway'],'gateway default')
+              need(cfg['Healthcheck']['Test']==['CMD','node','dist/docker-healthcheck.js'],'health command')
+              def obj(f):
+                  return json.loads(read(f))
+              need(obj('package.json')['version']==version,'host version')
+              info=obj('dist/build-info.json')
+              need(info['version']==version and info['commit']==commit and info['builtAt']==created, 'build metadata')
+              for file in ['openclaw.mjs','docker-entrypoint.mjs','pnpm-lock.yaml','pnpm-workspace.yaml']:
+                  need(read(file)==source(file), 'bootstrap '+file)
+              for file in ['dist/docker-healthcheck.js','dist/control-ui/index.html','dist/config/publisher-pin-config.js',
+                           'dist/extensions/workboard/src/sqlite-store.worker.js','dist/extensions/workboard/index.js',
+                           'dist/extensions/codex/index.js']:
+                  need(len(read(file))>0,'compiled '+file)
+              ui=obj('dist/control-ui/asset-manifest.json')
+              need(ui['version']==1 and match(ui['generation']) and 0<len(ui['assets'])<=4096,'UI manifest')
+              for plugin in ['codex','workboard']:
+                  path='extensions/'+plugin+'/'
+                  pkg=obj(path+'package.json')
+                  built=obj('dist/'+path+'package.json')
+                  need(pkg['name']==built['name']=='@openclaw/'+plugin and pkg['version']==built['version']==version, plugin+' identity')
+                  need('./index.ts' in pkg['openclaw']['extensions'] and obj(path+'openclaw.plugin.json')['id']==plugin, plugin+' descriptor')
+                  if plugin=='codex':
+                      need(pkg['dependencies']['@openai/codex']=='0.177.4' and '@openai/codex-linux-x64' in pkg['openclaw']['install']['requiredPlatformPackages'],'Codex source pins')
+                  else:
+                      need('./src/sqlite-store.worker.ts' in pkg['openclaw']['build']['workerEntries'],'Workboard worker')
+              mistral='extensions/mistral/'
+              model='mistral-ocr-4-1'
+              for directory in [mistral, 'dist/'+mistral]:
+                  package_info=obj(directory+'package.json')
+                  need(package_info['name']=='@openclaw/mistral-provider' and package_info['version']==version, 'Mistral package')
+                  descriptor=obj(directory+'openclaw.plugin.json')
+                  need(descriptor['id']=='mistral' and 'mistral' in descriptor['providers'], 'Mistral plugin ID and provider')
+                  need(descriptor['mediaUnderstandingProviderMetadata']['mistral']['documentExtractionModels']['pdf']==model, 'Mistral document model')
+              need('./index.ts' in obj(mistral+'package.json')['openclaw']['extensions'],'Mistral entry')
+              entry=read('dist/'+mistral+'index.js')
+              need(len(entry)>0,'Mistral built entry')
+              publisher='runtime-plugins/'
+              package='mergeguez-pr-lifecycle'
+              src='scripts/docker/runtime-plugins/'+package
+              manifest=obj(publisher+'publisher-source.json')
+              need(manifest['schema']=='openclaw-current-publisher-image-package-v1' and manifest['sourceCommit']==commit and manifest['sourcePath']==src,'Mergeguez source')
+              need(manifest['packageName']=='@fr-meyer/openclaw-mergeguez-pr-lifecycle' and manifest['packageVersion']=='0.1.1','Mergeguez version')
+              files=['README.md','index.mjs','openclaw.plugin.json','package.json','src/controller.mjs','src/http.mjs','src/runtime-pin-transition.mjs','src/runtime.mjs']
+              need(sorted(manifest['files'])==sorted(files),'publisher inventory')
+              for f in files:
+                  need(sha(read(publisher+package+'/'+f))==sha(source(src+'/'+f))==manifest['files'][f], 'publisher '+f)
+              need(read(publisher+'verify-package.mjs')==source('scripts/docker/package-current-publisher.mjs'),'publisher verifier')
+              return dict(kind='packaging-only',sourceCommit=commit,tree=tree,localConfig=image['Id'],sizeBytes=image['Size'],
+                          mistralEntrySHA256=sha(entry),pdfModel=model,layers=len(image['RootFS']['Layers']),mergeguezFiles=len(files),version=version,started=False,releaseQualified=False)
+          def unpack(raw, path):
+              with tarfile.open(fileobj=io.BytesIO(raw), mode='r:') as archive:
+                  files=archive.getmembers()
+                  need(len(files)==1 and files[0].isreg() and files[0].name.split('/')[-1]==path.split('/')[-1], 'regular image file '+path)
+                  return archive.extractfile(files[0]).read()
+          def lexical_result(content, reader):
+              """Classify URL syntax in generated public JavaScript. No code from an inspected file runs."""
+              need(0 < len(content) <= 32 << 20, 'script size')
+              engine = dict(reader.PATTERNS)['credential_url']
+              spans = []
+              for mark in engine.finditer(content):
+                  spans.append([len(content[:end].decode().encode('utf-16-le'))//2 for end in mark.span()])
+                  need(len(spans) <= 128, 'URL syntax count')
+              need(spans, 'full-file expression')
+              parser = Path(os.environ['TMPDIR'])/'dist/acorn.js'
+              need(sha(parser.read_bytes()) == '31913109325741386772ce3470877ba1ecc3d0ffb95211e34cab7c9a504c8543','parser pin')
+              request = json.dumps(dict(source=content.decode(), spans=spans), ensure_ascii=False).encode()
+              command = [os.environ['NODE_BINARY'], '-e', '// node -e <this file\'s text> <absolute path to the independently verified Acorn library>\n// This is a lexical diagnostic only. It makes no decision about runtime behavior or release.\n(() => {\n  \'use strict\'\n  const counts = n => ({dynamic: 0, crossProperty: 0, comment: 0, help: 0, literal: 0, unresolved: n})\n  let total = 0\n  const check = ok => { if (!ok) throw new Error() }\n  const emit = out => process.stdout.write(JSON.stringify(out) + \'\\n\')\n  function input() {\n    const fs = require(\'node:fs\'), decoder = new TextDecoder(\'utf-8\', {fatal:true, ignoreBOM:true})\n    const block = Buffer.allocUnsafe(65536), text = []\n    let bytes = 0, n\n    while ((n=fs.readSync(0,block,0,block.length,null)) !== 0) {\n      bytes += n\n      check(bytes <= 128*1024*1024)\n      text.push(decoder.decode(block.subarray(0,n),{stream:true}))\n    }\n    text.push(decoder.decode())\n    const req = JSON.parse(text.join(\'\'))\n    check(req && Array.isArray(req.spans) && req.spans.length <= 4096)\n    total = req.spans.length\n    check(Object.keys(req).sort().join(\',\') === \'source,spans\' && typeof req.source === \'string\')\n    return req\n  }\n  function validate(source,spans) {\n    check(Buffer.byteLength(source) <= 32*1024*1024 && !/[\\uD800-\\uDFFF]/u.test(source))\n    // Apply byte limits and ASCII whitespace semantics exactly as in the bytes detector.\n    const bytes = Buffer.from(source,\'utf8\').toString(\'latin1\')\n    const detector = /https?:\\/\\/[^\\x09-\\x0d\\x20\\/:@?#"\']{1,100}:[^\\x09-\\x0d\\x20\\/@?#"\']{1,150}@/g\n    let pos = 0, octets = 0\n    for (const span of spans) {\n      check(Array.isArray(span) && span.length === 2)\n      const [a,b] = span\n      check(Number.isSafeInteger(a) && Number.isSafeInteger(b) && pos<=a && a<b && b<=source.length)\n      const hit = detector.exec(bytes)\n      octets += Buffer.byteLength(source.slice(pos,a))\n      check(hit && hit.index === octets)\n      octets += Buffer.byteLength(source.slice(a,b))\n      check(detector.lastIndex === octets)\n      pos = b\n    }\n    check(!detector.test(bytes))\n  }\n  // Accept only simple references and direct one-argument URI encoding. No string\n  // arguments, fallbacks, tagged templates, computed lookups or general calls.\n  function reference(node) {\n    if (node.type===\'CallExpression\' && node.callee.type===\'Identifier\' &&\n        [\'encodeURI\',\'encodeURIComponent\'].includes(node.callee.name) && node.arguments.length===1)\n      node=node.arguments[0]\n    while (node.type===\'MemberExpression\' && !node.computed && node.property.type===\'Identifier\') node=node.object\n    return node.type===\'Identifier\' && ![\'undefined\',\'NaN\',\'Infinity\'].includes(node.name)\n  }\n  function lower(list,index,key) {\n    let lo=0, hi=list.length\n    while (lo<hi) {\n      const mid=(lo+hi)>>>1\n      if (key(list[mid])<index) lo=mid+1\n      else hi=mid\n    }\n    return lo\n  }\n  function dynamic(node,body,colon,b) {\n    const q=node.quasis, i=lower(q,body,x=>x.end)\n    return q[i]?.end===body && q[i+1]?.start===colon && q[i+1].end===colon+1 &&\n      q[i+2]?.start===b-1 && reference(node.expressions[i]) && reference(node.expressions[i+1])\n  }\n  function rawPart(template,a,b) {\n    const q=template.quasis\n    const piece=q[lower(q,b,x=>x.end)]\n    return piece && piece.start<=a && b<=piece.end\n  }\n  function separated(source,node,a,body,colon,b) {\n    const props=node.properties, i=lower(props,a+1,x=>x.end)\n    const left=props[i], right=props[i+1]\n    return [left,right].every(p=>p?.type===\'Property\' && p.kind===\'init\' && !p.computed && !p.method &&\n      !p.shorthand && p.value.type===\'TemplateLiteral\') &&\n      right.key.end===colon && right.value.start===colon+1 &&\n      left.value.end+1===right.key.start && source[left.value.end]===\',\' &&\n      rawPart(left.value,a,body) && rawPart(right.value,b-1,b)\n  }\n  // A help label describes syntax only. Never derive authorization from these counts.\n  const marker=\'__SAFE_ROLE_MARKER__\'\n  function plainArgument(node) {\n    if (node.type===\'Literal\')\n      return typeof node.value===\'string\' && node.raw.length===node.value.length+2\n    if (node.type!==\'TemplateLiteral\' || node.expressions.length!==0 || node.quasis.length!==1) return false\n    const part=node.quasis[0].value\n    return part.raw===part.cooked && !/[\\\\\\x60\\r\\n]/.test(part.raw)\n  }\n  function helpDescription(source,call,a,b) {\n    const method=call.callee\n    if (call.optional || method.type!==\'MemberExpression\' || method.computed || method.optional ||\n        method.property.type!==\'Identifier\' || method.property.name!==\'option\' || call.arguments.length!==2)\n      return null\n    const [flag,desc]=call.arguments\n    if (!plainArgument(flag) || !plainArgument(desc) ||\n        !/^--proxy-server <[A-Za-z-]+>$/.test(source.slice(flag.start+1,flag.end-1)) ||\n        desc.start>=a || b>=desc.end ||\n        !/^\\.option\\([\\x09-\\x0d\\x20]*$/.test(source.slice(method.object.end,flag.start)) ||\n        !/^[\\x09-\\x0d\\x20]*,[\\x09-\\x0d\\x20]*$/.test(source.slice(flag.end,desc.start)) ||\n        !/^[\\x09-\\x0d\\x20]*\\)$/.test(source.slice(desc.end,call.end))) return null\n    // Only compare non-match text. The two bounds keep the anchored grammar small.\n    if (a-desc.start>209 || desc.end-b>384) return null\n    const safe=source.slice(desc.start+1,a)+marker+source.slice(b,desc.end-1)\n    if (!/^[\\x20-\\x7e]+$/.test(safe) || /[\\x60\\\\\']|\\x24\\{/.test(safe) ||\n        !/^[^\'\\\\\\r\\n]{0,125}\\bexample\\b[^\'\\\\\\r\\n]{0,75}"__SAFE_ROLE_MARKER__[a-zA-Z0-9.-]+(?::[0-9]+)?\\/?"[^\'\\\\\\r\\n]{0,95}$/.test(safe))\n      return null\n    return safe\n  }\n  function classify(acorn,source,spans) {\n    const roles = Array(total).fill(null)\n    function contained(lo,hi,callback) {\n      for (let i=lower(spans,lo,x=>x[0]);i<total && spans[i][1]<=hi;i++) callback(i,...spans[i])\n    }\n    function mark(i,label) {\n      roles[i]=roles[i]===null || roles[i]===label ? label : \'unresolved\'\n    }\n    function parse(sourceType) {\n      roles.fill(null)\n      return acorn.parse(source,{ecmaVersion:\'latest\',sourceType,allowHashBang:true,\n        onComment(_block,_ignored,lo,hi){contained(lo,hi,i=>mark(i,\'comment\'))}})\n    }\n    let ast\n    try { ast=parse(\'module\') }\n    catch (err) { if (!(err instanceof SyntaxError)) throw err; ast=parse(\'script\') }\n    const checkHelp=total===2 && !source.includes(marker)\n    const candidates=[]\n    const stack = [[ast,null]]\n    while (stack.length) {\n      const [node,parent]=stack.pop()\n      if (checkHelp && node.type===\'CallExpression\' && node.arguments.length===2)\n        contained(node.arguments[1].start,node.arguments[1].end,(i,a,b)=>{\n          const safe=helpDescription(source,node,a,b)\n          if (safe!==null) candidates.push({i,call:node.start,end:node.end,safe})\n        })\n      if (node.type===\'Literal\' && typeof node.value===\'string\' || node.type===\'TemplateElement\')\n        contained(node.start,node.end,i=>mark(i,\'literal\'))\n      if (node.type===\'ObjectExpression\' || (node.type===\'TemplateLiteral\' && parent?.type!==\'TaggedTemplateExpression\')) {\n        contained(node.start,node.end,(i,a,b)=>{\n          const body=a+(source.startsWith(\'https:\',a)?8:7), colon=source.indexOf(\':\',body)\n          if (node.type===\'ObjectExpression\') {\n            if (separated(source,node,a,body,colon,b)) mark(i,\'crossProperty\')\n          } else if (dynamic(node,body,colon,b)) mark(i,\'dynamic\')\n        })\n      }\n      const push=child=>{\n        if (!child || typeof child.type!==\'string\') return\n        const i=lower(spans,child.start,x=>x[0])\n        if (i<total && spans[i][1]<=child.end) stack.push([child,node])\n      }\n      for (const child of Object.values(node)) {\n        if (Array.isArray(child)) child.forEach(push)\n        else push(child)\n      }\n    }\n    if (candidates.length===2 && roles.every(role=>role===\'literal\')) {\n      const [x,y]=candidates\n      if (x.i!==y.i && (x.call!==y.call || x.end!==y.end) && x.safe===y.safe) roles.fill(\'help\')\n    }\n    const out=counts(0)\n    for (const role of roles) out[role||\'unresolved\']++\n    return out\n  }\n  try {\n    const {source,spans}=input()\n    validate(source,spans)\n    check(process.argv.length===2 && require(\'node:path\').isAbsolute(process.argv[1]))\n    const acorn=require(process.argv[1])\n    check(typeof acorn.parse===\'function\')\n    emit(classify(acorn,source,spans))\n  } catch {\n    process.exitCode=1\n    emit(counts(total))\n  }\n})()\n', str(parser)]
+              run = subprocess.run(command, input=request, cwd=parser.parent, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=60)
+              need(run.returncode == 0 and 0 < len(run.stdout) < 256, 'syntax analysis')
+              result = json.loads(run.stdout)
+              fields = ['dynamic','crossProperty','comment','help','literal','unresolved']
+              need(sorted(result) == sorted(fields) and all(type(result[k]) is int and result[k] >= 0 for k in fields)
+                   and sum(result.values()) == len(spans), 'syntax categories')
+              return [result[k] for k in fields]
 
-          def files(rev):
-              return {name.decode(): spec.split()[2].decode()
-                      for row in git("ls-tree", "-r", "-z", rev).split(b"\0")[:-1]
-                      for spec, name in [row.split(b"\t", 1)]}
+          absent = {'app/node_modules/.pnpm/@postalsys+vmc@1.1.5/node_modules/@postalsys/vmc/test/fixtures/postal_vmc.key': 1704, '0e86ee16ad888e7cfe44f8becd4d83558dcb72280fcdd97654f253fc1fbe3bba': 1704, 'app/node_modules/.pnpm/bottleneck@2.19.5/node_modules/bottleneck/.env': 37, '9a71de52ef575866ca37dce0fe306c2571ed84f780ae2e8a263a6135fc42ac74': 37}
+          def clean_name(name):
+              bits = name.split('/')
+              need(not name.startswith('/') and '..' not in bits and '\x00' not in name, 'safe archive item')
+              return '/'.join(p for p in bits if p not in ('','.'))
+          def no_fixture(item):
+              need(clean_name(item.name) not in absent,'fixture path retained')
+              if item.islnk():
+                  need(clean_name(item.linkname) not in absent,'hard link to fixture')
+              if item.isreg() and item.size in absent.values():
+                  return True
+              return False
+          def check_layer_file(buf):
+              import gzip
+              buf.seek(0)
+              gz = buf.read(2) == b'\x1f\x8b'
+              buf.seek(0)
+              stream = gzip.GzipFile(fileobj=buf) if gz else buf
+              class LayerReader:
+                  total = 0
+                  def __init__(self):
+                      self.digest = hashlib.sha256()
+                  def read(self,n):
+                      b = stream.read(n)
+                      self.total += len(b)
+                      need(self.total <= 12<<30,'layer budget')
+                      self.digest.update(b)
+                      return b
+              reader = LayerReader()
+              with tarfile.open(fileobj=reader,mode='r|',bufsize=1<<20) as archive:
+                  for n,item in enumerate(archive):
+                      need(n < 650000 and 0 <= item.size <= 1<<30 and not item.sparse,'layer item')
+                      if no_fixture(item):
+                          with archive.extractfile(item) as file:
+                              b = file.read(item.size+1)
+                              need(len(b)==item.size and sha(b) not in absent,'fixture bytes retained')
+              while reader.read(1<<20):
+                  pass
+              return 'sha256:'+reader.digest.hexdigest(),reader.total
+          def inspect_save(stream, image, work, scanner):
+              import tempfile
+              layers, archives = {}, {}
+              manifest = None
+              stored = {}
+              total = expanded = 0
+              with tarfile.open(fileobj=stream,mode='r|',bufsize=1<<20) as arc:
+                  for k,item in enumerate(arc):
+                      need(k < 4096 and item.size<=10<<30 and not item.sparse,'save element')
+                      if item.isdir():
+                          continue
+                      name = clean_name(item.name)
+                      need(item.isreg() and name not in stored,'save path')
+                      total += item.size
+                      need(total <= 14<<30,'save size')
+                      with arc.extractfile(item) as src, tempfile.TemporaryFile(dir=work) as buf:
+                          h = hashlib.sha256()
+                          while True:
+                              b = src.read(1<<20)
+                              if not b:
+                                  break
+                              h.update(b)
+                              buf.write(b)
+                          need(buf.tell()==item.size,'save extent')
+                          stored[name] = 'sha256:'+h.hexdigest()
+                          buf.seek(0)
+                          if name == 'manifest.json':
+                              need(item.size < 2<<20,'save manifest')
+                              manifest, = json.load(buf)
+                          elif tarfile.is_tarfile(buf):
+                              archives[name]=examine(buf,stored[name],scanner)
+                              layers[name],num = check_layer_file(buf)
+                              expanded += num
+                              need(expanded <= 20<<30,'expanded size')
+              need(isinstance(manifest,dict) and stored[clean_name(manifest['Config'])]==image['Id'],'saved config')
+              order = [clean_name(path) for path in manifest['Layers']]
+              need(set(order)==set(layers) and order and [layers[s] for s in order]==image['RootFS']['Layers'],'complete layer coverage')
+              print('PUBLIC-ORDER',len(order),len(archives),len(set(stored[s] for s in order)),flush=True)
+              try:
+                  for key in order:
+                      scanner.scan_layer(archives[key])
+              finally:
+                  for digest in set(stored[k] for k in order):
+                      (scanner.directory/'blobs'/'sha256'/digest[7:]).unlink()
+              return len(order)
 
-          def read(name, expected):
-              data = git("cat-file", "blob", head + ":" + name)
-              assert sha(data) == expected
-              return json.loads(data)
+          # Compare original image member evidence. No qualifications, scanned excerpts, overlays or release operations.
+          def inputs_for_layers(rows, names, work, revision):
+              import hosted_privacy as reader
+              need(Path(reader.__file__).resolve()==Path.cwd().resolve()/'scripts/fork-release/hosted_privacy.py','local scanner')
+              directory = Path(work)/'scan'
+              (directory/'blobs/sha256').mkdir(parents=True)
+              need(len(rows)==len(names)==50 and sum(len(r[3]) for r in rows)==51,'baseline length')
+              index = sha(json.dumps(rows,separators=(',',':')).encode())
+              need(index=='b883b9f36c99d095df9187651a2d79b8dca0ecb94da00b7504cc8206e614f418','public baseline drift')
+              entries=[]
+              for i,(loc,dig,size,rules) in enumerate(rows,1):
+                  filename=names[loc]
+                  need(sha(filename.encode())==loc,'path binding')
+                  if i in (20,34,35,49):
+                      need(re.fullmatch(r'app/dist/(?:[a-zA-Z0-9_+.-]{1,100}/){0,8}[a-zA-Z0-9_+.-]{1,185}\.[cm]?js',filename)
+                           and '..' not in filename and rules==['credential_url'],'expected generated bundle')
+                      print('PUBLIC-BUNDLE',i,filename,flush=True)
+                  entries.append(dict(id='report-'+str(i),path=filename,memberSha256=dig,memberBytes=size,rules=rules,
+                      evidence=dict(reference='https://github.com/fr-meyer/openclaw/actions/runs/52746750436/job/163253281514',sha256=index)))
+              plan=directory/'reference.json'
+              plan.write_text(json.dumps(dict(schema='openclaw.public-member-comparisons.v1',sourceSha=revision,entries=entries)))
+              positions={names[k]:i for i,(k,d,z,r) in enumerate(rows,1)}
+              parents=set()
+              for x in positions:
+                  v=x.split('/')
+                  parents.update('/'.join(v[:n]) for n in range(1,len(v)))
+              class LayerCheck(reader.Inspector):
+                  relations=0
+                  def begin_public_comparisons(self,name,member):
+                      result=super().begin_public_comparisons(name,member)
+                      if name in parents:
+                          need(member.isdir(),'parent type')
+                      if name in positions:
+                          need(member.type in (tarfile.REGTYPE,tarfile.AREGTYPE) and not member.linkname and not member.sparse and
+                               set(member.pax_headers)<={'path','mtime','atime','ctime','size','uid','gid','uname','gname'},'regular member type')
+                      if member.issym() or member.islnk():
+                          target=self.safe_name(member.linkname,link=True,parent=name.rpartition('/')[0] if member.issym() else '')
+                          if target in positions:
+                              self.relations+=1
+                              need(self.relations<=128,'relation bound')
+                              exact=(name=='usr/lib/x86_64-linux-gnu/libgnutls.so.30' and member.issym() and
+                                  member.linkname=='libgnutls.so.30.40.3' and member.size==member.uid==member.gid==0 and member.mode==0o777)
+                              print('PUBLIC-RELATION',positions[target],sha(name.encode()),sha(member.linkname.encode()),
+                                    int(member.issym()),int(exact),len(member.pax_headers),flush=True)
+                      parent,_,leaf=name.rpartition('/')
+                      if leaf.startswith('.wh.'):
+                          prefix=parent+'/' if parent else ''
+                          if leaf=='.wh..wh..opq':
+                              need(not any(p.startswith(prefix) for p in positions),'opaque parent')
+                          else:
+                              need(prefix+leaf[4:] not in positions and prefix+leaf[4:] not in parents,'removed parent')
+                      return result
+              inspector=LayerCheck(directory,None,revision,None,reader.Limits())
+              inspector.load_public_comparisons(plan)
+              return inspector
+          def examine(buf,digest,scanner):
+              import hosted_privacy as reader
+              buf.seek(0)
+              media=reader.GZIP if buf.read(2)==b'\x1f\x8b' else reader.TAR
+              buf.seek(0)
+              dest=scanner.directory/'blobs'/'sha256'/digest[7:]
+              if not dest.exists():
+                  with dest.open('xb') as tmp:
+                      while True:
+                          part=buf.read(1<<20)
+                          if not part:
+                              break
+                          tmp.write(part)
+              need(buf.seek(0,2)==dest.stat().st_size,'archive size')
+              return dict(mediaType=media,digest=digest,size=buf.tell())
+          def layer_results(inspector,rows,n):
+              expected=sorted((r[0],rule) for r in rows for rule in r[3])
+              seen=sorted((r['locationSha256'],r['rule']) for r in inspector.location_index)
+              checks=inspector.public_comparisons['records']
+              print('PUBLIC-COUNTS',inspector.counts['layers'],inspector.counts['members'],len(expected),len(seen),
+                    len(set(expected)-set(seen)),len(set(seen)-set(expected)),inspector.finding_total,
+                    inspector.finding_unit_counts['archive_member'],len(checks),int(inspector.location_index_truncated),
+                    len(inspector.qualified_public_fixtures),flush=True)
+              for i,r in enumerate(checks,1):
+                  if r['observedMembers']!=1 or r['matchedMembers']!=1 or r['mismatchedMembers']:
+                      print('PUBLIC-COUNTER',i,r['observedMembers'],r['matchedMembers'],r['mismatchedMembers'],flush=True)
+              need(inspector.counts['layers']==n and not inspector.location_index_truncated and seen==expected and
+                   inspector.finding_total==len(seen)==inspector.finding_unit_counts['archive_member'] and
+                   not inspector.qualify_public_members and not inspector.qualified_public_fixtures and
+                   len(checks)==len(rows) and all(s['status']=='matched' and s['observedMembers']==s['matchedMembers']==1 and
+                   s['mismatchedMembers']==0 for s in checks),'layer identity and count')
+              print('PUBLIC-RELATIONS',inspector.relations,0,flush=True)
+              print('PUBLIC-LAYERS',n,inspector.counts['members'],len(checks),len(seen))
+          def inspect_trial(tag,image,work,revision,rows,names,read):
+              for prefix, package, version in [('node_modules/.pnpm/@postalsys+vmc@1.1.5/node_modules/@postalsys/vmc', '@postalsys/vmc', '1.1.5'), ('node_modules/.pnpm/bottleneck@2.19.5/node_modules/bottleneck', 'bottleneck', '2.19.5')]:
+                  meta = json.loads(read(prefix+'/package.json'))
+                  need((meta['name'],meta['version'])==(package,version),'runtime dependency retained')
+              inspector=inputs_for_layers(rows,names,work,revision)
+              with subprocess.Popen(['docker','image','save',tag],stdout=subprocess.PIPE,stderr=subprocess.DEVNULL) as proc:
+                  try:
+                      n=inspect_save(proc.stdout,image,work,inspector)
+                      while proc.stdout.read(1<<20):
+                          pass
+                      need(proc.wait(timeout=90)==0,'image save')
+                  finally:
+                      if proc.poll() is None:
+                          proc.kill()
+              layer_results(inspector,rows,n)
 
-          assert obj("HEAD") == head and obj("HEAD^{tree}") == head_tree
-          assert git("show", "-s", "--format=%P", head).decode().strip() == product
-          assert obj("HEAD~12") == base and obj(product+"^{tree}") == product_tree
-          assert git("diff", "--name-status", "--no-renames", product, head).decode().splitlines() == [
-              "M\t" + manifest, "M\t" + inventory]
-          assert git("diff", "--no-ext-diff", base, head, "--", ".github") == b""
-          assert len(git("diff", "--name-only", "--no-renames", base, head).splitlines()) == 225
-          meta = "b3da5fdd79f319a3e9c74e1601ce8ce4daa246f6c7d23fcb790445f8d260921d"
-          m = read(manifest, meta)
-          i = read(inventory, "2b65edb11918694ff21f5c0800a151a62bc26f45b54a58880de953c5d12490da")
-          assert m["repository"] == i["repository"] == "fr-meyer/openclaw"
-          assert i["candidate"] == m["candidate"] == "v2026.12.12-pr84-ed11413181a4"
-          assert i["manifestSha256"] == meta and m["productionEligible"] is True
-          assert m["image"] == {"architecture":"amd64","extensions":"codex,workboard,mistral"}
-          assert m["review"] == dict(prNumber=84, baseSha=base,
-              changedDiffSha256=sha(git("diff", "--binary", "--full-index", "--no-ext-diff", base, product)))
-          source = m["source"]
-          assert (source["commit"], source["tree"]) == (product,product_tree)
-          assert i["upstream"]["tag"] == "v2026.12.12"
-          assert i["upstream"]["commit"] == source["baseCommit"] == "7ee53dbe2ecd10dd503a769da5d1395b4fa25e36"
-          graph = source["graph"]
-          assert graph["main"] == {"commit":base,"tree":obj(base+"^{tree}")}
-          for path, expected in graph["workflowPins"].items():
-              assert sha(git("cat-file","blob",product+":"+path)) == expected
-          chain = [graph["main"]]
-          for step in graph["steps"]:
-              rev = step["commit"]
-              assert step["parent"] == chain[-1]["commit"] == git("show","-s","--format=%P",rev).decode().strip()
-              assert sha(git("cat-file","commit",rev)) == step["sha256"]
-              assert step["tree"] == obj(rev+"^{tree}")
-              chain.append(dict(commit=rev, tree=step["tree"]))
-          assert len(chain) == 12 and chain == source["patches"] and chain[-1]["commit"] == product
-          assert [p["appliedCommit"] for p in i["patches"]] == [x["commit"] for x in chain]
-          final = files(product)
-          assert len(final) == 69799
-          tests = {t for ts in m["gates"].values() for t in ts}
-          paths = set()
-          count = 0
-          for entry in i["patches"]:
-              assert entry["regressionOwner"] == "fr-meyer"
-              tests.update(entry["regressionTests"])
-              for record in entry["paths"]:
-                  path = record["path"]
-                  assert record["candidateBlob"] == final.get(path)
-                  paths.add(path)
-                  count += 1
-          assert (count, len(paths), len(tests)) == (978, 913, 88) and tests <= final.keys()
-          print("Verified both records, eleven product commits, 978 path entries and 88 test references for",head)
-          PY
-  release-regression:
-    if: github.repository == 'fr-meyer/openclaw' && github.event.repository.id == 1309456040 && github.event.repository.private == false
-    name: Linux / Release tools with original historical inputs
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    env:
-      SOURCE: "ed11413181a40bdbd60153394bf2a5634c7ae1db"
-      TREE: "93bc7cb1e831c25eb4b74c0c0e85de242d43d74f"
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          ref: ${{ env.SOURCE }}
-          persist-credentials: false
-          fetch-depth: 12
-      - name: Check the exact product and its historical 10.5 regression cases
-        working-directory: scripts/fork-release
-        shell: bash
-        env:
-          GIT_ALLOW_PROTOCOL: file
-          GIT_CONFIG_NOSYSTEM: "1"
-          GIT_CONFIG_GLOBAL: /dev/null
-          PYTHONDONTWRITEBYTECODE: "1"
-        run: |
-          set -euo pipefail
-          test "$(git rev-parse HEAD)" = "$SOURCE"
-          test "$(git rev-parse 'HEAD^{tree}')" = "$TREE"
-          test "$(git rev-parse HEAD~11)" = b9f0b1c85aa3cb8198005f0806ec0a9cc8f08bef
-          python3 -B -m unittest -v test_pr test_native_ci_binding test_preflight test_release test_review_graph
+          def public_inventory(stream, directory, names):
+              """Diagnostic references from a public build. No release decision or layer attestation."""
+              tool = directory / 'scripts/fork-release/hosted_privacy.py'
+              need(sha(tool.read_bytes()) == 'fdb56c809494d149a0d5b7affa80c14669f94c0815fe058930a8bd04b4280b71','public reader')
+              sys.path.insert(0, str(tool.parent))
+              import hosted_privacy as reader
+              need(Path(reader.__file__).resolve() == tool,'reader origin')
+              scan = reader.Inspector(directory, None, None, None, reader.Limits())
+              rows, regular, seen, total = [], 0, set(), 0
+              with tarfile.open(fileobj=stream, mode='r|', bufsize=1<<20) as archive:
+                  for i, item in enumerate(archive):
+                      no_fixture(item)
+                      need(i < 650000, 'file count')
+                      if not item.isreg():
+                          continue
+                      name = scan.safe_name(item.name)
+                      need(name not in seen and not item.sparse and 0 <= item.size <= 1 << 30, 'regular file')
+                      seen.add(name)
+                      total += item.size
+                      regular += 1
+                      need(total <= 16 << 30,'filesystem ceiling')
+                      # Compare only public application packages and installed OS data.
+                      if not name.startswith(('app/', 'usr/', 'lib/', 'opt/')):
+                          continue
+                      chunk_source = bytearray() if (name.startswith('app/dist/') and
+                          name.endswith(('.mjs','.cjs','.js')) and item.size <= 32 << 20) else None
+                      digest = hashlib.sha256()
+                      count, tail, previous = 0, b'', b''
+                      with scan.scan_unit('archive_member'), archive.extractfile(item) as source:
+                          scan.scan_path(name, None)
+                          while True:
+                              chunk = source.read(reader.CHUNK)
+                              if not chunk:
+                                  break
+                              if chunk_source is not None:
+                                  chunk_source.extend(chunk)
+                              digest.update(chunk)
+                              count += len(chunk)
+                              window = tail + chunk
+                              scan.scan_bytes(window, name, previous_byte=previous, final_chunk=count == item.size)
+                              previous = window[-reader.OVERLAP-1:-reader.OVERLAP]
+                              tail = window[-reader.OVERLAP:]
+                          need(count == item.size, 'full file')
+                          if scan.unit_rules:
+                              need(set(scan.unit_rules) <= set(reader.FINDING_RULES) and len(rows) < 256, 'bounded reference')
+                              names[sha(name.encode())]=name
+                              rows.append([sha(name.encode('utf-8')), digest.hexdigest(), count, sorted(scan.unit_rules)])
+                              if chunk_source is not None and 'credential_url' in scan.unit_rules:
+                                  result = lexical_result(bytes(chunk_source), reader)
+                                  print('PUBLIC-SYNTAX', sha(name.encode()), digest.hexdigest(), count, *result)
+              need(regular > 0 and len(rows) > 0 and sum(len(r[3]) for r in rows) == scan.finding_total, 'reference count')
+              return sorted(rows)
+
+          def report_inventory(cid):
+              names={}
+              with subprocess.Popen(['docker','export',cid],stdout=subprocess.PIPE,stderr=subprocess.DEVNULL) as job:
+                  try:
+                      rows = public_inventory(job.stdout, Path.cwd().resolve(), names)
+                      while job.stdout.read(1 << 20):
+                          pass
+                      need(job.wait(timeout=90) == 0, 'filesystem export')
+                  finally:
+                      if job.poll() is None:
+                          job.kill()
+              # Only the four verified public JS asset names may be logged along with the diagnostic counters.
+              payload = json.dumps(rows, separators=(',',':')).encode('ascii')
+              for i,row in enumerate(rows, 1):
+                  print('PUBLIC-REFERENCE', i, json.dumps(row, separators=(',',':')))
+              print('PUBLIC-INDEX', len(rows), sha(payload))
+              return rows,names
+
+          def main():
+              work, tag, commit, tree, created=sys.argv[1:]
+              need(match(commit,40) and match(tree,40), 'Git ids')
+              metadata=json.loads((Path(work)/'build.json').read_text())
+              digest=metadata.get('containerimage.config.digest')
+              need(isinstance(digest,str) and re.fullmatch(r'sha256:[0-9a-f]{64}',digest),'BuildKit image config ID')
+              def docker(*args):
+                  return subprocess.check_output(['docker',*args],timeout=45)
+              image,=json.loads(docker('image','inspect',tag))
+              need(image['Id']==digest,'actual image ID')
+              cid=docker('create','--pull=never','--network=none','--read-only','--cap-drop=ALL','--security-opt=no-new-privileges','--entrypoint','/bin/false',digest).decode().strip()
+              need(match(cid),'container id')
+              try:
+                  def never_started():
+                      container,=json.loads(docker('container','inspect',cid))
+                      need(container['Image']==digest and container['State']['Status']=='created' and container['State']['Running'] is False,'never-started container')
+                  never_started()
+                  def read(path):
+                      raw=docker('cp',cid+':/app/'+path,'-')
+                      need(len(raw)<32*1024*1024, 'individual file transport limit')
+                      return unpack(raw,path)
+                  result=inspect_layout(read,image,commit,tree,created,lambda f:Path(f).read_bytes())
+                  # Independently check the manifest against the unstarted filesystem.
+                  inventory = json.loads(read('dist/control-ui/asset-manifest.json'))
+                  raw = docker('cp',cid+':/app/dist/control-ui/assets','-')
+                  need(len(raw) <= 128*1024*1024,'bounded asset tar')
+                  actual = {}
+                  with tarfile.open(fileobj=io.BytesIO(raw),mode='r:') as archive:
+                      for number,item in enumerate(archive):
+                          need(number <= 8192,'UI path count')
+                          name = item.name.removeprefix('./')
+                          need(name.split('/')[0]=='assets' and '..' not in name.split('/'),'UI path')
+                          if item.isdir():
+                              continue
+                          need(item.isreg() and name not in actual and item.size<=96*1024*1024,'UI asset')
+                          if not name.endswith('.map'):
+                              actual[name] = (item.size, sha(archive.extractfile(item).read()))
+                  generation = hashlib.sha256()
+                  size = 0
+                  for entry in inventory['assets']:
+                      name = entry['path']
+                      length = entry['size']
+                      checksum = entry['sha256']
+                      need(actual.pop(name,None) == (length,checksum),'UI file identity')
+                      size += length
+                      generation.update(f'{name}\0{length}\0{checksum}\n'.encode())
+                  need(not actual and 0 < size <= 96*1024*1024,'UI asset coverage')
+                  need(generation.hexdigest()==inventory['generation'],'UI generation')
+                  rows,names=report_inventory(cid)
+                  inspect_trial(tag,image,work,commit,rows,names,read)
+                  result.update(uiFiles=len(inventory['assets']),uiBytes=size,uiGeneration=generation.hexdigest())
+                  never_started()
+              finally:
+                  docker('container','rm','-v',cid)
+              print(json.dumps(result,sort_keys=True))
+          if __name__=='__main__':
+              main()
+          PY_INSPECT
+          docker image rm "$tag" >/dev/null
+          trap - EXIT
+          ISOLATED
