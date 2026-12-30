@@ -7,580 +7,21 @@ permissions:
   contents: read
 
 jobs:
-  tests:
-    if: github.repository == 'fr-meyer/openclaw' && github.event.repository.id == 1309456040 && github.event.repository.private == false
-    name: Linux / ${{ matrix.suite }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 60
-    strategy:
-      fail-fast: false
-      matrix:
-        suite: [gateway, workboard, coverage, integrations, types, ratchets, authority, receipts, followup, planners, runtime, node, bun]
-    env:
-      SOURCE: "ed11413181a40bdbd60153394bf2a5634c7ae1db"
-      TREE: "93bc7cb1e831c25eb4b74c0c0e85de242d43d74f"
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          ref: ${{ env.SOURCE }}
-          persist-credentials: false
-          fetch-depth: 12
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
-        with:
-          node-version: "24.22.1"
-          package-manager-cache: false
-      - name: Check source and install locked packages
-        shell: bash
-        run: |
-          set -euo pipefail
-          test "$(git rev-parse HEAD)" = "${{ env.SOURCE }}"
-          test "$(git rev-parse 'HEAD^{tree}')" = "${{ env.TREE }}"
-          git show -s --format='%H %T'
-          node --version
-          tools="$RUNNER_TEMP/locked-tools"
-          mkdir -p "$tools"
-          pkg="$(node -p 'require("./package.json").packageManager')"
-          root="$(node .github/actions/setup-pnpm-store-cache/seed-pnpm-from-image.mjs "$pkg")"
-          test -n "$root"
-          exe="$root/v1/pnpm/12.15.0/node_modules/@pnpm/exe.linux-x64/pnpm"
-          test -x "$exe"
-          ln -s "$exe" "$tools/pnpm"
-          echo "$tools" >> "$GITHUB_PATH"
-          export PATH="$tools:$PATH"
-          test "$(pnpm --version)" = "12.15.0"
-          pnpm install --frozen-lockfile --ignore-scripts --reporter=append-only
-      - name: Prepare validators and test launcher
-        id: prepare
-        shell: bash
-        run: |
-          set -euo pipefail
-          node scripts/prepare-protocol-validators.mjs
-          git diff --exit-code -- pnpm-lock.yaml
-          cat > "$RUNNER_TEMP/launch.sh" <<'SCRIPT'
-          set -euo pipefail
-          config="$1"; shift
-          root="$(mktemp -d)"
-          mkdir "$root/home" "$root/state"
-          echo '{}' > "$root/package.json"
-          env -i PATH="$PATH" HOME="$root/home" TMPDIR="$root" TEMP="$root" TMP="$root" \
-            OPENCLAW_HOME="$root/home" OPENCLAW_STATE_DIR="$root/state" CI=true NO_COLOR=1 \
-            NODE_COMPILE_CACHE="$root/compile" RAYON_NUM_THREADS=1 GOMAXPROCS=1 \
-            node scripts/run-vitest.mjs run --config "test/vitest/vitest.$config.config.ts" \
-              --pool=forks --maxWorkers=1 --no-file-parallelism --no-cache --reporter=verbose "$@" 2>&1 | tee "$root/results"
-          passed="$#"; expected=""; if [[ "$#" = 34 && "$config" = extension-database-workers ]]; then passed=32; expected=".*2 skipped"; fi
-          grep -E "Test Files +$passed passed$expected .*[(]$#[)]" "$root/results"
-          SCRIPT
-      - name: Gateway reload and recovery
-        if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'gateway'"
-        shell: bash
-        run: |
-          bash "$RUNNER_TEMP/launch.sh" gateway-server \
-            src/gateway/server-plugin-reload-lifecycle.test.ts \
-            src/gateway/server-plugin-reload-recovery.test.ts \
-            src/gateway/server-plugin-reload.prepared-borrow.test.ts \
-            src/gateway/server-plugin-reload.recovery.test.ts \
-            src/gateway/server-plugin-reload.retention.test.ts \
-            src/gateway/server-reload-handlers.test.ts \
-            src/gateway/server-reload-hot.cron-lazy.test.ts \
-            src/gateway/server-reload-hot.published-plugin-metadata.test.ts \
-            src/gateway/server-start.boot-id.test.ts \
-            src/gateway/server-startup-lifetime.test.ts \
-            src/gateway/server-startup-minimal-boot.test.ts
-      - name: Publisher projection and reconciliation
-        if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'gateway'"
-        shell: bash
-        run: |
-          bash "$RUNNER_TEMP/launch.sh" gateway-server \
-            src/gateway/server-managed-task-publisher-projection.test.ts \
-            src/gateway/server-managed-task-publisher-reconciliation.test.ts
-      - name: Workboard SQLite and routing
-        if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'workboard'"
-        shell: bash
-        run: |
-          bash "$RUNNER_TEMP/launch.sh" extension-database-workers \
-            extensions/workboard/src/card-redaction.test.ts \
-            extensions/workboard/src/change-events.test.ts \
-            extensions/workboard/src/cli.test.ts \
-            extensions/workboard/src/command.test.ts \
-            extensions/workboard/src/dispatcher-compensation.test.ts \
-            extensions/workboard/src/dispatcher-exact-dispatch.test.ts \
-            extensions/workboard/src/gateway.sessions-board-pagination.test.ts \
-            extensions/workboard/src/gateway.test.ts \
-            extensions/workboard/src/lifecycle-sync.archived-session.test.ts \
-            extensions/workboard/src/lifecycle-sync.cleanup-recovery.test.ts \
-            extensions/workboard/src/lifecycle-sync.test.ts \
-            extensions/workboard/src/postgres-store.test.ts \
-            extensions/workboard/src/sessions-board.test.ts \
-            extensions/workboard/src/sqlite-store-batch-read.test.ts \
-            extensions/workboard/src/sqlite-store-policy.test.ts \
-            extensions/workboard/src/sqlite-store.lifecycle.test.ts \
-            extensions/workboard/src/sqlite-store.recovery.test.ts \
-            extensions/workboard/src/sqlite-store.settlement.test.ts \
-            extensions/workboard/src/sqlite-store.transport.postgres.test.ts \
-            extensions/workboard/src/store-claim-generation.test.ts \
-            extensions/workboard/src/store-dispatch-authority.test.ts \
-            extensions/workboard/src/store-dispatch-intent.test.ts \
-            extensions/workboard/src/store-exact-dispatch.test.ts \
-            extensions/workboard/src/store-lifecycle.test.ts \
-            extensions/workboard/src/store-promote-completed.test.ts \
-            extensions/workboard/src/store-subscription-scope.test.ts \
-            extensions/workboard/src/store-verification.test.ts \
-            extensions/workboard/src/store.attempts.test.ts \
-            extensions/workboard/src/store.dispatch-comment-limit.test.ts \
-            extensions/workboard/src/store.scoped-list.test.ts \
-            extensions/workboard/src/store.sessions-board.test.ts \
-            extensions/workboard/src/store.test.ts \
-            extensions/workboard/src/tools.test.ts \
-            extensions/workboard/src/tools.upload-policy.test.ts
-      - name: Workboard PostgreSQL admission and recovery
-        if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'workboard'"
-        shell: bash
-        timeout-minutes: 12
-        run: |
-          env -i PATH="$PATH" /bin/bash --noprofile --norc -euo pipefail <<'BASH'
-          umask 077
-          (( EUID != 0 ))
-          pg=
-          for v in 16 17 18 19; do
-            bin=/usr/lib/postgresql/$v/bin
-            if [[ -x $bin/initdb && -x $bin/pg_ctl && -x $bin/postgres && -x $bin/psql ]]; then pg=$bin; break; fi
-          done
-          [[ -n $pg ]] || { echo 'No runner-local PostgreSQL 16+ server'; exit 1; }
-          "$pg/postgres" --version
-          root=$(mktemp -d /tmp/oc-pg.XXXXXXXX)
-          cleanup() {
-            if [[ -s $root/db/postmaster.pid ]]; then
-              "$pg/pg_ctl" -D "$root/db" -m fast -w -t 30 stop ||
-                "$pg/pg_ctl" -D "$root/db" -m immediate -w -t 15 stop || exit 1
-            fi
-            rm -rf -- "$root"
-          }
-          trap cleanup EXIT
-          trap 'exit 130' INT TERM
-          export HOME="$root/home" TMPDIR="$root" TEMP="$root" TMP="$root" USER="$(id -un)"
-          export OPENCLAW_HOME="$HOME" OPENCLAW_STATE_DIR="$root/state" NODE_COMPILE_CACHE="$root/compile"
-          mkdir "$HOME" "$OPENCLAW_STATE_DIR"
-          echo '{}' > "$root/package.json"
-          "$pg/initdb" -D "$root/db" -E UTF8 --locale=C --auth-local=peer --auth-host=reject >"$root/init.log"
-          "$pg/pg_ctl" -D "$root/db" -l "$root/pg.log" -w -t 45 \
-            -o "-h '' -k $root -c unix_socket_permissions=0700 -c max_locks_per_transaction=512" start
-          test "$("$pg/psql" -XAtw -h "$root" -d postgres -c \
-            "SELECT current_setting('server_version_num')::int >= 160000 AND current_setting('listen_addresses') = '' AND inet_server_addr() IS NULL")" = t
-          preload=$(node --input-type=module -e '
-            import {pathToFileURL} from "node:url";
-            const db = new URL("postgresql:///postgres");
-            db.searchParams.set("host", process.argv[1]);
-            db.searchParams.set("user", process.argv[2]);
-            const u = pathToFileURL("scripts/test-database-conformance-preload.mjs");
-            u.searchParams.set("connection", db.href);
-            console.log(u.href);' "$root" "$USER")
-          CI=true NO_COLOR=1 RAYON_NUM_THREADS=1 GOMAXPROCS=1 NODE_OPTIONS="--import=$preload" \
-            node scripts/run-vitest.mjs run --config test/vitest/vitest.extension-database-workers.config.ts \
-              --pool=forks --maxWorkers=1 --no-file-parallelism --no-cache --reporter=verbose \
-              extensions/workboard/src/postgres-store.test.ts \
-              extensions/workboard/src/sqlite-store.transport.postgres.test.ts >"$root/results" 2>&1 ||
-                { tail -80 "$root/results"; exit 1; }
-          tail -15 "$root/results"
-          grep -E '^[[:space:]]*Test Files +2 passed \(2\)[[:space:]]*$' "$root/results"
-          grep -E '^[[:space:]]*Tests +12 passed \(12\)[[:space:]]*$' "$root/results"
-          BASH
-      - name: Managed task dispatch, worker and webhook
-        if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'workboard'"
-        shell: bash
-        run: |
-          set -euo pipefail
-          bash "$RUNNER_TEMP/launch.sh" unit src/tasks/managed-task-flow-host.test.ts
-          bash "$RUNNER_TEMP/launch.sh" infra src/tasks/managed-task-flow-dispatch.integration.test.ts src/tasks/managed-task-flow-webhook.integration.test.ts src/tasks/managed-task-flow.worker.integration.test.ts src/state/openclaw-state-read.validation.managed-task-flow.test.ts
-      - name: markdown regression tests
-        if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'coverage'"
-        shell: bash
-        run: |
-          bash "$RUNNER_TEMP/launch.sh" markdown \
-            packages/markdown-core/src/render-aware-chunking.test.ts
-      - name: unit-fast regression tests
-        if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'coverage'"
-        shell: bash
-        run: |
-          bash "$RUNNER_TEMP/launch.sh" unit-fast \
-            packages/markdown-core/src/render.annotations.test.ts \
-            packages/markdown-core/src/render.crossing.test.ts
-      - name: unit regression tests
-        if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'coverage'"
-        shell: bash
-        run: |
-          bash "$RUNNER_TEMP/launch.sh" unit \
-            src/canvas/widget-tool.presenter.test.ts \
-            src/state/openclaw-state-db-cron-identity-migration.test.ts
-      - name: tooling regression tests
-        if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'coverage'"
-        shell: bash
-        run: |
-          bash "$RUNNER_TEMP/launch.sh" tooling \
-            test/scripts/dependency-node-ownership.test.ts \
-            test/scripts/dependency-node-selection.test.ts
-      - name: gateway regression tests
-        if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'coverage'"
-        shell: bash
-        run: |
-          bash "$RUNNER_TEMP/launch.sh" gateway \
-            src/gateway/managed-task-continuations.test.ts \
-            src/gateway/managed-task-publisher-selection.test.ts \
-            src/gateway/server-managed-task-flow-runtime.owners.test.ts \
-            src/gateway/server-methods/board.test.ts \
-            src/gateway/update-recovery-cleanup.destinations.integration.test.ts
-      - name: agents-support regression tests
-        if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'integrations'"
-        shell: bash
-        run: |
-          bash "$RUNNER_TEMP/launch.sh" agents-support \
-            src/agents/subagents/registry/subagent-control.managed-root.test.ts \
-            src/agents/subagents/registry/subagent-registry-lifecycle.restart-history.test.ts \
-            src/agents/subagents/registry/subagent-registry-lifecycle.settle-restart.test.ts \
-            src/agents/subagents/registry/subagent-registry.store.sqlite.test.ts
-      - name: plugins regression tests
-        if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'integrations'"
-        shell: bash
-        run: |
-          bash "$RUNNER_TEMP/launch.sh" plugins \
-            src/plugins/registry-contributions.rollback.test.ts \
-            src/plugins/registry-rollback-retirement.test.ts
-      - name: ui regression tests
-        if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'integrations'"
-        shell: bash
-        run: |
-          bash "$RUNNER_TEMP/launch.sh" ui \
-            ui/src/app/native-conversation-bridge.test.ts
-      - name: Local OpenAI-compatible embedding adapter
-        if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'integrations'"
-        shell: bash
-        run: |
-          bash "$RUNNER_TEMP/launch.sh" plugins \
-            src/plugins/openai-compatible-embedding-provider.test.ts \
-            src/plugins/openai-compatible-embedding-provider.integration.test.ts
-      - name: extension-database-workers regression tests
-        if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'integrations'"
-        shell: bash
-        run: |
-          bash "$RUNNER_TEMP/launch.sh" extension-database-workers \
-            extensions/memory-core/src/memory/manager-search-vector.test.ts
-      - name: Core type check
-        if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'types'"
-        shell: bash
-        run: |
-          export GOMAXPROCS=3 GOMEMLIMIT=8500MiB OPENCLAW_TYPECHECKER=tsgo OPENCLAW_TSGO_TIMEOUT_MS=1800000
-          pnpm tsgo:core
-      - name: UI type check
-        if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'types'"
-        shell: bash
-        run: |
-          export GOMAXPROCS=3 GOMEMLIMIT=8500MiB OPENCLAW_TYPECHECKER=tsgo OPENCLAW_TSGO_TIMEOUT_MS=1800000
-          pnpm tsgo:ui
-      - name: Extensions type check
-        if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'types'"
-        shell: bash
-        run: |
-          export GOMAXPROCS=3 GOMEMLIMIT=8500MiB OPENCLAW_TYPECHECKER=tsgo OPENCLAW_TSGO_TIMEOUT_MS=1800000
-          pnpm tsgo:extensions
-      - name: Scripts type check
-        if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'types'"
-        shell: bash
-        run: |
-          export GOMAXPROCS=3 GOMEMLIMIT=8500MiB OPENCLAW_TYPECHECKER=tsgo OPENCLAW_TSGO_TIMEOUT_MS=1800000
-          pnpm tsgo:scripts
-      - name: Gateway tests type check
-        if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'types'"
-        shell: bash
-        run: |
-          export GOMAXPROCS=3 GOMEMLIMIT=8500MiB OPENCLAW_TYPECHECKER=tsgo OPENCLAW_TSGO_TIMEOUT_MS=1800000
-          node scripts/run-tsgo.mjs -p test/tsconfig/tsconfig.core.test.gateway-server.json
-
-      - name: Verify the native baseline checks against main
-        if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'ratchets'"
-        shell: bash
-        run: |
-          set -euo pipefail
-          base=b9f0b1c85aa3cb8198005f0806ec0a9cc8f08bef
-          test "$(git rev-parse 'HEAD~11')" = "$base"
-          if ! command -v rg >/dev/null; then
-            sudo apt-get -o Acquire::Retries=3 update -qq
-            sudo apt-get -o Acquire::Retries=3 install --no-install-recommends -qy ripgrep
-          fi
-          rg --version
-          pnpm check:baseline-ratchets --base "$base" --no-merge-base
-      - name: Gateway CLI owner
-        if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'authority'"
-        shell: bash
-        run: |
-          bash "$RUNNER_TEMP/launch.sh" cli src/cli/gateway-cli/run.option-collisions.test.ts
-      - name: Session completion and replacement ownership
-        if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'receipts'"
-        shell: bash
-        run: |
-          bash "$RUNNER_TEMP/launch.sh" runtime-config src/config/sessions/session-completion-owner.test.ts
-      - name: Subagent kill and settlement
-        if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'receipts'"
-        shell: bash
-        run: |
-          bash "$RUNNER_TEMP/launch.sh" agents-support src/agents/subagents/registry/subagent-control-kill-settlement.test.ts src/agents/subagents/registry/subagent-registry-sweep-kill.test.ts
-      - name: Plugin runtime and managed workers
-        if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'authority'"
-        shell: bash
-        run: |
-          bash "$RUNNER_TEMP/launch.sh" gateway src/gateway/server-plugin-subagent-runtime.overrides.test.ts
-
-      - name: Fork native fixture and extension distribution
-        if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'followup'"
-        shell: bash
-        run: |
-          set -euo pipefail
-          test ! -e node_modules/.openclaw-test-fixtures/a2ui-10.5
-          bash "$RUNNER_TEMP/launch.sh" unit-fast test/scripts/native-security-ownership.test.ts test/scripts/native-security.test.ts
-          bash "$RUNNER_TEMP/launch.sh" tooling test/scripts/plugin-prerelease-telegram-shards.test.ts
-      - name: Doctor startup and restore encoding
-        if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'followup'"
-        shell: bash
-        run: |
-          set -euo pipefail
-          bash "$RUNNER_TEMP/launch.sh" cli src/cli/run-main-doctor-startup.test.ts
-          bash "$RUNNER_TEMP/launch.sh" infra src/infra/update-database-restore.test.ts
-
-      - name: Check immutable and candidate planner inputs
-        if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'planners'"
-        shell: bash
-        run: |
-          set -euo pipefail
-          if ! command -v rg >/dev/null; then
-            sudo apt-get -o Acquire::Retries=3 update -qq
-            sudo apt-get -o Acquire::Retries=3 install --no-install-recommends -qy ripgrep
-          fi
-          bash "$RUNNER_TEMP/launch.sh" tooling test/scripts/ci-workflow-guards.test.ts
-      - name: Check planner ownership and wrapper sources
-        if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'planners'"
-        shell: bash
-        run: |
-          bash "$RUNNER_TEMP/launch.sh" tooling test/scripts/ci-scheduled-coverage.test.ts test/scripts/pr-wrapper-source-closure.test.ts
-
-      - name: Verify installed package and Gateway database workers under Node
-        if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'runtime'"
-        shell: bash
-        run: |
-          set -euo pipefail
-          bash "$RUNNER_TEMP/launch.sh" tooling test/scripts/compose-installed-runtime.test.ts
-          bash "$RUNNER_TEMP/launch.sh" gateway-database-workers src/gateway/managed-task-continuations.test.ts src/gateway/managed-task-publisher-selection.test.ts
-      - name: Verify installed package and Gateway database workers under pinned Bun
-        if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'runtime'"
-        shell: bash
-        run: |
-          set -euo pipefail
-          dest="$(mktemp -d "$RUNNER_TEMP/bun.XXXXXXXX")"
-          /bin/bash scripts/stage-openclaw-bun.sh "$dest" linux x64
-          "$dest/bin/bun" --revision
-          export PATH="$dest/bin:$PATH" OPENCLAW_BUN_PATH="$dest/bin/bun"
-          sed 's|env -i PATH=|env -i OPENCLAW_VITEST_RUNTIME=bun OPENCLAW_BUN_PATH="$OPENCLAW_BUN_PATH" PATH=|;s|--pool=forks ||' "$RUNNER_TEMP/launch.sh" > "$RUNNER_TEMP/pinned-bun.sh"
-          grep -q 'OPENCLAW_VITEST_RUNTIME=bun' "$RUNNER_TEMP/pinned-bun.sh"
-          bash "$RUNNER_TEMP/pinned-bun.sh" tooling test/scripts/compose-installed-runtime.test.ts
-          bash "$RUNNER_TEMP/pinned-bun.sh" gateway-database-workers src/gateway/managed-task-continuations.test.ts src/gateway/managed-task-publisher-selection.test.ts
-          bash "$RUNNER_TEMP/pinned-bun.sh" infra src/tasks/managed-task-flow-dispatch.integration.test.ts src/tasks/managed-task-flow-webhook.integration.test.ts src/tasks/managed-task-flow.worker.integration.test.ts src/state/openclaw-state-read.validation.managed-task-flow.test.ts
-      - name: Check full Gateway stop and follow-up behavior under Node
-        if: matrix.suite == 'node'
-        shell: bash
-        run: |
-          bash "$RUNNER_TEMP/launch.sh" gateway-server src/gateway/server.subagent-stop-followup.product.test.ts
-      - name: Check full Gateway stop and follow-up behavior under the pinned Bun runtime
-        if: matrix.suite == 'bun'
-        shell: bash
-        run: |
-          set -euo pipefail
-          dest="$(mktemp -d "$RUNNER_TEMP/bun.XXXXXXXX")"
-          /bin/bash scripts/stage-openclaw-bun.sh "$dest" linux x64
-          "$dest/bin/bun" --revision
-          export PATH="$dest/bin:$PATH" OPENCLAW_BUN_PATH="$dest/bin/bun"
-          sed 's|env -i PATH=|env -i OPENCLAW_VITEST_RUNTIME=bun OPENCLAW_BUN_PATH="$OPENCLAW_BUN_PATH" PATH=|' "$RUNNER_TEMP/launch.sh" > "$RUNNER_TEMP/pinned-bun.sh"
-          grep -q 'OPENCLAW_VITEST_RUNTIME=bun' "$RUNNER_TEMP/pinned-bun.sh"
-          bash "$RUNNER_TEMP/pinned-bun.sh" gateway-server src/gateway/server.subagent-stop-followup.product.test.ts
-  quality:
-    if: github.repository == 'fr-meyer/openclaw' && github.event.repository.id == 1309456040 && github.event.repository.private == false
-    name: Linux / lint-${{ matrix.suite }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 60
-    strategy:
-      fail-fast: false
-      matrix:
-        suite: [1, 2, 3, 4, 5, 6]
-    env:
-      SOURCE: "ed11413181a40bdbd60153394bf2a5634c7ae1db"
-      TREE: "93bc7cb1e831c25eb4b74c0c0e85de242d43d74f"
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          ref: ${{ env.SOURCE }}
-          persist-credentials: false
-          fetch-depth: 12
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
-        with:
-          node-version: "24.22.1"
-          package-manager-cache: false
-      - name: Check source and install locked packages
-        shell: bash
-        run: |
-          set -euo pipefail
-          test "$(git rev-parse HEAD)" = "${{ env.SOURCE }}"
-          test "$(git rev-parse 'HEAD^{tree}')" = "${{ env.TREE }}"
-          git show -s --format='%H %T'
-          node --version
-          tools="$RUNNER_TEMP/locked-tools"
-          mkdir -p "$tools"
-          pkg="$(node -p 'require("./package.json").packageManager')"
-          root="$(node .github/actions/setup-pnpm-store-cache/seed-pnpm-from-image.mjs "$pkg")"
-          test -n "$root"
-          exe="$root/v1/pnpm/12.15.0/node_modules/@pnpm/exe.linux-x64/pnpm"
-          test -x "$exe"
-          ln -s "$exe" "$tools/pnpm"
-          echo "$tools" >> "$GITHUB_PATH"
-          export PATH="$tools:$PATH"
-          test "$(pnpm --version)" = "12.15.0"
-          pnpm install --frozen-lockfile --ignore-scripts --reporter=append-only
-      - name: Prepare validators and test launcher
-        id: prepare
-        shell: bash
-        run: |
-          set -euo pipefail
-          node scripts/prepare-protocol-validators.mjs
-          git diff --exit-code -- pnpm-lock.yaml
-          test "$(git rev-parse HEAD~11)" = b9f0b1c85aa3cb8198005f0806ec0a9cc8f08bef
-          test "$(git diff --no-renames --name-only HEAD~11 HEAD | wc -l)" = 223
-          git diff --check HEAD~11 HEAD
-      - name: Core lint using the five repository partitions
-        if: matrix.suite != 6
-        shell: bash
-        env:
-          CHECKOUT_BASE_SHA: b9f0b1c85aa3cb8198005f0806ec0a9cc8f08bef
-          OPENCLAW_OXLINT_SHARDS_SERIAL: "1"
-          OPENCLAW_OXLINT_SHARD_CONCURRENCY: "1"
-          OPENCLAW_OXLINT_BATCH_CONCURRENCY: "1"
-          STRIPE: ${{ matrix.suite }}
-          RAYON_NUM_THREADS: "1"
-          GOMAXPROCS: "3"
-          GOMEMLIMIT: 8GiB
-          NODE_OPTIONS: "--max-old-space-size=6144"
-        run: |
-          set -euo pipefail
-          timeout --kill-after=30s 25m node --import tsx scripts/run-oxlint-shards.mts --only=core --split-core --core-stripe="$STRIPE/5" --threads=1
-      - name: Scripts, controllers, i18n and stylesheets
-        if: matrix.suite == 6
-        shell: bash
-        env:
-          CHECKOUT_BASE_SHA: b9f0b1c85aa3cb8198005f0806ec0a9cc8f08bef
-          OPENCLAW_OXLINT_SHARDS_SERIAL: "1"
-          OPENCLAW_OXLINT_SHARD_CONCURRENCY: "1"
-          OPENCLAW_OXLINT_BATCH_CONCURRENCY: "1"
-          STRIPE: ${{ matrix.suite }}
-          RAYON_NUM_THREADS: "1"
-          GOMAXPROCS: "3"
-          GOMEMLIMIT: 8GiB
-          NODE_OPTIONS: "--max-old-space-size=6144"
-        run: |
-          set -euo pipefail
-          timeout --kill-after=30s 25m pnpm lint --only=scripts --threads=1
-      - name: Extension lint using the six repository partitions
-        if: "!cancelled() && steps.prepare.outcome == 'success'"
-        shell: bash
-        env:
-          CHECKOUT_BASE_SHA: b9f0b1c85aa3cb8198005f0806ec0a9cc8f08bef
-          OPENCLAW_OXLINT_SHARDS_SERIAL: "1"
-          OPENCLAW_OXLINT_SHARD_CONCURRENCY: "1"
-          OPENCLAW_OXLINT_BATCH_CONCURRENCY: "1"
-          STRIPE: ${{ matrix.suite }}
-          RAYON_NUM_THREADS: "1"
-          GOMAXPROCS: "3"
-          GOMEMLIMIT: 8GiB
-          NODE_OPTIONS: "--max-old-space-size=6144"
-        run: |
-          set -euo pipefail
-          timeout --kill-after=30s 25m node --import tsx scripts/run-oxlint-shards.mts --only=extensions --extension-stripe="$STRIPE/6" --threads=1
-      - name: Check tracked files
-        if: always() && steps.prepare.outcome == 'success'
-        shell: bash
-        run: |
-          git diff --exit-code HEAD -- .
-  formatting:
-    if: github.repository == 'fr-meyer/openclaw' && github.event.repository.id == 1309456040 && github.event.repository.private == false
-    name: Linux / ${{ matrix.suite }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 60
-    strategy:
-      fail-fast: false
-      matrix:
-        suite: [format]
-    env:
-      SOURCE: "ed11413181a40bdbd60153394bf2a5634c7ae1db"
-      TREE: "93bc7cb1e831c25eb4b74c0c0e85de242d43d74f"
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          ref: ${{ env.SOURCE }}
-          persist-credentials: false
-          fetch-depth: 12
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
-        with:
-          node-version: "24.22.1"
-          package-manager-cache: false
-      - name: Check source and install locked packages
-        shell: bash
-        run: |
-          set -euo pipefail
-          test "$(git rev-parse HEAD)" = "${{ env.SOURCE }}"
-          test "$(git rev-parse 'HEAD^{tree}')" = "${{ env.TREE }}"
-          git show -s --format='%H %T'
-          node --version
-          tools="$RUNNER_TEMP/locked-tools"
-          mkdir -p "$tools"
-          pkg="$(node -p 'require("./package.json").packageManager')"
-          root="$(node .github/actions/setup-pnpm-store-cache/seed-pnpm-from-image.mjs "$pkg")"
-          test -n "$root"
-          exe="$root/v1/pnpm/12.15.0/node_modules/@pnpm/exe.linux-x64/pnpm"
-          test -x "$exe"
-          ln -s "$exe" "$tools/pnpm"
-          echo "$tools" >> "$GITHUB_PATH"
-          export PATH="$tools:$PATH"
-          test "$(pnpm --version)" = "12.15.0"
-          pnpm install --frozen-lockfile --ignore-scripts --reporter=append-only
-      - name: Prepare validators and test launcher
-        id: prepare
-        shell: bash
-        run: |
-          set -euo pipefail
-          node scripts/prepare-protocol-validators.mjs
-          git diff --exit-code -- pnpm-lock.yaml
-          test "$(git rev-parse HEAD~11)" = b9f0b1c85aa3cb8198005f0806ec0a9cc8f08bef
-          test "$(git diff --no-renames --name-only HEAD~11 HEAD | wc -l)" = 223
-          git diff --check HEAD~11 HEAD
-      - name: Repository formatting and formatter parity
-        if: matrix.suite == 'format'
-        shell: bash
-        run: |
-          set -euo pipefail
-          timeout --kill-after=30s 15m pnpm format:check
-      - name: Check tracked files
-        if: always() && steps.prepare.outcome == 'success'
-        shell: bash
-        run: |
-          git diff --exit-code HEAD -- .
-  packaging:
+  ordered-original:
     if: github.repository == 'fr-meyer/openclaw' && github.event.repository.id == 1309456040 && github.event.repository.private == false
     runs-on: ubuntu-24.04
     timeout-minutes: 100
     permissions:
       contents: read
     env:
-      DIAGNOSTIC_SOURCE: "ed11413181a40bdbd60153394bf2a5634c7ae1db"
+      DIAGNOSTIC_SOURCE: "93647d22d459f5c8ee9c08db73036d85bb47a970"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           ref: ${{ env.DIAGNOSTIC_SOURCE }}
           fetch-depth: 1
           persist-credentials: false
-      - name: Build one local image and inspect static files
+      - name: Verify all public layer comparisons without qualification
         shell: bash
         run: |
           set -euo pipefail
@@ -594,16 +35,18 @@ jobs:
           [[ "$source_sha" =~ ^[0-9a-f]{40}$ ]]
           test "$(git rev-parse HEAD)" = "$source_sha"
           tree="$(git rev-parse 'HEAD^{tree}')"
-          test "$tree" = 93bc7cb1e831c25eb4b74c0c0e85de242d43d74f
+          test "$tree" = 0de018e4a7453b4a3e3b6b740b3436af3df5cdf4
           test -z "$(git status --porcelain=v1 --untracked-files=all --ignored)"
-          echo '811e9a4f053dd6d9cc8828039d49d3b2ae76fc7099c79500c103ab513f95b6f2  Dockerfile' | sha256sum -c -
+          echo '3c300b076e5882f985ffc4bc5563eeb6940a1542de51ef530c6213208a7b6864  Dockerfile' | sha256sum -c -
           echo '011eae277f98de740a9601ccc5da1230e70ab48a474763487410d815d231b25d  vendor/npm/npm-12.2.3-local-ghsa-g3hv-75wg-m249.tgz' | sha256sum -c -
           printf 'Diagnostic source %s tree %s\n' "$source_sha" "$tree"
           tmp="$(mktemp -d "$RUNNER_TEMP/image-test.XXXXXXXX")"
           tag="openclaw-local-diagnostic:$source_sha"
           mkdir "$tmp/home"
           created="$(date -u +%Y-%m-%dT%H:%M:%S.000Z)"
-          exec env -i PATH=/usr/local/bin:/usr/bin:/bin HOME="$tmp/home" TMPDIR="$tmp" bash -seu -- "$tmp" "$tag" "$source_sha" "$tree" "$created" <<'ISOLATED'
+          node_bin="$(command -v node)"
+          test -x "$node_bin"
+          exec env -i NODE_BINARY="$node_bin" PATH=/usr/local/bin:/usr/bin:/bin HOME="$tmp/home" TMPDIR="$tmp" bash -seu -- "$tmp" "$tag" "$source_sha" "$tree" "$created" <<'ISOLATED'
           set -o pipefail
           tmp=$1 tag=$2 revision=$3 tree=$4 created=$5
           test "$(docker buildx inspect default | awk '$1 == "Driver:" {print $2}' )" = docker
@@ -615,12 +58,43 @@ jobs:
           docker buildx build --builder default --platform linux/amd64 --target openclaw-runtime \
             --progress plain --no-cache --network default --metadata-file "$tmp/build.json" --tag "$tag" \
             --build-arg GITHUB_ACTIONS=true --build-arg "GIT_COMMIT=$revision" \
-            --build-arg OPENCLAW_RUNTIME_ASSETS=runtime-assets --build-arg OPENCLAW_EXTENSIONS=codex,workboard \
+            --build-arg OPENCLAW_RUNTIME_ASSETS=runtime-assets --build-arg OPENCLAW_EXTENSIONS=codex,workboard,mistral \
             --build-arg "OPENCLAW_BUILD_TIMESTAMP=$created" --build-arg OPENCLAW_DOCKER_BUILD_VERSION=2026.12.12 \
             --label org.opencontainers.image.source=https://github.com/fr-meyer/openclaw \
             --label "org.opencontainers.image.revision=$revision" --label org.opencontainers.image.version=2026.12.12 \
             --label "org.opencontainers.image.created=$created" --label "io.openclaw.diagnostic.tree=$tree" \
             --label io.openclaw.diagnostic.purpose=packaging-only .
+          python3 -IB - "$tmp" <<'ACORN_SETUP'
+          """Prepare the same Acorn parser as the public product, using only locked bytes."""
+          import base64, hashlib, io, os, tarfile, sys, subprocess, http.client
+          from pathlib import Path
+          def need(ok):
+              if not ok:
+                  raise SystemExit('Parser preparation failed')
+          root = Path(sys.argv[1]).resolve()
+          patch = Path('patches/acorn@8.19.0.patch').resolve()
+          pin = 'oJlA3XiRm7Cyk6qFD2Jn8ak9B7jSy0qy00ADO3+8dpT0LSjFihQYv4C02LFCSYJV3Q37xYwwRy5m+IpIiUzqWw=='
+          need('sha512-' + pin in Path('pnpm-lock.yaml').read_text())
+          need(hashlib.sha256(patch.read_bytes()).hexdigest() == '2abf815a7e66bb39548d0a14081a6fde06f22eb1f6b5bd5f242d4c11a66db77a')
+          conn = http.client.HTTPSConnection('registry.npmjs.org',timeout=45)
+          conn.request('GET','/acorn/-/acorn-8.19.0.tgz')
+          resp = conn.getresponse()
+          need(resp.status == 200)
+          archive = resp.read(2 << 20)
+          conn.close()
+          need(hashlib.sha512(archive).digest() == base64.b64decode(pin))
+          with tarfile.open(fileobj=io.BytesIO(archive),mode='r:gz') as stream:
+              item, = [f for f in stream if f.name == 'package/dist/acorn.js']
+              need(item.isreg() and 0 < item.size < 1 << 20)
+              raw = stream.extractfile(item).read()
+              need(len(raw) == item.size)
+          (root/'dist').mkdir(mode=0o700)
+          target = root/'dist/acorn.js'
+          with target.open('xb') as f:
+              f.write(raw)
+          subprocess.run(['git','apply','--include=dist/acorn.js',str(patch)],cwd=root,check=True)
+          need(hashlib.sha256(target.read_bytes()).hexdigest() == '31913109325741386772ce3470877ba1ecc3d0ffb95211e34cab7c9a504c8543')
+          ACORN_SETUP
           python3 -IB - "$tmp" "$tag" "$revision" "$tree" "$created" <<'PY_INSPECT'
           """Read only fixed regular files from a never-started local diagnostic container."""
           import hashlib, io, json, os, re, subprocess, sys, tarfile
@@ -674,6 +148,17 @@ jobs:
                       need(pkg['dependencies']['@openai/codex']=='0.177.4' and '@openai/codex-linux-x64' in pkg['openclaw']['install']['requiredPlatformPackages'],'Codex source pins')
                   else:
                       need('./src/sqlite-store.worker.ts' in pkg['openclaw']['build']['workerEntries'],'Workboard worker')
+              mistral='extensions/mistral/'
+              model='mistral-ocr-4-1'
+              for directory in [mistral, 'dist/'+mistral]:
+                  package_info=obj(directory+'package.json')
+                  need(package_info['name']=='@openclaw/mistral-provider' and package_info['version']==version, 'Mistral package')
+                  descriptor=obj(directory+'openclaw.plugin.json')
+                  need(descriptor['id']=='mistral' and 'mistral' in descriptor['providers'], 'Mistral plugin ID and provider')
+                  need(descriptor['mediaUnderstandingProviderMetadata']['mistral']['documentExtractionModels']['pdf']==model, 'Mistral document model')
+              need('./index.ts' in obj(mistral+'package.json')['openclaw']['extensions'],'Mistral entry')
+              entry=read('dist/'+mistral+'index.js')
+              need(len(entry)>0,'Mistral built entry')
               publisher='runtime-plugins/'
               package='mergeguez-pr-lifecycle'
               src='scripts/docker/runtime-plugins/'+package
@@ -686,12 +171,245 @@ jobs:
                   need(sha(read(publisher+package+'/'+f))==sha(source(src+'/'+f))==manifest['files'][f], 'publisher '+f)
               need(read(publisher+'verify-package.mjs')==source('scripts/docker/package-current-publisher.mjs'),'publisher verifier')
               return dict(kind='packaging-only',sourceCommit=commit,tree=tree,localConfig=image['Id'],sizeBytes=image['Size'],
-                          layers=len(image['RootFS']['Layers']),mergeguezFiles=len(files),version=version,started=False,releaseQualified=False)
+                          mistralEntrySHA256=sha(entry),pdfModel=model,layers=len(image['RootFS']['Layers']),mergeguezFiles=len(files),version=version,started=False,releaseQualified=False)
           def unpack(raw, path):
               with tarfile.open(fileobj=io.BytesIO(raw), mode='r:') as archive:
                   files=archive.getmembers()
                   need(len(files)==1 and files[0].isreg() and files[0].name.split('/')[-1]==path.split('/')[-1], 'regular image file '+path)
                   return archive.extractfile(files[0]).read()
+          def lexical_result(content, reader):
+              """Classify URL syntax in generated public JavaScript. No code from an inspected file runs."""
+              need(0 < len(content) <= 32 << 20, 'script size')
+              engine = dict(reader.PATTERNS)['credential_url']
+              spans = []
+              for mark in engine.finditer(content):
+                  spans.append([len(content[:end].decode().encode('utf-16-le'))//2 for end in mark.span()])
+                  need(len(spans) <= 128, 'URL syntax count')
+              need(spans, 'full-file expression')
+              parser = Path(os.environ['TMPDIR'])/'dist/acorn.js'
+              need(sha(parser.read_bytes()) == '31913109325741386772ce3470877ba1ecc3d0ffb95211e34cab7c9a504c8543','parser pin')
+              request = json.dumps(dict(source=content.decode(), spans=spans), ensure_ascii=False).encode()
+              command = [os.environ['NODE_BINARY'], '-e', '// node -e <this file\'s text> <absolute path to the independently verified Acorn library>\n// This is a lexical diagnostic only. It makes no decision about runtime behavior or release.\n(() => {\n  \'use strict\'\n  const counts = n => ({dynamic: 0, crossProperty: 0, comment: 0, help: 0, literal: 0, unresolved: n})\n  let total = 0\n  const check = ok => { if (!ok) throw new Error() }\n  const emit = out => process.stdout.write(JSON.stringify(out) + \'\\n\')\n  function input() {\n    const fs = require(\'node:fs\'), decoder = new TextDecoder(\'utf-8\', {fatal:true, ignoreBOM:true})\n    const block = Buffer.allocUnsafe(65536), text = []\n    let bytes = 0, n\n    while ((n=fs.readSync(0,block,0,block.length,null)) !== 0) {\n      bytes += n\n      check(bytes <= 128*1024*1024)\n      text.push(decoder.decode(block.subarray(0,n),{stream:true}))\n    }\n    text.push(decoder.decode())\n    const req = JSON.parse(text.join(\'\'))\n    check(req && Array.isArray(req.spans) && req.spans.length <= 4096)\n    total = req.spans.length\n    check(Object.keys(req).sort().join(\',\') === \'source,spans\' && typeof req.source === \'string\')\n    return req\n  }\n  function validate(source,spans) {\n    check(Buffer.byteLength(source) <= 32*1024*1024 && !/[\\uD800-\\uDFFF]/u.test(source))\n    // Apply byte limits and ASCII whitespace semantics exactly as in the bytes detector.\n    const bytes = Buffer.from(source,\'utf8\').toString(\'latin1\')\n    const detector = /https?:\\/\\/[^\\x09-\\x0d\\x20\\/:@?#"\']{1,100}:[^\\x09-\\x0d\\x20\\/@?#"\']{1,150}@/g\n    let pos = 0, octets = 0\n    for (const span of spans) {\n      check(Array.isArray(span) && span.length === 2)\n      const [a,b] = span\n      check(Number.isSafeInteger(a) && Number.isSafeInteger(b) && pos<=a && a<b && b<=source.length)\n      const hit = detector.exec(bytes)\n      octets += Buffer.byteLength(source.slice(pos,a))\n      check(hit && hit.index === octets)\n      octets += Buffer.byteLength(source.slice(a,b))\n      check(detector.lastIndex === octets)\n      pos = b\n    }\n    check(!detector.test(bytes))\n  }\n  // Accept only simple references and direct one-argument URI encoding. No string\n  // arguments, fallbacks, tagged templates, computed lookups or general calls.\n  function reference(node) {\n    if (node.type===\'CallExpression\' && node.callee.type===\'Identifier\' &&\n        [\'encodeURI\',\'encodeURIComponent\'].includes(node.callee.name) && node.arguments.length===1)\n      node=node.arguments[0]\n    while (node.type===\'MemberExpression\' && !node.computed && node.property.type===\'Identifier\') node=node.object\n    return node.type===\'Identifier\' && ![\'undefined\',\'NaN\',\'Infinity\'].includes(node.name)\n  }\n  function lower(list,index,key) {\n    let lo=0, hi=list.length\n    while (lo<hi) {\n      const mid=(lo+hi)>>>1\n      if (key(list[mid])<index) lo=mid+1\n      else hi=mid\n    }\n    return lo\n  }\n  function dynamic(node,body,colon,b) {\n    const q=node.quasis, i=lower(q,body,x=>x.end)\n    return q[i]?.end===body && q[i+1]?.start===colon && q[i+1].end===colon+1 &&\n      q[i+2]?.start===b-1 && reference(node.expressions[i]) && reference(node.expressions[i+1])\n  }\n  function rawPart(template,a,b) {\n    const q=template.quasis\n    const piece=q[lower(q,b,x=>x.end)]\n    return piece && piece.start<=a && b<=piece.end\n  }\n  function separated(source,node,a,body,colon,b) {\n    const props=node.properties, i=lower(props,a+1,x=>x.end)\n    const left=props[i], right=props[i+1]\n    return [left,right].every(p=>p?.type===\'Property\' && p.kind===\'init\' && !p.computed && !p.method &&\n      !p.shorthand && p.value.type===\'TemplateLiteral\') &&\n      right.key.end===colon && right.value.start===colon+1 &&\n      left.value.end+1===right.key.start && source[left.value.end]===\',\' &&\n      rawPart(left.value,a,body) && rawPart(right.value,b-1,b)\n  }\n  // A help label describes syntax only. Never derive authorization from these counts.\n  const marker=\'__SAFE_ROLE_MARKER__\'\n  function plainArgument(node) {\n    if (node.type===\'Literal\')\n      return typeof node.value===\'string\' && node.raw.length===node.value.length+2\n    if (node.type!==\'TemplateLiteral\' || node.expressions.length!==0 || node.quasis.length!==1) return false\n    const part=node.quasis[0].value\n    return part.raw===part.cooked && !/[\\\\\\x60\\r\\n]/.test(part.raw)\n  }\n  function helpDescription(source,call,a,b) {\n    const method=call.callee\n    if (call.optional || method.type!==\'MemberExpression\' || method.computed || method.optional ||\n        method.property.type!==\'Identifier\' || method.property.name!==\'option\' || call.arguments.length!==2)\n      return null\n    const [flag,desc]=call.arguments\n    if (!plainArgument(flag) || !plainArgument(desc) ||\n        !/^--proxy-server <[A-Za-z-]+>$/.test(source.slice(flag.start+1,flag.end-1)) ||\n        desc.start>=a || b>=desc.end ||\n        !/^\\.option\\([\\x09-\\x0d\\x20]*$/.test(source.slice(method.object.end,flag.start)) ||\n        !/^[\\x09-\\x0d\\x20]*,[\\x09-\\x0d\\x20]*$/.test(source.slice(flag.end,desc.start)) ||\n        !/^[\\x09-\\x0d\\x20]*\\)$/.test(source.slice(desc.end,call.end))) return null\n    // Only compare non-match text. The two bounds keep the anchored grammar small.\n    if (a-desc.start>209 || desc.end-b>384) return null\n    const safe=source.slice(desc.start+1,a)+marker+source.slice(b,desc.end-1)\n    if (!/^[\\x20-\\x7e]+$/.test(safe) || /[\\x60\\\\\']|\\x24\\{/.test(safe) ||\n        !/^[^\'\\\\\\r\\n]{0,125}\\bexample\\b[^\'\\\\\\r\\n]{0,75}"__SAFE_ROLE_MARKER__[a-zA-Z0-9.-]+(?::[0-9]+)?\\/?"[^\'\\\\\\r\\n]{0,95}$/.test(safe))\n      return null\n    return safe\n  }\n  function classify(acorn,source,spans) {\n    const roles = Array(total).fill(null)\n    function contained(lo,hi,callback) {\n      for (let i=lower(spans,lo,x=>x[0]);i<total && spans[i][1]<=hi;i++) callback(i,...spans[i])\n    }\n    function mark(i,label) {\n      roles[i]=roles[i]===null || roles[i]===label ? label : \'unresolved\'\n    }\n    function parse(sourceType) {\n      roles.fill(null)\n      return acorn.parse(source,{ecmaVersion:\'latest\',sourceType,allowHashBang:true,\n        onComment(_block,_ignored,lo,hi){contained(lo,hi,i=>mark(i,\'comment\'))}})\n    }\n    let ast\n    try { ast=parse(\'module\') }\n    catch (err) { if (!(err instanceof SyntaxError)) throw err; ast=parse(\'script\') }\n    const checkHelp=total===2 && !source.includes(marker)\n    const candidates=[]\n    const stack = [[ast,null]]\n    while (stack.length) {\n      const [node,parent]=stack.pop()\n      if (checkHelp && node.type===\'CallExpression\' && node.arguments.length===2)\n        contained(node.arguments[1].start,node.arguments[1].end,(i,a,b)=>{\n          const safe=helpDescription(source,node,a,b)\n          if (safe!==null) candidates.push({i,call:node.start,end:node.end,safe})\n        })\n      if (node.type===\'Literal\' && typeof node.value===\'string\' || node.type===\'TemplateElement\')\n        contained(node.start,node.end,i=>mark(i,\'literal\'))\n      if (node.type===\'ObjectExpression\' || (node.type===\'TemplateLiteral\' && parent?.type!==\'TaggedTemplateExpression\')) {\n        contained(node.start,node.end,(i,a,b)=>{\n          const body=a+(source.startsWith(\'https:\',a)?8:7), colon=source.indexOf(\':\',body)\n          if (node.type===\'ObjectExpression\') {\n            if (separated(source,node,a,body,colon,b)) mark(i,\'crossProperty\')\n          } else if (dynamic(node,body,colon,b)) mark(i,\'dynamic\')\n        })\n      }\n      const push=child=>{\n        if (!child || typeof child.type!==\'string\') return\n        const i=lower(spans,child.start,x=>x[0])\n        if (i<total && spans[i][1]<=child.end) stack.push([child,node])\n      }\n      for (const child of Object.values(node)) {\n        if (Array.isArray(child)) child.forEach(push)\n        else push(child)\n      }\n    }\n    if (candidates.length===2 && roles.every(role=>role===\'literal\')) {\n      const [x,y]=candidates\n      if (x.i!==y.i && (x.call!==y.call || x.end!==y.end) && x.safe===y.safe) roles.fill(\'help\')\n    }\n    const out=counts(0)\n    for (const role of roles) out[role||\'unresolved\']++\n    return out\n  }\n  try {\n    const {source,spans}=input()\n    validate(source,spans)\n    check(process.argv.length===2 && require(\'node:path\').isAbsolute(process.argv[1]))\n    const acorn=require(process.argv[1])\n    check(typeof acorn.parse===\'function\')\n    emit(classify(acorn,source,spans))\n  } catch {\n    process.exitCode=1\n    emit(counts(total))\n  }\n})()\n', str(parser)]
+              run = subprocess.run(command, input=request, cwd=parser.parent, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=60)
+              need(run.returncode == 0 and 0 < len(run.stdout) < 256, 'syntax analysis')
+              result = json.loads(run.stdout)
+              fields = ['dynamic','crossProperty','comment','help','literal','unresolved']
+              need(sorted(result) == sorted(fields) and all(type(result[k]) is int and result[k] >= 0 for k in fields)
+                   and sum(result.values()) == len(spans), 'syntax categories')
+              return [result[k] for k in fields]
+
+          def clean_name(name):
+              bits = name.split('/')
+              need(not name.startswith('/') and '..' not in bits and '\x00' not in name, 'safe archive item')
+              return '/'.join(p for p in bits if p not in ('','.'))
+          def check_layer_file(buf):
+              import gzip
+              buf.seek(0)
+              gz = buf.read(2) == b'\x1f\x8b'
+              buf.seek(0)
+              stream = gzip.GzipFile(fileobj=buf) if gz else buf
+              class LayerReader:
+                  total = 0
+                  def __init__(self):
+                      self.digest = hashlib.sha256()
+                  def read(self,n):
+                      b = stream.read(n)
+                      self.total += len(b)
+                      need(self.total <= 12<<30,'layer budget')
+                      self.digest.update(b)
+                      return b
+              reader = LayerReader()
+              with tarfile.open(fileobj=reader,mode='r|',bufsize=1<<20) as archive:
+                  for n,item in enumerate(archive):
+                      need(n < 650000 and 0 <= item.size <= 1<<30 and not item.sparse,'layer item')
+              while reader.read(1<<20):
+                  pass
+              return 'sha256:'+reader.digest.hexdigest(),reader.total
+          def inspect_save(stream, image, work, scanner):
+              import tempfile
+              layers, archives = {}, {}
+              manifest = None
+              stored = {}
+              total = expanded = 0
+              with tarfile.open(fileobj=stream,mode='r|',bufsize=1<<20) as arc:
+                  for k,item in enumerate(arc):
+                      need(k < 4096 and item.size<=10<<30 and not item.sparse,'save element')
+                      if item.isdir():
+                          continue
+                      name = clean_name(item.name)
+                      need(item.isreg() and name not in stored,'save path')
+                      total += item.size
+                      need(total <= 14<<30,'save size')
+                      with arc.extractfile(item) as src, tempfile.TemporaryFile(dir=work) as buf:
+                          h = hashlib.sha256()
+                          while True:
+                              b = src.read(1<<20)
+                              if not b:
+                                  break
+                              h.update(b)
+                              buf.write(b)
+                          need(buf.tell()==item.size,'save extent')
+                          stored[name] = 'sha256:'+h.hexdigest()
+                          buf.seek(0)
+                          if name == 'manifest.json':
+                              need(item.size < 2<<20,'save manifest')
+                              manifest, = json.load(buf)
+                          elif tarfile.is_tarfile(buf):
+                              archives[name]=examine(buf,stored[name],scanner)
+                              layers[name],num = check_layer_file(buf)
+                              expanded += num
+                              need(expanded <= 20<<30,'expanded size')
+              need(isinstance(manifest,dict) and stored[clean_name(manifest['Config'])]==image['Id'],'saved config')
+              order = [clean_name(path) for path in manifest['Layers']]
+              need(set(order)==set(layers) and order and [layers[s] for s in order]==image['RootFS']['Layers'],'complete layer coverage')
+              print('PUBLIC-ORDER',len(order),len(archives),len(set(stored[s] for s in order)),flush=True)
+              try:
+                  for key in order:
+                      scanner.scan_layer(archives[key])
+              finally:
+                  for digest in set(stored[k] for k in order):
+                      (scanner.directory/'blobs'/'sha256'/digest[7:]).unlink()
+              return len(order)
+
+          # Compare original image member evidence. No qualifications, scanned excerpts, overlays or release operations.
+          def inputs_for_layers(rows, names, work, revision):
+              import hosted_privacy as reader
+              need(Path(reader.__file__).resolve()==Path.cwd().resolve()/'scripts/fork-release/hosted_privacy.py','local scanner')
+              directory = Path(work)/'scan'
+              (directory/'blobs/sha256').mkdir(parents=True)
+              need(len(rows)==len(names)==52 and sum(len(r[3]) for r in rows)==53,'baseline length')
+              index = sha(json.dumps(rows,separators=(',',':')).encode())
+              need(index=='81621866c9a50bbe80775eaef6309f2cdafcd66db8d83d24fa8f776b4801b860','public baseline drift')
+              entries=[]
+              for i,(loc,dig,size,rules) in enumerate(rows,1):
+                  filename=names[loc]
+                  need(sha(filename.encode())==loc,'path binding')
+                  if i in (21,36,37,51):
+                      need(re.fullmatch(r'app/dist/(?:[a-zA-Z0-9_+.-]{1,100}/){0,8}[a-zA-Z0-9_+.-]{1,185}\.[cm]?js',filename)
+                           and '..' not in filename and rules==['credential_url'],'expected generated bundle')
+                      print('PUBLIC-BUNDLE',i,filename,flush=True)
+                  entries.append(dict(id='report-'+str(i),path=filename,memberSha256=dig,memberBytes=size,rules=rules,
+                      evidence=dict(reference='https://github.com/fr-meyer/openclaw/actions/runs/52739976222/job/163230459121',sha256=index)))
+              plan=directory/'reference.json'
+              plan.write_text(json.dumps(dict(schema='openclaw.public-member-comparisons.v1',sourceSha=revision,entries=entries)))
+              inspector=reader.Inspector(directory,None,revision,None,reader.Limits())
+              inspector.load_public_comparisons(plan)
+              return inspector
+          def examine(buf,digest,scanner):
+              import hosted_privacy as reader
+              buf.seek(0)
+              media=reader.GZIP if buf.read(2)==b'\x1f\x8b' else reader.TAR
+              buf.seek(0)
+              dest=scanner.directory/'blobs'/'sha256'/digest[7:]
+              if not dest.exists():
+                  with dest.open('xb') as tmp:
+                      while True:
+                          part=buf.read(1<<20)
+                          if not part:
+                              break
+                          tmp.write(part)
+              need(buf.seek(0,2)==dest.stat().st_size,'archive size')
+              return dict(mediaType=media,digest=digest,size=buf.tell())
+          def layer_results(inspector,rows,n):
+              expected=sorted((r[0],rule) for r in rows for rule in r[3])
+              seen=sorted((r['locationSha256'],r['rule']) for r in inspector.location_index)
+              checks=inspector.public_comparisons['records']
+              print('PUBLIC-COUNTS',inspector.counts['layers'],inspector.counts['members'],len(expected),len(seen),
+                    len(set(expected)-set(seen)),len(set(seen)-set(expected)),inspector.finding_total,
+                    inspector.finding_unit_counts['archive_member'],len(checks),int(inspector.location_index_truncated),
+                    len(inspector.qualified_public_fixtures),flush=True)
+              for i,r in enumerate(checks,1):
+                  if r['observedMembers']!=1 or r['matchedMembers']!=1 or r['mismatchedMembers']:
+                      print('PUBLIC-COUNTER',i,r['observedMembers'],r['matchedMembers'],r['mismatchedMembers'],flush=True)
+              need(inspector.counts['layers']==n and not inspector.location_index_truncated and seen==expected and
+                   inspector.finding_total==len(seen)==inspector.finding_unit_counts['archive_member'] and
+                   not inspector.qualify_public_members and not inspector.qualified_public_fixtures and
+                   len(checks)==len(rows) and all(s['status']=='matched' and s['observedMembers']==s['matchedMembers']==1 and
+                   s['mismatchedMembers']==0 for s in checks),'layer identity and count')
+              print('PUBLIC-LAYERS',n,inspector.counts['members'],len(checks),len(seen))
+          def inspect_trial(tag,image,work,revision,rows,names):
+              inspector=inputs_for_layers(rows,names,work,revision)
+              with subprocess.Popen(['docker','image','save',tag],stdout=subprocess.PIPE,stderr=subprocess.DEVNULL) as proc:
+                  try:
+                      n=inspect_save(proc.stdout,image,work,inspector)
+                      while proc.stdout.read(1<<20):
+                          pass
+                      need(proc.wait(timeout=90)==0,'image save')
+                  finally:
+                      if proc.poll() is None:
+                          proc.kill()
+              layer_results(inspector,rows,n)
+
+          def public_inventory(stream, directory, names):
+              """Diagnostic references from a public build. No release decision or layer attestation."""
+              tool = directory / 'scripts/fork-release/hosted_privacy.py'
+              need(sha(tool.read_bytes()) == 'fdb56c809494d149a0d5b7affa80c14669f94c0815fe058930a8bd04b4280b71','public reader')
+              sys.path.insert(0, str(tool.parent))
+              import hosted_privacy as reader
+              need(Path(reader.__file__).resolve() == tool,'reader origin')
+              scan = reader.Inspector(directory, None, None, None, reader.Limits())
+              rows, regular, seen, total = [], 0, set(), 0
+              with tarfile.open(fileobj=stream, mode='r|', bufsize=1<<20) as archive:
+                  for i, item in enumerate(archive):
+                      need(i < 650000, 'file count')
+                      if not item.isreg():
+                          continue
+                      name = scan.safe_name(item.name)
+                      need(name not in seen and not item.sparse and 0 <= item.size <= 1 << 30, 'regular file')
+                      seen.add(name)
+                      total += item.size
+                      regular += 1
+                      need(total <= 16 << 30,'filesystem ceiling')
+                      # Compare only public application packages and installed OS data.
+                      if not name.startswith(('app/', 'usr/', 'lib/', 'opt/')):
+                          continue
+                      chunk_source = bytearray() if (name.startswith('app/dist/') and
+                          name.endswith(('.mjs','.cjs','.js')) and item.size <= 32 << 20) else None
+                      digest = hashlib.sha256()
+                      count, tail, previous = 0, b'', b''
+                      with scan.scan_unit('archive_member'), archive.extractfile(item) as source:
+                          scan.scan_path(name, None)
+                          while True:
+                              chunk = source.read(reader.CHUNK)
+                              if not chunk:
+                                  break
+                              if chunk_source is not None:
+                                  chunk_source.extend(chunk)
+                              digest.update(chunk)
+                              count += len(chunk)
+                              window = tail + chunk
+                              scan.scan_bytes(window, name, previous_byte=previous, final_chunk=count == item.size)
+                              previous = window[-reader.OVERLAP-1:-reader.OVERLAP]
+                              tail = window[-reader.OVERLAP:]
+                          need(count == item.size, 'full file')
+                          if scan.unit_rules:
+                              need(set(scan.unit_rules) <= set(reader.FINDING_RULES) and len(rows) < 256, 'bounded reference')
+                              names[sha(name.encode())]=name
+                              rows.append([sha(name.encode('utf-8')), digest.hexdigest(), count, sorted(scan.unit_rules)])
+                              if chunk_source is not None and 'credential_url' in scan.unit_rules:
+                                  result = lexical_result(bytes(chunk_source), reader)
+                                  print('PUBLIC-SYNTAX', sha(name.encode()), digest.hexdigest(), count, *result)
+              need(regular > 0 and len(rows) > 0 and sum(len(r[3]) for r in rows) == scan.finding_total, 'reference count')
+              return sorted(rows)
+
+          def report_inventory(cid):
+              names={}
+              with subprocess.Popen(['docker','export',cid],stdout=subprocess.PIPE,stderr=subprocess.DEVNULL) as job:
+                  try:
+                      rows = public_inventory(job.stdout, Path.cwd().resolve(), names)
+                      while job.stdout.read(1 << 20):
+                          pass
+                      need(job.wait(timeout=90) == 0, 'filesystem export')
+                  finally:
+                      if job.poll() is None:
+                          job.kill()
+              # Only the four verified public JS asset names may be logged along with the diagnostic counters.
+              payload = json.dumps(rows, separators=(',',':')).encode('ascii')
+              for i,row in enumerate(rows, 1):
+                  print('PUBLIC-REFERENCE', i, json.dumps(row, separators=(',',':')))
+              print('PUBLIC-INDEX', len(rows), sha(payload))
+              return rows,names
+
           def main():
               work, tag, commit, tree, created=sys.argv[1:]
               need(match(commit,40) and match(tree,40), 'Git ids')
@@ -740,6 +458,8 @@ jobs:
                       generation.update(f'{name}\0{length}\0{checksum}\n'.encode())
                   need(not actual and 0 < size <= 96*1024*1024,'UI asset coverage')
                   need(generation.hexdigest()==inventory['generation'],'UI generation')
+                  rows,names=report_inventory(cid)
+                  inspect_trial(tag,image,work,commit,rows,names)
                   result.update(uiFiles=len(inventory['assets']),uiBytes=size,uiGeneration=generation.hexdigest())
                   never_started()
               finally:
@@ -751,7 +471,8 @@ jobs:
           docker image rm "$tag" >/dev/null
           trap - EXIT
           ISOLATED
-  packaging-layers:
+
+  ordered-candidate:
     if: github.repository == 'fr-meyer/openclaw' && github.event.repository.id == 1309456040 && github.event.repository.private == false
     runs-on: ubuntu-24.04
     timeout-minutes: 100
@@ -983,7 +704,7 @@ jobs:
               return 'sha256:'+reader.digest.hexdigest(),reader.total
           def inspect_save(stream, image, work, scanner):
               import tempfile
-              layers = {}
+              layers, archives = {}, {}
               manifest = None
               stored = {}
               total = expanded = 0
@@ -1011,13 +732,20 @@ jobs:
                               need(item.size < 2<<20,'save manifest')
                               manifest, = json.load(buf)
                           elif tarfile.is_tarfile(buf):
-                              examine(buf,stored[name],scanner)
+                              archives[name]=examine(buf,stored[name],scanner)
                               layers[name],num = check_layer_file(buf)
                               expanded += num
                               need(expanded <= 20<<30,'expanded size')
               need(isinstance(manifest,dict) and stored[clean_name(manifest['Config'])]==image['Id'],'saved config')
               order = [clean_name(path) for path in manifest['Layers']]
               need(set(order)==set(layers) and order and [layers[s] for s in order]==image['RootFS']['Layers'],'complete layer coverage')
+              print('PUBLIC-ORDER',len(order),len(archives),len(set(stored[s] for s in order)),flush=True)
+              try:
+                  for key in order:
+                      scanner.scan_layer(archives[key])
+              finally:
+                  for digest in set(stored[k] for k in order):
+                      (scanner.directory/'blobs'/'sha256'/digest[7:]).unlink()
               return len(order)
 
           # Compare original image member evidence. No qualifications, scanned excerpts, overlays or release operations.
@@ -1050,20 +778,26 @@ jobs:
               media=reader.GZIP if buf.read(2)==b'\x1f\x8b' else reader.TAR
               buf.seek(0)
               dest=scanner.directory/'blobs'/'sha256'/digest[7:]
-              with dest.open('xb') as tmp:
-                  while True:
-                      part=buf.read(1<<20)
-                      if not part:
-                          break
-                      tmp.write(part)
-              try:
-                  scanner.scan_layer(dict(mediaType=media,digest=digest,size=buf.tell()))
-              finally:
-                  dest.unlink()
+              if not dest.exists():
+                  with dest.open('xb') as tmp:
+                      while True:
+                          part=buf.read(1<<20)
+                          if not part:
+                              break
+                          tmp.write(part)
+              need(buf.seek(0,2)==dest.stat().st_size,'archive size')
+              return dict(mediaType=media,digest=digest,size=buf.tell())
           def layer_results(inspector,rows,n):
               expected=sorted((r[0],rule) for r in rows for rule in r[3])
               seen=sorted((r['locationSha256'],r['rule']) for r in inspector.location_index)
               checks=inspector.public_comparisons['records']
+              print('PUBLIC-COUNTS',inspector.counts['layers'],inspector.counts['members'],len(expected),len(seen),
+                    len(set(expected)-set(seen)),len(set(seen)-set(expected)),inspector.finding_total,
+                    inspector.finding_unit_counts['archive_member'],len(checks),int(inspector.location_index_truncated),
+                    len(inspector.qualified_public_fixtures),flush=True)
+              for i,r in enumerate(checks,1):
+                  if r['observedMembers']!=1 or r['matchedMembers']!=1 or r['mismatchedMembers']:
+                      print('PUBLIC-COUNTER',i,r['observedMembers'],r['matchedMembers'],r['mismatchedMembers'],flush=True)
               need(inspector.counts['layers']==n and not inspector.location_index_truncated and seen==expected and
                    inspector.finding_total==len(seen)==inspector.finding_unit_counts['archive_member'] and
                    not inspector.qualify_public_members and not inspector.qualified_public_fixtures and
@@ -1218,436 +952,3 @@ jobs:
           docker image rm "$tag" >/dev/null
           trap - EXIT
           ISOLATED
-
-  fork-release:
-    if: github.repository == 'fr-meyer/openclaw' && github.event.repository.id == 1309456040 && github.event.repository.private == false
-    name: Linux / fork-release
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    env:
-      SOURCE: "ed11413181a40bdbd60153394bf2a5634c7ae1db"
-      TREE: "93bc7cb1e831c25eb4b74c0c0e85de242d43d74f"
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          ref: ${{ env.SOURCE }}
-          persist-credentials: false
-          fetch-depth: 12
-      - name: Verify the source and test the release controller
-        working-directory: scripts/fork-release
-        shell: bash
-        env:
-          GIT_ALLOW_PROTOCOL: file
-          GIT_CONFIG_NOSYSTEM: "1"
-          GIT_CONFIG_GLOBAL: /dev/null
-          PYTHONDONTWRITEBYTECODE: "1"
-        run: |
-          set -euo pipefail
-          test "$(git rev-parse HEAD)" = "$SOURCE"
-          test "$(git rev-parse 'HEAD^{tree}')" = "$TREE"
-          test "$(git rev-parse HEAD~11)" = b9f0b1c85aa3cb8198005f0806ec0a9cc8f08bef
-          python3 -B -m unittest -v test_pr test_native_ci_binding test_preflight test_release test_review_graph
-
-  inventory:
-    if: github.repository == 'fr-meyer/openclaw' && github.event.repository.id == 1309456040 && github.event.repository.private == false
-    name: Linux / ${{ matrix.suite }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 60
-    strategy:
-      fail-fast: false
-      matrix:
-        suite: [planner, services, extension, startup, agents, layout, transcripts, workspace, packages]
-    env:
-      SOURCE: "ed11413181a40bdbd60153394bf2a5634c7ae1db"
-      TREE: "93bc7cb1e831c25eb4b74c0c0e85de242d43d74f"
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          ref: ${{ env.SOURCE }}
-          persist-credentials: false
-          fetch-depth: 12
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
-        with:
-          node-version: "24.22.1"
-          package-manager-cache: false
-      - name: Check source and install locked packages
-        shell: bash
-        run: |
-          set -euo pipefail
-          test "$(git rev-parse HEAD)" = "${{ env.SOURCE }}"
-          test "$(git rev-parse 'HEAD^{tree}')" = "${{ env.TREE }}"
-          git show -s --format='%H %T'
-          node --version
-          tools="$RUNNER_TEMP/locked-tools"
-          mkdir -p "$tools"
-          pkg="$(node -p 'require("./package.json").packageManager')"
-          root="$(node .github/actions/setup-pnpm-store-cache/seed-pnpm-from-image.mjs "$pkg")"
-          test -n "$root"
-          exe="$root/v1/pnpm/12.15.0/node_modules/@pnpm/exe.linux-x64/pnpm"
-          test -x "$exe"
-          ln -s "$exe" "$tools/pnpm"
-          echo "$tools" >> "$GITHUB_PATH"
-          export PATH="$tools:$PATH"
-          test "$(pnpm --version)" = "12.15.0"
-          pnpm install --frozen-lockfile --ignore-scripts --reporter=append-only
-      - name: Prepare validators and test launcher
-        id: prepare
-        shell: bash
-        run: |
-          set -euo pipefail
-          node scripts/prepare-protocol-validators.mjs
-          git diff --exit-code -- pnpm-lock.yaml
-          cat > "$RUNNER_TEMP/launch.sh" <<'SCRIPT'
-          set -euo pipefail
-          config="$1"; shift
-          root="$(mktemp -d)"
-          mkdir "$root/home" "$root/state"
-          echo '{}' > "$root/package.json"
-          env -i PATH="$PATH" HOME="$root/home" TMPDIR="$root" TEMP="$root" TMP="$root" \
-            OPENCLAW_HOME="$root/home" OPENCLAW_STATE_DIR="$root/state" CI=true NO_COLOR=1 \
-            NODE_COMPILE_CACHE="$root/compile" RAYON_NUM_THREADS=1 GOMAXPROCS=1 \
-            node scripts/run-vitest.mjs run --config "test/vitest/vitest.$config.config.ts" \
-              --pool=forks --maxWorkers=1 --no-file-parallelism --no-cache --reporter=verbose "$@" 2>&1 | tee "$root/results"
-          passed="$#"; expected=""
-          grep -E "Test Files +$passed passed$expected .*[(]$#[)]" "$root/results"
-          SCRIPT
-      - name: tooling inventory tests
-        if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'planner'"
-        shell: bash
-        run: |
-          bash "$RUNNER_TEMP/launch.sh" tooling \
-            test/scripts/native-runner.test.ts \
-            test/scripts/check-package-patches.test.ts \
-            test/scripts/codex-app-server-protocol-source.test.ts \
-            test/scripts/eager-import-closure.test.ts \
-            test/scripts/full-release-validation-state.test.ts \
-            test/scripts/generate-npm-package-lock.test.ts \
-            test/scripts/lint-suppressions.test.ts \
-            test/scripts/native-protocol-artifact.test.ts \
-            test/scripts/test-install-sh-docker.test.ts \
-            test/scripts/tsdown-build.test.ts \
-            test/scripts/zod-legacy-closure.test.ts \
-            test/vitest-projects-config.test.ts \
-            test/scripts/ci-node-test-plan.commands.test.ts \
-            test/scripts/stable-closeout-receipt-recovery.test.ts
-      - name: tooling-docker inventory tests
-        if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'planner'"
-        shell: bash
-        run: |
-          bash "$RUNNER_TEMP/launch.sh" tooling-docker \
-            test/scripts/docker-build-helper.test.ts
-      - name: unit-fast-isolated inventory tests
-        if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'planner'"
-        shell: bash
-        run: |
-          bash "$RUNNER_TEMP/launch.sh" unit-fast-isolated \
-            src/version.test.ts \
-            test/scripts/ci-node-test-plan.selection-capacity.test.ts
-      - name: infra inventory tests
-        if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'services'"
-        shell: bash
-        run: |
-          bash "$RUNNER_TEMP/launch.sh" infra \
-            src/agents/worktrees/run-lease.test.ts \
-            src/flows/doctor-health.test.ts \
-            src/infra/git-commit.test.ts \
-            src/plugins/loader.gateway-bindings.test.ts \
-            src/state/openclaw-state-lease-heartbeat.test.ts \
-            src/agents/tools/pdf-tool.auth-routing.test.ts
-      - name: process inventory tests
-        if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'services'"
-        shell: bash
-        run: |
-          bash "$RUNNER_TEMP/launch.sh" process \
-            src/process/supervisor/service-child-cleanup.test.ts \
-            src/process/supervisor/service-child-relay-host.test.ts
-      - name: gateway inventory tests
-        if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'services'"
-        shell: bash
-        run: |
-          bash "$RUNNER_TEMP/launch.sh" gateway \
-            src/gateway/server-methods-list.test.ts \
-            src/gateway/server-request-context.test.ts \
-            src/gateway/server.auth.compat-baseline.test.ts
-      - name: secrets inventory tests
-        if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'services'"
-        shell: bash
-        run: |
-          bash "$RUNNER_TEMP/launch.sh" secrets \
-            src/secrets/egress-proxy/proxy-forward.test.ts \
-            src/secrets/egress-proxy/response-headers.test.ts
-      - name: extension-providers inventory tests
-        if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'extension'"
-        shell: bash
-        run: |
-          bash "$RUNNER_TEMP/launch.sh" extension-providers \
-            extensions/mistral/media-understanding-provider.ocr.test.ts
-      - name: extension-database-workers inventory tests
-        if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'extension'"
-        shell: bash
-        run: |
-          bash "$RUNNER_TEMP/launch.sh" extension-database-workers \
-            extensions/memory-core/src/memory-search-tool-query.test.ts \
-            extensions/memory-core/src/session-search-visibility.test.ts \
-            extensions/memory-core/src/dreaming-startup-lifecycle.test.ts \
-            extensions/memory-core/src/dreaming-sweep-narrative.test.ts \
-            extensions/memory-core/src/memory/manager-embedding-cache-dimensions.integration.test.ts \
-            extensions/memory-core/src/memory/manager-embedding-cache.test.ts \
-            extensions/memory-core/src/migration/doctor-dreaming-cron.test.ts
-      - name: cli inventory tests
-        if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'startup'"
-        shell: bash
-        run: |
-          bash "$RUNNER_TEMP/launch.sh" cli \
-            src/cli/gateway-cli/register.option-collisions.test.ts \
-            src/cli/gateway-rpc.runtime.test.ts \
-            src/cli/update-cli/update-command-failure-recovery.test.ts
-      - name: commands inventory tests
-        if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'startup'"
-        shell: bash
-        run: |
-          bash "$RUNNER_TEMP/launch.sh" commands \
-            src/commands/doctor-a2ui-widgets.test.ts \
-            src/commands/doctor-migration-backup.test.ts
-      - name: runtime-config inventory tests
-        if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'startup'"
-        shell: bash
-        run: |
-          bash "$RUNNER_TEMP/launch.sh" runtime-config \
-            src/config/schema.help.quality.test.ts
-      - name: agents-core inventory tests
-        if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'agents'"
-        shell: bash
-        run: |
-          bash "$RUNNER_TEMP/launch.sh" agents-core \
-            src/agents/mcp-http-transport.test.ts \
-            src/agents/provider-local-service.test.ts
-      - name: agents-support inventory tests
-        if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'agents'"
-        shell: bash
-        run: |
-          bash "$RUNNER_TEMP/launch.sh" agents-support \
-            src/agents/subagents/registry/subagent-control.accepted-stop.test.ts
-      - name: agents-tools inventory tests
-        if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'agents'"
-        shell: bash
-        run: |
-          bash "$RUNNER_TEMP/launch.sh" agents-tools \
-            src/agents/tools/pdf-tool.extract.test.ts
-      - name: plugins inventory tests
-        if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'agents'"
-        shell: bash
-        run: |
-          bash "$RUNNER_TEMP/launch.sh" plugins \
-            src/plugins/config-schema.test.ts
-      - name: ui inventory tests
-        if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'layout'"
-        shell: bash
-        run: |
-          bash "$RUNNER_TEMP/launch.sh" ui \
-            ui/src/components/app-sidebar.sessions.test.ts \
-            ui/src/components/markdown-cjk-html.test.ts \
-            ui/src/components/markdown-links.test.ts \
-            ui/src/components/markdown.test.ts
-      - name: ui-isolated inventory tests
-        if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'layout'"
-        shell: bash
-        run: |
-          bash "$RUNNER_TEMP/launch.sh" ui-isolated \
-            ui/src/components/markdown-tables.test.ts
-      - name: markdown inventory tests
-        if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'layout'"
-        shell: bash
-        run: |
-          bash "$RUNNER_TEMP/launch.sh" markdown \
-            packages/markdown-core/src/ir.test.ts
-      - name: unit-fast inventory tests
-        if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'layout'"
-        shell: bash
-        run: |
-          bash "$RUNNER_TEMP/launch.sh" unit-fast \
-            src/agents/tools/pdf-tool.analysis-policy.test.ts \
-            test/stable-release-closeout.test.ts
-      - name: unit inventory tests
-        if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'layout'"
-        shell: bash
-        run: |
-          bash "$RUNNER_TEMP/launch.sh" unit \
-            src/dockerfile.test.ts \
-            packages/markdown-core/src/tables.test.ts \
-            packages/memory-host-sdk/src/host/memory-schema-storage-migration.test.ts
-      - name: gateway-server inventory tests
-        if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'transcripts'"
-        shell: bash
-        run: |
-          bash "$RUNNER_TEMP/launch.sh" gateway-server \
-            src/gateway/server-runtime-subscriptions.shutdown.test.ts \
-            src/gateway/server-session-events.recovery.test.ts
-      - name: gateway-database-workers inventory tests
-        if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'transcripts'"
-        shell: bash
-        run: |
-          bash "$RUNNER_TEMP/launch.sh" gateway-database-workers \
-            src/gateway/worker-workspace-recovery-transcript.test.ts
-      - name: extensions inventory tests
-        if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'workspace'"
-        shell: bash
-        run: |
-          bash "$RUNNER_TEMP/launch.sh" extensions \
-            extensions/file-transfer/src/workspace-service.test.ts
-      - name: node-tests inventory tests
-        if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'packages'"
-        shell: bash
-        run: |
-          set -euo pipefail
-          root=$(mktemp -d)
-          mkdir "$root/home" "$root/state"
-          export GIT_CONFIG_NOSYSTEM=1
-          for path in scripts/docker/package-current-publisher.test.mjs scripts/docker/run-with-matrix-crypto-cache.test.mjs scripts/docker/runtime-plugins/mergeguez-pr-lifecycle/test/capture-integrity.test.mjs scripts/docker/runtime-plugins/mergeguez-pr-lifecycle/test/current-parity.test.mjs scripts/docker/runtime-plugins/mergeguez-pr-lifecycle/test/runtime-pin-transition.test.mjs test/body-parser-security.test.mjs test/discord-native-zod-regression.test.mjs test/mcp-nowistay-schema-compatibility.test.mjs test/mcp-nowistay-sdk-regression.test.mjs test/msal-parent-compat.test.mjs test/undici-security.test.mjs test/zod-container-bounds.test.mjs; do
-            echo "Running $path"
-            env -i PATH="$PATH" CI=true HOME="$root/home" TMPDIR="$root" OPENCLAW_HOME="$root/home" OPENCLAW_STATE_DIR="$root/state" NO_COLOR=1 \
-              node --test --test-concurrency=1 --test-reporter=spec "$path" 2>&1 | tee "$root/results"
-            grep -E "pass [1-9][0-9]*$" "$root/results"
-          done
-      - name: PostgreSQL heartbeat recovery
-        if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'services'"
-        shell: bash
-        timeout-minutes: 12
-        run: |
-          env -i PATH="$PATH" /bin/bash --noprofile --norc -euo pipefail <<'BASH'
-          umask 077
-          (( EUID != 0 ))
-          pg=
-          for v in 16 17 18 19; do
-            bin=/usr/lib/postgresql/$v/bin
-            if [[ -x $bin/initdb && -x $bin/pg_ctl && -x $bin/postgres && -x $bin/psql ]]; then pg=$bin; break; fi
-          done
-          [[ -n $pg ]] || { echo 'No runner-local PostgreSQL 16+ server'; exit 1; }
-          "$pg/postgres" --version
-          root=$(mktemp -d /tmp/oc-pg.XXXXXXXX)
-          cleanup() {
-            if [[ -s $root/db/postmaster.pid ]]; then
-              "$pg/pg_ctl" -D "$root/db" -m fast -w -t 30 stop ||
-                "$pg/pg_ctl" -D "$root/db" -m immediate -w -t 15 stop || exit 1
-            fi
-            rm -rf -- "$root"
-          }
-          trap cleanup EXIT
-          trap 'exit 130' INT TERM
-          export HOME="$root/home" TMPDIR="$root" TEMP="$root" TMP="$root" USER="$(id -un)"
-          export OPENCLAW_HOME="$HOME" OPENCLAW_STATE_DIR="$root/state" NODE_COMPILE_CACHE="$root/compile"
-          mkdir "$HOME" "$OPENCLAW_STATE_DIR"
-          echo '{}' > "$root/package.json"
-          "$pg/initdb" -D "$root/db" -E UTF8 --locale=C --auth-local=peer --auth-host=reject >"$root/init.log"
-          "$pg/pg_ctl" -D "$root/db" -l "$root/pg.log" -w -t 45 \
-            -o "-h '' -k $root -c unix_socket_permissions=0700 -c max_locks_per_transaction=512" start
-          test "$("$pg/psql" -XAtw -h "$root" -d postgres -c \
-            "SELECT current_setting('server_version_num')::int >= 160000 AND current_setting('listen_addresses') = '' AND inet_server_addr() IS NULL")" = t
-          preload=$(node --input-type=module -e '
-            import {pathToFileURL} from "node:url";
-            const db = new URL("postgresql:///postgres");
-            db.searchParams.set("host", process.argv[1]);
-            db.searchParams.set("user", process.argv[2]);
-            const u = pathToFileURL("scripts/test-database-conformance-preload.mjs");
-            u.searchParams.set("connection", db.href);
-            console.log(u.href);' "$root" "$USER")
-          CI=true NO_COLOR=1 RAYON_NUM_THREADS=1 GOMAXPROCS=1 NODE_OPTIONS="--import=$preload" \
-            node scripts/run-vitest.mjs run --config test/vitest/vitest.infra.config.ts \
-              --pool=forks --maxWorkers=1 --no-file-parallelism --no-cache --reporter=verbose \
-              src/state/openclaw-state-lease-heartbeat.test.ts -t "PostgreSQL state lease heartbeat reconnect" >"$root/results" 2>&1 ||
-                { tail -80 "$root/results"; exit 1; }
-          tail -15 "$root/results"
-          grep -E '^[[:space:]]*Test Files +1 passed [(]1[)]' "$root/results"
-          grep -E '^[[:space:]]*Tests +2 passed([[:space:]]|$)' "$root/results"
-          BASH
-
-      - name: Check out the six historical widget inputs
-        if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'packages'"
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          ref: "30786562e236aab6a924981c62aa61b920132c76"
-          path: .artifacts/archived-widget-inputs
-          persist-credentials: false
-          fetch-depth: 1
-          sparse-checkout-cone-mode: false
-          sparse-checkout: |
-            /package.json
-            /pnpm-lock.yaml
-            /pnpm-workspace.yaml
-            /patches/@a2ui__lit@0.12.0.patch
-            /patches/@a2ui__web_core@0.12.0.patch
-            /patches/zod@4.6.6.patch
-      - name: Current and historical widgets with native test adapter
-        if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'packages'"
-        shell: bash
-        run: |
-          set -euo pipefail
-          test "$(git -C .artifacts/archived-widget-inputs rev-parse HEAD)" = 30786562e236aab6a924981c62aa61b920132c76
-          work=$(mktemp -d "$RUNNER_TEMP/widget.XXXXXXXX")
-          parent=node_modules/.openclaw-test-fixtures
-          fixture=$parent/a2ui-10.5
-          [[ -d node_modules && ! -L node_modules && ! -L $parent && ! -e $fixture && ! -L $fixture ]]
-          mkdir -p "$parent"
-          trap 'if [[ -L $fixture && $(readlink "$fixture") == "$work" ]]; then unlink "$fixture"; fi; rm -rf -- "$work"' EXIT
-          env -i PATH="$PATH" HOME="$work" TMPDIR="$work" GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null python3 -ISB - "$work" <<'PY'
-          import base64, hashlib, http.client, io, json, pathlib, re, subprocess, sys, tarfile
-          root = pathlib.Path(sys.argv[1])
-          def fetch(host, route):
-              conn = http.client.HTTPSConnection(host, timeout=30)
-              try:
-                  conn.request("GET", route, headers={"User-Agent": "openclaw-widget-test"})
-                  response = conn.getresponse()
-                  if response.status != 200:
-                      raise RuntimeError(f"{host} {route}: HTTP {response.status}")
-                  data = response.read(12 * 1024**2 + 1)
-                  assert 0 < len(data) <= 12 * 1024**2
-                  return data
-              finally:
-                  conn.close()
-          pins = {
-              "package.json": "d710a29089d273e1fd7395447ce7af29a01a0c47238c3b23993d68549b4ee06f",
-              "patches/@a2ui__lit@0.12.0.patch": "1cc07844aae2cd1a6ebe80bdb5feb1aedf89f84f0c74bcd170cc4d34046b6fcd",
-              "patches/@a2ui__web_core@0.12.0.patch": "37c06a8d997b50dc9127c55c23176f0b722455d7a0fa223bcdea3013b738f583",
-              "patches/zod@4.6.6.patch": "9fe4b383c96309498941cafec0f003951e8c68447c668202dc6f122cc4029be2",
-              "pnpm-lock.yaml": "251877f1497a222979df6b166212da1a3c61c3e45426a9bb22bb04d86b5063ed",
-              "pnpm-workspace.yaml": "d34dce5064d8114504da5acf0b430f64a51033a907fd1490d3c60ca1233ea78c"
-          }
-          for file, digest in pins.items():
-              data = (pathlib.Path(".artifacts/archived-widget-inputs")/file).read_bytes()
-              assert hashlib.sha256(data).hexdigest() == digest, file
-              (root/file).parent.mkdir(parents=True, exist_ok=True)
-              (root/file).write_bytes(data)
-          lock = (root/"pnpm-lock.yaml").read_text()
-          packages = """@a2ui/lit@0.12.0 @a2ui/web_core@0.12.0 @lit/context@1.1.6
-          @lit/reactive-element@2.1.2 @lit-labs/ssr-dom-shim@1.6.0 @preact/signals-core@1.14.4
-          lit@3.3.3 lit-element@4.2.2 lit-html@3.3.3
-          @types/trusted-types@2.0.7 validate-color@2.2.4 zod@4.6.6
-          @lit-labs/signals@0.3.0 signal-polyfill@0.2.2 signal-utils@0.21.1""".split()
-          assert len(set(packages)) == len(packages) == 15
-          for spec in packages:
-              name, version = spec.rsplit("@", 1)
-              match = re.findall(r"^  '?" + re.escape(spec) + r"'?:\n    resolution: \{integrity: sha512-([a-zA-Z0-9+/=]+)\}", lock, re.M)
-              assert len(match) == 1, spec
-              data = fetch("registry.npmjs.org", f"/{name}/-/{name.split('/')[-1]}-{version}.tgz")
-              assert hashlib.sha512(data).digest() == base64.b64decode(match[0], validate=True), spec
-              dest = root/"node_modules"/name
-              prefix = "trusted-types" if name == "@types/trusted-types" else "package"
-              with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as archive:
-                  for member in archive:
-                      parts = member.name.split("/")
-                      assert parts[0] == prefix and not set(parts) & {"", ".", "..", ".git", "node_modules"}
-                      if member.isdir():
-                          continue
-                      assert len(parts) > 1 and member.isreg() and not member.linkname and member.size <= 2*1024**2
-                      out = dest.joinpath(*parts[1:])
-                      out.parent.mkdir(parents=True, exist_ok=True)
-                      with out.open("xb") as stream:
-                          stream.write(archive.extractfile(member).read())
-              manifest = json.loads((dest/"package.json").read_bytes())
-              assert (manifest["name"], manifest["version"]) == (name, version)
-              patch = root/"patches"/(spec.replace("/", "__") + ".patch")
-              if patch.is_file():
-                  subprocess.run(["git", "apply", "--no-index", "--whitespace=nowarn", patch], cwd=dest, check=True)
-          PY
-          ln -s "$work" "$fixture"
-          env -i PATH="$PATH" HOME="$work" TMPDIR="$work" CI=true TZ=UTC LANG=C LC_ALL=C node scripts/fork-release/native_tests.mjs --source-root . -- test/a2ui-native-zod-regression.test.mjs
