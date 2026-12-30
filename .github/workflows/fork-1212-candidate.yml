@@ -15,7 +15,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        suite: [packages]
+        suite: [planner, services, extension, startup, agents, layout, transcripts, workspace, packages]
     env:
       SOURCE: "93647d22d459f5c8ee9c08db73036d85bb47a970"
       TREE: "0de018e4a7453b4a3e3b6b740b3436af3df5cdf4"
@@ -70,6 +70,190 @@ jobs:
           passed="$#"; expected=""
           grep -E "Test Files +$passed passed$expected .*[(]$#[)]" "$root/results"
           SCRIPT
+      - name: tooling inventory tests
+        if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'planner'"
+        shell: bash
+        run: |
+          bash "$RUNNER_TEMP/launch.sh" tooling \
+            test/scripts/native-runner.test.ts \
+            test/scripts/check-package-patches.test.ts \
+            test/scripts/codex-app-server-protocol-source.test.ts \
+            test/scripts/eager-import-closure.test.ts \
+            test/scripts/full-release-validation-state.test.ts \
+            test/scripts/generate-npm-package-lock.test.ts \
+            test/scripts/lint-suppressions.test.ts \
+            test/scripts/native-protocol-artifact.test.ts \
+            test/scripts/test-install-sh-docker.test.ts \
+            test/scripts/tsdown-build.test.ts \
+            test/scripts/zod-legacy-closure.test.ts \
+            test/vitest-projects-config.test.ts \
+            test/scripts/ci-node-test-plan.commands.test.ts \
+            test/scripts/stable-closeout-receipt-recovery.test.ts
+      - name: tooling-docker inventory tests
+        if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'planner'"
+        shell: bash
+        run: |
+          bash "$RUNNER_TEMP/launch.sh" tooling-docker \
+            test/scripts/docker-build-helper.test.ts
+      - name: unit-fast-isolated inventory tests
+        if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'planner'"
+        shell: bash
+        run: |
+          bash "$RUNNER_TEMP/launch.sh" unit-fast-isolated \
+            src/version.test.ts \
+            test/scripts/ci-node-test-plan.selection-capacity.test.ts
+      - name: infra inventory tests
+        if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'services'"
+        shell: bash
+        run: |
+          bash "$RUNNER_TEMP/launch.sh" infra \
+            src/agents/worktrees/run-lease.test.ts \
+            src/flows/doctor-health.test.ts \
+            src/infra/git-commit.test.ts \
+            src/plugins/loader.gateway-bindings.test.ts \
+            src/state/openclaw-state-lease-heartbeat.test.ts \
+            src/agents/tools/pdf-tool.auth-routing.test.ts
+      - name: process inventory tests
+        if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'services'"
+        shell: bash
+        run: |
+          bash "$RUNNER_TEMP/launch.sh" process \
+            src/process/supervisor/service-child-cleanup.test.ts \
+            src/process/supervisor/service-child-relay-host.test.ts
+      - name: gateway inventory tests
+        if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'services'"
+        shell: bash
+        run: |
+          bash "$RUNNER_TEMP/launch.sh" gateway \
+            src/gateway/server-methods-list.test.ts \
+            src/gateway/server-request-context.test.ts \
+            src/gateway/server.auth.compat-baseline.test.ts
+      - name: secrets inventory tests
+        if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'services'"
+        shell: bash
+        run: |
+          bash "$RUNNER_TEMP/launch.sh" secrets \
+            src/secrets/egress-proxy/proxy-forward.test.ts \
+            src/secrets/egress-proxy/response-headers.test.ts
+      - name: extension-providers inventory tests
+        if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'extension'"
+        shell: bash
+        run: |
+          bash "$RUNNER_TEMP/launch.sh" extension-providers \
+            extensions/mistral/media-understanding-provider.ocr.test.ts
+      - name: extension-database-workers inventory tests
+        if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'extension'"
+        shell: bash
+        run: |
+          bash "$RUNNER_TEMP/launch.sh" extension-database-workers \
+            extensions/memory-core/src/memory-search-tool-query.test.ts \
+            extensions/memory-core/src/session-search-visibility.test.ts \
+            extensions/memory-core/src/dreaming-startup-lifecycle.test.ts \
+            extensions/memory-core/src/dreaming-sweep-narrative.test.ts \
+            extensions/memory-core/src/memory/manager-embedding-cache-dimensions.integration.test.ts \
+            extensions/memory-core/src/memory/manager-embedding-cache.test.ts \
+            extensions/memory-core/src/migration/doctor-dreaming-cron.test.ts
+      - name: cli inventory tests
+        if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'startup'"
+        shell: bash
+        run: |
+          bash "$RUNNER_TEMP/launch.sh" cli \
+            src/cli/gateway-cli/register.option-collisions.test.ts \
+            src/cli/gateway-rpc.runtime.test.ts \
+            src/cli/update-cli/update-command-failure-recovery.test.ts
+      - name: commands inventory tests
+        if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'startup'"
+        shell: bash
+        run: |
+          bash "$RUNNER_TEMP/launch.sh" commands \
+            src/commands/doctor-a2ui-widgets.test.ts \
+            src/commands/doctor-migration-backup.test.ts
+      - name: runtime-config inventory tests
+        if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'startup'"
+        shell: bash
+        run: |
+          bash "$RUNNER_TEMP/launch.sh" runtime-config \
+            src/config/schema.help.quality.test.ts
+      - name: agents-core inventory tests
+        if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'agents'"
+        shell: bash
+        run: |
+          bash "$RUNNER_TEMP/launch.sh" agents-core \
+            src/agents/mcp-http-transport.test.ts \
+            src/agents/provider-local-service.test.ts
+      - name: agents-support inventory tests
+        if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'agents'"
+        shell: bash
+        run: |
+          bash "$RUNNER_TEMP/launch.sh" agents-support \
+            src/agents/subagents/registry/subagent-control.accepted-stop.test.ts
+      - name: agents-tools inventory tests
+        if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'agents'"
+        shell: bash
+        run: |
+          bash "$RUNNER_TEMP/launch.sh" agents-tools \
+            src/agents/tools/pdf-tool.extract.test.ts
+      - name: plugins inventory tests
+        if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'agents'"
+        shell: bash
+        run: |
+          bash "$RUNNER_TEMP/launch.sh" plugins \
+            src/plugins/config-schema.test.ts
+      - name: ui inventory tests
+        if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'layout'"
+        shell: bash
+        run: |
+          bash "$RUNNER_TEMP/launch.sh" ui \
+            ui/src/components/app-sidebar.sessions.test.ts \
+            ui/src/components/markdown-cjk-html.test.ts \
+            ui/src/components/markdown-links.test.ts \
+            ui/src/components/markdown.test.ts
+      - name: ui-isolated inventory tests
+        if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'layout'"
+        shell: bash
+        run: |
+          bash "$RUNNER_TEMP/launch.sh" ui-isolated \
+            ui/src/components/markdown-tables.test.ts
+      - name: markdown inventory tests
+        if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'layout'"
+        shell: bash
+        run: |
+          bash "$RUNNER_TEMP/launch.sh" markdown \
+            packages/markdown-core/src/ir.test.ts
+      - name: unit-fast inventory tests
+        if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'layout'"
+        shell: bash
+        run: |
+          bash "$RUNNER_TEMP/launch.sh" unit-fast \
+            src/agents/tools/pdf-tool.analysis-policy.test.ts \
+            test/stable-release-closeout.test.ts
+      - name: unit inventory tests
+        if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'layout'"
+        shell: bash
+        run: |
+          bash "$RUNNER_TEMP/launch.sh" unit \
+            src/dockerfile.test.ts \
+            packages/markdown-core/src/tables.test.ts \
+            packages/memory-host-sdk/src/host/memory-schema-storage-migration.test.ts
+      - name: gateway-server inventory tests
+        if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'transcripts'"
+        shell: bash
+        run: |
+          bash "$RUNNER_TEMP/launch.sh" gateway-server \
+            src/gateway/server-runtime-subscriptions.shutdown.test.ts \
+            src/gateway/server-session-events.recovery.test.ts
+      - name: gateway-database-workers inventory tests
+        if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'transcripts'"
+        shell: bash
+        run: |
+          bash "$RUNNER_TEMP/launch.sh" gateway-database-workers \
+            src/gateway/worker-workspace-recovery-transcript.test.ts
+      - name: extensions inventory tests
+        if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'workspace'"
+        shell: bash
+        run: |
+          bash "$RUNNER_TEMP/launch.sh" extensions \
+            extensions/file-transfer/src/workspace-service.test.ts
       - name: node-tests inventory tests
         if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'packages'"
         shell: bash
@@ -84,6 +268,58 @@ jobs:
               node --test --test-concurrency=1 --test-reporter=spec "$path" 2>&1 | tee "$root/results"
             grep -E "pass [1-9][0-9]*$" "$root/results"
           done
+      - name: PostgreSQL heartbeat recovery
+        if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'services'"
+        shell: bash
+        timeout-minutes: 12
+        run: |
+          env -i PATH="$PATH" /bin/bash --noprofile --norc -euo pipefail <<'BASH'
+          umask 077
+          (( EUID != 0 ))
+          pg=
+          for v in 16 17 18 19; do
+            bin=/usr/lib/postgresql/$v/bin
+            if [[ -x $bin/initdb && -x $bin/pg_ctl && -x $bin/postgres && -x $bin/psql ]]; then pg=$bin; break; fi
+          done
+          [[ -n $pg ]] || { echo 'No runner-local PostgreSQL 16+ server'; exit 1; }
+          "$pg/postgres" --version
+          root=$(mktemp -d /tmp/oc-pg.XXXXXXXX)
+          cleanup() {
+            if [[ -s $root/db/postmaster.pid ]]; then
+              "$pg/pg_ctl" -D "$root/db" -m fast -w -t 30 stop ||
+                "$pg/pg_ctl" -D "$root/db" -m immediate -w -t 15 stop || exit 1
+            fi
+            rm -rf -- "$root"
+          }
+          trap cleanup EXIT
+          trap 'exit 130' INT TERM
+          export HOME="$root/home" TMPDIR="$root" TEMP="$root" TMP="$root" USER="$(id -un)"
+          export OPENCLAW_HOME="$HOME" OPENCLAW_STATE_DIR="$root/state" NODE_COMPILE_CACHE="$root/compile"
+          mkdir "$HOME" "$OPENCLAW_STATE_DIR"
+          echo '{}' > "$root/package.json"
+          "$pg/initdb" -D "$root/db" -E UTF8 --locale=C --auth-local=peer --auth-host=reject >"$root/init.log"
+          "$pg/pg_ctl" -D "$root/db" -l "$root/pg.log" -w -t 45 \
+            -o "-h '' -k $root -c unix_socket_permissions=0700 -c max_locks_per_transaction=512" start
+          test "$("$pg/psql" -XAtw -h "$root" -d postgres -c \
+            "SELECT current_setting('server_version_num')::int >= 160000 AND current_setting('listen_addresses') = '' AND inet_server_addr() IS NULL")" = t
+          preload=$(node --input-type=module -e '
+            import {pathToFileURL} from "node:url";
+            const db = new URL("postgresql:///postgres");
+            db.searchParams.set("host", process.argv[1]);
+            db.searchParams.set("user", process.argv[2]);
+            const u = pathToFileURL("scripts/test-database-conformance-preload.mjs");
+            u.searchParams.set("connection", db.href);
+            console.log(u.href);' "$root" "$USER")
+          CI=true NO_COLOR=1 RAYON_NUM_THREADS=1 GOMAXPROCS=1 NODE_OPTIONS="--import=$preload" \
+            node scripts/run-vitest.mjs run --config test/vitest/vitest.infra.config.ts \
+              --pool=forks --maxWorkers=1 --no-file-parallelism --no-cache --reporter=verbose \
+              src/state/openclaw-state-lease-heartbeat.test.ts -t "PostgreSQL state lease heartbeat reconnect" >"$root/results" 2>&1 ||
+                { tail -80 "$root/results"; exit 1; }
+          tail -15 "$root/results"
+          grep -E '^[[:space:]]*Test Files +1 passed [(]1[)]' "$root/results"
+          grep -E '^[[:space:]]*Tests +2 passed([[:space:]]|$)' "$root/results"
+          BASH
+
       - name: Check out the six historical widget inputs
         if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'packages'"
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
