@@ -13,7 +13,7 @@ production qualification**. No historic fork workflow/action/reviewer is enabled
 ## Current PR/release assessment
 
 `pr.py` keeps intent, owner, same-repository head/base, exact refs, seal,
-source-tree/binary-diff/inventory, check run/attempt/job, current-head formal
+source-tree/binary-diff/inventory, check run/attempt/job, current-head
 approval, outstanding-change-request and transitive merged-dependency gates.
 The release controller still consumes `assess_live`; there is no bypass or
 replacement for private-operation assessment.
@@ -36,18 +36,41 @@ accepts the native `pull_request` route, not arbitrary manual/scheduled runs.
 
 **The fork does not use Pullfrog.** Assessment never requests its check, review,
 comments or thread data. The compatibility fields report that the app is
-inapplicable. They do not indicate a successful review. Every branch requires
-a current human approval by someone other than the PR author. On main the
-assessment also verifies the repository ID on both refs and enforces native
-CI. Outstanding change requests block approval. Comments and pending
-reviews leave the last formal decision in force. Dismissal clears it.
+inapplicable. They do not indicate a successful review.
+
+A human reviewer other than the author may approve the current head through
+a formal GitHub approval. The fork also recognizes its sole maintainer's
+explicit decision on a ready PR authored and owned by `fr-meyer`. This policy
+pins the owner account (ID `26621962`) and both repository identities. Revisit
+the policy if maintenance responsibility changes.
+
+After reviewing the diff, submit a GitHub pull request review using **Comment**
+with this single line as the review body. Replace the placeholders, using
+full 40-character commit IDs for both revisions.
+
+```text
+OpenClaw approve #<number> head=<head-sha> base=<target>@<base-sha>
+```
+
+Use `withdraw` in place of `approve` to block that revision until a new
+explicit sign-off. The last matching owner decision wins. A different head,
+base commit or target needs a fresh decision. The review must also belong to
+this PR and commit. Ordinary conversation, issue comments, pending reviews,
+app verdicts and authorship alone cannot sign off. A formal change request
+still blocks both paths until resolved or dismissed.
+
+Assessment records `approvalSource` and the owner review ID when applicable.
+Live assessment reads the owner decision again before returning. This
+is a fork policy decision. It does not create a GitHub approval, alter branch
+protection, authorize a merge, spend a budget or approve deployment.
 
 For **non-main** targets the native main PR workflow is inapplicable. Ownership,
-intent, current-head formal approval and dependency checks remain. An actual
+intent, current-head approval and dependency checks remain. An actual
 target change is refused before review reads.
 
 `assess_live` reads the fork's REST endpoints using the supplied reader or the
-existing operator token. Reads and pagination remain bounded. No reviewer
+existing operator token. Live job reads use pages of 25 with at most three
+concurrent requests, a 1,000-job cap and the same 45-second assessment deadline. No reviewer
 is requested and neither assessment command authorizes a merge. The broker
 retains final mutation authority.
 
