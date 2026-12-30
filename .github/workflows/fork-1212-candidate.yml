@@ -145,7 +145,7 @@ jobs:
           test "$(git rev-parse HEAD~9)" = b9f0b1c85aa3cb8198005f0806ec0a9cc8f08bef
           python3 -B -m unittest -v test_pr test_native_ci_binding test_preflight test_release test_review_graph
 
-  packaging-omission:
+  packaging-layers:
     if: github.repository == 'fr-meyer/openclaw' && github.event.repository.id == 1309456040 && github.event.repository.private == false
     runs-on: ubuntu-24.04
     timeout-minutes: 100
@@ -159,7 +159,7 @@ jobs:
           ref: ${{ env.DIAGNOSTIC_SOURCE }}
           fetch-depth: 1
           persist-credentials: false
-      - name: Test two exact omissions on a local derivative with full layer coverage
+      - name: Verify all public layer comparisons without qualification
         shell: bash
         run: |
           set -euo pipefail
@@ -179,7 +179,7 @@ jobs:
           echo '011eae277f98de740a9601ccc5da1230e70ab48a474763487410d815d231b25d  vendor/npm/npm-12.2.3-local-ghsa-g3hv-75wg-m249.tgz' | sha256sum -c -
           printf 'Diagnostic source %s tree %s\n' "$source_sha" "$tree"
           tmp="$(mktemp -d "$RUNNER_TEMP/image-test.XXXXXXXX")"
-          tag="openclaw-local-fixture-trial:$source_sha"
+          tag="openclaw-local-diagnostic:$source_sha"
           mkdir "$tmp/home"
           created="$(date -u +%Y-%m-%dT%H:%M:%S.000Z)"
           node_bin="$(command -v node)"
@@ -193,69 +193,7 @@ jobs:
           awk '/^(MemTotal|MemAvailable):/ {print}' /proc/meminfo
           if docker image inspect "$tag" >/dev/null 2>&1; then exit 1; fi
           trap 'docker image rm "$tag" >/dev/null 2>&1 || true' EXIT
-          python3 -IB - "$tmp/Dockerfile" <<'PY_INPUT'
-          from pathlib import Path
-          import hashlib,sys
-          b=Path('Dockerfile').read_bytes()
-          k=b'# Only installed assets and pinned helpers feed this route, never source builds.'
-          extra=b"""# Omit only two byte-pinned dependency files from the source-built runtime.
-          # Verify both before removal in this disposable stage, before any final image COPY.
-          RUN --network=none node --input-type=module <<'NODE'
-          import * as fs from "node:fs";
-          import { createHash } from "node:crypto";
-          import { join } from "node:path";
-
-          const app = "/app";
-          const files = [
-            ["@postalsys+vmc@1.1.5/node_modules/@postalsys/vmc/test/fixtures/postal_vmc.key",
-              1704n, "0e86ee16ad888e7cfe44f8becd4d83558dcb72280fcdd97654f253fc1fbe3bba"],
-            ["bottleneck@2.19.5/node_modules/bottleneck/.env",
-              37n, "9a71de52ef575866ca37dce0fe306c2571ed84f780ae2e8a263a6135fc42ac74"],
-          ];
-          const check = (ok) => { if (!ok) throw new Error("Unexpected runtime dependency fixture"); };
-          const same = (a, b) => a.dev === b.dev && a.ino === b.ino;
-          const { O_RDONLY, O_NOFOLLOW, O_NONBLOCK } = fs.constants;
-          const targets = files.map(([relative, size, digest]) => {
-            const path = join(app, "node_modules/.pnpm", relative);
-            check(fs.realpathSync.native(path) === path);
-            const entry = fs.lstatSync(path, { bigint: true });
-            check(entry.isFile() && entry.nlink === 1n && entry.size === size);
-            const fd = fs.openSync(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
-            try {
-              check(same(fs.fstatSync(fd, { bigint: true }), entry));
-              check(createHash("sha256").update(fs.readFileSync(fd)).digest("hex") === digest);
-            } finally {
-              fs.closeSync(fd);
-            }
-            return { path, entry };
-          });
-          // Reject extra links to either file. Do not traverse pnpm's package directory symlinks.
-          function checkLinks(dir) {
-            for (const item of fs.readdirSync(dir, { withFileTypes: true })) {
-              const path = join(dir, item.name);
-              if (item.isDirectory()) checkLinks(path);
-              if (!item.isSymbolicLink()) continue;
-              const file = fs.statSync(path, { bigint: true, throwIfNoEntry: false });
-              check(!file || !targets.some(({ entry }) => same(file, entry)));
-            }
-          }
-          checkLinks(app);
-          for (const { path, entry } of targets) {
-            const current = fs.lstatSync(path, { bigint: true });
-            check(fs.realpathSync.native(path) === path && same(current, entry) && current.nlink === 1n &&
-              current.size === entry.size && current.ctimeNs === entry.ctimeNs);
-          }
-          for (const { path } of targets) fs.unlinkSync(path);
-          NODE
-
-          """
-          draft=b.replace(k,extra+k)
-          if b.count(k)!=1 or hashlib.sha256(draft).hexdigest()!='811e9a4f053dd6d9cc8828039d49d3b2ae76fc7099c79500c103ab513f95b6f2':
-              raise SystemExit('Unexpected diagnostic Dockerfile')
-          with open(sys.argv[1],'xb') as fd:
-              fd.write(draft)
-          PY_INPUT
-          docker buildx build --file "$tmp/Dockerfile" --builder default --platform linux/amd64 --target openclaw-runtime \
+          docker buildx build --builder default --platform linux/amd64 --target openclaw-runtime \
             --progress plain --no-cache --network default --metadata-file "$tmp/build.json" --tag "$tag" \
             --build-arg GITHUB_ACTIONS=true --build-arg "GIT_COMMIT=$revision" \
             --build-arg OPENCLAW_RUNTIME_ASSETS=runtime-assets --build-arg OPENCLAW_EXTENSIONS=codex,workboard,mistral \
@@ -263,7 +201,7 @@ jobs:
             --label org.opencontainers.image.source=https://github.com/fr-meyer/openclaw \
             --label "org.opencontainers.image.revision=$revision" --label org.opencontainers.image.version=2026.12.12 \
             --label "org.opencontainers.image.created=$created" --label "io.openclaw.diagnostic.tree=$tree" \
-            --label io.openclaw.diagnostic.purpose=fixture-trial --label io.openclaw.diagnostic.dockerfile=811e9a4f053dd6d9cc8828039d49d3b2ae76fc7099c79500c103ab513f95b6f2 .
+            --label io.openclaw.diagnostic.purpose=packaging-only .
           python3 -IB - "$tmp" <<'ACORN_SETUP'
           """Prepare the same Acorn parser as the public product, using only locked bytes."""
           import base64, hashlib, io, os, tarfile, sys, subprocess, http.client
@@ -315,8 +253,7 @@ jobs:
                   'org.opencontainers.image.version':version,
                   'org.opencontainers.image.created':created,
                   'io.openclaw.diagnostic.tree':tree,
-                  'io.openclaw.diagnostic.purpose':'fixture-trial',
-                  'io.openclaw.diagnostic.dockerfile':'811e9a4f053dd6d9cc8828039d49d3b2ae76fc7099c79500c103ab513f95b6f2',
+                  'io.openclaw.diagnostic.purpose':'packaging-only',
               }.items():
                   need(labels.get(name)==expected, 'label '+name)
               need(image['Os']=='linux' and image['Architecture']=='amd64', 'platform')
@@ -371,7 +308,7 @@ jobs:
               for f in files:
                   need(sha(read(publisher+package+'/'+f))==sha(source(src+'/'+f))==manifest['files'][f], 'publisher '+f)
               need(read(publisher+'verify-package.mjs')==source('scripts/docker/package-current-publisher.mjs'),'publisher verifier')
-              return dict(kind='fixture-trial',sourceCommit=commit,tree=tree,localConfig=image['Id'],sizeBytes=image['Size'],
+              return dict(kind='packaging-only',sourceCommit=commit,tree=tree,localConfig=image['Id'],sizeBytes=image['Size'],
                           mistralEntrySHA256=sha(entry),pdfModel=model,layers=len(image['RootFS']['Layers']),mergeguezFiles=len(files),version=version,started=False,releaseQualified=False)
           def unpack(raw, path):
               with tarfile.open(fileobj=io.BytesIO(raw), mode='r:') as archive:
@@ -399,19 +336,10 @@ jobs:
                    and sum(result.values()) == len(spans), 'syntax categories')
               return [result[k] for k in fields]
 
-          # Static check of a Docker save of the test image. No extracted files or image execution.
-          absent = {'app/node_modules/.pnpm/@postalsys+vmc@1.1.5/node_modules/@postalsys/vmc/test/fixtures/postal_vmc.key': 1704, '0e86ee16ad888e7cfe44f8becd4d83558dcb72280fcdd97654f253fc1fbe3bba': 1704, 'app/node_modules/.pnpm/bottleneck@2.19.5/node_modules/bottleneck/.env': 37, '9a71de52ef575866ca37dce0fe306c2571ed84f780ae2e8a263a6135fc42ac74': 37}
           def clean_name(name):
               bits = name.split('/')
               need(not name.startswith('/') and '..' not in bits and '\x00' not in name, 'safe archive item')
               return '/'.join(p for p in bits if p not in ('','.'))
-          def no_fixture(item):
-              need(clean_name(item.name) not in absent,'fixture path retained')
-              if item.islnk():
-                  need(clean_name(item.linkname) not in absent,'hard link to fixture')
-              if item.isreg() and item.size in absent.values():
-                  return True
-              return False
           def check_layer_file(buf):
               import gzip
               buf.seek(0)
@@ -432,14 +360,10 @@ jobs:
               with tarfile.open(fileobj=reader,mode='r|',bufsize=1<<20) as archive:
                   for n,item in enumerate(archive):
                       need(n < 650000 and 0 <= item.size <= 1<<30 and not item.sparse,'layer item')
-                      if no_fixture(item):
-                          with archive.extractfile(item) as file:
-                              b = file.read(item.size+1)
-                              need(len(b)==item.size and sha(b) not in absent,'fixture bytes retained')
               while reader.read(1<<20):
                   pass
               return 'sha256:'+reader.digest.hexdigest(),reader.total
-          def inspect_save(stream, image, work):
+          def inspect_save(stream, image, work, scanner):
               import tempfile
               layers = {}
               manifest = None
@@ -469,6 +393,7 @@ jobs:
                               need(item.size < 2<<20,'save manifest')
                               manifest, = json.load(buf)
                           elif tarfile.is_tarfile(buf):
+                              examine(buf,stored[name],scanner)
                               layers[name],num = check_layer_file(buf)
                               expanded += num
                               need(expanded <= 20<<30,'expanded size')
@@ -476,22 +401,71 @@ jobs:
               order = [clean_name(path) for path in manifest['Layers']]
               need(set(order)==set(layers) and order and [layers[s] for s in order]==image['RootFS']['Layers'],'complete layer coverage')
               return len(order)
-          def inspect_trial(tag, image, work, read):
-              for prefix, package, version in [('node_modules/.pnpm/@postalsys+vmc@1.1.5/node_modules/@postalsys/vmc', '@postalsys/vmc', '1.1.5'), ('node_modules/.pnpm/bottleneck@2.19.5/node_modules/bottleneck', 'bottleneck', '2.19.5')]:
-                  meta = json.loads(read(prefix+'/package.json'))
-                  need((meta['name'],meta['version'])==(package,version),'runtime dependency retained')
+
+          # Compare original image member evidence. No qualifications, scanned excerpts, overlays or release operations.
+          def inputs_for_layers(rows, names, work, revision):
+              import hosted_privacy as reader
+              need(Path(reader.__file__).resolve()==Path.cwd().resolve()/'scripts/fork-release/hosted_privacy.py','local scanner')
+              directory = Path(work)/'scan'
+              (directory/'blobs/sha256').mkdir(parents=True)
+              need(len(rows)==len(names)==52 and sum(len(r[3]) for r in rows)==53,'baseline length')
+              index = sha(json.dumps(rows,separators=(',',':')).encode())
+              need(index=='81621866c9a50bbe80775eaef6309f2cdafcd66db8d83d24fa8f776b4801b860','public baseline drift')
+              entries=[]
+              for i,(loc,dig,size,rules) in enumerate(rows,1):
+                  filename=names[loc]
+                  need(sha(filename.encode())==loc,'path binding')
+                  if i in (21,36,37,51):
+                      need(re.fullmatch(r'app/dist/(?:[a-zA-Z0-9_+.-]{1,100}/){0,8}[a-zA-Z0-9_+.-]{1,185}\.[cm]?js',filename)
+                           and '..' not in filename and rules==['credential_url'],'expected generated bundle')
+                      print('PUBLIC-BUNDLE',i,filename,flush=True)
+                  entries.append(dict(id='report-'+str(i),path=filename,memberSha256=dig,memberBytes=size,rules=rules,
+                      evidence=dict(reference='https://github.com/fr-meyer/openclaw/actions/runs/52739976222/job/163230459121',sha256=index)))
+              plan=directory/'reference.json'
+              plan.write_text(json.dumps(dict(schema='openclaw.public-member-comparisons.v1',sourceSha=revision,entries=entries)))
+              inspector=reader.Inspector(directory,None,revision,None,reader.Limits())
+              inspector.load_public_comparisons(plan)
+              return inspector
+          def examine(buf,digest,scanner):
+              import hosted_privacy as reader
+              buf.seek(0)
+              media=reader.GZIP if buf.read(2)==b'\x1f\x8b' else reader.TAR
+              buf.seek(0)
+              dest=scanner.directory/'blobs'/'sha256'/digest[7:]
+              with dest.open('xb') as tmp:
+                  while True:
+                      part=buf.read(1<<20)
+                      if not part:
+                          break
+                      tmp.write(part)
+              try:
+                  scanner.scan_layer(dict(mediaType=media,digest=digest,size=buf.tell()))
+              finally:
+                  dest.unlink()
+          def layer_results(inspector,rows,n):
+              expected=sorted((r[0],rule) for r in rows for rule in r[3])
+              seen=sorted((r['locationSha256'],r['rule']) for r in inspector.location_index)
+              checks=inspector.public_comparisons['records']
+              need(inspector.counts['layers']==n and not inspector.location_index_truncated and seen==expected and
+                   inspector.finding_total==len(seen)==inspector.finding_unit_counts['archive_member'] and
+                   not inspector.qualify_public_members and not inspector.qualified_public_fixtures and
+                   len(checks)==len(rows) and all(s['status']=='matched' and s['observedMembers']==s['matchedMembers']==1 and
+                   s['mismatchedMembers']==0 for s in checks),'layer identity and count')
+              print('PUBLIC-LAYERS',n,inspector.counts['members'],len(checks),len(seen))
+          def inspect_trial(tag,image,work,revision,rows,names):
+              inspector=inputs_for_layers(rows,names,work,revision)
               with subprocess.Popen(['docker','image','save',tag],stdout=subprocess.PIPE,stderr=subprocess.DEVNULL) as proc:
                   try:
-                      n = inspect_save(proc.stdout, image, work)
+                      n=inspect_save(proc.stdout,image,work,inspector)
                       while proc.stdout.read(1<<20):
                           pass
                       need(proc.wait(timeout=90)==0,'image save')
                   finally:
                       if proc.poll() is None:
                           proc.kill()
-              print('PUBLIC-OMISSION', n, len(absent)//2)
+              layer_results(inspector,rows,n)
 
-          def public_inventory(stream, directory):
+          def public_inventory(stream, directory, names):
               """Diagnostic references from a public build. No release decision or layer attestation."""
               tool = directory / 'scripts/fork-release/hosted_privacy.py'
               need(sha(tool.read_bytes()) == 'fdb56c809494d149a0d5b7affa80c14669f94c0815fe058930a8bd04b4280b71','public reader')
@@ -502,7 +476,6 @@ jobs:
               rows, regular, seen, total = [], 0, set(), 0
               with tarfile.open(fileobj=stream, mode='r|', bufsize=1<<20) as archive:
                   for i, item in enumerate(archive):
-                      no_fixture(item)
                       need(i < 650000, 'file count')
                       if not item.isreg():
                           continue
@@ -536,6 +509,7 @@ jobs:
                           need(count == item.size, 'full file')
                           if scan.unit_rules:
                               need(set(scan.unit_rules) <= set(reader.FINDING_RULES) and len(rows) < 256, 'bounded reference')
+                              names[sha(name.encode())]=name
                               rows.append([sha(name.encode('utf-8')), digest.hexdigest(), count, sorted(scan.unit_rules)])
                               if chunk_source is not None and 'credential_url' in scan.unit_rules:
                                   result = lexical_result(bytes(chunk_source), reader)
@@ -544,22 +518,22 @@ jobs:
               return sorted(rows)
 
           def report_inventory(cid):
+              names={}
               with subprocess.Popen(['docker','export',cid],stdout=subprocess.PIPE,stderr=subprocess.DEVNULL) as job:
                   try:
-                      rows = public_inventory(job.stdout, Path.cwd().resolve())
+                      rows = public_inventory(job.stdout, Path.cwd().resolve(), names)
                       while job.stdout.read(1 << 20):
                           pass
                       need(job.wait(timeout=90) == 0, 'filesystem export')
                   finally:
                       if job.poll() is None:
                           job.kill()
-              # No filenames, message text, matched snippets, credentials or image uploads.
+              # Only the four verified public JS asset names may be logged along with the diagnostic counters.
               payload = json.dumps(rows, separators=(',',':')).encode('ascii')
               for i,row in enumerate(rows, 1):
                   print('PUBLIC-REFERENCE', i, json.dumps(row, separators=(',',':')))
-              print('PUBLIC-INDEX', len(rows), sha(payload), flush=True)
-              need(len(rows)==50 and sum(len(row[3]) for row in rows)==51 and
-                   sha(payload)=='b883b9f36c99d095df9187651a2d79b8dca0ecb94da00b7504cc8206e614f418','only two fixture rows removed')
+              print('PUBLIC-INDEX', len(rows), sha(payload))
+              return rows,names
 
           def main():
               work, tag, commit, tree, created=sys.argv[1:]
@@ -609,8 +583,8 @@ jobs:
                       generation.update(f'{name}\0{length}\0{checksum}\n'.encode())
                   need(not actual and 0 < size <= 96*1024*1024,'UI asset coverage')
                   need(generation.hexdigest()==inventory['generation'],'UI generation')
-                  report_inventory(cid)
-                  inspect_trial(tag, image, work, read)
+                  rows,names=report_inventory(cid)
+                  inspect_trial(tag,image,work,commit,rows,names)
                   result.update(uiFiles=len(inventory['assets']),uiBytes=size,uiGeneration=generation.hexdigest())
                   never_started()
               finally:
