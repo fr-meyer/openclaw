@@ -6,7 +6,7 @@
   "notes": [
     "Exact supported upstream admission source, not remote CI or review success.",
     "ClawSweeper upstream does NOT promise a fork draft-dispatch suppression guard.",
-    "The fork does not use Pullfrog. Every target requires independent human approval for the current head. Main also requires native CI."
+    "The fork does not use Pullfrog. Every target requires human approval of the current head through an independent review or an explicit sole-maintainer review bound to the PR, head and target base. Main also requires native CI."
   ],
   "workflows": {
     ".github/workflows/ci.yml": {

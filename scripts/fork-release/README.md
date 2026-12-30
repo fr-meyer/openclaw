@@ -2,14 +2,16 @@
 
 Repository: **fr-meyer/openclaw**, ID **1309456040** only. Read
 [CURRENT-CONTRACT.md](CURRENT-CONTRACT.md) for the active PR assessment, exact
-native-upstream admission preflight, independent review and source-only limits.
+native-upstream admission preflight, human review and source-only limits.
 The source join is present, but security/application behavior and release
 remain **UNQUALIFIED**, with genuine native CI pending.
 
 No fork-release workflow/action, retired reviewer, new CI or remote setting is
 installed by this package. Historical producers keep their original provenance;
-current main assessment checks the native CI result and independent human approval
-for the exact head. The fork does not use Pullfrog.
+current main assessment checks the native CI result and human approval
+for the exact head. The sole maintainer can sign off on an owner-authored PR
+using the [revision-bound review format](CURRENT-CONTRACT.md#current-prrelease-assessment).
+The fork does not use Pullfrog.
 
 The original complete operational/source documentation is retained byte-for-byte
 as [inert historical reference](test-data/historical-v105/README.original.md.txt),

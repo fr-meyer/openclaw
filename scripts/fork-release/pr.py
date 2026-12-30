@@ -2,6 +2,7 @@
 """Read-only PR intent, exact-head evidence, and changed-diff reuse checks."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
@@ -21,6 +22,8 @@ EVENTS = {"opened", "reopened", "synchronize", "ready_for_review", "converted_to
 # Only the existing native upstream CI, never the retired fork pipeline.
 WORKFLOW = ".github/workflows/ci.yml"
 REPOSITORY_ID = 1309456040
+FORK_OWNER_ID = 26621962
+SUBMITTED_AT = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z\Z")
 
 
 def git(root, *args, binary=False):
@@ -337,6 +340,33 @@ def assess_native_ci(evidence, pr, run, jobs):
             "attempt": run["run_attempt"], "checkRunId": evidence["run"]["checkRunId"]}
 
 
+def fork_owner(account):
+    return (isinstance(account, dict) and account.get("type") == "User" and
+            account.get("login") == "fr-meyer" and account.get("id") == FORK_OWNER_ID)
+
+
+def maintainer_decision(evidence, pr, review):
+    """Recognize only submitted owner reviews on this owner's own fork PR."""
+    if not (review.get("state") == "COMMENTED" and review.get("author_association") == "OWNER"
+            and fork_owner(review.get("user")) and fork_owner(pr.get("user"))
+            and evidence["owner"] == "fr-meyer" and evidence.get("repositoryId") == REPOSITORY_ID
+            and all(pr[ref]["repo"].get("id") == REPOSITORY_ID and
+                    fork_owner(pr[ref]["repo"].get("owner")) for ref in ("head", "base"))
+            and type(review.get("id")) is int and review["id"] > 0
+            and matches(SUBMITTED_AT, review.get("submitted_at"))
+            and review.get("commit_id") == evidence["headSha"]
+            and review.get("pull_request_url") ==
+            f"https://api.github.com/repos/{evidence['repository']}/pulls/{evidence['prNumber']}"):
+        return None
+    binding = (f"#{evidence['prNumber']} head={evidence['headSha']} "
+               f"base={evidence['target']}@{evidence['baseSha']}")
+    for action in ("approve", "withdraw"):
+        expected = f"OpenClaw {action} {binding}"
+        if review.get("body") in (expected, expected + "\n", expected + "\r\n"):
+            return action
+    return None
+
+
 def assess_current(evidence, pr, reviews, run, jobs, dependencies=()):
     need(evidence.get("schema") == "openclaw.fork-task-pr-evidence.v1" and
          evidence.get("repository") == "fr-meyer/openclaw" and
@@ -367,21 +397,29 @@ def assess_current(evidence, pr, reviews, run, jobs, dependencies=()):
                   and author.endswith("[bot]") and matches(LOGIN, author[:-5]))
     need(matches(LOGIN, author) or app_author, "missing or invalid PR author")
     latest = {}
+    decision = decision_id = None
     for review in sorted(reviews, key=lambda item: (item.get("submitted_at") or "", item.get("id") or 0)):
         if review.get("state") in ("COMMENTED", "PENDING"):
-            continue  # Conversation does not supersede a formal decision.
+            action = maintainer_decision(evidence, pr, review)
+            if action:
+                decision, decision_id = action, review["id"]
+            continue  # A comment never clears a formal change request.
         need(review.get("state") in ("APPROVED", "CHANGES_REQUESTED", "DISMISSED"),
              "unrecognized formal review state")
         user = (review.get("user") or {}).get("login")
         need(isinstance(user, str) and user.strip(), "missing reviewer identity")
         latest[user.casefold()] = review
     need(not any(review.get("state") == "CHANGES_REQUESTED" for review in latest.values()), "outstanding change request")
-    # An app verdict cannot replace independent approval on any fork branch.
-    need(any(review.get("state") == "APPROVED" and
-             review.get("commit_id") == evidence["headSha"] and
-             review["user"].get("type") == "User" and matches(LOGIN, login) and
-             login != author.casefold()
-             for login, review in latest.items()), "no current-head approval")
+    need(decision != "withdraw", "maintainer approval withdrawn")
+    if decision == "approve":
+        need(pr.get("draft") is False and evidence.get("draft") is False,
+             "maintainer sign-off requires a ready PR")
+    else:
+        need(any(review.get("state") == "APPROVED" and
+                 review.get("commit_id") == evidence["headSha"] and
+                 review["user"].get("type") == "User" and matches(LOGIN, login) and
+                 login != author.casefold()
+                 for login, review in latest.items()), "no current-head approval")
     dependency_map = {item.get("number"): item for item in dependencies}
     for declared in evidence["dependsOn"]:
         dependency = dependency_map.get(declared["number"])
@@ -396,6 +434,8 @@ def assess_current(evidence, pr, reviews, run, jobs, dependencies=()):
             "inventorySha256": evidence.get("inventorySha256"),
             "runId": native_ci.get("runId"), "attempt": native_ci.get("attempt"),
             "checkRunId": native_ci.get("checkRunId"), "reviewState": "approved_exact_head",
+            "approvalSource": "sole_maintainer_review" if decision else "independent_review",
+            "maintainerReviewId": decision_id,
             "nativeCI": native_ci,
             "pullfrog": {"required": False, "state": "not_applicable_fork", "providerInvoked": False},
             "finalMainIntegrationAccepted": False,
@@ -427,24 +467,40 @@ def fetch_public_json(path):
     return github_read_json(path=path)
 
 
-def pages(fetch, path, key=None):
-    collected = []
-    total = None
-    for page in range(1, 11):
-        result = fetch(f"{path}?per_page=100&page={page}")
+def pages(fetch, path, key=None, *, per_page=100):
+    need(per_page in (25, 100), "unsupported GitHub page size")
+
+    def read(page):
+        result = fetch(f"{path}?per_page={per_page}&page={page}")
         need(key is None or type(result) is dict, "invalid GitHub collection")
         entries = result.get(key) if key else result
-        need(type(entries) is list and len(entries) <= 100, "invalid GitHub page")
+        need(type(entries) is list and len(entries) <= per_page, "invalid GitHub page")
+        if key != "jobs":
+            return entries
+        total = result.get("total_count")
+        need(type(total) is int and 0 < total <= 1000, "native job count changed or invalid")
+        expected = min(per_page, total - (page - 1) * per_page)
+        need(len(entries) == expected, "incomplete native job inventory")
+        return entries, total
+
+    if key == "jobs":
+        first, total = read(1)
+        collected = list(first)
+        if total > per_page:
+            # Small pages avoid API timeouts. Bound concurrent reads and retain page order.
+            last = (total + per_page - 1) // per_page
+            with ThreadPoolExecutor(max_workers=3) as pool:
+                for entries, count in pool.map(read, range(2, last + 1)):
+                    need(count == total, "native job count changed or invalid")
+                    collected.extend(entries)
+        need(len(collected) == total, "incomplete native job inventory")
+        return collected
+
+    collected = []
+    for page in range(1, 11):
+        entries = read(page)
         collected.extend(entries)
-        if key == "jobs":
-            count = result.get("total_count")
-            need(type(count) is int and len(collected) <= count <= 1000 and
-                 (total is None or total == count), "native job count changed or invalid")
-            total = count
-            if len(collected) == total:
-                return collected
-            need(len(entries) == 100, "incomplete native job inventory")
-        if len(entries) < 100:
+        if len(entries) < per_page:
             return collected
     raise Refusal("GitHub result exceeds ten-page bound")
 
@@ -475,7 +531,7 @@ def assess_live(evidence, fetch=fetch_public_json):
     if evidence["target"] == "main":
         run_id, attempt = evidence["run"]["runId"], evidence["run"]["attempt"]
         run = bounded_fetch(f"{prefix}/actions/runs/{run_id}")
-        jobs = pages(bounded_fetch, f"{prefix}/actions/runs/{run_id}/attempts/{attempt}/jobs", "jobs")
+        jobs = pages(bounded_fetch, f"{prefix}/actions/runs/{run_id}/attempts/{attempt}/jobs", "jobs", per_page=25)
     reviews = pages(bounded_fetch, f"{prefix}/pulls/{number}/reviews")
     dependencies = [bounded_fetch(f"{prefix}/pulls/{item['number']}") for item in evidence["dependsOn"]]
     assessment = assess_current(evidence, pr, reviews, run, jobs, dependencies)
@@ -508,6 +564,9 @@ def assess_live(evidence, fetch=fetch_public_json):
             active.remove(child_number)
 
     visit(evidence["dependsOn"])
+    if assessment["maintainerReviewId"] is not None:
+        need(pages(bounded_fetch, f"{prefix}/pulls/{number}/reviews") == reviews,
+             "PR reviews changed during read-only assessment")
     final_pr = bounded_fetch(f"{prefix}/pulls/{number}")
     need(all(final_pr.get(key) == pr.get(key) for key in
              ("state", "body", "head", "base", "draft", "user", "assignees")),
