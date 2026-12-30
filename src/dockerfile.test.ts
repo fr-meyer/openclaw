@@ -200,7 +200,7 @@ describe("Dockerfile", () => {
       const execute = (body: string) =>
         execNodeEvalSync(body, {
           cwd: fixture,
-          env: {},
+          env: { PATH: process.env.PATH },
           stdio: "pipe",
           execArgv: ["--permission", `--allow-fs-read=${fixture}`, `--allow-fs-write=${fixture}`],
         });
