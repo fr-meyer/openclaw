@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { cp, mkdir, readFile, readdir, stat, writeFile } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -7,7 +8,7 @@ import { BUNDLED_PLUGIN_ROOT_DIR } from "openclaw/plugin-sdk/test-fixtures";
 import { afterEach, describe, expect, it } from "vitest";
 import { isMap, parseAllDocuments } from "yaml";
 import { useAutoCleanupTempDirTracker } from "../test/helpers/temp-dir.js";
-import { resolveTestNodeExecPath } from "./test-utils/node-process.js";
+import { execNodeEvalSync, resolveTestNodeExecPath } from "./test-utils/node-process.js";
 
 const repoRoot = resolve(fileURLToPath(new URL(".", import.meta.url)), "..");
 const tempDirs = useAutoCleanupTempDirTracker(afterEach);
@@ -164,6 +165,68 @@ describe("Dockerfile", () => {
       const expected = privateQa ? ["index.test.ts", "index.ts"] : ["index.ts"];
       expect((await readdir(plugin)).toSorted()).toEqual(expected);
       expect(await readFile(join(fixture, "packages", "outside.test.ts"), "utf8")).toBe("outside");
+    },
+  );
+
+  it.runIf(process.platform !== "win32")(
+    "omits only the two pinned fixtures from source-built runtime assets",
+    async () => {
+      const dockerfile = await readDockerfile();
+      const stage = dockerfile.match(
+        /^FROM production-deps AS runtime-assets\n([\s\S]*?)(?=^FROM )/m,
+      );
+      assert(stage?.[1], "Missing source-built runtime assets");
+      const guard = stage[1].match(
+        /^RUN --network=none node --input-type=module <<'NODE'\n([\s\S]*?)\nNODE$/m,
+      );
+      assert(guard?.[1], "Missing dependency fixture check");
+      expectInOrder(stage[1], "node scripts/docker/package-current-publisher.mjs", guard[0]);
+      const fixture = tempDirs.make("openclaw-docker-runtime-fixtures-");
+      const store = join(fixture, "node_modules", ".pnpm");
+      const key = join(
+        store,
+        "@postalsys+vmc@1.1.5/node_modules/@postalsys/vmc/test/fixtures/postal_vmc.key",
+      );
+      const env = join(store, "bottleneck@2.19.5/node_modules/bottleneck/.env");
+      const other = join(fixture, ".env");
+      const first = Buffer.alloc(1704, 1);
+      const second = Buffer.alloc(37, 2);
+      await mkdir(dirname(key), { recursive: true });
+      await mkdir(dirname(env), { recursive: true });
+      await writeFile(key, first);
+      await writeFile(env, second);
+      await writeFile(other, "keep");
+
+      const execute = (body: string) =>
+        execNodeEvalSync(body, {
+          cwd: fixture,
+          env: {},
+          stdio: "pipe",
+          execArgv: ["--permission", `--allow-fs-read=${fixture}`, `--allow-fs-write=${fixture}`],
+        });
+      const script = guard[1].replace('const app = "/app";', "const app = process.cwd();");
+      expect(() => execute(script)).toThrow();
+      const synthetic = script
+        .replace(
+          "0e86ee16ad888e7cfe44f8becd4d83558dcb72280fcdd97654f253fc1fbe3bba",
+          createHash("sha256").update(first).digest("hex"),
+        )
+        .replace(
+          "9a71de52ef575866ca37dce0fe306c2571ed84f780ae2e8a263a6135fc42ac74",
+          createHash("sha256").update(second).digest("hex"),
+        );
+      // A changed second file must stop removal of the first, even at the expected size.
+      const changed = Buffer.alloc(second.length, 3);
+      await writeFile(env, changed);
+      expect(() => execute(synthetic)).toThrow();
+      expect(await readFile(key)).toEqual(first);
+      expect(await readFile(env)).toEqual(changed);
+
+      await writeFile(env, second);
+      execute(synthetic);
+      await expect(stat(key)).rejects.toMatchObject({ code: "ENOENT" });
+      await expect(stat(env)).rejects.toMatchObject({ code: "ENOENT" });
+      expect(await readFile(other, "utf8")).toBe("keep");
     },
   );
 

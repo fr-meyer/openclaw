@@ -363,6 +363,56 @@ ARG GIT_COMMIT=""
 RUN --network=none node scripts/docker/package-current-publisher.mjs \
     --out /app/.runtime-bootstrap/runtime-plugins --commit "$GIT_COMMIT"
 
+# Omit only two byte-pinned dependency files from the source-built runtime.
+# Verify both before removal in this disposable stage, before any final image COPY.
+RUN --network=none node --input-type=module <<'NODE'
+import * as fs from "node:fs";
+import { createHash } from "node:crypto";
+import { join } from "node:path";
+
+const app = "/app";
+const files = [
+  ["@postalsys+vmc@1.1.5/node_modules/@postalsys/vmc/test/fixtures/postal_vmc.key",
+    1704n, "0e86ee16ad888e7cfe44f8becd4d83558dcb72280fcdd97654f253fc1fbe3bba"],
+  ["bottleneck@2.19.5/node_modules/bottleneck/.env",
+    37n, "9a71de52ef575866ca37dce0fe306c2571ed84f780ae2e8a263a6135fc42ac74"],
+];
+const check = (ok) => { if (!ok) throw new Error("Unexpected runtime dependency fixture"); };
+const same = (a, b) => a.dev === b.dev && a.ino === b.ino;
+const { O_RDONLY, O_NOFOLLOW, O_NONBLOCK } = fs.constants;
+const targets = files.map(([relative, size, digest]) => {
+  const path = join(app, "node_modules/.pnpm", relative);
+  check(fs.realpathSync.native(path) === path);
+  const entry = fs.lstatSync(path, { bigint: true });
+  check(entry.isFile() && entry.nlink === 1n && entry.size === size);
+  const fd = fs.openSync(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+  try {
+    check(same(fs.fstatSync(fd, { bigint: true }), entry));
+    check(createHash("sha256").update(fs.readFileSync(fd)).digest("hex") === digest);
+  } finally {
+    fs.closeSync(fd);
+  }
+  return { path, entry };
+});
+// Reject extra links to either file. Do not traverse pnpm's package directory symlinks.
+function checkLinks(dir) {
+  for (const item of fs.readdirSync(dir, { withFileTypes: true })) {
+    const path = join(dir, item.name);
+    if (item.isDirectory()) checkLinks(path);
+    if (!item.isSymbolicLink()) continue;
+    const file = fs.statSync(path, { bigint: true, throwIfNoEntry: false });
+    check(!file || !targets.some(({ entry }) => same(file, entry)));
+  }
+}
+checkLinks(app);
+for (const { path, entry } of targets) {
+  const current = fs.lstatSync(path, { bigint: true });
+  check(fs.realpathSync.native(path) === path && same(current, entry) && current.nlink === 1n &&
+    current.size === entry.size && current.ctimeNs === entry.ctimeNs);
+}
+for (const { path } of targets) fs.unlinkSync(path);
+NODE
+
 # Only installed assets and pinned helpers feed this route, never source builds.
 FROM ${OPENCLAW_NODE_TRIXIE_IMAGE} AS installed-runtime-directory-input
 WORKDIR /app
