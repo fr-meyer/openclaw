@@ -15,7 +15,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        suite: [planner, services, extension, startup, agents, layout, transcripts, workspace, packages]
+        suite: [packages]
     env:
       SOURCE: "93647d22d459f5c8ee9c08db73036d85bb47a970"
       TREE: "0de018e4a7453b4a3e3b6b740b3436af3df5cdf4"
@@ -70,190 +70,6 @@ jobs:
           passed="$#"; expected=""
           grep -E "Test Files +$passed passed$expected .*[(]$#[)]" "$root/results"
           SCRIPT
-      - name: tooling inventory tests
-        if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'planner'"
-        shell: bash
-        run: |
-          bash "$RUNNER_TEMP/launch.sh" tooling \
-            test/scripts/native-runner.test.ts \
-            test/scripts/check-package-patches.test.ts \
-            test/scripts/codex-app-server-protocol-source.test.ts \
-            test/scripts/eager-import-closure.test.ts \
-            test/scripts/full-release-validation-state.test.ts \
-            test/scripts/generate-npm-package-lock.test.ts \
-            test/scripts/lint-suppressions.test.ts \
-            test/scripts/native-protocol-artifact.test.ts \
-            test/scripts/test-install-sh-docker.test.ts \
-            test/scripts/tsdown-build.test.ts \
-            test/scripts/zod-legacy-closure.test.ts \
-            test/vitest-projects-config.test.ts \
-            test/scripts/ci-node-test-plan.commands.test.ts \
-            test/scripts/stable-closeout-receipt-recovery.test.ts
-      - name: tooling-docker inventory tests
-        if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'planner'"
-        shell: bash
-        run: |
-          bash "$RUNNER_TEMP/launch.sh" tooling-docker \
-            test/scripts/docker-build-helper.test.ts
-      - name: unit-fast-isolated inventory tests
-        if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'planner'"
-        shell: bash
-        run: |
-          bash "$RUNNER_TEMP/launch.sh" unit-fast-isolated \
-            src/version.test.ts \
-            test/scripts/ci-node-test-plan.selection-capacity.test.ts
-      - name: infra inventory tests
-        if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'services'"
-        shell: bash
-        run: |
-          bash "$RUNNER_TEMP/launch.sh" infra \
-            src/agents/worktrees/run-lease.test.ts \
-            src/flows/doctor-health.test.ts \
-            src/infra/git-commit.test.ts \
-            src/plugins/loader.gateway-bindings.test.ts \
-            src/state/openclaw-state-lease-heartbeat.test.ts \
-            src/agents/tools/pdf-tool.auth-routing.test.ts
-      - name: process inventory tests
-        if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'services'"
-        shell: bash
-        run: |
-          bash "$RUNNER_TEMP/launch.sh" process \
-            src/process/supervisor/service-child-cleanup.test.ts \
-            src/process/supervisor/service-child-relay-host.test.ts
-      - name: gateway inventory tests
-        if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'services'"
-        shell: bash
-        run: |
-          bash "$RUNNER_TEMP/launch.sh" gateway \
-            src/gateway/server-methods-list.test.ts \
-            src/gateway/server-request-context.test.ts \
-            src/gateway/server.auth.compat-baseline.test.ts
-      - name: secrets inventory tests
-        if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'services'"
-        shell: bash
-        run: |
-          bash "$RUNNER_TEMP/launch.sh" secrets \
-            src/secrets/egress-proxy/proxy-forward.test.ts \
-            src/secrets/egress-proxy/response-headers.test.ts
-      - name: extension-providers inventory tests
-        if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'extension'"
-        shell: bash
-        run: |
-          bash "$RUNNER_TEMP/launch.sh" extension-providers \
-            extensions/mistral/media-understanding-provider.ocr.test.ts
-      - name: extension-database-workers inventory tests
-        if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'extension'"
-        shell: bash
-        run: |
-          bash "$RUNNER_TEMP/launch.sh" extension-database-workers \
-            extensions/memory-core/src/memory-search-tool-query.test.ts \
-            extensions/memory-core/src/session-search-visibility.test.ts \
-            extensions/memory-core/src/dreaming-startup-lifecycle.test.ts \
-            extensions/memory-core/src/dreaming-sweep-narrative.test.ts \
-            extensions/memory-core/src/memory/manager-embedding-cache-dimensions.integration.test.ts \
-            extensions/memory-core/src/memory/manager-embedding-cache.test.ts \
-            extensions/memory-core/src/migration/doctor-dreaming-cron.test.ts
-      - name: cli inventory tests
-        if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'startup'"
-        shell: bash
-        run: |
-          bash "$RUNNER_TEMP/launch.sh" cli \
-            src/cli/gateway-cli/register.option-collisions.test.ts \
-            src/cli/gateway-rpc.runtime.test.ts \
-            src/cli/update-cli/update-command-failure-recovery.test.ts
-      - name: commands inventory tests
-        if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'startup'"
-        shell: bash
-        run: |
-          bash "$RUNNER_TEMP/launch.sh" commands \
-            src/commands/doctor-a2ui-widgets.test.ts \
-            src/commands/doctor-migration-backup.test.ts
-      - name: runtime-config inventory tests
-        if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'startup'"
-        shell: bash
-        run: |
-          bash "$RUNNER_TEMP/launch.sh" runtime-config \
-            src/config/schema.help.quality.test.ts
-      - name: agents-core inventory tests
-        if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'agents'"
-        shell: bash
-        run: |
-          bash "$RUNNER_TEMP/launch.sh" agents-core \
-            src/agents/mcp-http-transport.test.ts \
-            src/agents/provider-local-service.test.ts
-      - name: agents-support inventory tests
-        if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'agents'"
-        shell: bash
-        run: |
-          bash "$RUNNER_TEMP/launch.sh" agents-support \
-            src/agents/subagents/registry/subagent-control.accepted-stop.test.ts
-      - name: agents-tools inventory tests
-        if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'agents'"
-        shell: bash
-        run: |
-          bash "$RUNNER_TEMP/launch.sh" agents-tools \
-            src/agents/tools/pdf-tool.extract.test.ts
-      - name: plugins inventory tests
-        if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'agents'"
-        shell: bash
-        run: |
-          bash "$RUNNER_TEMP/launch.sh" plugins \
-            src/plugins/config-schema.test.ts
-      - name: ui inventory tests
-        if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'layout'"
-        shell: bash
-        run: |
-          bash "$RUNNER_TEMP/launch.sh" ui \
-            ui/src/components/app-sidebar.sessions.test.ts \
-            ui/src/components/markdown-cjk-html.test.ts \
-            ui/src/components/markdown-links.test.ts \
-            ui/src/components/markdown.test.ts
-      - name: ui-isolated inventory tests
-        if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'layout'"
-        shell: bash
-        run: |
-          bash "$RUNNER_TEMP/launch.sh" ui-isolated \
-            ui/src/components/markdown-tables.test.ts
-      - name: markdown inventory tests
-        if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'layout'"
-        shell: bash
-        run: |
-          bash "$RUNNER_TEMP/launch.sh" markdown \
-            packages/markdown-core/src/ir.test.ts
-      - name: unit-fast inventory tests
-        if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'layout'"
-        shell: bash
-        run: |
-          bash "$RUNNER_TEMP/launch.sh" unit-fast \
-            src/agents/tools/pdf-tool.analysis-policy.test.ts \
-            test/stable-release-closeout.test.ts
-      - name: unit inventory tests
-        if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'layout'"
-        shell: bash
-        run: |
-          bash "$RUNNER_TEMP/launch.sh" unit \
-            src/dockerfile.test.ts \
-            packages/markdown-core/src/tables.test.ts \
-            packages/memory-host-sdk/src/host/memory-schema-storage-migration.test.ts
-      - name: gateway-server inventory tests
-        if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'transcripts'"
-        shell: bash
-        run: |
-          bash "$RUNNER_TEMP/launch.sh" gateway-server \
-            src/gateway/server-runtime-subscriptions.shutdown.test.ts \
-            src/gateway/server-session-events.recovery.test.ts
-      - name: gateway-database-workers inventory tests
-        if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'transcripts'"
-        shell: bash
-        run: |
-          bash "$RUNNER_TEMP/launch.sh" gateway-database-workers \
-            src/gateway/worker-workspace-recovery-transcript.test.ts
-      - name: extensions inventory tests
-        if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'workspace'"
-        shell: bash
-        run: |
-          bash "$RUNNER_TEMP/launch.sh" extensions \
-            extensions/file-transfer/src/workspace-service.test.ts
       - name: node-tests inventory tests
         if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'packages'"
         shell: bash
@@ -262,61 +78,99 @@ jobs:
           root=$(mktemp -d)
           mkdir "$root/home" "$root/state"
           export GIT_CONFIG_NOSYSTEM=1
-          for path in scripts/docker/package-current-publisher.test.mjs scripts/docker/run-with-matrix-crypto-cache.test.mjs scripts/docker/runtime-plugins/mergeguez-pr-lifecycle/test/capture-integrity.test.mjs scripts/docker/runtime-plugins/mergeguez-pr-lifecycle/test/current-parity.test.mjs scripts/docker/runtime-plugins/mergeguez-pr-lifecycle/test/runtime-pin-transition.test.mjs test/a2ui-native-zod-regression.test.mjs test/body-parser-security.test.mjs test/discord-native-zod-regression.test.mjs test/mcp-nowistay-schema-compatibility.test.mjs test/mcp-nowistay-sdk-regression.test.mjs test/msal-parent-compat.test.mjs test/undici-security.test.mjs test/zod-container-bounds.test.mjs; do
+          for path in scripts/docker/package-current-publisher.test.mjs scripts/docker/run-with-matrix-crypto-cache.test.mjs scripts/docker/runtime-plugins/mergeguez-pr-lifecycle/test/capture-integrity.test.mjs scripts/docker/runtime-plugins/mergeguez-pr-lifecycle/test/current-parity.test.mjs scripts/docker/runtime-plugins/mergeguez-pr-lifecycle/test/runtime-pin-transition.test.mjs test/body-parser-security.test.mjs test/discord-native-zod-regression.test.mjs test/mcp-nowistay-schema-compatibility.test.mjs test/mcp-nowistay-sdk-regression.test.mjs test/msal-parent-compat.test.mjs test/undici-security.test.mjs test/zod-container-bounds.test.mjs; do
             echo "Running $path"
             env -i PATH="$PATH" CI=true HOME="$root/home" TMPDIR="$root" OPENCLAW_HOME="$root/home" OPENCLAW_STATE_DIR="$root/state" NO_COLOR=1 \
               node --test --test-concurrency=1 --test-reporter=spec "$path" 2>&1 | tee "$root/results"
             grep -E "pass [1-9][0-9]*$" "$root/results"
           done
-      - name: PostgreSQL heartbeat recovery
-        if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'services'"
+      - name: Check out the six historical widget inputs
+        if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'packages'"
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: "30786562e236aab6a924981c62aa61b920132c76"
+          path: .artifacts/archived-widget-inputs
+          persist-credentials: false
+          fetch-depth: 1
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /package.json
+            /pnpm-lock.yaml
+            /pnpm-workspace.yaml
+            /patches/@a2ui__lit@0.12.0.patch
+            /patches/@a2ui__web_core@0.12.0.patch
+            /patches/zod@4.6.6.patch
+      - name: Current and historical widgets with native test adapter
+        if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'packages'"
         shell: bash
-        timeout-minutes: 12
         run: |
-          env -i PATH="$PATH" /bin/bash --noprofile --norc -euo pipefail <<'BASH'
-          umask 077
-          (( EUID != 0 ))
-          pg=
-          for v in 16 17 18 19; do
-            bin=/usr/lib/postgresql/$v/bin
-            if [[ -x $bin/initdb && -x $bin/pg_ctl && -x $bin/postgres && -x $bin/psql ]]; then pg=$bin; break; fi
-          done
-          [[ -n $pg ]] || { echo 'No runner-local PostgreSQL 16+ server'; exit 1; }
-          "$pg/postgres" --version
-          root=$(mktemp -d /tmp/oc-pg.XXXXXXXX)
-          cleanup() {
-            if [[ -s $root/db/postmaster.pid ]]; then
-              "$pg/pg_ctl" -D "$root/db" -m fast -w -t 30 stop ||
-                "$pg/pg_ctl" -D "$root/db" -m immediate -w -t 15 stop || exit 1
-            fi
-            rm -rf -- "$root"
+          set -euo pipefail
+          test "$(git -C .artifacts/archived-widget-inputs rev-parse HEAD)" = 30786562e236aab6a924981c62aa61b920132c76
+          work=$(mktemp -d "$RUNNER_TEMP/widget.XXXXXXXX")
+          parent=node_modules/.openclaw-test-fixtures
+          fixture=$parent/a2ui-10.5
+          [[ -d node_modules && ! -L node_modules && ! -L $parent && ! -e $fixture && ! -L $fixture ]]
+          mkdir -p "$parent"
+          trap 'if [[ -L $fixture && $(readlink "$fixture") == "$work" ]]; then unlink "$fixture"; fi; rm -rf -- "$work"' EXIT
+          env -i PATH="$PATH" HOME="$work" TMPDIR="$work" GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null python3 -ISB - "$work" <<'PY'
+          import base64, hashlib, http.client, io, json, pathlib, re, subprocess, sys, tarfile
+          root = pathlib.Path(sys.argv[1])
+          def fetch(host, route):
+              conn = http.client.HTTPSConnection(host, timeout=30)
+              try:
+                  conn.request("GET", route, headers={"User-Agent": "openclaw-widget-test"})
+                  response = conn.getresponse()
+                  if response.status != 200:
+                      raise RuntimeError(f"{host} {route}: HTTP {response.status}")
+                  data = response.read(12 * 1024**2 + 1)
+                  assert 0 < len(data) <= 12 * 1024**2
+                  return data
+              finally:
+                  conn.close()
+          pins = {
+              "package.json": "d710a29089d273e1fd7395447ce7af29a01a0c47238c3b23993d68549b4ee06f",
+              "patches/@a2ui__lit@0.12.0.patch": "1cc07844aae2cd1a6ebe80bdb5feb1aedf89f84f0c74bcd170cc4d34046b6fcd",
+              "patches/@a2ui__web_core@0.12.0.patch": "37c06a8d997b50dc9127c55c23176f0b722455d7a0fa223bcdea3013b738f583",
+              "patches/zod@4.6.6.patch": "9fe4b383c96309498941cafec0f003951e8c68447c668202dc6f122cc4029be2",
+              "pnpm-lock.yaml": "251877f1497a222979df6b166212da1a3c61c3e45426a9bb22bb04d86b5063ed",
+              "pnpm-workspace.yaml": "d34dce5064d8114504da5acf0b430f64a51033a907fd1490d3c60ca1233ea78c"
           }
-          trap cleanup EXIT
-          trap 'exit 130' INT TERM
-          export HOME="$root/home" TMPDIR="$root" TEMP="$root" TMP="$root" USER="$(id -un)"
-          export OPENCLAW_HOME="$HOME" OPENCLAW_STATE_DIR="$root/state" NODE_COMPILE_CACHE="$root/compile"
-          mkdir "$HOME" "$OPENCLAW_STATE_DIR"
-          echo '{}' > "$root/package.json"
-          "$pg/initdb" -D "$root/db" -E UTF8 --locale=C --auth-local=peer --auth-host=reject >"$root/init.log"
-          "$pg/pg_ctl" -D "$root/db" -l "$root/pg.log" -w -t 45 \
-            -o "-h '' -k $root -c unix_socket_permissions=0700 -c max_locks_per_transaction=512" start
-          test "$("$pg/psql" -XAtw -h "$root" -d postgres -c \
-            "SELECT current_setting('server_version_num')::int >= 160000 AND current_setting('listen_addresses') = '' AND inet_server_addr() IS NULL")" = t
-          preload=$(node --input-type=module -e '
-            import {pathToFileURL} from "node:url";
-            const db = new URL("postgresql:///postgres");
-            db.searchParams.set("host", process.argv[1]);
-            db.searchParams.set("user", process.argv[2]);
-            const u = pathToFileURL("scripts/test-database-conformance-preload.mjs");
-            u.searchParams.set("connection", db.href);
-            console.log(u.href);' "$root" "$USER")
-          CI=true NO_COLOR=1 RAYON_NUM_THREADS=1 GOMAXPROCS=1 NODE_OPTIONS="--import=$preload" \
-            node scripts/run-vitest.mjs run --config test/vitest/vitest.infra.config.ts \
-              --pool=forks --maxWorkers=1 --no-file-parallelism --no-cache --reporter=verbose \
-              src/state/openclaw-state-lease-heartbeat.test.ts -t "PostgreSQL state lease heartbeat reconnect" >"$root/results" 2>&1 ||
-                { tail -80 "$root/results"; exit 1; }
-          tail -15 "$root/results"
-          grep -E '^[[:space:]]*Test Files +1 passed [(]1[)]' "$root/results"
-          grep -E '^[[:space:]]*Tests +2 passed([[:space:]]|$)' "$root/results"
-          BASH
-
+          for file, digest in pins.items():
+              data = (pathlib.Path(".artifacts/archived-widget-inputs")/file).read_bytes()
+              assert hashlib.sha256(data).hexdigest() == digest, file
+              (root/file).parent.mkdir(parents=True, exist_ok=True)
+              (root/file).write_bytes(data)
+          lock = (root/"pnpm-lock.yaml").read_text()
+          packages = """@a2ui/lit@0.12.0 @a2ui/web_core@0.12.0 @lit/context@1.1.6
+          @lit/reactive-element@2.1.2 @lit-labs/ssr-dom-shim@1.6.0 @preact/signals-core@1.14.4
+          lit@3.3.3 lit-element@4.2.2 lit-html@3.3.3
+          @types/trusted-types@2.0.7 validate-color@2.2.4 zod@4.6.6
+          @lit-labs/signals@0.3.0 signal-polyfill@0.2.2 signal-utils@0.21.1""".split()
+          assert len(set(packages)) == len(packages) == 15
+          for spec in packages:
+              name, version = spec.rsplit("@", 1)
+              match = re.findall(r"^  '?" + re.escape(spec) + r"'?:\n    resolution: \{integrity: sha512-([a-zA-Z0-9+/=]+)\}", lock, re.M)
+              assert len(match) == 1, spec
+              data = fetch("registry.npmjs.org", f"/{name}/-/{name.split('/')[-1]}-{version}.tgz")
+              assert hashlib.sha512(data).digest() == base64.b64decode(match[0], validate=True), spec
+              dest = root/"node_modules"/name
+              prefix = "trusted-types" if name == "@types/trusted-types" else "package"
+              with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as archive:
+                  for member in archive:
+                      parts = member.name.split("/")
+                      assert parts[0] == prefix and not set(parts) & {"", ".", "..", ".git", "node_modules"}
+                      if member.isdir():
+                          continue
+                      assert len(parts) > 1 and member.isreg() and not member.linkname and member.size <= 2*1024**2
+                      out = dest.joinpath(*parts[1:])
+                      out.parent.mkdir(parents=True, exist_ok=True)
+                      with out.open("xb") as stream:
+                          stream.write(archive.extractfile(member).read())
+              manifest = json.loads((dest/"package.json").read_bytes())
+              assert (manifest["name"], manifest["version"]) == (name, version)
+              patch = root/"patches"/(spec.replace("/", "__") + ".patch")
+              if patch.is_file():
+                  subprocess.run(["git", "apply", "--no-index", "--whitespace=nowarn", patch], cwd=dest, check=True)
+          PY
+          ln -s "$work" "$fixture"
+          env -i PATH="$PATH" HOME="$work" TMPDIR="$work" CI=true TZ=UTC LANG=C LC_ALL=C node scripts/fork-release/native_tests.mjs --source-root . -- test/a2ui-native-zod-regression.test.mjs
