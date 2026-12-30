@@ -145,7 +145,7 @@ jobs:
           test "$(git rev-parse HEAD~9)" = b9f0b1c85aa3cb8198005f0806ec0a9cc8f08bef
           python3 -B -m unittest -v test_pr test_native_ci_binding test_preflight test_release test_review_graph
 
-  packaging-mistral:
+  packaging-omission:
     if: github.repository == 'fr-meyer/openclaw' && github.event.repository.id == 1309456040 && github.event.repository.private == false
     runs-on: ubuntu-24.04
     timeout-minutes: 100
@@ -159,7 +159,7 @@ jobs:
           ref: ${{ env.DIAGNOSTIC_SOURCE }}
           fetch-depth: 1
           persist-credentials: false
-      - name: Build one local image and inspect static files
+      - name: Test two exact omissions on a local derivative with full layer coverage
         shell: bash
         run: |
           set -euo pipefail
@@ -179,7 +179,7 @@ jobs:
           echo '011eae277f98de740a9601ccc5da1230e70ab48a474763487410d815d231b25d  vendor/npm/npm-12.2.3-local-ghsa-g3hv-75wg-m249.tgz' | sha256sum -c -
           printf 'Diagnostic source %s tree %s\n' "$source_sha" "$tree"
           tmp="$(mktemp -d "$RUNNER_TEMP/image-test.XXXXXXXX")"
-          tag="openclaw-local-diagnostic:$source_sha"
+          tag="openclaw-local-fixture-trial:$source_sha"
           mkdir "$tmp/home"
           created="$(date -u +%Y-%m-%dT%H:%M:%S.000Z)"
           node_bin="$(command -v node)"
@@ -193,7 +193,69 @@ jobs:
           awk '/^(MemTotal|MemAvailable):/ {print}' /proc/meminfo
           if docker image inspect "$tag" >/dev/null 2>&1; then exit 1; fi
           trap 'docker image rm "$tag" >/dev/null 2>&1 || true' EXIT
-          docker buildx build --builder default --platform linux/amd64 --target openclaw-runtime \
+          python3 -IB - "$tmp/Dockerfile" <<'PY_INPUT'
+          from pathlib import Path
+          import hashlib,sys
+          b=Path('Dockerfile').read_bytes()
+          k=b'# Only installed assets and pinned helpers feed this route, never source builds.'
+          extra=b"""# Omit only two byte-pinned dependency files from the source-built runtime.
+          # Verify both before removal in this disposable stage, before any final image COPY.
+          RUN --network=none node --input-type=module <<'NODE'
+          import * as fs from "node:fs";
+          import { createHash } from "node:crypto";
+          import { join } from "node:path";
+
+          const app = "/app";
+          const files = [
+            ["@postalsys+vmc@1.1.5/node_modules/@postalsys/vmc/test/fixtures/postal_vmc.key",
+              1704n, "0e86ee16ad888e7cfe44f8becd4d83558dcb72280fcdd97654f253fc1fbe3bba"],
+            ["bottleneck@2.19.5/node_modules/bottleneck/.env",
+              37n, "9a71de52ef575866ca37dce0fe306c2571ed84f780ae2e8a263a6135fc42ac74"],
+          ];
+          const check = (ok) => { if (!ok) throw new Error("Unexpected runtime dependency fixture"); };
+          const same = (a, b) => a.dev === b.dev && a.ino === b.ino;
+          const { O_RDONLY, O_NOFOLLOW, O_NONBLOCK } = fs.constants;
+          const targets = files.map(([relative, size, digest]) => {
+            const path = join(app, "node_modules/.pnpm", relative);
+            check(fs.realpathSync.native(path) === path);
+            const entry = fs.lstatSync(path, { bigint: true });
+            check(entry.isFile() && entry.nlink === 1n && entry.size === size);
+            const fd = fs.openSync(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+            try {
+              check(same(fs.fstatSync(fd, { bigint: true }), entry));
+              check(createHash("sha256").update(fs.readFileSync(fd)).digest("hex") === digest);
+            } finally {
+              fs.closeSync(fd);
+            }
+            return { path, entry };
+          });
+          // Reject extra links to either file. Do not traverse pnpm's package directory symlinks.
+          function checkLinks(dir) {
+            for (const item of fs.readdirSync(dir, { withFileTypes: true })) {
+              const path = join(dir, item.name);
+              if (item.isDirectory()) checkLinks(path);
+              if (!item.isSymbolicLink()) continue;
+              const file = fs.statSync(path, { bigint: true, throwIfNoEntry: false });
+              check(!file || !targets.some(({ entry }) => same(file, entry)));
+            }
+          }
+          checkLinks(app);
+          for (const { path, entry } of targets) {
+            const current = fs.lstatSync(path, { bigint: true });
+            check(fs.realpathSync.native(path) === path && same(current, entry) && current.nlink === 1n &&
+              current.size === entry.size && current.ctimeNs === entry.ctimeNs);
+          }
+          for (const { path } of targets) fs.unlinkSync(path);
+          NODE
+
+          """
+          draft=b.replace(k,extra+k)
+          if b.count(k)!=1 or hashlib.sha256(draft).hexdigest()!='811e9a4f053dd6d9cc8828039d49d3b2ae76fc7099c79500c103ab513f95b6f2':
+              raise SystemExit('Unexpected diagnostic Dockerfile')
+          with open(sys.argv[1],'xb') as fd:
+              fd.write(draft)
+          PY_INPUT
+          docker buildx build --file "$tmp/Dockerfile" --builder default --platform linux/amd64 --target openclaw-runtime \
             --progress plain --no-cache --network default --metadata-file "$tmp/build.json" --tag "$tag" \
             --build-arg GITHUB_ACTIONS=true --build-arg "GIT_COMMIT=$revision" \
             --build-arg OPENCLAW_RUNTIME_ASSETS=runtime-assets --build-arg OPENCLAW_EXTENSIONS=codex,workboard,mistral \
@@ -201,7 +263,7 @@ jobs:
             --label org.opencontainers.image.source=https://github.com/fr-meyer/openclaw \
             --label "org.opencontainers.image.revision=$revision" --label org.opencontainers.image.version=2026.12.12 \
             --label "org.opencontainers.image.created=$created" --label "io.openclaw.diagnostic.tree=$tree" \
-            --label io.openclaw.diagnostic.purpose=packaging-only .
+            --label io.openclaw.diagnostic.purpose=fixture-trial --label io.openclaw.diagnostic.dockerfile=811e9a4f053dd6d9cc8828039d49d3b2ae76fc7099c79500c103ab513f95b6f2 .
           python3 -IB - "$tmp" <<'ACORN_SETUP'
           """Prepare the same Acorn parser as the public product, using only locked bytes."""
           import base64, hashlib, io, os, tarfile, sys, subprocess, http.client
@@ -253,7 +315,8 @@ jobs:
                   'org.opencontainers.image.version':version,
                   'org.opencontainers.image.created':created,
                   'io.openclaw.diagnostic.tree':tree,
-                  'io.openclaw.diagnostic.purpose':'packaging-only',
+                  'io.openclaw.diagnostic.purpose':'fixture-trial',
+                  'io.openclaw.diagnostic.dockerfile':'811e9a4f053dd6d9cc8828039d49d3b2ae76fc7099c79500c103ab513f95b6f2',
               }.items():
                   need(labels.get(name)==expected, 'label '+name)
               need(image['Os']=='linux' and image['Architecture']=='amd64', 'platform')
@@ -308,7 +371,7 @@ jobs:
               for f in files:
                   need(sha(read(publisher+package+'/'+f))==sha(source(src+'/'+f))==manifest['files'][f], 'publisher '+f)
               need(read(publisher+'verify-package.mjs')==source('scripts/docker/package-current-publisher.mjs'),'publisher verifier')
-              return dict(kind='packaging-only',sourceCommit=commit,tree=tree,localConfig=image['Id'],sizeBytes=image['Size'],
+              return dict(kind='fixture-trial',sourceCommit=commit,tree=tree,localConfig=image['Id'],sizeBytes=image['Size'],
                           mistralEntrySHA256=sha(entry),pdfModel=model,layers=len(image['RootFS']['Layers']),mergeguezFiles=len(files),version=version,started=False,releaseQualified=False)
           def unpack(raw, path):
               with tarfile.open(fileobj=io.BytesIO(raw), mode='r:') as archive:
@@ -327,14 +390,106 @@ jobs:
               parser = Path(os.environ['TMPDIR'])/'dist/acorn.js'
               need(sha(parser.read_bytes()) == '31913109325741386772ce3470877ba1ecc3d0ffb95211e34cab7c9a504c8543','parser pin')
               request = json.dumps(dict(source=content.decode(), spans=spans), ensure_ascii=False).encode()
-              command = [os.environ['NODE_BINARY'], '-e', '// node -e <this file\'s text> <absolute path to the independently verified Acorn library>\n// This is a lexical diagnostic only. It makes no decision about runtime behavior or release.\n(() => {\n  \'use strict\'\n  const counts = n => ({dynamic: 0, crossProperty: 0, comment: 0, literal: 0, unresolved: n})\n  let total = 0\n  const check = ok => { if (!ok) throw new Error() }\n  const emit = out => process.stdout.write(JSON.stringify(out) + \'\\n\')\n  function input() {\n    const fs = require(\'node:fs\'), decoder = new TextDecoder(\'utf-8\', {fatal:true, ignoreBOM:true})\n    const block = Buffer.allocUnsafe(65536), text = []\n    let bytes = 0, n\n    while ((n=fs.readSync(0,block,0,block.length,null)) !== 0) {\n      bytes += n\n      check(bytes <= 128*1024*1024)\n      text.push(decoder.decode(block.subarray(0,n),{stream:true}))\n    }\n    text.push(decoder.decode())\n    const req = JSON.parse(text.join(\'\'))\n    check(req && Array.isArray(req.spans) && req.spans.length <= 4096)\n    total = req.spans.length\n    check(Object.keys(req).sort().join(\',\') === \'source,spans\' && typeof req.source === \'string\')\n    return req\n  }\n  function validate(source,spans) {\n    check(Buffer.byteLength(source) <= 32*1024*1024 && !/[\\uD800-\\uDFFF]/u.test(source))\n    // Apply byte limits and ASCII whitespace semantics exactly as in the bytes detector.\n    const bytes = Buffer.from(source,\'utf8\').toString(\'latin1\')\n    const detector = /https?:\\/\\/[^\\x09-\\x0d\\x20\\/:@?#"\']{1,100}:[^\\x09-\\x0d\\x20\\/@?#"\']{1,150}@/g\n    let pos = 0, octets = 0\n    for (const span of spans) {\n      check(Array.isArray(span) && span.length === 2)\n      const [a,b] = span\n      check(Number.isSafeInteger(a) && Number.isSafeInteger(b) && pos<=a && a<b && b<=source.length)\n      const hit = detector.exec(bytes)\n      octets += Buffer.byteLength(source.slice(pos,a))\n      check(hit && hit.index === octets)\n      octets += Buffer.byteLength(source.slice(a,b))\n      check(detector.lastIndex === octets)\n      pos = b\n    }\n    check(!detector.test(bytes))\n  }\n  // Accept only simple references and direct one-argument URI encoding. No string\n  // arguments, fallbacks, tagged templates, computed lookups or general calls.\n  function reference(node) {\n    if (node.type===\'CallExpression\' && node.callee.type===\'Identifier\' &&\n        [\'encodeURI\',\'encodeURIComponent\'].includes(node.callee.name) && node.arguments.length===1)\n      node=node.arguments[0]\n    while (node.type===\'MemberExpression\' && !node.computed && node.property.type===\'Identifier\') node=node.object\n    return node.type===\'Identifier\' && ![\'undefined\',\'NaN\',\'Infinity\'].includes(node.name)\n  }\n  function lower(list,index,key) {\n    let lo=0, hi=list.length\n    while (lo<hi) {\n      const mid=(lo+hi)>>>1\n      if (key(list[mid])<index) lo=mid+1\n      else hi=mid\n    }\n    return lo\n  }\n  function dynamic(node,body,colon,b) {\n    const q=node.quasis, i=lower(q,body,x=>x.end)\n    return q[i]?.end===body && q[i+1]?.start===colon && q[i+1].end===colon+1 &&\n      q[i+2]?.start===b-1 && reference(node.expressions[i]) && reference(node.expressions[i+1])\n  }\n  function rawPart(template,a,b) {\n    const q=template.quasis\n    const piece=q[lower(q,b,x=>x.end)]\n    return piece && piece.start<=a && b<=piece.end\n  }\n  function separated(source,node,a,body,colon,b) {\n    const props=node.properties, i=lower(props,a+1,x=>x.end)\n    const left=props[i], right=props[i+1]\n    return [left,right].every(p=>p?.type===\'Property\' && p.kind===\'init\' && !p.computed && !p.method &&\n      !p.shorthand && p.value.type===\'TemplateLiteral\') &&\n      right.key.end===colon && right.value.start===colon+1 &&\n      left.value.end+1===right.key.start && source[left.value.end]===\',\' &&\n      rawPart(left.value,a,body) && rawPart(right.value,b-1,b)\n  }\n  function classify(acorn,source,spans) {\n    const roles = Array(total).fill(null)\n    function contained(lo,hi,callback) {\n      for (let i=lower(spans,lo,x=>x[0]);i<total && spans[i][1]<=hi;i++) callback(i,...spans[i])\n    }\n    function mark(i,label) {\n      roles[i]=roles[i]===null || roles[i]===label ? label : \'unresolved\'\n    }\n    function parse(sourceType) {\n      roles.fill(null)\n      return acorn.parse(source,{ecmaVersion:\'latest\',sourceType,allowHashBang:true,\n        onComment(_block,_ignored,lo,hi){contained(lo,hi,i=>mark(i,\'comment\'))}})\n    }\n    let ast\n    try { ast=parse(\'module\') }\n    catch (err) { if (!(err instanceof SyntaxError)) throw err; ast=parse(\'script\') }\n    const stack = [[ast,null]]\n    while (stack.length) {\n      const [node,parent]=stack.pop()\n      if (node.type===\'Literal\' && typeof node.value===\'string\' || node.type===\'TemplateElement\')\n        contained(node.start,node.end,i=>mark(i,\'literal\'))\n      if (node.type===\'ObjectExpression\' || (node.type===\'TemplateLiteral\' && parent?.type!==\'TaggedTemplateExpression\')) {\n        contained(node.start,node.end,(i,a,b)=>{\n          const body=a+(source.startsWith(\'https:\',a)?8:7), colon=source.indexOf(\':\',body)\n          if (node.type===\'ObjectExpression\') {\n            if (separated(source,node,a,body,colon,b)) mark(i,\'crossProperty\')\n          } else if (dynamic(node,body,colon,b)) mark(i,\'dynamic\')\n        })\n      }\n      const push=child=>{\n        if (!child || typeof child.type!==\'string\') return\n        const i=lower(spans,child.start,x=>x[0])\n        if (i<total && spans[i][1]<=child.end) stack.push([child,node])\n      }\n      for (const child of Object.values(node)) {\n        if (Array.isArray(child)) child.forEach(push)\n        else push(child)\n      }\n    }\n    const out=counts(0)\n    for (const role of roles) out[role||\'unresolved\']++\n    return out\n  }\n  try {\n    const {source,spans}=input()\n    validate(source,spans)\n    check(process.argv.length===2 && require(\'node:path\').isAbsolute(process.argv[1]))\n    const acorn=require(process.argv[1])\n    check(typeof acorn.parse===\'function\')\n    emit(classify(acorn,source,spans))\n  } catch {\n    process.exitCode=1\n    emit(counts(total))\n  }\n})()\n', str(parser)]
+              command = [os.environ['NODE_BINARY'], '-e', '// node -e <this file\'s text> <absolute path to the independently verified Acorn library>\n// This is a lexical diagnostic only. It makes no decision about runtime behavior or release.\n(() => {\n  \'use strict\'\n  const counts = n => ({dynamic: 0, crossProperty: 0, comment: 0, help: 0, literal: 0, unresolved: n})\n  let total = 0\n  const check = ok => { if (!ok) throw new Error() }\n  const emit = out => process.stdout.write(JSON.stringify(out) + \'\\n\')\n  function input() {\n    const fs = require(\'node:fs\'), decoder = new TextDecoder(\'utf-8\', {fatal:true, ignoreBOM:true})\n    const block = Buffer.allocUnsafe(65536), text = []\n    let bytes = 0, n\n    while ((n=fs.readSync(0,block,0,block.length,null)) !== 0) {\n      bytes += n\n      check(bytes <= 128*1024*1024)\n      text.push(decoder.decode(block.subarray(0,n),{stream:true}))\n    }\n    text.push(decoder.decode())\n    const req = JSON.parse(text.join(\'\'))\n    check(req && Array.isArray(req.spans) && req.spans.length <= 4096)\n    total = req.spans.length\n    check(Object.keys(req).sort().join(\',\') === \'source,spans\' && typeof req.source === \'string\')\n    return req\n  }\n  function validate(source,spans) {\n    check(Buffer.byteLength(source) <= 32*1024*1024 && !/[\\uD800-\\uDFFF]/u.test(source))\n    // Apply byte limits and ASCII whitespace semantics exactly as in the bytes detector.\n    const bytes = Buffer.from(source,\'utf8\').toString(\'latin1\')\n    const detector = /https?:\\/\\/[^\\x09-\\x0d\\x20\\/:@?#"\']{1,100}:[^\\x09-\\x0d\\x20\\/@?#"\']{1,150}@/g\n    let pos = 0, octets = 0\n    for (const span of spans) {\n      check(Array.isArray(span) && span.length === 2)\n      const [a,b] = span\n      check(Number.isSafeInteger(a) && Number.isSafeInteger(b) && pos<=a && a<b && b<=source.length)\n      const hit = detector.exec(bytes)\n      octets += Buffer.byteLength(source.slice(pos,a))\n      check(hit && hit.index === octets)\n      octets += Buffer.byteLength(source.slice(a,b))\n      check(detector.lastIndex === octets)\n      pos = b\n    }\n    check(!detector.test(bytes))\n  }\n  // Accept only simple references and direct one-argument URI encoding. No string\n  // arguments, fallbacks, tagged templates, computed lookups or general calls.\n  function reference(node) {\n    if (node.type===\'CallExpression\' && node.callee.type===\'Identifier\' &&\n        [\'encodeURI\',\'encodeURIComponent\'].includes(node.callee.name) && node.arguments.length===1)\n      node=node.arguments[0]\n    while (node.type===\'MemberExpression\' && !node.computed && node.property.type===\'Identifier\') node=node.object\n    return node.type===\'Identifier\' && ![\'undefined\',\'NaN\',\'Infinity\'].includes(node.name)\n  }\n  function lower(list,index,key) {\n    let lo=0, hi=list.length\n    while (lo<hi) {\n      const mid=(lo+hi)>>>1\n      if (key(list[mid])<index) lo=mid+1\n      else hi=mid\n    }\n    return lo\n  }\n  function dynamic(node,body,colon,b) {\n    const q=node.quasis, i=lower(q,body,x=>x.end)\n    return q[i]?.end===body && q[i+1]?.start===colon && q[i+1].end===colon+1 &&\n      q[i+2]?.start===b-1 && reference(node.expressions[i]) && reference(node.expressions[i+1])\n  }\n  function rawPart(template,a,b) {\n    const q=template.quasis\n    const piece=q[lower(q,b,x=>x.end)]\n    return piece && piece.start<=a && b<=piece.end\n  }\n  function separated(source,node,a,body,colon,b) {\n    const props=node.properties, i=lower(props,a+1,x=>x.end)\n    const left=props[i], right=props[i+1]\n    return [left,right].every(p=>p?.type===\'Property\' && p.kind===\'init\' && !p.computed && !p.method &&\n      !p.shorthand && p.value.type===\'TemplateLiteral\') &&\n      right.key.end===colon && right.value.start===colon+1 &&\n      left.value.end+1===right.key.start && source[left.value.end]===\',\' &&\n      rawPart(left.value,a,body) && rawPart(right.value,b-1,b)\n  }\n  // A help label describes syntax only. Never derive authorization from these counts.\n  const marker=\'__SAFE_ROLE_MARKER__\'\n  function plainArgument(node) {\n    if (node.type===\'Literal\')\n      return typeof node.value===\'string\' && node.raw.length===node.value.length+2\n    if (node.type!==\'TemplateLiteral\' || node.expressions.length!==0 || node.quasis.length!==1) return false\n    const part=node.quasis[0].value\n    return part.raw===part.cooked && !/[\\\\\\x60\\r\\n]/.test(part.raw)\n  }\n  function helpDescription(source,call,a,b) {\n    const method=call.callee\n    if (call.optional || method.type!==\'MemberExpression\' || method.computed || method.optional ||\n        method.property.type!==\'Identifier\' || method.property.name!==\'option\' || call.arguments.length!==2)\n      return null\n    const [flag,desc]=call.arguments\n    if (!plainArgument(flag) || !plainArgument(desc) ||\n        !/^--proxy-server <[A-Za-z-]+>$/.test(source.slice(flag.start+1,flag.end-1)) ||\n        desc.start>=a || b>=desc.end ||\n        !/^\\.option\\([\\x09-\\x0d\\x20]*$/.test(source.slice(method.object.end,flag.start)) ||\n        !/^[\\x09-\\x0d\\x20]*,[\\x09-\\x0d\\x20]*$/.test(source.slice(flag.end,desc.start)) ||\n        !/^[\\x09-\\x0d\\x20]*\\)$/.test(source.slice(desc.end,call.end))) return null\n    // Only compare non-match text. The two bounds keep the anchored grammar small.\n    if (a-desc.start>209 || desc.end-b>384) return null\n    const safe=source.slice(desc.start+1,a)+marker+source.slice(b,desc.end-1)\n    if (!/^[\\x20-\\x7e]+$/.test(safe) || /[\\x60\\\\\']|\\x24\\{/.test(safe) ||\n        !/^[^\'\\\\\\r\\n]{0,125}\\bexample\\b[^\'\\\\\\r\\n]{0,75}"__SAFE_ROLE_MARKER__[a-zA-Z0-9.-]+(?::[0-9]+)?\\/?"[^\'\\\\\\r\\n]{0,95}$/.test(safe))\n      return null\n    return safe\n  }\n  function classify(acorn,source,spans) {\n    const roles = Array(total).fill(null)\n    function contained(lo,hi,callback) {\n      for (let i=lower(spans,lo,x=>x[0]);i<total && spans[i][1]<=hi;i++) callback(i,...spans[i])\n    }\n    function mark(i,label) {\n      roles[i]=roles[i]===null || roles[i]===label ? label : \'unresolved\'\n    }\n    function parse(sourceType) {\n      roles.fill(null)\n      return acorn.parse(source,{ecmaVersion:\'latest\',sourceType,allowHashBang:true,\n        onComment(_block,_ignored,lo,hi){contained(lo,hi,i=>mark(i,\'comment\'))}})\n    }\n    let ast\n    try { ast=parse(\'module\') }\n    catch (err) { if (!(err instanceof SyntaxError)) throw err; ast=parse(\'script\') }\n    const checkHelp=total===2 && !source.includes(marker)\n    const candidates=[]\n    const stack = [[ast,null]]\n    while (stack.length) {\n      const [node,parent]=stack.pop()\n      if (checkHelp && node.type===\'CallExpression\' && node.arguments.length===2)\n        contained(node.arguments[1].start,node.arguments[1].end,(i,a,b)=>{\n          const safe=helpDescription(source,node,a,b)\n          if (safe!==null) candidates.push({i,call:node.start,end:node.end,safe})\n        })\n      if (node.type===\'Literal\' && typeof node.value===\'string\' || node.type===\'TemplateElement\')\n        contained(node.start,node.end,i=>mark(i,\'literal\'))\n      if (node.type===\'ObjectExpression\' || (node.type===\'TemplateLiteral\' && parent?.type!==\'TaggedTemplateExpression\')) {\n        contained(node.start,node.end,(i,a,b)=>{\n          const body=a+(source.startsWith(\'https:\',a)?8:7), colon=source.indexOf(\':\',body)\n          if (node.type===\'ObjectExpression\') {\n            if (separated(source,node,a,body,colon,b)) mark(i,\'crossProperty\')\n          } else if (dynamic(node,body,colon,b)) mark(i,\'dynamic\')\n        })\n      }\n      const push=child=>{\n        if (!child || typeof child.type!==\'string\') return\n        const i=lower(spans,child.start,x=>x[0])\n        if (i<total && spans[i][1]<=child.end) stack.push([child,node])\n      }\n      for (const child of Object.values(node)) {\n        if (Array.isArray(child)) child.forEach(push)\n        else push(child)\n      }\n    }\n    if (candidates.length===2 && roles.every(role=>role===\'literal\')) {\n      const [x,y]=candidates\n      if (x.i!==y.i && (x.call!==y.call || x.end!==y.end) && x.safe===y.safe) roles.fill(\'help\')\n    }\n    const out=counts(0)\n    for (const role of roles) out[role||\'unresolved\']++\n    return out\n  }\n  try {\n    const {source,spans}=input()\n    validate(source,spans)\n    check(process.argv.length===2 && require(\'node:path\').isAbsolute(process.argv[1]))\n    const acorn=require(process.argv[1])\n    check(typeof acorn.parse===\'function\')\n    emit(classify(acorn,source,spans))\n  } catch {\n    process.exitCode=1\n    emit(counts(total))\n  }\n})()\n', str(parser)]
               run = subprocess.run(command, input=request, cwd=parser.parent, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=60)
               need(run.returncode == 0 and 0 < len(run.stdout) < 256, 'syntax analysis')
               result = json.loads(run.stdout)
-              fields = ['dynamic','crossProperty','comment','literal','unresolved']
+              fields = ['dynamic','crossProperty','comment','help','literal','unresolved']
               need(sorted(result) == sorted(fields) and all(type(result[k]) is int and result[k] >= 0 for k in fields)
                    and sum(result.values()) == len(spans), 'syntax categories')
               return [result[k] for k in fields]
+
+          # Static check of a Docker save of the test image. No extracted files or image execution.
+          absent = {'app/node_modules/.pnpm/@postalsys+vmc@1.1.5/node_modules/@postalsys/vmc/test/fixtures/postal_vmc.key': 1704, '0e86ee16ad888e7cfe44f8becd4d83558dcb72280fcdd97654f253fc1fbe3bba': 1704, 'app/node_modules/.pnpm/bottleneck@2.19.5/node_modules/bottleneck/.env': 37, '9a71de52ef575866ca37dce0fe306c2571ed84f780ae2e8a263a6135fc42ac74': 37}
+          def clean_name(name):
+              bits = name.split('/')
+              need(not name.startswith('/') and '..' not in bits and '\x00' not in name, 'safe archive item')
+              return '/'.join(p for p in bits if p not in ('','.'))
+          def no_fixture(item):
+              need(clean_name(item.name) not in absent,'fixture path retained')
+              if item.islnk():
+                  need(clean_name(item.linkname) not in absent,'hard link to fixture')
+              if item.isreg() and item.size in absent.values():
+                  return True
+              return False
+          def check_layer_file(buf):
+              import gzip
+              buf.seek(0)
+              gz = buf.read(2) == b'\x1f\x8b'
+              buf.seek(0)
+              stream = gzip.GzipFile(fileobj=buf) if gz else buf
+              class LayerReader:
+                  total = 0
+                  def __init__(self):
+                      self.digest = hashlib.sha256()
+                  def read(self,n):
+                      b = stream.read(n)
+                      self.total += len(b)
+                      need(self.total <= 12<<30,'layer budget')
+                      self.digest.update(b)
+                      return b
+              reader = LayerReader()
+              with tarfile.open(fileobj=reader,mode='r|',bufsize=1<<20) as archive:
+                  for n,item in enumerate(archive):
+                      need(n < 650000 and 0 <= item.size <= 1<<30 and not item.sparse,'layer item')
+                      if no_fixture(item):
+                          with archive.extractfile(item) as file:
+                              b = file.read(item.size+1)
+                              need(len(b)==item.size and sha(b) not in absent,'fixture bytes retained')
+              while reader.read(1<<20):
+                  pass
+              return 'sha256:'+reader.digest.hexdigest(),reader.total
+          def inspect_save(stream, image, work):
+              import tempfile
+              layers = {}
+              manifest = None
+              stored = {}
+              total = expanded = 0
+              with tarfile.open(fileobj=stream,mode='r|',bufsize=1<<20) as arc:
+                  for k,item in enumerate(arc):
+                      need(k < 4096 and item.size<=10<<30 and not item.sparse,'save element')
+                      if item.isdir():
+                          continue
+                      name = clean_name(item.name)
+                      need(item.isreg() and name not in stored,'save path')
+                      total += item.size
+                      need(total <= 14<<30,'save size')
+                      with arc.extractfile(item) as src, tempfile.TemporaryFile(dir=work) as buf:
+                          h = hashlib.sha256()
+                          while True:
+                              b = src.read(1<<20)
+                              if not b:
+                                  break
+                              h.update(b)
+                              buf.write(b)
+                          need(buf.tell()==item.size,'save extent')
+                          stored[name] = 'sha256:'+h.hexdigest()
+                          buf.seek(0)
+                          if name == 'manifest.json':
+                              need(item.size < 2<<20,'save manifest')
+                              manifest, = json.load(buf)
+                          elif tarfile.is_tarfile(buf):
+                              layers[name],num = check_layer_file(buf)
+                              expanded += num
+                              need(expanded <= 20<<30,'expanded size')
+              need(isinstance(manifest,dict) and stored[clean_name(manifest['Config'])]==image['Id'],'saved config')
+              order = [clean_name(path) for path in manifest['Layers']]
+              need(set(order)==set(layers) and order and [layers[s] for s in order]==image['RootFS']['Layers'],'complete layer coverage')
+              return len(order)
+          def inspect_trial(tag, image, work, read):
+              for prefix, package, version in [('node_modules/.pnpm/@postalsys+vmc@1.1.5/node_modules/@postalsys/vmc', '@postalsys/vmc', '1.1.5'), ('node_modules/.pnpm/bottleneck@2.19.5/node_modules/bottleneck', 'bottleneck', '2.19.5')]:
+                  meta = json.loads(read(prefix+'/package.json'))
+                  need((meta['name'],meta['version'])==(package,version),'runtime dependency retained')
+              with subprocess.Popen(['docker','image','save',tag],stdout=subprocess.PIPE,stderr=subprocess.DEVNULL) as proc:
+                  try:
+                      n = inspect_save(proc.stdout, image, work)
+                      while proc.stdout.read(1<<20):
+                          pass
+                      need(proc.wait(timeout=90)==0,'image save')
+                  finally:
+                      if proc.poll() is None:
+                          proc.kill()
+              print('PUBLIC-OMISSION', n, len(absent)//2)
 
           def public_inventory(stream, directory):
               """Diagnostic references from a public build. No release decision or layer attestation."""
@@ -347,6 +502,7 @@ jobs:
               rows, regular, seen, total = [], 0, set(), 0
               with tarfile.open(fileobj=stream, mode='r|', bufsize=1<<20) as archive:
                   for i, item in enumerate(archive):
+                      no_fixture(item)
                       need(i < 650000, 'file count')
                       if not item.isreg():
                           continue
@@ -401,7 +557,9 @@ jobs:
               payload = json.dumps(rows, separators=(',',':')).encode('ascii')
               for i,row in enumerate(rows, 1):
                   print('PUBLIC-REFERENCE', i, json.dumps(row, separators=(',',':')))
-              print('PUBLIC-INDEX', len(rows), sha(payload))
+              print('PUBLIC-INDEX', len(rows), sha(payload), flush=True)
+              need(len(rows)==50 and sum(len(row[3]) for row in rows)==51 and
+                   sha(payload)=='b883b9f36c99d095df9187651a2d79b8dca0ecb94da00b7504cc8206e614f418','only two fixture rows removed')
 
           def main():
               work, tag, commit, tree, created=sys.argv[1:]
@@ -452,6 +610,7 @@ jobs:
                   need(not actual and 0 < size <= 96*1024*1024,'UI asset coverage')
                   need(generation.hexdigest()==inventory['generation'],'UI generation')
                   report_inventory(cid)
+                  inspect_trial(tag, image, work, read)
                   result.update(uiFiles=len(inventory['assets']),uiBytes=size,uiGeneration=generation.hexdigest())
                   never_started()
               finally:
