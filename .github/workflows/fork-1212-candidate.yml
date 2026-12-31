@@ -7,154 +7,84 @@ permissions:
   contents: read
 
 jobs:
-  release-records:
+  tests:
     if: github.repository == 'fr-meyer/openclaw' && github.event.repository.id == 1309456040 && github.event.repository.private == false
-    name: Linux / Review commit and release inventory
+    name: Recheck the live steering layout in Chromium
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 30
     env:
-      REVIEW_HEAD: "3a813197819d5dc7fd56497547a7f9e290040690"
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          ref: ${{ env.REVIEW_HEAD }}
-          persist-credentials: false
-          fetch-depth: 19
-      - name: Verify both release records and the complete product diff against main
-        shell: bash
-        env:
-          GIT_ALLOW_PROTOCOL: file
-          GIT_CONFIG_NOSYSTEM: "1"
-          GIT_CONFIG_GLOBAL: /dev/null
-          GIT_NO_LAZY_FETCH: "1"
-        run: |
-          set -euo pipefail
-          python3 -IB - <<'PY'
-          """Verify the two release records against their exact Git objects. This grants no release authority."""
-          import hashlib
-          import json
-          import os
-          import re
-          import subprocess
-          import sys
-
-          assert not sys.flags.optimize
-          base = "b9f0b1c85aa3cb8198005f0806ec0a9cc8f08bef"
-          product = "179c491e3a07138966d54b28afa16dc9bf42d947"
-          product_tree = "4cee4ca2b5fd6fc71c2df4916f1e8fd7e5fa6665"
-          head = os.environ["REVIEW_HEAD"]
-          head_tree = "23e45f62ce95b62af617669f607edd016de09c6a"
-          manifest = "scripts/fork-release/manifest.json"
-          inventory = "scripts/fork-release/patch-inventory.json"
-          assert re.fullmatch("[0-9a-f]{40}", head)
-
-          def git(*args):
-              return subprocess.check_output(["git", "--no-replace-objects", *args], timeout=90)
-
-          def obj(rev):
-              return git("rev-parse", "--verify", rev).decode().strip()
-
-          def sha(data):
-              return hashlib.sha256(data).hexdigest()
-
-          def files(rev):
-              return {name.decode(): spec.split()[2].decode()
-                      for row in git("ls-tree", "-r", "-z", rev).split(b"\0")[:-1]
-                      for spec, name in [row.split(b"\t", 1)]}
-
-          def read(name, expected):
-              data = git("cat-file", "blob", head + ":" + name)
-              assert sha(data) == expected
-              return json.loads(data)
-
-          assert obj("HEAD") == head and obj("HEAD^{tree}") == head_tree
-          assert git("show", "-s", "--format=%P", head).decode().strip() == product
-          assert obj("HEAD~18") == base and obj(product+"^{tree}") == product_tree
-          assert git("diff", "--name-status", "--no-renames", product, head).decode().splitlines() == [
-              "M\t" + manifest, "M\t" + inventory]
-          assert git("diff", "--no-ext-diff", base, head, "--", ".github") == b""
-          assert len(git("diff", "--name-only", "--no-renames", base, head).splitlines()) == 250
-          meta = "c1a8afe669ba26b456049d60ca46aa04aceb3121784a1c5d9d436180a5b200df"
-          m = read(manifest, meta)
-          i = read(inventory, "9d772479a537164f2367825f0ee4265f376eef7ee37ff7207eef5b5f060cdc38")
-          assert m["repository"] == i["repository"] == "fr-meyer/openclaw"
-          assert i["candidate"] == m["candidate"] == "v2026.12.12-pr84-179c491e3a07"
-          assert i["manifestSha256"] == meta and m["productionEligible"] is True
-          assert m["image"] == {"architecture":"amd64","extensions":"codex,workboard,mistral"}
-          assert m["review"] == dict(prNumber=84, baseSha=base,
-              changedDiffSha256=sha(git("diff", "--binary", "--full-index", "--no-ext-diff", base, product)))
-          source = m["source"]
-          assert (source["commit"], source["tree"]) == (product,product_tree)
-          assert i["upstream"]["tag"] == "v2026.12.12"
-          assert i["upstream"]["commit"] == source["baseCommit"] == "7ee53dbe2ecd10dd503a769da5d1395b4fa25e36"
-          graph = source["graph"]
-          assert graph["main"] == {"commit":base,"tree":obj(base+"^{tree}")}
-          for path, expected in graph["workflowPins"].items():
-              assert sha(git("cat-file","blob",product+":"+path)) == expected
-          chain = [graph["main"]]
-          for step in graph["steps"]:
-              rev = step["commit"]
-              assert step["parent"] == chain[-1]["commit"] == git("show","-s","--format=%P",rev).decode().strip()
-              assert sha(git("cat-file","commit",rev)) == step["sha256"]
-              assert step["tree"] == obj(rev+"^{tree}")
-              chain.append(dict(commit=rev, tree=step["tree"]))
-          assert len(chain) == 18 and chain == source["patches"] and chain[-1]["commit"] == product
-          assert [p["appliedCommit"] for p in i["patches"]] == [x["commit"] for x in chain]
-          final = files(product)
-          assert len(final) == 69812
-          assert not git("diff", "--check", base, head)
-          policy = json.loads(git("cat-file", "blob", product+":scripts/fork-release/native-ci-contract.json"))
-          assert policy["repository"] == m["repository"] and policy["repositoryId"] == 1309456040
-          for path, expected in policy["workflows"].items():
-              assert graph["workflowPins"][path] == expected["sha256"]
-              assert final[path] == expected["gitBlob"] == obj(base + ":" + path)
-          tests = {t for ts in m["gates"].values() for t in ts}
-          paths = set()
-          count = 0
-          dependency = []
-          for step, entry in zip(chain, i["patches"], strict=True):
-              rev = step["commit"]
-              assert entry["originCommit"] == rev and entry["id"] == "source-"+rev[:16]
-              assert entry["dependsOn"] == dependency
-              dependency = [entry["id"]]
-              evidence = {k:v for k,v in entry.items() if k != "evidenceSha256"}
-              text = json.dumps(evidence, indent=2, sort_keys=True, allow_nan=False)+"\n"
-              assert sha(text.encode()) == entry["evidenceSha256"]
-              assert entry["regressionOwner"] == "fr-meyer"
-              tests.update(entry["regressionTests"])
-              for record in entry["paths"]:
-                  path = record["path"]
-                  assert record["candidateBlob"] == final.get(path)
-                  paths.add(path)
-                  count += 1
-          assert (count, len(paths), len(tests)) == (1027, 937, 101) and tests <= final.keys()
-          print("Verified both records, 17 product commits, 1027 path entries and 101 test references for",head)
-          PY
-  release-regression:
-    if: github.repository == 'fr-meyer/openclaw' && github.event.repository.id == 1309456040 && github.event.repository.private == false
-    name: Linux / Release tools with original historical inputs
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    env:
-      SOURCE: "179c491e3a07138966d54b28afa16dc9bf42d947"
-      TREE: "4cee4ca2b5fd6fc71c2df4916f1e8fd7e5fa6665"
+      SOURCE: "3a813197819d5dc7fd56497547a7f9e290040690"
+      TREE: "23e45f62ce95b62af617669f607edd016de09c6a"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           ref: ${{ env.SOURCE }}
           persist-credentials: false
           fetch-depth: 18
-      - name: Check the exact product and its historical 10.5 regression cases
-        working-directory: scripts/fork-release
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version: "24.22.1"
+          package-manager-cache: false
+      - name: Check source and install locked packages
         shell: bash
-        env:
-          GIT_ALLOW_PROTOCOL: file
-          GIT_CONFIG_NOSYSTEM: "1"
-          GIT_CONFIG_GLOBAL: /dev/null
-          PYTHONDONTWRITEBYTECODE: "1"
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = "$SOURCE"
-          test "$(git rev-parse 'HEAD^{tree}')" = "$TREE"
-          test "$(git rev-parse HEAD~17)" = b9f0b1c85aa3cb8198005f0806ec0a9cc8f08bef
-          python3 -B -m unittest -v test_pr test_native_ci_binding test_preflight test_release test_review_graph test_gcp_daily_entry
+          test "$(git rev-parse HEAD)" = "${{ env.SOURCE }}"
+          test "$(git rev-parse 'HEAD^{tree}')" = "${{ env.TREE }}"
+          git show -s --format='%H %T'
+          node --version
+          tools="$RUNNER_TEMP/locked-tools"
+          mkdir -p "$tools"
+          pkg="$(node -p 'require("./package.json").packageManager')"
+          root="$(node .github/actions/setup-pnpm-store-cache/seed-pnpm-from-image.mjs "$pkg")"
+          test -n "$root"
+          exe="$root/v1/pnpm/12.15.0/node_modules/@pnpm/exe.linux-x64/pnpm"
+          test -x "$exe"
+          ln -s "$exe" "$tools/pnpm"
+          echo "$tools" >> "$GITHUB_PATH"
+          export PATH="$tools:$PATH"
+          test "$(pnpm --version)" = "12.15.0"
+          pnpm install --frozen-lockfile --ignore-scripts --reporter=append-only
+      - name: Reproduce the original assertions in ten new browser contexts
+        shell: bash
+        env:
+          OPENCLAW_UI_E2E_SKIP_REAL_GATEWAY: "1"
+          OPENCLAW_VITEST_MAX_WORKERS: "1"
+          NO_COLOR: "1"
+        run: |
+          set -euo pipefail
+          node --import tsx scripts/ensure-playwright-chromium.mts --require-playwright-chromium
+          node scripts/prepare-protocol-validators.mjs
+          git diff --exit-code -- pnpm-lock.yaml ui/src/e2e/chat-flow.active-run-follow-ups.e2e.test.ts
+          python3 -I -B - <<'PY'
+          from pathlib import Path
+          p=Path("ui/src/e2e/chat-flow.active-run-follow-ups.e2e.test.ts")
+          s=p.read_text()
+          key='keeps the active run across a live steer operation'
+          old='  it("'+key+'", async () => {'
+          assert s.count(old)==1
+          a=s.index(old)
+          b=s.index('    } finally {',a)
+          extra="""
+              } catch (failure) {
+                const summary = await page.evaluate(() => {
+                  const rows = Array.from(document.querySelectorAll(".chat-group.user"));
+                  const steer = rows.filter((row)=>row.textContent?.includes("steer while the process runs"));
+                  const stream = Array.from(document.querySelectorAll(".chat-bubble.streaming"));
+                  return [window.innerWidth, window.innerHeight, rows.length, steer.length,
+                    stream.length,document.querySelectorAll(".chat-virtual-row").length,
+                    ...[steer.at(-1),stream.at(-1)].map((el)=>el?.getClientRects().length ?? -1)];
+                }).catch(()=>[]);
+                console.log("LAYOUT-AFTER-FAILURE", JSON.stringify(summary),
+                  (await gateway.getRequests("chat.history")).length, (await gateway.getRequests("chat.startup")).length);
+                throw failure;
+          """
+          assert "expect(steerBounds).not.toBeNull()" in s[a:b]
+          original=s[a:b]
+          tests="".join(original.replace(old,'  it("'+key+' repeat '+str(i)+'", async () => {')+extra+s[b:s.index('\n  });',b)+6]+'\n' for i in range(1,11))
+          t=s[:a]+tests+s[s.index('\n  });',b)+6:]
+          assert t.count(key+' repeat ')==10 and t.count("expect(steerBounds).not.toBeNull()")==10
+          p.write_text(t)
+          PY
+          node scripts/run-vitest.mjs run --config test/vitest/vitest.ui-e2e.config.ts --configLoader runner --maxWorkers=1 --no-file-parallelism ui/src/e2e/chat-flow.active-run-follow-ups.e2e.test.ts -t 'keeps the active run across a live steer operation repeat ' --reporter=verbose | tee "$RUNNER_TEMP/replay.log"
+          grep -Eq '10 passed' "$RUNNER_TEMP/replay.log"
