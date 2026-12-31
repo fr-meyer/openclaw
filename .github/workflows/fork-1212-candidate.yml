@@ -17,8 +17,8 @@ jobs:
       matrix:
         suite: [gateway, workboard, coverage, integrations, types, ratchets, authority, receipts, followup, planners, runtime, node, bun]
     env:
-      SOURCE: "16ec9013a1b3b9bc9801d0650de251397487afc7"
-      TREE: "eafab98f14af3709f7f5af55c6abf3b70b9de278"
+      SOURCE: "2826758d7d7c1d1b0d2fe56a0c654caa25df4189"
+      TREE: "075c1fbdd8fffcac70ac67c58e18e04d67e23377"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -85,7 +85,6 @@ jobs:
             src/gateway/server-reload-hot.published-plugin-metadata.test.ts \
             src/gateway/server-start.boot-id.test.ts \
             src/gateway/server-startup-lifetime.test.ts \
-            src/gateway/server-startup-post-attach.test.ts \
             src/gateway/server-startup-minimal-boot.test.ts
       - name: Publisher projection and reconciliation
         if: "!cancelled() && steps.prepare.outcome == 'success' && matrix.suite == 'gateway'"
@@ -227,6 +226,7 @@ jobs:
             src/gateway/managed-task-continuations.test.ts \
             src/gateway/managed-task-publisher-selection.test.ts \
             src/gateway/managed-task-publisher-admission.test.ts \
+            src/gateway/server-startup-post-attach.test.ts \
             src/gateway/managed-task-publisher-prompt.test.ts \
             src/gateway/agent-turn/agent-run-execution-phase.owner.test.ts \
             src/gateway/server-managed-task-flow-runtime.owners.test.ts \
@@ -418,8 +418,8 @@ jobs:
       matrix:
         suite: [1, 2, 3, 4, 5, 6]
     env:
-      SOURCE: "16ec9013a1b3b9bc9801d0650de251397487afc7"
-      TREE: "eafab98f14af3709f7f5af55c6abf3b70b9de278"
+      SOURCE: "2826758d7d7c1d1b0d2fe56a0c654caa25df4189"
+      TREE: "075c1fbdd8fffcac70ac67c58e18e04d67e23377"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -523,8 +523,8 @@ jobs:
       matrix:
         suite: [format]
     env:
-      SOURCE: "16ec9013a1b3b9bc9801d0650de251397487afc7"
-      TREE: "eafab98f14af3709f7f5af55c6abf3b70b9de278"
+      SOURCE: "2826758d7d7c1d1b0d2fe56a0c654caa25df4189"
+      TREE: "075c1fbdd8fffcac70ac67c58e18e04d67e23377"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -583,7 +583,7 @@ jobs:
     permissions:
       contents: read
     env:
-      DIAGNOSTIC_SOURCE: "16ec9013a1b3b9bc9801d0650de251397487afc7"
+      DIAGNOSTIC_SOURCE: "2826758d7d7c1d1b0d2fe56a0c654caa25df4189"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -604,7 +604,7 @@ jobs:
           [[ "$source_sha" =~ ^[0-9a-f]{40}$ ]]
           test "$(git rev-parse HEAD)" = "$source_sha"
           tree="$(git rev-parse 'HEAD^{tree}')"
-          test "$tree" = eafab98f14af3709f7f5af55c6abf3b70b9de278
+          test "$tree" = 075c1fbdd8fffcac70ac67c58e18e04d67e23377
           test -z "$(git status --porcelain=v1 --untracked-files=all --ignored)"
           echo '811e9a4f053dd6d9cc8828039d49d3b2ae76fc7099c79500c103ab513f95b6f2  Dockerfile' | sha256sum -c -
           echo '011eae277f98de740a9601ccc5da1230e70ab48a474763487410d815d231b25d  vendor/npm/npm-12.2.3-local-ghsa-g3hv-75wg-m249.tgz' | sha256sum -c -
@@ -768,7 +768,7 @@ jobs:
     permissions:
       contents: read
     env:
-      DIAGNOSTIC_SOURCE: "16ec9013a1b3b9bc9801d0650de251397487afc7"
+      DIAGNOSTIC_SOURCE: "2826758d7d7c1d1b0d2fe56a0c654caa25df4189"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -789,7 +789,7 @@ jobs:
           [[ "$source_sha" =~ ^[0-9a-f]{40}$ ]]
           test "$(git rev-parse HEAD)" = "$source_sha"
           tree="$(git rev-parse 'HEAD^{tree}')"
-          test "$tree" = eafab98f14af3709f7f5af55c6abf3b70b9de278
+          test "$tree" = 075c1fbdd8fffcac70ac67c58e18e04d67e23377
           test -z "$(git status --porcelain=v1 --untracked-files=all --ignored)"
           echo '811e9a4f053dd6d9cc8828039d49d3b2ae76fc7099c79500c103ab513f95b6f2  Dockerfile' | sha256sum -c -
           echo '011eae277f98de740a9601ccc5da1230e70ab48a474763487410d815d231b25d  vendor/npm/npm-12.2.3-local-ghsa-g3hv-75wg-m249.tgz' | sha256sum -c -
@@ -1311,8 +1311,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     env:
-      SOURCE: "16ec9013a1b3b9bc9801d0650de251397487afc7"
-      TREE: "eafab98f14af3709f7f5af55c6abf3b70b9de278"
+      SOURCE: "2826758d7d7c1d1b0d2fe56a0c654caa25df4189"
+      TREE: "075c1fbdd8fffcac70ac67c58e18e04d67e23377"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -1344,8 +1344,8 @@ jobs:
       matrix:
         suite: [planner, services, extension, startup, agents, layout, transcripts, workspace, packages]
     env:
-      SOURCE: "16ec9013a1b3b9bc9801d0650de251397487afc7"
-      TREE: "eafab98f14af3709f7f5af55c6abf3b70b9de278"
+      SOURCE: "2826758d7d7c1d1b0d2fe56a0c654caa25df4189"
+      TREE: "075c1fbdd8fffcac70ac67c58e18e04d67e23377"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
