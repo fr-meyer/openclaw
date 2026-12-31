@@ -2,7 +2,13 @@ import { projectPluginHttpRoutes } from "./http-route-owner.js";
 import { getPluginInstance } from "./plugin-instance-scope.js";
 import { invalidateProviderRegistryIndex } from "./provider-registry-index.js";
 import { pluginArrays, pluginMaps } from "./registry-empty.js";
-import { capturePluginLifecycleAuthority, isPluginRecordBorrowed } from "./registry-lifecycle.js";
+import {
+  capturePluginLifecycleAuthority,
+  getPluginRecordRegistry,
+  isPluginRecordBorrowed,
+  isPluginRegistryActivated,
+  revokePluginRecord,
+} from "./registry-lifecycle.js";
 import type { PluginRecord, PluginRegistry } from "./registry-types.js";
 import { getSelectedContextEngineOwner } from "./runtime/load-context-state.js";
 
@@ -95,4 +101,54 @@ export function projectPluginContributions(
     }
   }
   projectArray(source.gatewayMethodDescriptors, target?.gatewayMethodDescriptors, ownsMethod);
+}
+
+/** Never retry an owner's teardown. Fence and detach its channel views if construction aborts. */
+export function rollbackPluginConstruction(
+  builder: {
+    registry: PluginRegistry;
+    rollbackPluginGlobalSideEffects: (id: string, record: PluginRecord) => void;
+  },
+  record: PluginRecord,
+): void {
+  try {
+    builder.rollbackPluginGlobalSideEffects(record.id, record);
+  } catch (error) {
+    const { registry } = builder;
+    const failures: unknown[] = [error];
+    try {
+      if (
+        !isPluginRegistryActivated(registry) &&
+        !isPluginRecordBorrowed(registry, record) &&
+        getPluginRecordRegistry(registry, record) === registry
+      ) {
+        revokePluginRecord(registry, record);
+        // Channels carry plugin ids. Never take a different loaded record's registrations.
+        const shared = registry.plugins.some(
+          (other) => other !== record && other.id === record.id && other.status === "loaded",
+        );
+        if (!shared) {
+          for (const entries of [registry.channels, registry.channelSetups]) {
+            try {
+              projectArray<{ pluginId: string }>(
+                entries,
+                undefined,
+                (entry) => entry.pluginId === record.id,
+              );
+            } catch (detachError) {
+              failures.push(detachError);
+            }
+          }
+        }
+      }
+    } catch (revokeError) {
+      failures.push(revokeError);
+    }
+    if (failures.length > 1) {
+      throw new AggregateError(failures, "Plugin rollback and channel detachment failed", {
+        cause: error,
+      });
+    }
+    throw error;
+  }
 }

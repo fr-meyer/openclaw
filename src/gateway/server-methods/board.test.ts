@@ -129,6 +129,28 @@ describe("board gateway methods", () => {
     return () => resetPluginRuntimeStateForTest();
   });
 
+  it("refuses the retired A2UI plugin descriptor without dropping supported plugins", async () => {
+    const { invoke, put, store, broadcast } = widgetHarness();
+    await put("kept", { kind: "plugin", pluginKind: "example:a2ui" });
+    const before = await store.getSnapshot(mainTarget);
+    broadcast.mockClear();
+    const response = await invoke("board.widget.put", {
+      ...mainTarget,
+      name: "legacy",
+      content: { kind: "plugin", pluginKind: "canvas:a2ui", props: { source: "{}" } },
+    });
+    expect(response.mock.calls[0]).toMatchObject([
+      false,
+      undefined,
+      {
+        code: "INVALID_REQUEST",
+        message: "A2UI widgets were removed; use HTML widgets instead.",
+      },
+    ]);
+    expect(broadcast).not.toHaveBeenCalled();
+    expect(await store.getSnapshot(mainTarget)).toEqual(before);
+  });
+
   it("rejects retired v4 registered content without changing the board", async () => {
     const { invoke, put, store } = widgetHarness();
     await put("kept", html("<p>kept</p>"));

@@ -2,6 +2,7 @@
 """Read-only PR intent, exact-head evidence, and changed-diff reuse checks."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
@@ -21,12 +22,8 @@ EVENTS = {"opened", "reopened", "synchronize", "ready_for_review", "converted_to
 # Only the existing native upstream CI, never the retired fork pipeline.
 WORKFLOW = ".github/workflows/ci.yml"
 REPOSITORY_ID = 1309456040
-PULLFROG_LOGIN = "pullfrog[bot]"
-PULLFROG_ACCOUNT_ID = 226033991
-PULLFROG_APP_ID = 1768019
-PULLFROG_MARKER = "PULLFROG_DIVIDER_DO_NOT_REMOVE_PLZ"
-PULLFROG_CLEAN = re.compile(
-    r"^\s*(?:>\s*)?(?:✅\s*)?no new issues found\.?\s*$", re.I | re.M)
+FORK_OWNER_ID = 26621962
+SUBMITTED_AT = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z\Z")
 
 
 def git(root, *args, binary=False):
@@ -240,7 +237,7 @@ def opening_preflight(base_checkout, base_sha, target="main"):
     return {"repository": "fr-meyer/openclaw", "repositoryId": REPOSITORY_ID,
             "baseSha": base_sha, "target": target, **checked,
             "nativePRCIRequired": target == "main",
-            "pullfrogRequired": target == "main",
+            "pullfrogRequired": False,
             "pullfrogInvocation": "none, this preflight is read-only"}
 
 
@@ -269,111 +266,18 @@ def template(kind, owner, target, scope, dependencies):
               "Main or master merge always needs an explicit user decision.\n\n" + marker + "\n")
 
 
-def assess_pullfrog(evidence, reviews, snapshot):
-    """Validate the native Pullfrog App/review, not a made-up check/workflow.
-
-    Called ONLY for actual main targets. Raw read-only API observations are
-    mandatory; a caller's boolean 'approved' or local receipt is insufficient.
-    This is read-only assessment, not the broker's final merge authorization.
-    """
-    need(type(snapshot) is dict, "main-target Pullfrog raw evidence is required")
-    checks = snapshot.get("checks")
-    need(type(checks) is list, "Pullfrog check collection missing")
-    native = [item for item in checks if type(item) is dict and
-              item.get("name") == "pullfrog" and
-              item.get("app", {}).get("slug") == "pullfrog" and
-              item.get("app", {}).get("id") == PULLFROG_APP_ID]
-    need(native and all(type(item.get("id")) is int and item["id"] > 0 for item in native),
-         "native Pullfrog App check is missing")
-    need(len({item["id"] for item in native}) == len(native), "duplicate Pullfrog App checks")
-    check = max(native, key=lambda item: item["id"])
-    need(check.get("head_sha") == evidence["headSha"] and
-         check.get("status") == "completed" and check.get("conclusion") == "success",
-         "native Pullfrog App check is not successful at current head")
-    exact = []
-    for review in reviews:
-        user = review.get("user", {})
-        if user.get("login") != PULLFROG_LOGIN:
-            continue
-        need(user.get("id") == PULLFROG_ACCOUNT_ID and user.get("type") == "Bot",
-             "Pullfrog review account identity changed")
-        if review.get("commit_id") == evidence["headSha"]:
-            need(type(review.get("id")) is int and review["id"] > 0 and
-                 type(review.get("submitted_at")) is str and review.get("node_id"),
-                 "malformed Pullfrog review identity")
-            exact.append(review)
-    need(exact and len({item["id"] for item in exact}) == len(exact),
-         "no unique exact-head Pullfrog review")
-    latest = max(exact, key=lambda item: (item["submitted_at"], item["id"]))
-    body = latest.get("body") or ""
-    need(latest.get("state") in ("COMMENTED", "APPROVED") and
-         PULLFROG_MARKER in body and PULLFROG_CLEAN.search(body),
-         "latest exact-head Pullfrog review is not complete and clean")
-    comments = snapshot.get("comments")
-    need(type(comments) is list, "Pullfrog inline comment collection missing")
-    for comment in comments:
-        user = comment.get("user", {})
-        if user.get("login") != PULLFROG_LOGIN:
-            continue
-        need(user.get("id") == PULLFROG_ACCOUNT_ID and user.get("type") == "Bot",
-             "Pullfrog inline author identity changed")
-        need(comment.get("pull_request_review_id") != latest["id"] or
-             comment.get("in_reply_to_id") is not None,
-             "latest Pullfrog review contains inline findings")
-    observations = snapshot.get("threadPages")
-    need(type(observations) is list and 1 <= len(observations) <= 6,
-         "Pullfrog review thread observations missing")
-    seen_cursors, seen_threads = set(), set()
-    prior_cursor = None
-    for index, observation in enumerate(observations):
-        need(type(observation) is dict and observation.get("cursor") == prior_cursor,
-             "Pullfrog thread pagination identity changed")
-        data = observation.get("response", {})
-        need(not data.get("errors"), "Pullfrog GraphQL observation failed")
-        repository = data.get("data", {}).get("repository", {})
-        live = repository.get("pullRequest", {})
-        need(repository.get("databaseId") == REPOSITORY_ID and
-             repository.get("nameWithOwner") == evidence["repository"] and
-             live.get("number") == evidence["prNumber"] and
-             live.get("headRefOid") == evidence["headSha"] and
-             live.get("baseRefOid") == evidence["baseSha"] and live.get("baseRefName") == "main",
-             "Pullfrog thread PR/head/base/repository changed")
-        connection = live.get("reviewThreads", {})
-        nodes, page = connection.get("nodes"), connection.get("pageInfo", {})
-        need(type(nodes) is list and len(nodes) <= 100 and type(page.get("hasNextPage")) is bool,
-             "malformed Pullfrog thread connection")
-        for thread in nodes:
-            need(type(thread) is dict and type(thread.get("isResolved")) is bool and
-                 type(thread.get("id")) is str and thread["id"] and thread["id"] not in seen_threads,
-                 "malformed or duplicate Pullfrog thread state")
-            seen_threads.add(thread["id"])
-            roots = thread.get("comments", {}).get("nodes")
-            need(type(roots) is list and len(roots) == 1, "Pullfrog thread root missing")
-            author = roots[0].get("author") or {}
-            need(type(author) is dict and type(author.get("login")) is str and author["login"],
-                 "review thread author unavailable; unresolved Pullfrog ownership cannot be disproved")
-            if author.get("login") in ("pullfrog", PULLFROG_LOGIN):
-                need(author.get("__typename") == "Bot" and
-                     author.get("databaseId") == PULLFROG_ACCOUNT_ID, "Pullfrog thread author changed")
-                need(thread["isResolved"], "unresolved Pullfrog review thread")
-        has_next = page["hasNextPage"]
-        need(has_next == (index < len(observations) - 1), "incomplete Pullfrog thread pagination")
-        if has_next:
-            cursor = page.get("endCursor")
-            need(type(cursor) is str and cursor and cursor not in seen_cursors,
-                 "invalid Pullfrog thread cursor")
-            seen_cursors.add(cursor)
-            prior_cursor = cursor
-    return {"required": True, "reviewId": latest["id"], "checkRunId": check["id"],
-            "headSha": evidence["headSha"], "state": "clean_exact_head",
-            "providerInvoked": False, "mergeAuthorized": False}
-
-
 def assess_native_ci(evidence, pr, run, jobs):
     """Exact native CI component; not review, merge or release acceptance."""
+    need(all(type(evidence["run"].get(key)) is int and evidence["run"][key] > 0
+             for key in ("runId", "attempt", "checkRunId")), "invalid native CI identifiers")
+    need(type(run.get("id")) is int and type(run.get("run_attempt")) is int,
+         "invalid native CI run or attempt")
     need(run.get("id") == evidence["run"]["runId"] and run.get("run_attempt") == evidence["run"]["attempt"], "check run identity changed")
     need(run.get("event") == "pull_request" and run.get("conclusion") == "success", "PR check run is not successful")
-    need(run.get("repository", {}).get("full_name") == evidence["repository"], "check run repository changed")
+    need(evidence.get("repositoryId") == REPOSITORY_ID and
+         all(type(run.get(key)) is dict and run[key].get("id") == REPOSITORY_ID and
+             run[key].get("full_name") == evidence["repository"]
+             for key in ("repository", "head_repository")), "check run repository changed")
     need(run.get("head_branch") == evidence["headRef"], "check run branch changed")
     # PR runs may execute the current synthetic merge ref instead of the head.
     run_sha = run.get("head_sha")
@@ -383,10 +287,13 @@ def assess_native_ci(evidence, pr, run, jobs):
     need(type(associated) is list, "check run lacks PR association")
     matching_prs = [item for item in associated if type(item) is dict and
                     type(item.get("number")) is int and item["number"] == evidence["prNumber"]]
-    need(len(matching_prs) == 1 and type(matching_prs[0].get("head")) is dict and
-         type(matching_prs[0].get("base")) is dict and
-         matching_prs[0]["head"].get("sha") == evidence["headSha"] and
-         matching_prs[0]["base"].get("sha") == evidence["baseSha"],
+    need(len(matching_prs) == 1 and
+         all(type(matching_prs[0].get(side)) is dict and
+             matching_prs[0][side].get("sha") == evidence[side + "Sha"] and
+             matching_prs[0][side].get("ref") == ref and
+             type(matching_prs[0][side].get("repo")) is dict and
+             matching_prs[0][side]["repo"].get("id") == REPOSITORY_ID
+             for side, ref in (("head", evidence["headRef"]), ("base", evidence["target"]))),
          "check run PR/head/base association changed")
     need(run.get("path", "").split("@", 1)[0] == WORKFLOW and run.get("name") == "CI" and
          type(run.get("workflow_id")) is int and run["workflow_id"] > 0,
@@ -395,17 +302,72 @@ def assess_native_ci(evidence, pr, run, jobs):
          evidence["run"]["workflowSha"] in (evidence["headSha"], pr.get("merge_commit_sha")),
          "native CI workflow source differs from current head/merge commit")
     need(run.get("status") == "completed", "native CI run is incomplete")
-    need(type(jobs) is list and jobs and all(job.get("status") == "completed" and
+    need(type(jobs) is list and jobs and all(type(job) is dict and job.get("status") == "completed" and
          job.get("conclusion") in ("success", "skipped", "neutral") for job in jobs),
          "native CI jobs are failed, cancelled or incomplete")
-    expected_url = f"https://api.github.com/repos/{evidence['repository']}/check-runs/{evidence['run']['checkRunId']}"
-    matching = [job for job in jobs if job.get("check_run_url") == expected_url]
-    need(len(matching) == 1 and matching[0].get("conclusion") == "success", "exact PR check is not successful")
+    checks = f"https://api.github.com/repos/{evidence['repository']}/check-runs/"
+    job_ids, check_urls = set(), set()
+    for job in jobs:
+        job_id, url = job.get("id"), job.get("check_run_url")
+        need(type(job_id) is int and job_id > 0 and job_id not in job_ids and
+             isinstance(url, str) and re.fullmatch(re.escape(checks) + r"[1-9][0-9]*", url) and
+             url not in check_urls, "missing or duplicate native job or check identity")
+        need(type(job.get("run_id")) is int and job["run_id"] == run["id"] and
+             type(job.get("run_attempt")) is int and job["run_attempt"] == run["run_attempt"] and
+             job.get("head_sha") == run_sha and job.get("head_branch") == evidence["headRef"] and
+             job.get("workflow_name") == run["name"], "native job belongs to another execution")
+        job_ids.add(job_id)
+        check_urls.add(url)
+
+    def successful_job(name):
+        selected = [job for job in jobs if job.get("name") == name]
+        need(len(selected) == 1 and selected[0]["conclusion"] == "success",
+             "expected one successful native job: " + name)
+        return selected[0]
+
+    successful_job("preflight")
+    successful_job("security-fast")
+    gate = successful_job("openclaw/ci-gate")
+    need(gate["check_run_url"] == checks + str(evidence["run"]["checkRunId"]),
+         "exact PR check must be openclaw/ci-gate")
+    steps = gate.get("steps")
+    need(type(steps) is list and all(type(step) is dict for step in steps), "missing CI gate steps")
+    for name in ("Verify selected CI lanes", "Confirm validated workflow revision"):
+        proof = [step for step in steps if step.get("name") == name]
+        need(len(proof) == 1 and proof[0].get("status") == "completed" and
+             proof[0].get("conclusion") == "success", "CI gate lacks full validation: " + name)
     return {"required": True, "workflow": WORKFLOW, "runId": run["id"],
             "attempt": run["run_attempt"], "checkRunId": evidence["run"]["checkRunId"]}
 
 
-def assess_current(evidence, pr, reviews, run, jobs, dependencies=(), pullfrog=None):
+def fork_owner(account):
+    return (isinstance(account, dict) and account.get("type") == "User" and
+            account.get("login") == "fr-meyer" and account.get("id") == FORK_OWNER_ID)
+
+
+def maintainer_decision(evidence, pr, review):
+    """Recognize only submitted owner reviews on this owner's own fork PR."""
+    if not (review.get("state") == "COMMENTED" and review.get("author_association") == "OWNER"
+            and fork_owner(review.get("user")) and fork_owner(pr.get("user"))
+            and evidence["owner"] == "fr-meyer" and evidence.get("repositoryId") == REPOSITORY_ID
+            and all(pr[ref]["repo"].get("id") == REPOSITORY_ID and
+                    fork_owner(pr[ref]["repo"].get("owner")) for ref in ("head", "base"))
+            and type(review.get("id")) is int and review["id"] > 0
+            and matches(SUBMITTED_AT, review.get("submitted_at"))
+            and review.get("commit_id") == evidence["headSha"]
+            and review.get("pull_request_url") ==
+            f"https://api.github.com/repos/{evidence['repository']}/pulls/{evidence['prNumber']}"):
+        return None
+    binding = (f"#{evidence['prNumber']} head={evidence['headSha']} "
+               f"base={evidence['target']}@{evidence['baseSha']}")
+    for action in ("approve", "withdraw"):
+        expected = f"OpenClaw {action} {binding}"
+        if review.get("body") in (expected, expected + "\n", expected + "\r\n"):
+            return action
+    return None
+
+
+def assess_current(evidence, pr, reviews, run, jobs, dependencies=()):
     need(evidence.get("schema") == "openclaw.fork-task-pr-evidence.v1" and
          evidence.get("repository") == "fr-meyer/openclaw" and
          matches(SHA, evidence.get("headSha")) and matches(SHA, evidence.get("baseSha")),
@@ -422,23 +384,42 @@ def assess_current(evidence, pr, reviews, run, jobs, dependencies=(), pullfrog=N
     need(pr.get("head", {}).get("ref") == evidence["headRef"] and pr.get("base", {}).get("ref") == evidence["target"], "PR branch or target changed")
     need(pr.get("head", {}).get("repo", {}).get("full_name") == evidence["repository"] and pr.get("base", {}).get("repo", {}).get("full_name") == evidence["repository"], "PR repository changed")
     owner = evidence["owner"]
-    need(pr.get("user", {}).get("login") == owner or owner in {item.get("login") for item in pr.get("assignees", [])}, "declared owner is not PR author or assignee")
+    need((pr.get("user") or {}).get("login") == owner or owner in {item.get("login") for item in pr.get("assignees", [])}, "declared owner is not PR author or assignee")
+    if evidence["target"] == "main":
+        need(evidence.get("repositoryId") == REPOSITORY_ID and
+             all(pr[ref]["repo"].get("id") == REPOSITORY_ID for ref in ("head", "base")),
+             "PR repository identity changed")
     native_ci = (assess_native_ci(evidence, pr, run, jobs)
                  if evidence["target"] == "main" else
                  {"required": False, "state": "not_applicable_non_main"})
+    author = (pr.get("user") or {}).get("login")
+    app_author = ((pr.get("user") or {}).get("type") == "Bot" and isinstance(author, str)
+                  and author.endswith("[bot]") and matches(LOGIN, author[:-5]))
+    need(matches(LOGIN, author) or app_author, "missing or invalid PR author")
     latest = {}
+    decision = decision_id = None
     for review in sorted(reviews, key=lambda item: (item.get("submitted_at") or "", item.get("id") or 0)):
-        user = review.get("user", {}).get("login")
-        if user:
-            latest[user] = review
+        if review.get("state") in ("COMMENTED", "PENDING"):
+            action = maintainer_decision(evidence, pr, review)
+            if action:
+                decision, decision_id = action, review["id"]
+            continue  # A comment never clears a formal change request.
+        need(review.get("state") in ("APPROVED", "CHANGES_REQUESTED", "DISMISSED"),
+             "unrecognized formal review state")
+        user = (review.get("user") or {}).get("login")
+        need(isinstance(user, str) and user.strip(), "missing reviewer identity")
+        latest[user.casefold()] = review
     need(not any(review.get("state") == "CHANGES_REQUESTED" for review in latest.values()), "outstanding change request")
-    need(any(review.get("state") == "APPROVED" and review.get("commit_id") == evidence["headSha"] for review in latest.values()), "no current-head approval")
-    pullfrog_assessment = (assess_pullfrog(evidence, reviews, pullfrog)
-                           if evidence["target"] == "main" else
-                           {"required": False, "state": "not_applicable_non_main",
-                            "providerInvoked": False})
-    need(evidence["target"] == "main" or pullfrog is None,
-         "Pullfrog evidence must not be requested or required for non-main targets")
+    need(decision != "withdraw", "maintainer approval withdrawn")
+    if decision == "approve":
+        need(pr.get("draft") is False and evidence.get("draft") is False,
+             "maintainer sign-off requires a ready PR")
+    else:
+        need(any(review.get("state") == "APPROVED" and
+                 review.get("commit_id") == evidence["headSha"] and
+                 review["user"].get("type") == "User" and matches(LOGIN, login) and
+                 login != author.casefold()
+                 for login, review in latest.items()), "no current-head approval")
     dependency_map = {item.get("number"): item for item in dependencies}
     for declared in evidence["dependsOn"]:
         dependency = dependency_map.get(declared["number"])
@@ -453,34 +434,25 @@ def assess_current(evidence, pr, reviews, run, jobs, dependencies=(), pullfrog=N
             "inventorySha256": evidence.get("inventorySha256"),
             "runId": native_ci.get("runId"), "attempt": native_ci.get("attempt"),
             "checkRunId": native_ci.get("checkRunId"), "reviewState": "approved_exact_head",
-            "nativeCI": native_ci, "pullfrog": pullfrog_assessment,
+            "approvalSource": "sole_maintainer_review" if decision else "independent_review",
+            "maintainerReviewId": decision_id,
+            "nativeCI": native_ci,
+            "pullfrog": {"required": False, "state": "not_applicable_fork", "providerInvoked": False},
             "finalMainIntegrationAccepted": False,
             "diffReviewReusable": evidence.get("changedDiffSha256") is not None,
             "mergeAuthorized": False}
 
 
-def github_read_json(path=None, graphql=None):
-    """Read-only REST/GraphQL. No credential discovery, refresh, config or writes.
-
-    An authenticated embedding can instead supply its existing supported readers.
-    Only ordinary GH_TOKEN/GITHUB_TOKEN supplied by the operator/Actions is read.
-    This module never logs headers, tokens, request bodies or raw API errors.
-    """
+def github_read_json(path):
+    """Read only the fork's REST resources with the existing operator token, if any."""
     from urllib.error import HTTPError, URLError
-    need((path is None) != (graphql is None), "ambiguous GitHub read request")
-    if path is not None:
-        need(path.startswith("repos/fr-meyer/openclaw/"), "API path escaped fork")
-        endpoint, data = path, None
-    else:
-        need(type(graphql) is dict and graphql.get("query") == PULLFROG_THREADS_QUERY,
-             "unsupported GitHub GraphQL read")
-        endpoint, data = "graphql", json.dumps(graphql).encode()
+    need(path.startswith("repos/fr-meyer/openclaw/"), "API path escaped fork")
     headers = {"Accept": "application/vnd.github+json", "Content-Type": "application/json",
                "User-Agent": "openclaw-fork-release-readonly", "X-GitHub-Api-Version": "2022-11-28"}
     token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
     if token:
         headers["Authorization"] = "Bearer " + token
-    request = Request("https://api.github.com/" + endpoint, data=data, headers=headers)
+    request = Request("https://api.github.com/" + path, headers=headers)
     try:
         with urlopen(request, timeout=8) as response:
             raw = response.read(2_000_001)
@@ -495,53 +467,55 @@ def fetch_public_json(path):
     return github_read_json(path=path)
 
 
-PULLFROG_THREADS_QUERY = """query($number:Int!,$cursor:String) {
-  repository(owner:"fr-meyer",name:"openclaw") {
-    databaseId nameWithOwner pullRequest(number:$number) {
-      number headRefOid baseRefOid baseRefName
-      reviewThreads(first:100,after:$cursor) {
-        nodes { id isResolved comments(first:1) { nodes {
-          author { __typename login ... on Bot { databaseId } }
-        } } }
-        pageInfo { hasNextPage endCursor }
-      }
-    }
-  }
-}"""
+def pages(fetch, path, key=None, *, per_page=100):
+    need(per_page in (25, 100), "unsupported GitHub page size")
 
+    def read(page):
+        result = fetch(f"{path}?per_page={per_page}&page={page}")
+        need(key is None or type(result) is dict, "invalid GitHub collection")
+        entries = result.get(key) if key else result
+        need(type(entries) is list and len(entries) <= per_page, "invalid GitHub page")
+        if key != "jobs":
+            return entries
+        total = result.get("total_count")
+        need(type(total) is int and 0 < total <= 1000, "native job count changed or invalid")
+        expected = min(per_page, total - (page - 1) * per_page)
+        need(len(entries) == expected, "incomplete native job inventory")
+        return entries, total
 
-def fetch_pullfrog_threads(number, read_graphql, deadline):
-    observations, cursor = [], None
-    for _ in range(6):
-        need(time.monotonic() < deadline, "GitHub assessment exceeded time bound")
-        response = read_graphql({"query": PULLFROG_THREADS_QUERY,
-                                 "variables": {"number": number, "cursor": cursor}})
-        observations.append({"cursor": cursor, "response": response})
-        need(type(response) is dict and not response.get("errors"), "Pullfrog GraphQL read failed")
-        page = response.get("data", {}).get("repository", {}).get("pullRequest", {}).get(
-            "reviewThreads", {}).get("pageInfo", {})
-        need(type(page.get("hasNextPage")) is bool, "Pullfrog thread pagination missing")
-        if not page["hasNextPage"]:
-            return observations
-        cursor = page.get("endCursor")
-        need(type(cursor) is str and cursor and all(item["cursor"] != cursor for item in observations),
-             "invalid Pullfrog thread pagination")
-    raise Refusal("Pullfrog threads exceed six-page bound")
+    if key == "jobs":
+        first, total = read(1)
+        collected = list(first)
+        if total > per_page:
+            # Small pages avoid API timeouts. Bound concurrent reads and retain page order.
+            last = (total + per_page - 1) // per_page
+            with ThreadPoolExecutor(max_workers=3) as pool:
+                for entries, count in pool.map(read, range(2, last + 1)):
+                    need(count == total, "native job count changed or invalid")
+                    collected.extend(entries)
+        need(len(collected) == total, "incomplete native job inventory")
+        return collected
 
-
-def pages(fetch, path, key=None):
     collected = []
     for page in range(1, 11):
-        result = fetch(f"{path}?per_page=100&page={page}")
-        entries = result.get(key) if key else result
-        need(type(entries) is list, "invalid GitHub page")
+        entries = read(page)
         collected.extend(entries)
-        if len(entries) < 100:
+        if len(entries) < per_page:
             return collected
     raise Refusal("GitHub result exceeds ten-page bound")
 
 
-def assess_live(evidence, fetch=fetch_public_json, read_graphql=None):
+def offline_jobs(evidence, snapshot):
+    if evidence.get("target") != "main":
+        return []
+    need(type(snapshot) is dict and type(snapshot.get("jobs")) is list and
+         type(snapshot.get("total_count")) is int and
+         0 < snapshot["total_count"] == len(snapshot["jobs"]) <= 1000,
+         "offline assessment requires a complete, counted job snapshot")
+    return snapshot["jobs"]
+
+
+def assess_live(evidence, fetch=fetch_public_json):
     need(evidence.get("repository") == "fr-meyer/openclaw", "wrong evidence repository")
     deadline = time.monotonic() + 45
 
@@ -557,18 +531,10 @@ def assess_live(evidence, fetch=fetch_public_json, read_graphql=None):
     if evidence["target"] == "main":
         run_id, attempt = evidence["run"]["runId"], evidence["run"]["attempt"]
         run = bounded_fetch(f"{prefix}/actions/runs/{run_id}")
-        jobs = pages(bounded_fetch, f"{prefix}/actions/runs/{run_id}/attempts/{attempt}/jobs", "jobs")
+        jobs = pages(bounded_fetch, f"{prefix}/actions/runs/{run_id}/attempts/{attempt}/jobs", "jobs", per_page=25)
     reviews = pages(bounded_fetch, f"{prefix}/pulls/{number}/reviews")
     dependencies = [bounded_fetch(f"{prefix}/pulls/{item['number']}") for item in evidence["dependsOn"]]
-    pullfrog = None
-    if pr.get("base", {}).get("ref") == "main":
-        # Native app route, no new workflow, reviewer invocation or spend.
-        checks = pages(bounded_fetch, f"{prefix}/commits/{evidence['headSha']}/check-runs", "check_runs")
-        comments = pages(bounded_fetch, f"{prefix}/pulls/{number}/comments")
-        read_graphql = read_graphql or (lambda payload: github_read_json(graphql=payload))
-        pullfrog = {"checks": checks, "comments": comments,
-                    "threadPages": fetch_pullfrog_threads(number, read_graphql, deadline)}
-    assessment = assess_current(evidence, pr, reviews, run, jobs, dependencies, pullfrog)
+    assessment = assess_current(evidence, pr, reviews, run, jobs, dependencies)
     seen = {number}
     active = {number}
     cache = {item["number"]: item for item in dependencies}
@@ -598,6 +564,9 @@ def assess_live(evidence, fetch=fetch_public_json, read_graphql=None):
             active.remove(child_number)
 
     visit(evidence["dependsOn"])
+    if assessment["maintainerReviewId"] is not None:
+        need(pages(bounded_fetch, f"{prefix}/pulls/{number}/reviews") == reviews,
+             "PR reviews changed during read-only assessment")
     final_pr = bounded_fetch(f"{prefix}/pulls/{number}")
     need(all(final_pr.get(key) == pr.get(key) for key in
              ("state", "body", "head", "base", "draft", "user", "assignees")),
@@ -626,7 +595,6 @@ def cli():
     parser.add_argument("--run", type=Path)
     parser.add_argument("--jobs", type=Path)
     parser.add_argument("--dependencies", type=Path)
-    parser.add_argument("--pullfrog", type=Path, help="raw native App/comment/GraphQL thread observations, main targets only")
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
     if args.command == "template":
@@ -667,9 +635,8 @@ def cli():
         run = json.loads(args.run.read_text()) if args.run else {}
         value = assess_current(evidence, json.loads(args.pr.read_text()),
                                json.loads(args.reviews.read_text()), run,
-                               jobs.get("jobs", jobs) if isinstance(jobs, dict) else jobs,
-                               json.loads(args.dependencies.read_text()) if args.dependencies else (),
-                               json.loads(args.pullfrog.read_text()) if args.pullfrog else None)
+                               offline_jobs(evidence, jobs),
+                               json.loads(args.dependencies.read_text()) if args.dependencies else ())
     output = json.dumps(value, indent=2, sort_keys=True) + "\n"
     if args.output:
         args.output.write_text(output)

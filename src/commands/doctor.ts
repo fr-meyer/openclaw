@@ -1,6 +1,7 @@
 import { exitCliAfterOutput } from "../cli/one-shot-exit.js";
 import { LEGACY_IMPLICIT_AGENT_ID, normalizeAgentId } from "../routing/session-key.js";
 import { defaultRuntime, type RuntimeEnv, writeRuntimeJson } from "../runtime.js";
+import { assertNoLegacyDoctorBackupReuse } from "./doctor-backup-reuse-guard.js";
 import type { DoctorDatabasePreflight } from "./doctor-database-preflight.js";
 import type { DoctorOptions } from "./doctor-prompter.js";
 import type { DoctorSessionSqliteReport } from "./doctor-session-sqlite.js";
@@ -50,6 +51,7 @@ export async function doctorCommand(
   options?: DoctorOptions,
   databasePreflight?: DoctorDatabasePreflight,
 ): Promise<void> {
+  assertNoLegacyDoctorBackupReuse();
   const { preparePostgresPoolForUpdate } = await import("../infra/postgres-sync/pool.js");
   await preparePostgresPoolForUpdate("openclaw doctor --fix");
   const outputRuntime = runtime ?? defaultRuntime;

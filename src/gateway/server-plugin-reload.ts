@@ -60,6 +60,13 @@ export async function reloadGatewayPlugins(
 ): ReturnType<GatewayReloadHandlerParams["reloadPlugins"]> {
   const { runtime, port, log, loadGatewayPluginBootstrapModule, prepareAttachedPluginRuntime } =
     context;
+  if (
+    runtime.pluginHostServices &&
+    "managedContinuations" in runtime.pluginHostServices &&
+    runtime.pluginHostServices.managedContinuations
+  ) {
+    throw new Error("Managed publisher registry replacement requires a cold Gateway restart");
+  }
   const restartDrainSignal = getGatewayRestartDrainSignal();
   const drainSignal =
     params.pluginLifecycle?.waitForDrain && params.pluginLifecycle.drainSignal

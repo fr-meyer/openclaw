@@ -249,6 +249,8 @@ export type WorkboardStaleState = {
 };
 
 export type WorkboardClaim = {
+  /** An exact dispatch can receive stale worker calls before its launch is prepared. */
+  exactDispatch?: true;
   ownerId: string;
   token: string;
   claimedAt: number;
@@ -318,6 +320,16 @@ type WorkboardLaunchIdentity = {
   requestedSessionKey: string;
   provisionalRunId: string;
   preparedAt: number;
+  /** Claim owner captured when the launch was prepared, absent for legacy launches. */
+  claimOwnerId?: string;
+  /** Positive safe-integer claim generation captured at launch preparation. */
+  claimGeneration?: number;
+  /** Board selected for an exact dispatch, absent for legacy launches. */
+  preparedBoardId?: string;
+  /** Card revision committed by exact dispatch preparation. */
+  preparedRevision?: number;
+  /** Latest authenticated heartbeat or worker progress revision while waiting for admission. */
+  heartbeatRevision?: number;
 };
 
 export type WorkboardLaunchState =
@@ -330,6 +342,8 @@ export type WorkboardLaunchState =
     })
   | (WorkboardLaunchIdentity & {
       phase: "failed";
+      /** Only positive evidence of non-admission permits reusing the same intent. */
+      intentDeclined?: true;
       failedAt: number;
       reason: string;
     });
@@ -351,6 +365,8 @@ export type WorkboardAutomation = {
   createdCardIds?: string[];
   dispatchCount?: number;
   lastDispatchAt?: number;
+  /** Store-owned SHA-256 digests reserved by exact dispatch, including unresolved handoffs. */
+  reservedIntentDigests?: string[];
   launch?: WorkboardLaunchState;
 };
 

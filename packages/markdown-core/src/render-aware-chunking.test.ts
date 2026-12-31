@@ -254,8 +254,42 @@ it.each<[string, string, Partial<RenderOptions>?]>([
   ],
   ["**_A ||B_** C|| D", "<b><i>A <tg-spoiler>B</tg-spoiler></i></b><tg-spoiler> C</tg-spoiler> D"],
   ["[`name `](https://example.com)", '<a href="https://example.com"><code>name </code></a>'],
+  ["Copy `name ` next", "Copy <code>name </code> next"],
 ])("nests markers and preserves crossing content: %s", (source, expected, options) => {
   expect(render(transcript(source, true), options)).toBe(expected);
+});
+
+it("renders 256 code-wrapped transcript headers", () => {
+  const markdown = Array.from(
+    { length: 256 },
+    (_, index) => `**user[t${index}]** line ${index}`,
+  ).join("\n");
+  const rendered = render(transcript(markdown), { styleMarkers: boldMarker });
+  expect(rendered.match(/`user\[t\d+\]`/gu)).toHaveLength(256);
+});
+
+it("keeps marker callback order and link nesting for unsorted same-start styles", () => {
+  let opened = 0;
+  const orderedMarker = (tag: string) => ({
+    open: () => `<${tag} data-open="${++opened}">`,
+    close: `</${tag}>`,
+  });
+  const styles = [
+    style(0, 2, "italic"),
+    style(0, 7, "italic"),
+    style(0, 7, "bold"),
+    style(0, 2, "bold"),
+    style(0, 7, "blockquote"),
+  ];
+  const ir = plainIR("abcd 🌍", styles, [link(0, 7)]);
+  const styleMarkers = {
+    bold: orderedMarker("b"),
+    italic: orderedMarker("i"),
+    blockquote: orderedMarker("blockquote"),
+  };
+  expect(render(ir, { styleMarkers })).toBe(
+    '<blockquote data-open="1"><a href="https://example.com"><b data-open="2"><i data-open="3"><b data-open="4"><i data-open="5">ab</i></b>cd 🌍</i></b></a></blockquote>',
+  );
 });
 
 it("keeps annotations when an IR slice starts inside the marked header", () => {

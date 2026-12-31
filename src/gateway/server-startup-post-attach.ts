@@ -93,6 +93,8 @@ export async function startGatewayPostAttachRuntime(params: {
   }) => Awaitable<boolean>;
   getCurrentPluginRegistry?: () => PluginRegistry;
   shouldStartPluginServices?: () => boolean;
+  requirePluginServices?: boolean;
+  deferManagedPublisherService?: true;
   getCronService?: () => PluginServiceCronHost | null | undefined;
   onChannelsStarted?: () => void;
   onPluginServices?: (pluginServices: PluginServicesHandle | null) => void;
@@ -113,6 +115,16 @@ export async function startGatewayPostAttachRuntime(params: {
   // The CLI's hidden capability flag supplies this typed internal handoff.
   // Rehearsal loads plugins without resuming copied jobs, services, or notices.
   const candidateCanary = params.updateCanary === true;
+  if (
+    params.deferManagedPublisherService &&
+    (params.minimalTestGateway ||
+      candidateCanary ||
+      params.sidecarStartup === "defer" ||
+      !params.requirePluginServices ||
+      !params.onPluginServices)
+  ) {
+    throw new Error("Deferred publisher requires joined startup and a shutdown owner");
+  }
   let durableRuntime: typeof import("../agents/bash-process-durable.js") | undefined;
   let durableStartup: Promise<void> | undefined;
   let durableStopped = false;
@@ -368,10 +380,18 @@ export async function startGatewayPostAttachRuntime(params: {
                   logChannels: params.logChannels,
                   startupTrace: params.startupTrace,
                   onPluginServices: params.onPluginServices,
+                  ...(params.requirePluginServices ? { requirePluginServices: true } : {}),
+                  ...(params.deferManagedPublisherService
+                    ? { deferManagedPublisherService: true as const }
+                    : {}),
                   onPostReadySidecars: params.onPostReadySidecars,
                   shouldCreatePostReadySidecars: () => params.isClosing?.() !== true,
                   shouldStartPluginServices: () =>
-                    params.isClosing?.() !== true && params.shouldStartPluginServices?.() !== false,
+                    params.isClosing?.() !== true &&
+                    params.shouldStartPluginServices?.() !== false &&
+                    (!params.deferManagedPublisherService ||
+                      !params.getCurrentPluginRegistry ||
+                      params.getCurrentPluginRegistry() === pluginRegistry),
                   broadcastPluginEvent: params.broadcastPluginEvent,
                   startupOutcomes,
                   internalHookSelection,

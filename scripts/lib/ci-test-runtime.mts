@@ -20,6 +20,7 @@ import {
   listWholeConfigFiles,
 } from "./ci-node-test-inventory.mts";
 import nativeBunQualification from "./ci-test-native-bun-qualification.json" with { type: "json" };
+import { dependencyNodeOwner } from "./dependency-node-suites.mts";
 import { vitestOptionConsumesNextArg } from "./vitest-cli-mode.mts";
 
 export type CiTestRuntimePolicy = "node" | "bun-all" | "dual-all";
@@ -95,6 +96,8 @@ const nodeRequiredProcessFiles = new Set([
 ]);
 // Bun policies retain Node/V8 contracts and known fork defects on Node.
 const nodeRequiredFiles = new Set([
+  dependencyNodeOwner,
+  "test/scripts/native-runner.test.ts",
   ...nodeRequiredProcessFiles,
   // Bun reports peer ECONNRESET when destroying a socket with a pending reply; fork compat review pending.
   "src/infra/exec-host.socket.test.ts",

@@ -42,6 +42,7 @@ export function loadSetupRuntimeChannelCandidate(params: {
   seenIds: Map<string, PluginRecord["origin"]>;
   logger: PluginLogger;
   pushPluginLoadError: (message: string) => void;
+  rollbackSetupFailure: (error: unknown) => void;
 }): boolean {
   const { manifestRecord, record, registrationPlan, runtimeCandidateEntry, registryBuilder } =
     params;
@@ -54,7 +55,7 @@ export function loadSetupRuntimeChannelCandidate(params: {
     phase: "load" | "register",
     message: string,
   ): true => {
-    registryBuilder.rollbackPluginGlobalSideEffects(record.id, record);
+    params.rollbackSetupFailure(error);
     recordPluginError({
       logger: params.logger,
       registry: registryBuilder.registry,

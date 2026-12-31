@@ -86,10 +86,25 @@ export async function prepareGatewaySubagentRun(params: {
   followupCompletion?: FollowupCompletionOwner;
   followupSuccessor?: FollowupSuccessor;
 }> {
+  const managed = params.client?.internal?.managedFlowDispatch;
+  if (
+    managed &&
+    (params.client?.internal?.agentRunTracking !== "plugin_subagent" ||
+      params.isOneShotModelRun ||
+      params.inputProvenance?.kind === "inter_session" ||
+      params.client.internal.pluginSubagentRequester ||
+      managed.claim.childSessionKey !== params.resolvedSessionKey ||
+      managed.claim.controllerId !== params.client.internal.pluginRuntimeOwnerId + "/v1")
+  ) {
+    throw new Error("Managed flow requires its exact in-process plugin worker");
+  }
   const followupSuccessor = params.resolvedSessionKey
     ? readFollowupSuccessor(params.runId, params.resolvedSessionKey)
     : undefined;
   if (followupSuccessor) {
+    if (managed) {
+      throw new Error("Managed launches cannot adopt existing sessions");
+    }
     params.assertResumeAdmissionCurrent();
     await followupSuccessor.owner.prepareSuccessor(followupSuccessor);
     params.assertResumeAdmissionCurrent();
@@ -103,6 +118,9 @@ export async function prepareGatewaySubagentRun(params: {
   }
   const resume = readInProcessSubagentResume(params.client?.internal);
   if (resume) {
+    if (managed) {
+      throw new Error("Managed launches cannot adopt existing sessions");
+    }
     return {
       pluginSubagent: false,
       reactivateSubagent: false,
@@ -122,6 +140,9 @@ export async function prepareGatewaySubagentRun(params: {
   const sessionKey = params.resolvedSessionKey?.trim();
   const request = sessionKey ? readFollowupRequest(params.runId, sessionKey) : undefined;
   if (request) {
+    if (managed) {
+      throw new Error("Managed launches cannot adopt existing sessions");
+    }
     if (request.requesterSessionKey !== params.inputProvenance?.sourceSessionKey) {
       throw new Error("Follow-up requester does not match its completion custody.");
     }
@@ -161,6 +182,7 @@ export async function prepareGatewaySubagentRun(params: {
               workspaceDir: params.workspaceDir,
               task: params.request.message.trim(),
               requester: params.client?.internal?.pluginSubagentRequester,
+              managed,
               pluginId: normalizeOptionalString(params.client?.internal?.pluginRuntimeOwnerId),
               assertCurrent: params.assertResumeAdmissionCurrent,
               retainAdmission: params.retainPluginSubagentAdmission,

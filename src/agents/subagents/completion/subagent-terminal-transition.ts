@@ -181,6 +181,76 @@ function recordTerminalExecution(
   return executionOutcome;
 }
 
+// A restart sweep reads reply evidence before the completion lock and registry queue.
+// Retaining the same run owner does not imply the result or child is still the same.
+function isRestartObservationCurrent(
+  observed: SubagentRunRecord,
+  current: SubagentRunRecord,
+  restartResult?: SubagentCompletionRequest["restartResult"],
+): boolean {
+  if (
+    observed.pauseReason !== current.pauseReason ||
+    !isDeepStrictEqual(observed.childSessionIdentity, current.childSessionIdentity)
+  ) {
+    return false;
+  }
+  const sameCompletion = isDeepStrictEqual(observed.completion, current.completion);
+  // A confirmed saved answer can race Stop. Keep the normal cancellation
+  // arbitration below, including its strict cutoff for accepted cancellation.
+  // Never admit a new lifecycle, another result or an already finalized Stop.
+  const arbitrateStop =
+    restartResult === "confirmed" &&
+    observed.execution.endedAt === undefined &&
+    !hasSubagentKill(observed);
+  if (
+    arbitrateStop &&
+    current.endedReason === SUBAGENT_ENDED_REASON_KILLED &&
+    current.killReconciliation &&
+    !current.killIntent &&
+    current.execution.status === "terminal" &&
+    current.execution.outcome?.status === "error" &&
+    current.execution.endedAt !== undefined
+  ) {
+    // A killed lifecycle callback can freeze an empty capture before
+    // arbitration. Direct termination leaves completion untouched.
+    if (
+      !sameCompletion &&
+      !(
+        observed.completion?.resultText === undefined &&
+        observed.completion?.capturedAt === undefined &&
+        !observed.completion?.terminalReply &&
+        current.completion?.resultText === null &&
+        Number.isFinite(current.completion.capturedAt) &&
+        isDeepStrictEqual(current.completion, {
+          ...(observed.completion ?? { required: observed.expectsCompletionMessage === true }),
+          resultText: null,
+          capturedAt: current.completion.capturedAt,
+        })
+      )
+    ) {
+      return false;
+    }
+    return isDeepStrictEqual(
+      {
+        ...observed.execution,
+        status: "terminal",
+        endedAt: current.execution.endedAt,
+        outcome: current.execution.outcome,
+        suppressSessionEffects: current.execution.suppressSessionEffects,
+      },
+      current.execution,
+    );
+  }
+  return (
+    sameCompletion &&
+    (!restartResult || current.execution.endedAt === undefined) &&
+    observed.endedReason === current.endedReason &&
+    isDeepStrictEqual(observed.execution, current.execution) &&
+    (arbitrateStop || isDeepStrictEqual(observed.killIntent, current.killIntent)) &&
+    isDeepStrictEqual(observed.killReconciliation, current.killReconciliation)
+  );
+}
+
 function planTerminalCompletion(
   context: SubagentLifecycleCompletionContext,
   completeParams: SubagentCompletionRequest,
@@ -195,6 +265,17 @@ function planTerminalCompletion(
 ) {
   const params = context.options;
   if (isCompletionHeldByYield(currentEntry, completeParams)) {
+    return undefined;
+  }
+  if (
+    completeParams.restartResult &&
+    completeParams.expectedEntry &&
+    !isRestartObservationCurrent(
+      completeParams.expectedEntry,
+      currentEntry,
+      completeParams.restartResult,
+    )
+  ) {
     return undefined;
   }
   // Only the crash fallback lacks evidence to supersede Stop. A live shutdown settles it.
@@ -682,6 +763,7 @@ function planCompletionRetry(
 
 // The transition owner decides row changes and owed work. Adapters own publication and dispatch.
 export const subagentTerminalTransition = {
+  isRestartObservationCurrent,
   prepare: prepareTerminalCompletion,
   complete: planTerminalCompletion,
   terminate: planTerminalTermination,

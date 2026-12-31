@@ -6,13 +6,19 @@ import {
   type WorkboardDiagnostic,
   type WorkboardEvent,
   type WorkboardExecution,
+  type WorkboardLaunchState,
   type WorkboardMetadata,
   type WorkboardNotification,
   type WorkboardRunAttempt,
   type WorkboardStatus,
 } from "@openclaw/workboard-contract";
+import { isFutureDateTimestampMs } from "openclaw/plugin-sdk/number-runtime";
 import { safeEqualSecret } from "openclaw/plugin-sdk/security-runtime";
-import { isRecord, normalizeOptionalString } from "openclaw/plugin-sdk/string-coerce-runtime";
+import {
+  asPositiveSafeInteger,
+  isRecord,
+  normalizeOptionalString,
+} from "openclaw/plugin-sdk/string-coerce-runtime";
 import {
   BLOCKED_TOO_LONG_MS,
   MAX_CARD_ATTEMPTS,
@@ -44,6 +50,28 @@ export function cardRunId(card: WorkboardCard): string | undefined {
   return card.runId ?? card.execution?.runId;
 }
 
+// Lifecycle reports and worker writes must agree with both the card link and
+// the launch receipt. An accepted worker may have replaced its provisional ID.
+export function cardMatchesLaunchRun(
+  card: WorkboardCard,
+  launch: WorkboardLaunchState,
+  runId: string | undefined,
+): boolean {
+  return (
+    launch.phase !== "failed" &&
+    Boolean(runId) &&
+    cardRunId(card) === runId &&
+    runId ===
+      (launch.phase === "accepted"
+        ? (launch.acceptedRunId ?? launch.provisionalRunId)
+        : launch.provisionalRunId)
+  );
+}
+
+function attemptForRun(runId: string) {
+  return (attempt: WorkboardRunAttempt) => attempt.runId === runId;
+}
+
 function executionAttemptStatus(execution: WorkboardExecution): WorkboardAttemptStatus {
   if (execution.status === "running") {
     return "running";
@@ -67,13 +95,13 @@ export function syncExecutionAttemptMetadata(
   }
   const attemptStatus = executionAttemptStatus(execution);
   const attempts = [...(metadata.attempts ?? [])];
-  const existingIndex = attempts.findIndex((attempt) =>
-    execution.runId
-      ? attempt.runId === execution.runId
-      : execution.sessionKey
-        ? !attempt.runId && attempt.sessionKey === execution.sessionKey
-        : !attempt.runId && !attempt.sessionKey,
-  );
+  const existingIndex = execution.runId
+    ? attempts.findIndex(attemptForRun(execution.runId))
+    : attempts.findIndex((attempt) =>
+        execution.sessionKey
+          ? !attempt.runId && attempt.sessionKey === execution.sessionKey
+          : !attempt.runId && !attempt.sessionKey,
+      );
   const existingAttempt = existingIndex >= 0 ? attempts[existingIndex] : undefined;
   const nextAttempt: WorkboardRunAttempt = {
     id: existingAttempt?.id ?? randomUUID(),
@@ -310,7 +338,43 @@ export function updateEvent(
 }
 
 export function cardHasRunAttempt(card: WorkboardCard, runId: string): boolean {
-  return Boolean(card.metadata?.attempts?.some((attempt) => attempt.runId === runId));
+  return Boolean(card.metadata?.attempts?.some(attemptForRun(runId)));
+}
+
+export function assertExactDispatchWorker(
+  card: WorkboardCard,
+  scope: WorkboardMutationScope,
+): void {
+  const claim = card.metadata?.claim;
+  const launch = card.metadata?.automation?.launch;
+  const runId = normalizeOptionalString(scope.runId);
+  if (!claim || (!scope.worker && !runId)) {
+    return;
+  }
+  const ownsLaunch =
+    launch?.preparedBoardId &&
+    launch.claimGeneration === claim.claimedAt &&
+    launch.claimOwnerId === claim.ownerId;
+  if (!claim.exactDispatch && !ownsLaunch) {
+    return;
+  }
+  // A new claim can still carry the previous run link while building context.
+  // Only the launch bound to this generation can authorize a calling worker.
+  const token = normalizeOptionalString(scope.token);
+  if (
+    !ownsLaunch ||
+    launch.phase === "failed" ||
+    (launch.phase === "prepared" &&
+      ((launch.heartbeatRevision ?? launch.preparedRevision) !== card.updatedAt ||
+        launch.preparedBoardId !== cardBoardId(card) ||
+        card.status !== "running" ||
+        card.metadata?.archivedAt ||
+        !isFutureDateTimestampMs(claim.expiresAt))) ||
+    (runId && !cardMatchesLaunchRun(card, launch, runId)) ||
+    ((!runId || token) && !safeEqualSecret(token, claim.token))
+  ) {
+    throw new Error("Worker does not own the current exact dispatch run or claim.");
+  }
 }
 
 export function assertCanMutateClaimedCard(
@@ -328,7 +392,36 @@ export function assertCanMutateClaimedCard(
       `run ${runId} was superseded by a retry of this card; it can no longer change the card. Report its result in your reply instead.`,
     );
   }
+  assertExactDispatchWorker(card, scope);
   const claim = card.metadata?.claim;
+  if (
+    Object.hasOwn(scope, "expectedClaimGeneration") ||
+    Object.hasOwn(scope, "expectedBoardId") ||
+    Object.hasOwn(scope, "expectedClaimRevision")
+  ) {
+    if (
+      !claim ||
+      card.metadata?.archivedAt ||
+      card.status !== "running" ||
+      !scope.expectedBoardId ||
+      cardBoardId(card) !== scope.expectedBoardId ||
+      (Object.hasOwn(scope, "expectedClaimRevision") &&
+        (asPositiveSafeInteger(scope.expectedClaimRevision) === undefined ||
+          card.updatedAt !== scope.expectedClaimRevision)) ||
+      asPositiveSafeInteger(scope.expectedClaimGeneration) === undefined ||
+      claim.claimedAt !== scope.expectedClaimGeneration ||
+      !isFutureDateTimestampMs(claim.expiresAt) ||
+      typeof scope.ownerId !== "string" ||
+      !scope.ownerId ||
+      scope.ownerId !== claim.ownerId ||
+      typeof scope.token !== "string" ||
+      !scope.token ||
+      !safeEqualSecret(scope.token, claim.token)
+    ) {
+      throw new Error("Workboard dispatch claim changed or expired.");
+    }
+    return;
+  }
   if (!claim) {
     return;
   }

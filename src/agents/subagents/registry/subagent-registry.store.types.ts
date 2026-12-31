@@ -4,6 +4,16 @@ import type { SubagentRunSqliteRow } from "./subagent-registry.store.row.js";
 import type { SubagentRunRecord } from "./subagent-registry.types.js";
 
 export type SubagentRegistryWrite = {
+  managedFlow?:
+    | {
+        kind: "launch";
+        claim: import("../../../tasks/managed-task-flow-kill-claim.worker.js").ManagedFlowNativeLaunchClaim;
+        runId: string;
+      }
+    | {
+        kind: "cancel";
+        claim: import("../../../tasks/managed-task-flow-kill-claim.worker.js").ManagedFlowNativeKillClaim;
+      };
   writeId: string;
   values: readonly SubagentRunSqliteRow[];
   deleteRunIds: readonly string[];

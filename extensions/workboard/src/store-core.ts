@@ -11,6 +11,7 @@ import { resolveNonNegativeIntegerOption } from "openclaw/plugin-sdk/number-runt
 import { normalizeOptionalString } from "openclaw/plugin-sdk/string-coerce-runtime";
 import { definedFields } from "../record-fields.js";
 import type { PersistedWorkboardCard } from "./persistence-types.js";
+import { pendingDispatchIsCurrent } from "./session-link.js";
 import { normalizeAutomationPatch, normalizeCardAutomation } from "./store-automation.js";
 import { WorkboardBoardStore } from "./store-boards.js";
 import {
@@ -133,7 +134,11 @@ export class WorkboardCoreStore extends WorkboardBoardStore {
   protected async updateMetadata(
     id: string,
     mutate: (existing: WorkboardCard) => WorkboardMetadata,
-    options: { preserveProofId?: string; expectedUpdatedAt?: number } = {},
+    options: Pick<
+      WorkboardUpdateCardOptions,
+      "preserveProofId" | "expectedUpdatedAt" | "workerProgress"
+    > = {},
+    assertOwnerCurrent?: () => void,
   ): Promise<WorkboardCard> {
     return await this.enqueueMutation(async () => {
       const result = await this.updateLatestCard(
@@ -142,7 +147,7 @@ export class WorkboardCoreStore extends WorkboardBoardStore {
         options,
       );
       return result.card;
-    });
+    }, assertOwnerCurrent);
   }
 
   protected async deleteDetachedAttachments(
@@ -455,7 +460,7 @@ export class WorkboardCoreStore extends WorkboardBoardStore {
   async update(
     id: string,
     patch: WorkboardCardPatch,
-    options: { expectedUpdatedAt?: number } = {},
+    options: { expectedUpdatedAt?: number; assertOwnerCurrent?: () => void } = {},
   ): Promise<WorkboardCard> {
     return await this.enqueueMutation(
       async () =>
@@ -464,6 +469,7 @@ export class WorkboardCoreStore extends WorkboardBoardStore {
           enforceStatusHolds: true,
           expectedUpdatedAt: options.expectedUpdatedAt,
         }),
+      options.assertOwnerCurrent,
     );
   }
 
@@ -507,7 +513,35 @@ export class WorkboardCoreStore extends WorkboardBoardStore {
           ? existing.execution
           : syncExecutionSessionKey(existing.execution, sessionKey)
         : normalizeExecution(effectivePatch.execution);
-    let metadata = normalizeWithoutVerifications(effectivePatch.metadata, existing, options);
+    let pending = options.automationLaunch;
+    const progress = options.workerProgress;
+    const launch = existing.metadata?.automation?.launch;
+    if (progress?.worker && launch?.phase === "prepared" && launch.preparedBoardId) {
+      // Never let progress bless an intervening operator edit or replacement claim.
+      assertCanMutateClaimedCard(existing, progress);
+      if (!pendingDispatchIsCurrent(existing)) {
+        throw new Error("Workboard card changed or its claim expired during worker admission.");
+      }
+      pending = launch;
+    }
+    // Bind admission to this write's actual revision, including same-tick updates.
+    const metadataOptions =
+      pending?.phase === "prepared" && pending.preparedBoardId
+        ? {
+            ...options,
+            automationLaunch: {
+              ...pending,
+              ...(pending.preparedRevision === undefined
+                ? { preparedRevision: now }
+                : { heartbeatRevision: now }),
+            },
+          }
+        : options;
+    let metadata = normalizeWithoutVerifications(
+      effectivePatch.metadata,
+      existing,
+      metadataOptions,
+    );
     if (status !== existing.status && !hasFreshLifecycleStatusSource) {
       ({ execution, metadata } = settleManualStatusTransition({
         existing,
@@ -703,13 +737,17 @@ export class WorkboardCoreStore extends WorkboardBoardStore {
       throw new Error("comment body is required.");
     }
     const comment = { id: randomUUID(), body, createdAt: now };
-    return await this.updateMetadata(id, (existing) => {
-      assertCanMutateClaimedCard(existing, scope);
-      return {
-        ...existing.metadata,
-        comments: [...(existing.metadata?.comments ?? []), comment].slice(-MAX_CARD_COMMENTS),
-      };
-    });
+    return await this.updateMetadata(
+      id,
+      (existing) => {
+        assertCanMutateClaimedCard(existing, scope);
+        return {
+          ...existing.metadata,
+          comments: [...(existing.metadata?.comments ?? []), comment].slice(-MAX_CARD_COMMENTS),
+        };
+      },
+      { workerProgress: scope },
+    );
   }
 
   async addLink(id: string, input: WorkboardLinkInput): Promise<WorkboardCard> {
@@ -794,9 +832,13 @@ export class WorkboardCoreStore extends WorkboardBoardStore {
     };
     const nextParentLinks = linkTo(parent, child.id, "child");
     const nextChildLinks = linkTo(child, parent.id, "parent");
-    await this.updateCard(parent, {
-      metadata: { ...parent.metadata, links: nextParentLinks },
-    });
+    await this.updateCard(
+      parent,
+      {
+        metadata: { ...parent.metadata, links: nextParentLinks },
+      },
+      { workerProgress: options.scope },
+    );
     const nextChild = await this.updateCard(child, {
       metadata: { ...child.metadata, links: nextChildLinks },
     });
@@ -852,27 +894,32 @@ export class WorkboardCoreStore extends WorkboardBoardStore {
   protected async recordOrchestrationCandidate(
     card: WorkboardCard,
     now: number,
+    expectedUpdatedAt?: number,
   ): Promise<WorkboardCard> {
-    const result = await this.updateLatestCard(card.id, (current) => ({
-      metadata: {
-        ...current.metadata,
-        workerLogs: [
-          ...(current.metadata?.workerLogs ?? []),
-          {
-            id: randomUUID(),
-            level: "info" as const,
-            message:
-              "Auto orchestration marked this triage card for specification or decomposition.",
-            createdAt: now,
+    const result = await this.updateLatestCard(
+      card.id,
+      (current) => ({
+        metadata: {
+          ...current.metadata,
+          workerLogs: [
+            ...(current.metadata?.workerLogs ?? []),
+            {
+              id: randomUUID(),
+              level: "info" as const,
+              message:
+                "Auto orchestration marked this triage card for specification or decomposition.",
+              createdAt: now,
+            },
+          ].slice(-MAX_CARD_WORKER_LOGS),
+          workerProtocol: {
+            state: "idle" as const,
+            updatedAt: now,
+            detail: "Awaiting workboard_specify or workboard_decompose.",
           },
-        ].slice(-MAX_CARD_WORKER_LOGS),
-        workerProtocol: {
-          state: "idle" as const,
-          updatedAt: now,
-          detail: "Awaiting workboard_specify or workboard_decompose.",
         },
-      },
-    }));
+      }),
+      { expectedUpdatedAt },
+    );
     return result.card;
   }
 

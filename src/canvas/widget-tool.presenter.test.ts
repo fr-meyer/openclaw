@@ -17,6 +17,22 @@ vi.mock("acorn", { spy: true });
 const { createTool, expectNoDocument } = useWidgetHarness();
 
 describe("show_widget current-channel presentation", () => {
+  it("refuses retired A2UI during argument preparation and direct execution", async () => {
+    const present = vi.fn();
+    const tool = createTool({
+      inlineClientAvailable: false,
+      presenters: [currentPresenter(present)],
+      presenterContext: {},
+    });
+    const message = 'A2UI widgets were removed; use kind "html"';
+    const retired = { kind: "a2ui", title: "Status", widget_code: "<p>ready</p>" };
+    expect(tool.parameters).toHaveProperty("properties.kind.enum", ["html"]);
+    expect(() => tool.prepareArguments?.(retired)).toThrow(message);
+    await expect(run(tool, retired)).rejects.toThrow(new WidgetHtmlInputError(message));
+    expect(present).not.toHaveBeenCalled();
+    await expectNoDocument();
+  });
+
   it.each([false, true])("prefers the channel presenter (inline=%s)", async (inlineClient) => {
     const receipt = {
       primaryPlatformMessageId: "message-1",

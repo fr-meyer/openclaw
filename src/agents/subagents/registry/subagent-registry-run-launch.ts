@@ -265,6 +265,11 @@ export class SubagentLaunchManager extends SubagentRecoveryManager {
         (rows) => {
           assertCurrent();
           const previous = rows.get(runId);
+          if (previous && options.managedFlowLaunch) {
+            throw new SubagentRegistryMutationRejectedError(
+              "Managed launch cannot replace an existing worker",
+            );
+          }
           if (previous && resolveSubagentChildAgentId(previous) !== childAgentId) {
             throw new SubagentRegistryMutationRejectedError(
               "Subagent registration cannot replace an unresolved or different child owner.",
@@ -337,6 +342,11 @@ export class SubagentLaunchManager extends SubagentRecoveryManager {
           plannedEntry = entry;
           return {
             value: entry,
+            ...(options.managedFlowLaunch
+              ? {
+                  managedFlow: { kind: "launch" as const, runId, claim: options.managedFlowLaunch },
+                }
+              : {}),
             postimages,
           };
         },

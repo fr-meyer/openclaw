@@ -108,7 +108,6 @@ export async function finishGatewayStartup(params: {
     startChannels,
     broadcastPluginEvent,
     controlUiRootLifecycle,
-    sidecarStartup,
     cfgAtStart,
     releaseStartupAccountStarts,
     cronReconciliation,
@@ -129,6 +128,25 @@ export async function finishGatewayStartup(params: {
     getPluginMetadataSnapshot,
     getPluginNodeCapabilities,
   } = runtime;
+  const publisher =
+    opts.managedTaskPublisher === undefined
+      ? undefined
+      : await (
+          await import("./managed-task-publisher-prompt.js")
+        ).prepareLaunchedPublisher({
+          owner: opts.managedTaskPublisher,
+          currentServices: () => kernel.pluginRuntimeGeneration.currentServices(),
+          operatorContext: gatewayRequestContext,
+          config: gatewayPluginConfigAtStart,
+          scheduler: runtime.scheduler,
+          hostServices: runtime.pluginHostServices,
+          currentRegistry: () =>
+            lifecycle.closePreludeStarted ? undefined : pluginRuntime.registry,
+          register: registerGatewayLifetimeSidecars,
+          inactive:
+            minimalTestGateway || opts.updateCanary === true || lifecycle.closePreludeStarted,
+        });
+  const sidecarStartup = publisher ? "start" : runtime.sidecarStartup;
   const databaseStartupAdmission = getAgentDatabaseStartupAdmission();
   const databasePreparationReady = createDeferredCore();
   const scheduleSessionFactsBackfill =
@@ -257,7 +275,7 @@ export async function finishGatewayStartup(params: {
   };
   let postAttachSpanSettled = false;
   let postAttachSidecarsReady = false;
-  const postAttachHandles = await trackStartupWork(() =>
+  const postAttach = trackStartupWork(() =>
     startupTrace.measure("runtime.post-attach", () =>
       import("./server-startup-post-attach.js").then(({ startGatewayPostAttachRuntime }) =>
         startGatewayPostAttachRuntime({
@@ -280,6 +298,10 @@ export async function finishGatewayStartup(params: {
           pluginManifestRecords,
           ...(pluginMetadataSnapshot ? { pluginMetadataSnapshot } : {}),
           getCurrentPluginRegistry: () => pluginRuntime.registry,
+          ...(publisher ? { requirePluginServices: true } : {}),
+          ...(publisher?.deferManagedPublisherService === true
+            ? { deferManagedPublisherService: true as const }
+            : {}),
           shouldStartPluginServices: () =>
             kernel.pluginRuntimeGeneration.currentServices() === null &&
             kernel.pluginRuntimeGeneration.getReloadStatus() === undefined,
@@ -326,6 +348,9 @@ export async function finishGatewayStartup(params: {
               prepared.publish();
               startupState.pendingReason = "startup-sidecars";
               prepared.afterCommit();
+              if (publisher) {
+                await publisher.start(loaded.pluginRegistry);
+              }
               // Nodes can finish their handshake before deferred plugins attach.
               const nodeCapabilitySurfaces = indexPluginNodeCapabilitySurfaces(
                 getPluginNodeCapabilities(),
@@ -341,8 +366,12 @@ export async function finishGatewayStartup(params: {
           },
           getCronService: kernel.getCronService,
           onChannelsStarted: releaseStartupAccountStarts,
-          onPluginServices: (pluginServices) =>
-            kernel.pluginRuntimeGeneration.setServices(pluginServices),
+          onPluginServices: (pluginServices) => {
+            kernel.pluginRuntimeGeneration.setServices(pluginServices);
+            if (publisher?.deferManagedPublisherService === true) {
+              publisher.acceptServiceHandle(pluginServices);
+            }
+          },
           onPostReadySidecars: registerPostReadySidecars,
           onGatewayLifetimeSidecars: registerGatewayLifetimeSidecars,
           trackStartupWork,
@@ -394,6 +423,7 @@ export async function finishGatewayStartup(params: {
       ),
     ),
   );
+  const postAttachHandles = await (publisher ? publisher.finish(postAttach) : postAttach);
   // The post-attach span ends inside startupTrace.measure(), but its timeline
   // event is batched. Flush it before markSidecarsReady() can make /readyz green;
   // performance collectors stop their startup interval at that response.
@@ -567,7 +597,14 @@ export async function finishGatewayStartup(params: {
     getChannelAutostartSuppression: channelManager.getAutostartSuppression,
     stopPostReadySidecars: stopRegisteredPostReadySidecars,
     reloadPlugins: kernel.reloadPlugins,
+    ...(publisher
+      ? {
+          assertPluginServiceReloadAllowed: (serviceIds: ReadonlySet<string>) =>
+            publisher.assertServiceReloadAllowed(serviceIds),
+        }
+      : {}),
     reloadPluginServices: async (config, serviceIds) => {
+      publisher?.assertServiceReloadAllowed(serviceIds);
       const services = runtimeState.pluginServices;
       if (!services) {
         throw new Error("Plugin services are not attached");
@@ -762,5 +799,8 @@ export async function finishGatewayStartup(params: {
   } else {
     startupTrace.detail("memory.post-ready", collectGatewayProcessMemoryUsageMb());
   }
-  return { startupSettled: postAttachHandles.startupSettled };
+  return {
+    startupSettled: postAttachHandles.startupSettled,
+    ...(publisher ? { releaseManagedPublisher: () => publisher.release() } : {}),
+  };
 }

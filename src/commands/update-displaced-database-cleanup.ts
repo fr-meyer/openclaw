@@ -5,6 +5,7 @@ import { isDeepStrictEqual } from "node:util";
 import { isPathInside } from "../infra/path-guards.js";
 import { hasSymbolicLinkInDirectoryPath } from "../infra/session-sqlite-migration-manifest.js";
 import {
+  DISPLACED_DATABASE_SUFFIXES,
   displacedDatabasePath,
   displacedDatabaseReceiptPath,
   parseDisplacedDatabaseName,
@@ -24,7 +25,13 @@ type Family = {
 };
 export type DisplacedDatabaseRetirement = Map<
   string,
-  { receiptPath: string; receipt: DisplacedDatabaseReceipt }
+  {
+    receiptPath: string;
+    receipt: DisplacedDatabaseReceipt;
+    receiptStat: fs.BigIntStats;
+    live: fs.BigIntStats;
+    files: ReadonlyMap<string, fs.BigIntStats>;
+  }
 >;
 
 /**
@@ -199,11 +206,17 @@ export function classifyDisplacedDatabases(
     const changed = [...item.files].find(
       ([filePath, stat]) => !matchesReceipt(stat, listed.get(filePath), filePath),
     );
-    if (changed) {
+    const first = item.receipt.files.findIndex((file) => item.files.has(file.path));
+    const gap =
+      first < 0
+        ? undefined
+        : item.receipt.files.slice(first).find((file) => !item.files.has(file.path));
+    const receiptStat = fs.lstatSync(item.receiptPath, { bigint: true, throwIfNoEntry: false });
+    if (!receiptStat?.isFile() || receiptStat.nlink !== 1n || gap || changed) {
       Object.assign(artifact, {
         outcome: "blocked",
         reason: "displaced-database-changed",
-        detail: `${changed[0]} is not the file the rollback recorded.`,
+        detail: `${changed?.[0] ?? gap?.path ?? item.receiptPath} is not the file the rollback recorded.`,
       });
       continue;
     }
@@ -227,7 +240,13 @@ export function classifyDisplacedDatabases(
       artifact.detail = "Migrated database a rollback moved aside; superseded by a later update.";
       artifact.consequence =
         "Permanently deletes the database state the rolled-back update had migrated.";
-      retirement.set(item.path, { receiptPath: item.receiptPath, receipt: item.receipt });
+      retirement.set(item.path, {
+        receiptPath: item.receiptPath,
+        receipt: item.receipt,
+        receiptStat,
+        live,
+        files: new Map(item.files),
+      });
     }
   }
   return { artifacts, retirement };
@@ -243,37 +262,76 @@ export async function retireDisplacedDatabases(params: {
     let removedBytes = 0;
     try {
       const owned = params.retirement.get(item.path);
-      if (
-        !owned ||
-        hasSymbolicLinkInDirectoryPath(path.dirname(item.path)) ||
-        !isDeepStrictEqual(readDisplacedDatabaseReceipt(owned.receiptPath), owned.receipt)
-      ) {
+      if (!owned) {
         throw new Error("displaced database receipt changed after selection");
       }
-      // As for Doctor backups: never remove a copy while its live database is missing.
-      const live = fs.lstatSync(owned.receipt.databasePath, {
-        bigint: true,
-        throwIfNoEntry: false,
-      });
-      if (!live?.isFile() || live.nlink !== 1n) {
-        throw new Error(
-          `live database ${owned.receipt.databasePath} is missing or aliased; the copy is kept`,
-        );
-      }
-      for (const file of owned.receipt.files) {
+      const remaining = new Map(owned.files);
+      const assertFamilyCurrent = () => {
         params.assertCurrent();
-        const stat = fs.lstatSync(file.path, { bigint: true, throwIfNoEntry: false });
+        if (hasSymbolicLinkInDirectoryPath(path.dirname(item.path))) {
+          throw new Error("displaced database directory changed after selection");
+        }
+        const receiptStat = fs.lstatSync(owned.receiptPath, {
+          bigint: true,
+          throwIfNoEntry: false,
+        });
+        if (
+          !receiptStat?.isFile() ||
+          receiptStat.nlink !== 1n ||
+          receiptStat.dev !== owned.receiptStat.dev ||
+          receiptStat.ino !== owned.receiptStat.ino ||
+          receiptStat.ctimeNs !== owned.receiptStat.ctimeNs ||
+          !isDeepStrictEqual(readDisplacedDatabaseReceipt(owned.receiptPath), owned.receipt)
+        ) {
+          throw new Error("displaced database receipt changed after selection");
+        }
+        const live = fs.lstatSync(owned.receipt.databasePath, {
+          bigint: true,
+          throwIfNoEntry: false,
+        });
+        if (
+          !live?.isFile() ||
+          live.nlink !== 1n ||
+          live.dev !== owned.live.dev ||
+          live.ino !== owned.live.ino
+        ) {
+          throw new Error(
+            `live database ${owned.receipt.databasePath} is missing, replaced or aliased; the copy is kept`,
+          );
+        }
+        for (const suffix of DISPLACED_DATABASE_SUFFIXES) {
+          const member = item.path + suffix;
+          const expected = remaining.get(member);
+          const actual = fs.lstatSync(member, { bigint: true, throwIfNoEntry: false });
+          if (!actual && !expected) {
+            continue;
+          }
+          if (
+            !actual ||
+            !expected ||
+            actual.dev !== expected.dev ||
+            actual.ctimeNs !== expected.ctimeNs ||
+            !matchesReceipt(
+              actual,
+              owned.receipt.files.find((file) => file.path === member),
+              member,
+            )
+          ) {
+            throw new Error(`${member} changed after selection`);
+          }
+        }
+      };
+      for (const file of owned.receipt.files) {
+        const stat = remaining.get(file.path);
         if (!stat) {
           continue;
         }
-        if (!matchesReceipt(stat, file, file.path)) {
-          throw new Error(`${file.path} changed after selection`);
-        }
+        assertFamilyCurrent();
         await fs.promises.unlink(file.path);
+        remaining.delete(file.path);
         removedBytes += Number(stat.size);
       }
-      // The receipt goes last: an interrupted removal stays attributed, so a rerun finishes it.
-      params.assertCurrent();
+      assertFamilyCurrent();
       await fs.promises.unlink(owned.receiptPath);
       item.outcome = "removed";
       item.removedBytes = removedBytes;

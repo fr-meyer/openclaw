@@ -23,7 +23,9 @@ type WorkboardSqliteStoreOperations = {
 export type WorkboardSqliteOperations = WorkboardSqliteStoreOperations;
 export type WorkboardSqliteWorkerOperations = {
   [K in keyof WorkboardSqliteOperations]: {
-    input: WorkboardSqliteOperations[K]["input"];
+    input:
+      | WorkboardSqliteOperations[K]["input"]
+      | { guarded: WorkboardSqliteOperations[K]["input"] };
     output: WorkboardSqliteResult<WorkboardSqliteOperations[K]["output"]>;
   };
 };

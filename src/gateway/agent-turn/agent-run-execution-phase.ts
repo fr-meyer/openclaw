@@ -36,6 +36,7 @@ import { withCurrentUserTurnInput } from "../../sessions/user-turn-transcript-ru
 import { createDeferredCore } from "../../shared/deferred.js";
 import { INTERNAL_MESSAGE_CHANNEL, isOperatorUiClient } from "../../utils/message-channel.js";
 import { discardPreparedInboundMedia } from "../chat-attachments.js";
+import { promptPublisherPostAdmission } from "../managed-task-publisher-invocation.js";
 import { ADMIN_SCOPE } from "../operator-scopes.js";
 import { createAgentRunModelSelectionHandler } from "../server-methods/agent-run-model-selection.js";
 import { resolveSessionRuntimeCwd } from "../server-methods/agent-session-reset.js";
@@ -493,6 +494,7 @@ async function executeAgentRun(
                 swarmOutputSchema: params.request.swarmOutputSchema,
                 operationalRunInstance: prepared.operationalRunInstance,
                 operatorAuthority: prepared.operatorAuthority,
+                onPostAdmittedRunContext: promptPublisherPostAdmission(params),
                 onAdmittedRunContext: (admittedRunContext) => {
                   skillLibraryAuthoring?.bind(admittedRunContext);
                   bindGatewayContextResolver(

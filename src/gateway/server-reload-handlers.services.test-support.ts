@@ -23,6 +23,39 @@ export function registerGatewayTargetedServiceReloadTests({
   };
 }): void {
   describe("gateway targeted service reload", () => {
+    it.each([false, true])(
+      "rejects protected service restarts before config publication (mixed=%s)",
+      async (mixed) => {
+        const restartServices = new Set(["protected"]);
+        if (mixed) {
+          restartServices.add("ordinary");
+        }
+        const publish = vi.fn(async (commit: () => Promise<void>) => await commit());
+        const setState = vi.fn();
+        const reloadPluginServices = vi.fn();
+        const handlers = createGatewayReloadHandlers({
+          assertPluginServiceReloadAllowed(ids) {
+            if (ids.has("protected")) {
+              throw new Error("cold restart required");
+            }
+          },
+          setState,
+          reloadPluginServices,
+        });
+
+        await expect(
+          handlers.applyHotReload(
+            createHotTailPlan({ restartServices }),
+            {},
+            { sourceConfig: {}, isCurrent: () => true, publish },
+          ),
+        ).rejects.toThrow("cold restart required");
+        expect(publish).not.toHaveBeenCalled();
+        expect(setState).not.toHaveBeenCalled();
+        expect(reloadPluginServices).not.toHaveBeenCalled();
+      },
+    );
+
     it("keeps mixed reload state old until the plugin replacement commit", async () => {
       const events: string[] = [];
       const started = createDeferred();

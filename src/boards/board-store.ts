@@ -197,6 +197,12 @@ function validatePluginContent(params: BoardWidgetMaterializedPutParams): void {
   if (params.content.kind !== "plugin") {
     return;
   }
+  if (params.content.pluginKind === "canvas:a2ui") {
+    throw new BoardValidationError(
+      "invalid_operation",
+      "A2UI widgets were removed; use HTML widgets instead.",
+    );
+  }
   if (params.declared !== undefined) {
     throw new BoardValidationError(
       "invalid_operation",

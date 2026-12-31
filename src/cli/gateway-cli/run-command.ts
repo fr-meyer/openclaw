@@ -5,6 +5,7 @@ import {
   WINDOWS_TASK_SUPERVISOR_CHILD_FLAG,
   WINDOWS_TASK_SUPERVISOR_FLAG,
 } from "../../daemon/windows-task-supervisor-contract.js";
+import type { ManagedTaskPublisherOwner } from "../../gateway/managed-task-publisher-lifecycle.js";
 import type { RuntimeEnv } from "../../runtime.js";
 import type { resolveCliStartupPolicy } from "../command-startup-policy.js";
 import type { createGatewayDispatchStartupTrace } from "../startup-trace.js";
@@ -64,6 +65,26 @@ export async function bootstrapGatewayRun(params: {
 }
 
 export function addGatewayRunCommand(cmd: Command, hooks: GatewayRunCommandHooks = {}): Command {
+  return registerGatewayRun(cmd, hooks);
+}
+
+/** Private host integration. The owner comes only from the trusted deployment process. */
+export function addDeploymentGatewayRunCommand(
+  cmd: Command,
+  beforeRun: NonNullable<GatewayRunCommandHooks["beforeRun"]>,
+  owner: ManagedTaskPublisherOwner,
+): Command {
+  if (typeof beforeRun !== "function" || typeof owner !== "function") {
+    throw new Error("Deployment Gateway requires a bootstrap and a publisher owner");
+  }
+  return registerGatewayRun(cmd, { beforeRun }, owner);
+}
+
+function registerGatewayRun(
+  cmd: Command,
+  hooks: GatewayRunCommandHooks,
+  deploymentOwner?: ManagedTaskPublisherOwner,
+): Command {
   return cmd
     .option("--port <port>", "Port for the gateway WebSocket")
     .option(
@@ -113,6 +134,18 @@ export function addGatewayRunCommand(cmd: Command, hooks: GatewayRunCommandHooks
     .option("--raw-stream-path <path>", "Raw stream jsonl path")
     .action(async (opts, command) => {
       const resolved = resolveGatewayRunOptions(opts, command);
+      // A deployment bootstrap can prepare state. Refuse incompatible modes before it
+      // runs, while retaining the independent runtime check after environment reload.
+      if (
+        deploymentOwner !== undefined &&
+        (resolved.updateCanary ||
+          resolved.allowUnconfigured ||
+          resolved.dev ||
+          resolved.reset ||
+          process.env.OPENCLAW_PROFILE?.trim().toLowerCase() === "dev")
+      ) {
+        throw new Error("Managed publisher requires a configured, non-canary Gateway");
+      }
       const { withAgentDatabaseStartupAdmission } =
         await import("../../state/agent-database-startup.js");
       const { withLiveStateReads } = await import("../../state/artifact-preserving-state-reads.js");
@@ -122,7 +155,11 @@ export function addGatewayRunCommand(cmd: Command, hooks: GatewayRunCommandHooks
             try {
               await hooks.beforeRun?.(resolved);
               const { runGatewayCommand } = await import("./run.js");
-              await runGatewayCommand(resolved, getGatewayRunRuntimeHooks());
+              if (deploymentOwner === undefined) {
+                await runGatewayCommand(resolved, getGatewayRunRuntimeHooks());
+              } else {
+                await runGatewayCommand(resolved, getGatewayRunRuntimeHooks(), deploymentOwner);
+              }
             } catch (error) {
               const { handleGatewayStartupMaintenance } = await import("./startup-maintenance.js");
               if (!(await handleGatewayStartupMaintenance(error))) {

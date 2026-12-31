@@ -1,6 +1,80 @@
-import type { WorkboardCard } from "@openclaw/workboard-contract";
-import { cardBoardId, cardRunId, cardSessionKey } from "./store-card-helpers.js";
+import type {
+  WorkboardCard,
+  WorkboardClaim,
+  WorkboardLaunchState,
+} from "@openclaw/workboard-contract";
+import { isFutureDateTimestampMs } from "openclaw/plugin-sdk/number-runtime";
+import { asPositiveSafeInteger } from "openclaw/plugin-sdk/string-coerce-runtime";
+import {
+  cardBoardId,
+  cardHasRunAttempt,
+  cardMatchesLaunchRun,
+  cardRunId,
+  cardSessionKey,
+} from "./store-card-helpers.js";
 import { DEFAULT_WORKBOARD_DISPATCH_OWNER } from "./store-constants.js";
+import { hasValidLaunchClaim } from "./store-normalizers.js";
+
+export function claimMatchesLaunch(
+  claim: WorkboardClaim | undefined,
+  launch: WorkboardLaunchState | undefined,
+): boolean {
+  if (!claim || !launch || !hasValidLaunchClaim(launch)) {
+    return false;
+  }
+  if (launch.claimGeneration !== undefined) {
+    return claim.ownerId === launch.claimOwnerId && claim.claimedAt === launch.claimGeneration;
+  }
+  // Preserve launches written before the claim snapshot was introduced.
+  return claim.claimedAt <= launch.preparedAt;
+}
+
+export function claimConflictsWithLaunch(
+  claim: WorkboardClaim | undefined,
+  launch: WorkboardLaunchState | undefined,
+): boolean {
+  if (!launch) {
+    return false;
+  }
+  if (!claim) {
+    return (
+      !hasValidLaunchClaim(launch) ||
+      (launch.phase === "prepared" && launch.claimGeneration !== undefined)
+    );
+  }
+  return !claimMatchesLaunch(claim, launch);
+}
+
+export function isExactDispatchLaunch(launch: WorkboardLaunchState): boolean {
+  return (
+    Object.hasOwn(launch, "preparedBoardId") ||
+    Object.hasOwn(launch, "preparedRevision") ||
+    Object.hasOwn(launch, "heartbeatRevision")
+  );
+}
+
+export function pendingDispatchIsCurrent(card: WorkboardCard): boolean {
+  const launch = card.metadata?.automation?.launch;
+  const exactClaim = card.metadata?.claim;
+  if (exactClaim?.exactDispatch && !claimMatchesLaunch(exactClaim, launch)) {
+    return false;
+  }
+  if (launch?.phase !== "prepared" || !isExactDispatchLaunch(launch)) {
+    return true;
+  }
+  const claim = card.metadata?.claim;
+  return Boolean(
+    card.status === "running" &&
+    !card.metadata?.archivedAt &&
+    launch.preparedBoardId &&
+    launch.preparedBoardId === cardBoardId(card) &&
+    asPositiveSafeInteger(launch.preparedRevision) !== undefined &&
+    (launch.heartbeatRevision ?? launch.preparedRevision) === card.updatedAt &&
+    launch.claimGeneration !== undefined &&
+    claimMatchesLaunch(claim, launch) &&
+    isFutureDateTimestampMs(claim?.expiresAt),
+  );
+}
 
 function sanitizeSessionSegment(value: string | undefined, fallback: string): string {
   const sanitized = (value ?? fallback)
@@ -29,6 +103,12 @@ export function workboardCardMatchesLifecycleLink(
   card: WorkboardCard,
   source: { sessionKey?: string; runId?: string },
 ): boolean {
+  if (
+    !pendingDispatchIsCurrent(card) ||
+    claimConflictsWithLaunch(card.metadata?.claim, card.metadata?.automation?.launch)
+  ) {
+    return false;
+  }
   const linkedSessionKey = cardSessionKey(card);
   const sessionMatches = Boolean(
     source.sessionKey &&
@@ -36,10 +116,25 @@ export function workboardCardMatchesLifecycleLink(
       ? sessionKeyMatchesCard(source.sessionKey, linkedSessionKey)
       : sessionKeyMatchesCard(source.sessionKey, workboardSessionKeyForCard(card))),
   );
+  const launch = card.metadata?.automation?.launch;
+  if (launch && isExactDispatchLaunch(launch)) {
+    // A card reuses its session across launches. The bounded attempt log cannot
+    // establish which worker finished, even when it contains no conflicting ID.
+    return sessionMatches && cardMatchesLaunchRun(card, launch, source.runId);
+  }
   const linkedRunId = cardRunId(card);
   if (linkedRunId && source.runId) {
-    if (source.runId !== linkedRunId && !linkedRunId.startsWith(`workboard:${card.id}:`)) {
-      return false;
+    if (source.runId !== linkedRunId) {
+      // The observed run already differs from the link, so a recorded attempt
+      // must be historical. Never backfill an accepted alias over that receipt.
+      const mayBackfillProvisionalRun =
+        !cardHasRunAttempt(card, source.runId) &&
+        (launch?.phase === "prepared" ||
+          (launch?.phase === "accepted" && launch.acceptedRunId === undefined)) &&
+        cardMatchesLaunchRun(card, launch, linkedRunId);
+      if (!mayBackfillProvisionalRun) {
+        return false;
+      }
     }
     return linkedSessionKey && source.sessionKey ? sessionMatches : true;
   }

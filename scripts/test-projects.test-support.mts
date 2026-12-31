@@ -105,6 +105,7 @@ import {
   isTestSupportFileTarget,
 } from "./lib/changed-path-facts.mjs";
 import { createAdaptiveMarkdownFilter } from "./lib/ci-adaptive-markdown.mjs";
+import { dependencyNodeOwner, dependencyNodeTarget } from "./lib/dependency-node-suites.mts";
 import {
   createExtensionTestProcessTargetChunks,
   listTrackedTestPlanFiles,
@@ -5069,6 +5070,40 @@ export function resolveChangedTestTargetPlan(
   changedPaths: string[],
   options: ChangedTestTargetOptions = {},
 ): ChangedTestTargetPlan {
+  const plan = resolveProjectChangedTestTargetPlan(changedPaths, options);
+  if (plan.mode === "broad") {
+    return plan;
+  }
+  // Resolve the ordinary graph before delegating standalone Node child files.
+  // Retain the executable owner even when a change removed the suite.
+  const delegated = changedPaths.filter(
+    (file) => dependencyNodeTarget(file) === dependencyNodeOwner,
+  );
+  if (!delegated.length && !plan.targets.some((file) => dependencyNodeTarget(file) !== file)) {
+    return plan;
+  }
+  for (const input of delegated) {
+    options.onSelection?.({ rule: "dependency-node", input, targets: [dependencyNodeOwner] });
+  }
+  return {
+    ...plan,
+    mode: "targets",
+    ...(plan.ownerTargets
+      ? {
+          ownerTargets: uniqueOrdered([
+            ...plan.ownerTargets.map(dependencyNodeTarget),
+            dependencyNodeOwner,
+          ]),
+        }
+      : {}),
+    targets: uniqueOrdered([...plan.targets.map(dependencyNodeTarget), dependencyNodeOwner]),
+  };
+}
+
+function resolveProjectChangedTestTargetPlan(
+  changedPaths: string[],
+  options: ChangedTestTargetOptions,
+): ChangedTestTargetPlan {
   if (changedPaths.length === 0) {
     return { mode: "none", targets: [] };
   }
@@ -5522,7 +5557,14 @@ export function parseTestProjectsArgs(args: string[], cwd = process.cwd()) {
       nonTargetArgs.push(arg, next!);
       index++;
     } else if (!passthrough && isPathLikeTargetArg(arg, cwd)) {
-      targetArgs.push(arg);
+      // Literal Node children are executed by their Vitest owner, once per invocation.
+      if (dependencyNodeTarget(toRepoRelativeTarget(arg, cwd)) === dependencyNodeOwner) {
+        if (!targetArgs.includes(dependencyNodeOwner)) {
+          targetArgs.push(dependencyNodeOwner);
+        }
+      } else {
+        targetArgs.push(arg);
+      }
     } else {
       nonTargetArgs.push(arg);
     }
@@ -5543,14 +5585,47 @@ export function buildVitestRunPlans(
     targetArgs,
     watchMode,
   } = parseTestProjectsArgs(args, cwd);
-  const changedTargetArgs =
+  let changedTargetArgs =
     targetArgs.length === 0
       ? options.changedTargetArgs !== undefined
         ? options.changedTargetArgs
         : resolveChangedTargetArgs(args, cwd, listChangedPaths, options)
       : null;
-  const requestedTargetArgs = changedTargetArgs ?? targetArgs;
   const ownedTargets = explicitIncludeTargets(targetArgs, cwd);
+  const dependencyChange = targetArgs.includes(dependencyNodeOwner)
+    ? remainingArgs.find((arg) => /^--changed(?:=|$)/u.test(arg))
+    : undefined;
+  if (dependencyChange) {
+    // Node children run in subprocesses. Vitest's static --changed filter cannot
+    // see their owner, so intersect the project selection with exact requests once.
+    const flags = remainingArgs.filter((arg) => /^--(?:no-)?changed(?:=|$)/u.test(arg));
+    const separator = args.lastIndexOf("--", args.indexOf(dependencyChange));
+    if (
+      flags.length !== 1 ||
+      dependencyChange === "--changed=" ||
+      (separator !== -1 &&
+        parseTestProjectsArgs(args.slice(0, separator), cwd).targetArgs.length > 0) ||
+      collectVitestFileFilters(["run", ...remainingArgs]).length > 0 ||
+      targetArgs.some((target) => !ownedTargets.has(toRepoRelativeTarget(target, cwd)))
+    ) {
+      throw new Error(
+        "Use one --changed base with literal dependency test paths and no additional file filters",
+      );
+    }
+    const plan: ChangedTestTargetPlan | null = options.changedTargetArgs
+      ? { mode: "targets", targets: options.changedTargetArgs }
+      : resolveChangedTestTargetPlanForArgs(args, cwd, listChangedPaths, options);
+    if (!plan || plan.mode === "broad" || plan.skippedBroadFallbackPaths?.length) {
+      throw new Error(
+        "Cannot narrow broad changes to dependency tests. Run the explicit paths without --changed",
+      );
+    }
+    const affected = new Set(plan.targets.map(dependencyNodeTarget));
+    changedTargetArgs = targetArgs.filter((target) =>
+      affected.has(toRepoRelativeTarget(target, cwd)),
+    );
+  }
+  const requestedTargetArgs = changedTargetArgs ?? targetArgs;
   if (
     watchMode &&
     requestedTargetArgs.some((target) => {
@@ -5571,7 +5646,9 @@ export function buildVitestRunPlans(
     watchMode,
   );
   const activeForwardedArgs =
-    changedTargetArgs !== null ? stripChangedArgs(forwardedArgs) : forwardedArgs;
+    changedTargetArgs !== null
+      ? stripChangedArgs(targetArgs.length ? remainingArgs : forwardedArgs)
+      : forwardedArgs;
   if (changedTargetArgs !== null && activeTargetArgs.length === 0) {
     return [];
   }

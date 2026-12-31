@@ -5,6 +5,8 @@ import type {
 import { createWorkerOperationRegistry } from "./worker-operation-registry.js";
 
 const loaders = {
+  managedTasks: () =>
+    import("../tasks/managed-task-flow.worker.js").then((m) => m.managedTaskWriteOperations),
   durableProcess: () =>
     import("../agents/bash-durable-process-store.js").then((m) => m.durableProcessOperations),
   sandboxPersistentExec: () =>

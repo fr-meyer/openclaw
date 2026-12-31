@@ -57,7 +57,10 @@ import {
   readPluginStateMigrationReadiness,
   readPluginStateMigrationReadinessAsync,
 } from "./plugin-state-migration-readiness.js";
-import { projectPluginContributions } from "./registry-contributions.js";
+import {
+  projectPluginContributions,
+  rollbackPluginConstruction,
+} from "./registry-contributions.js";
 import { createEmptyPluginRegistry } from "./registry-empty.js";
 import type { PluginRegistryInspectionResources } from "./registry-inspection-resources.js";
 import {
@@ -694,13 +697,23 @@ export function* loadOpenClawPluginsSteps(
     // Published generations retain their callbacks until retirement joins admitted users.
     // Construction rollback owns only new records, never retained predecessor instances.
     if (registryBuilder && !isPluginRegistryActivated(registryBuilder.registry)) {
+      const failures: unknown[] = [error];
       for (const plugin of registryBuilder.registry.plugins.toReversed()) {
         if (
           !options.previousRegistry?.plugins.includes(plugin) &&
           !options.borrowRegistry?.plugins.includes(plugin)
         ) {
-          registryBuilder.rollbackPluginGlobalSideEffects(plugin.id, plugin);
+          try {
+            rollbackPluginConstruction(registryBuilder, plugin);
+          } catch (cleanupError) {
+            failures.push(cleanupError);
+          }
         }
+      }
+      if (failures.length > 1) {
+        throw new AggregateError(failures, "Plugin construction and rollback failed", {
+          cause: error,
+        });
       }
     }
     throw error;

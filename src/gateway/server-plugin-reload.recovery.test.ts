@@ -2,8 +2,13 @@ import "./server-startup-module-mocks.test-support.js";
 import assert from "node:assert/strict";
 import path from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { awaitGateBeforeSettlement, withinTest } from "../../test/helpers/promise.js";
 import { createTranscriptsTool } from "../agents/tools/transcripts-tool.js";
 import { clearRuntimeConfigSnapshot } from "../config/io.js";
+import { resolveSessionStorePathCore } from "../config/sessions/paths.js";
+import { loadSessionEntry, replaceSessionEntry } from "../config/sessions/session-accessor.js";
+import { readSessionEntrySummariesInWorker } from "../config/sessions/session-entry-read-runtime.js";
+import * as sessionTargets from "../config/sessions/targets-runtime.js";
 import type { OpenClawConfig } from "../config/types.openclaw.js";
 import { CronService } from "../cron/service.js";
 import type { PluginHookGatewayContext } from "../plugins/hook-gateway.types.js";
@@ -52,6 +57,7 @@ import {
   verifyDecisionEarlyReloadRecovery,
 } from "./server-plugin-reload.decisions.test-support.js";
 import {
+  heldWork,
   pluginInstance,
   rejectWith,
   observeSettlement,
@@ -352,6 +358,86 @@ it.each(["services", "channel"] as const)(
 it("disables and re-enables a plugin after its service cleanup fails", () =>
   verifyServiceCleanupRecovery(createRecoveryFixture));
 
+async function seedSharedSession(config: OpenClawConfig) {
+  const target = {
+    agentId: "main",
+    storePath: resolveSessionStorePathCore(undefined, { agentId: "main" }),
+  };
+  const scope = { ...target, sessionKey: "agent:main:transcript-reload" };
+  const siblingState = { sibling: { capture: "retained" } };
+  const pluginExtensions = { first: { capture: "current" }, ...siblingState };
+  await replaceSessionEntry(scope, {
+    sessionId: "transcript-reload",
+    updatedAt: Date.now(),
+    pluginExtensions,
+  });
+  expect(await sessionTargets.resolveAllAgentSessionStoreTargetsAsync(config)).toContainEqual(
+    target,
+  );
+  expect(loadSessionEntry(scope)?.pluginExtensions).toEqual(pluginExtensions);
+  // Verify the cleanup worker can see this exact session before testing removal.
+  const candidates = await readSessionEntrySummariesInWorker({
+    ...target,
+    cleanup: { mode: "plugin-owned-state", pluginId: "first", slotKeys: [] },
+  });
+  expect(candidates.map(({ sessionKey }) => sessionKey)).toContain(scope.sessionKey);
+  return { scope, siblingState, pluginExtensions };
+}
+
+it("fences re-enable until delayed session cleanup physically settles", async ({ signal }) => {
+  const stateDir = makeTrackedTempDir("gateway-session-retirement-", tempDirs);
+  await withEnvAsync({ OPENCLAW_STATE_DIR: stateDir }, async () => {
+    const candidateStart = vi.fn();
+    const fixture = await createRecoveryFixture({ abortOnCandidateStart: false, candidateStart });
+    const enabled = fixture.getConfig();
+    const old = fixture.instance();
+    const { scope, siblingState, pluginExtensions } = await seedSharedSession(enabled);
+    const gate = heldWork();
+    const discover = sessionTargets.resolveAllAgentSessionStoreTargetsAsync;
+    using discovery = vi
+      .spyOn(sessionTargets, "resolveAllAgentSessionStoreTargetsAsync")
+      .mockImplementationOnce(async (...args) => {
+        await gate.run();
+        return discover(...args);
+      });
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+    const disabling = fixture.reload({
+      ...enabled,
+      plugins: { ...enabled.plugins, entries: { first: { enabled: false } } },
+    });
+    try {
+      await withinTest(
+        awaitGateBeforeSettlement(gate.entered, disabling, "Disable skipped store discovery"),
+        signal,
+      );
+      await vi.advanceTimersByTimeAsync(5_000);
+      vi.useRealTimers();
+      const receipt = await withinTest(disabling, signal);
+      expect(receipt.runtime.warnings).toContainEqual(expect.stringContaining("forced retirement"));
+      const disabled = fixture.registryOwner.registry;
+      expect(disabled.plugins.map(({ id }) => id)).toEqual(["sibling"]);
+      await expect(withinTest(fixture.reload(enabled), signal)).rejects.toMatchObject({
+        details: { phase: "drain", committed: false, pluginIds: ["first"] },
+      });
+      expect(fixture.registryOwner.registry).toBe(disabled);
+      expect(candidateStart).not.toHaveBeenCalled();
+      expect(() => old.run(() => "stale")).toThrow("reloaded or disabled");
+      expect(loadSessionEntry(scope)?.pluginExtensions).toEqual(pluginExtensions);
+    } finally {
+      vi.useRealTimers();
+      gate.release();
+      await Promise.allSettled([disabling]);
+    }
+    await withinTest(old.dispose(undefined, { waitForSettlement: true }), signal);
+    expect(discovery).toHaveBeenCalledOnce();
+    expect(loadSessionEntry(scope)?.pluginExtensions).toEqual(siblingState);
+    expect(candidateStart).not.toHaveBeenCalled();
+    await withinTest(fixture.reload(enabled), signal);
+    expect(candidateStart).toHaveBeenCalledOnce();
+    expectSiblingRetained(fixture);
+  });
+});
+
 it("preserves pending old service cleanup when candidate startup fails", () =>
   verifyPendingServiceCleanupRollback(createRecoveryFixture));
 
@@ -420,9 +506,9 @@ it.each(["prepare", "committed"] as const)(
 it("keeps another agent's decision request live across a default selection change", () =>
   verifyDecisionSelectionIsolation(createRecoveryFixture));
 
-it.each(["held-close", "failed-close"] as const)(
+it.for(["held-close", "failed-close"] as const)(
   "drains retained memory before Gateway provider replacement (%s)",
-  (mode) => verifyGatewayMemoryReplacement(createRecoveryFixture, mode),
+  (mode, { signal }) => verifyGatewayMemoryReplacement(createRecoveryFixture, mode, signal),
 );
 
 it.for(["pending", "initialized", "separate-registry", "rollback"] as const)(
@@ -900,6 +986,8 @@ it.for([
         expect(await readUtteranceTexts(currentCapture)).toEqual(["current capture"]);
         expect(await readUtteranceTexts(siblingCapture)).toEqual(["retained sibling"]);
         if (outcome === "commit") {
+          // Verify disable cleans persistent state on the same store as the retained sibling.
+          const { scope, siblingState } = await seedSharedSession(acceptedConfig);
           await fixture.reload({
             ...acceptedConfig,
             plugins: { ...config.plugins, entries: { first: { enabled: false } } },
@@ -914,6 +1002,7 @@ it.for([
           const enabled = providers.first[2]!;
           await enabled.waitForActiveCapture(1, signal);
           expect(enabled.watches[0]?.source.channelId).toBe("replacement-room");
+          expect(loadSessionEntry(scope)?.pluginExtensions).toEqual(siblingState);
           expect(sibling.watches).toHaveLength(1);
           expect(activeSessions.get(siblingCapture.session.sessionId)).toBe(siblingOwner);
         }

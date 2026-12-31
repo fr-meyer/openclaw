@@ -285,7 +285,14 @@ async function maybeWriteGatewayStartupFailureBundle(
   gatewayLog.warn(result.message);
 }
 
-async function runGatewayCommandOnce(opts: GatewayRunOpts, hooks: GatewayRunRuntimeHooks = {}) {
+type PublisherOwner =
+  import("../../gateway/managed-task-publisher-lifecycle.js").ManagedTaskPublisherOwner;
+
+async function runGatewayCommandOnce(
+  opts: GatewayRunOpts,
+  hooks: GatewayRunRuntimeHooks,
+  managedTaskPublisher?: PublisherOwner,
+) {
   // Reparenting can hide the running service from the ancestor walk.
   // Preserve its inherited PID before config env rebuilding overwrites it.
   const inheritedGatewayServicePid = parseStrictPositiveInteger(
@@ -296,6 +303,16 @@ async function runGatewayCommandOnce(opts: GatewayRunOpts, hooks: GatewayRunRunt
   clearGatewayRunConfigEnvironment();
   const isDevProfile = normalizeOptionalLowercaseString(process.env.OPENCLAW_PROFILE) === "dev";
   const devMode = Boolean(opts.dev) || isDevProfile;
+  if (
+    managedTaskPublisher !== undefined &&
+    (typeof managedTaskPublisher !== "function" ||
+      opts.updateCanary ||
+      opts.allowUnconfigured ||
+      devMode ||
+      opts.reset)
+  ) {
+    throw new Error("Managed publisher requires a configured, non-canary Gateway");
+  }
   // Gateways inherit the launching shell, so suppress ambient channel credentials unless the
   // operator explicitly allows them for this run.
   const ambientEnvTriggers = opts.ambientChannels || opts.devAmbientChannels ? "allow" : "suppress";
@@ -797,6 +814,8 @@ async function runGatewayCommandOnce(opts: GatewayRunOpts, hooks: GatewayRunRunt
             auth: authOverride,
             tailscale: tailscaleMode ? { mode: tailscaleMode } : undefined,
             ...startupOptions,
+            // The in-process owner is never taken from command options or startup data.
+            managedTaskPublisher,
             ...(requestHotReloadRecovery ? { hotReloadRecovery: requestHotReloadRecovery } : {}),
             startupConfigSnapshotRead: startupConfigSnapshotReadForThisStart,
             pruneRecoveryImages,
@@ -852,9 +871,13 @@ async function runGatewayCommandOnce(opts: GatewayRunOpts, hooks: GatewayRunRunt
 }
 
 /** Run foreground Gateway startup with one consent-gated invalid-config repair attempt. */
-export async function runGatewayCommand(opts: GatewayRunOpts, hooks: GatewayRunRuntimeHooks = {}) {
+export async function runGatewayCommand(
+  opts: GatewayRunOpts,
+  hooks: GatewayRunRuntimeHooks = {},
+  managedTaskPublisher?: PublisherOwner,
+) {
   try {
-    await runGatewayCommandOnce(opts, hooks);
+    await runGatewayCommandOnce(opts, hooks, managedTaskPublisher);
   } catch (error) {
     if (error instanceof ExitError) {
       throw error;
@@ -870,7 +893,7 @@ export async function runGatewayCommand(opts: GatewayRunOpts, hooks: GatewayRunR
     const { offerInvalidConfigRecovery } = await import("../invalid-config-recovery.js");
     const recovery = await offerInvalidConfigRecovery({
       runtime: defaultRuntime,
-      retry: async () => await runGatewayCommandOnce(opts, hooks),
+      retry: async () => await runGatewayCommandOnce(opts, hooks, managedTaskPublisher),
     });
     if (recovery) {
       return;

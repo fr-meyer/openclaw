@@ -3,6 +3,7 @@ import type { SubagentRegistryWrite } from "./subagent-registry.store.types.js";
 import type { SubagentRunRecord } from "./subagent-registry.types.js";
 
 export type SubagentRunMutation<T> = {
+  managedFlow?: SubagentRegistryWrite["managedFlow"];
   value: T;
   postimages?: ReadonlyMap<string, SubagentRunRecord | null>;
   rekeys?: ReadonlyMap<string, string>;

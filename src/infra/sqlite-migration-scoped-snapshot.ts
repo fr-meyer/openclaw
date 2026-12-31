@@ -256,7 +256,7 @@ export function scopedMigrationTablesMatchFullBackup(
   return true;
 }
 
-function copyRows(
+export function copySqliteRowsPreservingText(
   source: DatabaseSync,
   query: string,
   columns: string[],
@@ -393,7 +393,7 @@ function restoreRows(
 ): void {
   const columns = [...(table.rowid ? [table.rowid] : []), ...table.columns];
   const saved = storedColumns(table);
-  copyRows(
+  copySqliteRowsPreservingText(
     archive,
     `SELECT ${saved.map(quote).join(", ")} FROM ${quote(`data_${index}`)}`,
     saved,

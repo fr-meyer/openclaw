@@ -41,6 +41,8 @@ import {
   capturePluginLifecycleAuthority,
   getPluginRecordRegistry,
   isPluginRecordActive,
+  isPluginRecordBorrowed,
+  isPluginRegistryActivated,
 } from "./registry-lifecycle.js";
 import { createPluginRegistrars, type PluginRegistrars } from "./registry-registrars.js";
 import { createPluginRuntimeResolver } from "./registry-runtime.js";
@@ -234,6 +236,15 @@ export function createPluginRegistry(registryOptions: PluginRegistryParams) {
       capturePluginLifecycleAuthority(getPluginRecordRegistry(registry, record), record, {
         registration: true,
       })?.() === true;
+    const taskOwner = registryParams.hostServices?.managedTasks;
+    const continuation =
+      taskOwner && registrationMode === "full" && registryParams.activateGlobalSideEffects !== false
+        ? registryParams.hostServices?.managedContinuations?.bind(record, taskOwner, () => {
+            if (!shouldCommitWorkflowSideEffect() || !isPluginRecordActive(registry, record)) {
+              throw new Error("Managed continuation owner retired");
+            }
+          })
+        : undefined;
     // Run-local scratch state bridges admitted hooks and services without
     // granting a scoped registration process-global workflow side effects.
     const shouldAccessRunContext = () =>
@@ -506,6 +517,10 @@ export function createPluginRegistry(registryOptions: PluginRegistryParams) {
                   return undefined;
                 }
                 await Promise.resolve();
+                const receipt = continuation && (await continuation.schedule(schedule));
+                if (receipt) {
+                  return receipt;
+                }
                 return schedulePluginSessionTurn({
                   pluginId: record.id,
                   pluginName: record.name,
@@ -523,6 +538,10 @@ export function createPluginRegistry(registryOptions: PluginRegistryParams) {
                 await Promise.resolve();
                 if (!shouldCommitWorkflowSideEffect()) {
                   return { removed: 0, failed: 0 };
+                }
+                const cleared = continuation && (await continuation.clear(request));
+                if (cleared) {
+                  return cleared;
                 }
                 return unschedulePluginSessionTurnsByTag({
                   pluginId: record.id,
@@ -568,15 +587,12 @@ export function createPluginRegistry(registryOptions: PluginRegistryParams) {
     return instrumentPluginInstanceApi(api, instance);
   };
 
-  const rollbackPluginGlobalSideEffects = (pluginId: string, record: RegistryPluginRecord) => {
-    runtimeResolver.revokePluginRuntimeRecord(pluginId, record);
-    projectPluginContributions(state.registry, record);
-    const recordSnapshot = registrationRecordSnapshots.get(record);
-    if (recordSnapshot) {
-      Object.keys(record).forEach((key) => Reflect.deleteProperty(record, key));
-      Object.assign(record, recordSnapshot);
-      registrationRecordSnapshots.delete(record);
-    }
+  const rollbackFailure = (error: unknown, cleanupError: unknown) =>
+    new AggregateError([error, cleanupError], "Plugin rollback and retirement failed", {
+      cause: error,
+    });
+
+  const retireFailedRegistration = (pluginId: string, record: RegistryPluginRecord) => {
     // Failed evaluation can own resources before the record is published.
     const instance = getPluginInstance(record);
     const inspection = getPluginRegistryInspectionResources(state.registry);
@@ -597,6 +613,41 @@ export function createPluginRegistry(registryOptions: PluginRegistryParams) {
         });
       });
     }
+  };
+
+  const rollbackPluginGlobalSideEffects = (pluginId: string, record: RegistryPluginRecord) => {
+    try {
+      runtimeResolver.revokePluginRuntimeRecord(pluginId, record);
+      projectPluginContributions(state.registry, record);
+      const recordSnapshot = registrationRecordSnapshots.get(record);
+      if (recordSnapshot) {
+        Object.keys(record).forEach((key) => Reflect.deleteProperty(record, key));
+        Object.assign(record, recordSnapshot);
+        registrationRecordSnapshots.delete(record);
+      }
+    } catch (error) {
+      // A route observer or immutable contribution can interrupt projection before the
+      // unpublished instance reaches the cache. Keep the inspection's existing disposal order.
+      const instance = getPluginInstance(record);
+      if (
+        instance?.owner?.record === record &&
+        instance.owner.registry === registry &&
+        record.id === pluginId &&
+        !isPluginRegistryActivated(registry) &&
+        !isPluginRecordBorrowed(registry, record) &&
+        !registry.plugins.some(
+          (other) => other !== record && other.id === pluginId && other.status === "loaded",
+        )
+      ) {
+        try {
+          retireFailedRegistration(pluginId, record);
+        } catch (cleanupError) {
+          throw rollbackFailure(error, cleanupError);
+        }
+      }
+      throw error;
+    }
+    retireFailedRegistration(pluginId, record);
   };
 
   return {

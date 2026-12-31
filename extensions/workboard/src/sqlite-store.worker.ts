@@ -58,9 +58,13 @@ export function createSqliteWorkerBackend(
     "attachments.entries": kernel.attachments.entries.bind(kernel.attachments),
   };
   function execute<K extends keyof WorkboardSqliteOperations>(
-    command: SqliteWorkerCommand<Pick<WorkboardSqliteOperations, K>>,
+    command: SqliteWorkerCommand<Pick<WorkboardSqliteWorkerOperations, K>>,
   ): WorkboardSqliteOperations[K]["output"] {
-    return operations[command.type](...command.input.args);
+    const wire:
+      | { guarded: WorkboardSqliteOperations[K]["input"] }
+      | { args: WorkboardSqliteOperations[K]["input"]["args"] } = command.input;
+    const args = "guarded" in wire ? wire.guarded.args : wire.args;
+    return operations[command.type](...args);
   }
   return {
     execute(command) {
@@ -82,21 +86,22 @@ export function createSqliteWorkerBackend(
           "attachments.lookup",
           "attachments.entries",
         ].includes(command.type);
-        const value = !readOnly
-          ? runEngineWorkerWrite(
-              input,
-              () => execute(command),
-              (operation) => {
-                requestSqliteWorkerOperationAdmission({ stage: "transaction", facts: undefined });
-                return kernel.withWriteTransaction(operation, {
-                  withCommit(commit) {
-                    requestSqliteWorkerOperationAdmission({ stage: "commit", facts: undefined });
-                    commit();
-                  },
-                });
-              },
-            )
-          : execute(command);
+        const guarded = "guarded" in command.input;
+        const operation = () => execute(command);
+        const transact = (write: typeof operation) => {
+          requestSqliteWorkerOperationAdmission({ stage: "transaction", facts: undefined });
+          return kernel.withWriteTransaction(write, {
+            withCommit(commit) {
+              requestSqliteWorkerOperationAdmission({ stage: "commit", facts: undefined });
+              commit();
+            },
+          });
+        };
+        const value = readOnly
+          ? operation()
+          : guarded
+            ? transact(operation)
+            : runEngineWorkerWrite(input, operation, transact);
         return { ok: true, value };
       } catch (error) {
         return { ok: false, failure: encodeWorkboardSqliteFailure(error) };

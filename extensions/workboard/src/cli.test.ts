@@ -6,6 +6,7 @@ import { createWorkboardSqliteTestStore } from "./test/sqlite-store.js";
 
 const gatewayRuntime = vi.hoisted(() => ({
   callGatewayFromCli: vi.fn(),
+  ownerRoute: vi.fn(),
   isImplicitLocalGatewayTargetFromCli: vi.fn(async () => false),
 }));
 
@@ -16,11 +17,8 @@ vi.mock(import("openclaw/plugin-sdk/gateway-runtime"), async (importOriginal) =>
 
 vi.mock("openclaw/plugin-sdk/cli-state-owner", async (importOriginal) => ({
   ...(await importOriginal<typeof import("openclaw/plugin-sdk/cli-state-owner")>()),
-  runWithLocalStateOwner: ({
-    runLocal,
-  }: {
-    runLocal: (scope: { assertCurrent(): void }) => unknown;
-  }) => runLocal({ assertCurrent() {} }),
+  runWithLocalStateOwner: (request: { runLocal: (scope: { assertCurrent(): void }) => unknown }) =>
+    gatewayRuntime.ownerRoute(request) ?? request.runLocal({ assertCurrent() {} }),
 }));
 
 async function captureStdout(run: () => Promise<unknown>): Promise<string> {
@@ -44,6 +42,7 @@ describe("registerWorkboardCli", () => {
     program = new Command().exitOverride().configureOutput({ writeErr() {}, writeOut() {} });
     registerWorkboardCli({ program, withStore: async (action) => action(store) });
     gatewayRuntime.callGatewayFromCli.mockReset();
+    gatewayRuntime.ownerRoute.mockReset();
     gatewayRuntime.isImplicitLocalGatewayTargetFromCli.mockReset().mockResolvedValue(false);
     delete process.env.OPENCLAW_GATEWAY_URL;
   });
@@ -77,6 +76,112 @@ describe("registerWorkboardCli", () => {
       ["default", undefined, nextCursor],
     ]);
     expect(JSON.parse(output)).toEqual({ cards: [expect.objectContaining({ id: match.id })] });
+  });
+
+  function createProgram(target: WorkboardStore) {
+    const command = new Command().exitOverride().configureOutput({ writeErr() {}, writeOut() {} });
+    registerWorkboardCli({ program: command, withStore: async (action) => action(target) });
+    return command;
+  }
+
+  it("routes an implicit exact request through the owner-bound Gateway", async () => {
+    gatewayRuntime.isImplicitLocalGatewayTargetFromCli.mockResolvedValue(true);
+    gatewayRuntime.ownerRoute.mockResolvedValueOnce({ started: [], startFailures: [] });
+    const intentRunId = `wb-${"b".repeat(40)}`;
+    await captureCli("dispatch", "--card", "target", "--intent-run-id", intentRunId);
+    expect(gatewayRuntime.ownerRoute).toHaveBeenCalledWith(
+      expect.objectContaining({
+        method: "workboard.cards.dispatchExact.owner",
+        params: expect.objectContaining({ cardId: "target", intentRunId }),
+        scopes: ["operator.write", "operator.read"],
+      }),
+    );
+    expect(gatewayRuntime.callGatewayFromCli).not.toHaveBeenCalled();
+  });
+
+  it("refuses exact dispatch when the local Gateway is offline", async () => {
+    gatewayRuntime.isImplicitLocalGatewayTargetFromCli.mockResolvedValue(true);
+    using dispatch = vi.spyOn(store, "dispatch");
+    await expect(parse("dispatch", "--card", "target")).rejects.toThrow(
+      "Exact dispatch requires a running Gateway",
+    );
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(gatewayRuntime.callGatewayFromCli).not.toHaveBeenCalled();
+  });
+
+  it("forwards an exact card and optional intent through the scoped Gateway method", async () => {
+    const intentRunId = `wb-${"a".repeat(40)}`;
+    gatewayRuntime.callGatewayFromCli.mockResolvedValue({ started: [], startFailures: [] });
+    for (const intent of [undefined, intentRunId]) {
+      const command = createProgram(store);
+      await captureStdout(async () => {
+        await command.parseAsync(
+          [
+            "workboard",
+            "dispatch",
+            "--board",
+            "ops",
+            "--card",
+            "card-exact-1",
+            ...(intent ? ["--intent-run-id", intent, "--max-starts", "1"] : []),
+          ],
+          { from: "user" },
+        );
+      });
+      expect(gatewayRuntime.callGatewayFromCli).toHaveBeenLastCalledWith(
+        "workboard.cards.dispatchExact",
+        expect.anything(),
+        {
+          boardId: "ops",
+          cardId: "card-exact-1",
+          ...(intent ? { intentRunId: intent, maxStarts: 1 } : {}),
+        },
+        { mode: "cli", scopes: ["operator.write", "operator.read"] },
+      );
+    }
+  });
+
+  it("rejects invalid exact-card options before contacting the Gateway", async () => {
+    const cases: Array<[string[], string]> = [
+      [["--card", "   "], "--card must be a non-empty string."],
+      [["--intent-run-id", `wb-${"a".repeat(40)}`], "--intent-run-id requires --card."],
+      ...["bad", `wb-${"A".repeat(40)}`, `wb-${"a".repeat(39)}`, `wb-${"a".repeat(40)}\n`].map(
+        (intent): [string[], string] => [
+          ["--card", "card-exact-1", "--intent-run-id", intent],
+          "--intent-run-id must be a wb-<40 lowercase hex> dispatch intent id.",
+        ],
+      ),
+      [
+        ["--card", "card-exact-1", "--max-starts", "2"],
+        "--max-starts must be 1 when --card is provided.",
+      ],
+    ];
+    for (const [args, message] of cases) {
+      await expect(
+        createProgram(store).parseAsync(["workboard", "dispatch", ...args], { from: "user" }),
+      ).rejects.toThrow(message);
+    }
+    expect(gatewayRuntime.callGatewayFromCli).not.toHaveBeenCalled();
+  });
+
+  it("never falls back to local data-only dispatch for an exact card", async () => {
+    const card = await store.create({ title: "Exact Gateway target", status: "ready" });
+    using dispatch = vi.spyOn(store, "dispatch");
+    for (const message of [
+      "connect ECONNREFUSED 127.0.0.1:18789",
+      "unknown method: workboard.cards.dispatch",
+      "unknown method: workboard.cards.dispatchWithOptions",
+      "unknown method: workboard.cards.dispatchExact",
+    ]) {
+      gatewayRuntime.callGatewayFromCli.mockRejectedValueOnce(new Error(message));
+      await expect(
+        createProgram(store).parseAsync(["workboard", "dispatch", "--card", card.id], {
+          from: "user",
+        }),
+      ).rejects.toThrow(message);
+      await expect(store.get(card.id)).resolves.toEqual(card);
+    }
+    expect(dispatch).not.toHaveBeenCalled();
   });
 
   it("requests minimum scopes unless full-host access is explicit", async () => {

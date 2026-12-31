@@ -35,6 +35,8 @@ export type CreateVerifiedSqliteSnapshotOptions = {
   requireNonEmptySource?: boolean;
   /** Skip compaction/ID rewriting; transforms may still change IDs and free-page data remains. */
   preserveRowIds?: boolean;
+  /** Use the maintenance page budget on disposable full-check readers only. */
+  maintenanceReadCache?: boolean;
   /** Migration checkpoints may check only the declared rewrite scope; backups default to full. */
   integrity?: SqliteIntegrityCheckOptions;
   transform?: (database: DatabaseSync) => void | Promise<void>;

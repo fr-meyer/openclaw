@@ -2,6 +2,7 @@ import type {
   WorkboardAttachment,
   WorkboardBoardMetadata,
   WorkboardCard,
+  WorkboardClaim,
   WorkboardDiagnostic,
   WorkboardExecution,
   WorkboardExecutionStatus,
@@ -10,8 +11,17 @@ import type {
   WorkboardStaleState,
   WorkboardStatus,
 } from "@openclaw/workboard-contract";
+import { isFutureDateTimestampMs } from "openclaw/plugin-sdk/number-runtime";
 import { createSubsystemLogger } from "openclaw/plugin-sdk/runtime-env";
-import { asNonArrayRecord } from "openclaw/plugin-sdk/string-coerce-runtime";
+import { asNonArrayRecord, asPositiveSafeInteger } from "openclaw/plugin-sdk/string-coerce-runtime";
+import { assertDispatchIntentAvailable, intentProvisionalRunId } from "./dispatch-intent.js";
+import {
+  claimConflictsWithLaunch,
+  claimMatchesLaunch,
+  isExactDispatchLaunch,
+  pendingDispatchIsCurrent,
+  workboardCardMatchesLifecycleLink,
+} from "./session-link.js";
 import { createWorkboardSqliteStores } from "./sqlite-store.js";
 import {
   buildWorkerContext,
@@ -66,20 +76,67 @@ type WorkboardExecutionAssociationPatch = WorkboardOwnedCardPatch & {
 };
 type WorkboardPreparedLaunch = Extract<WorkboardLaunchState, { phase: "prepared" }>;
 
+type WorkboardPreparedLaunchExpectation = Pick<
+  WorkboardMutationScope,
+  "expectedBoardId" | "expectedClaimRevision"
+> & { expectedLaunch: WorkboardPreparedLaunch };
+
 function preparedLaunchMatchesCard(
   card: WorkboardCard,
-  expected: WorkboardPreparedLaunch,
+  admission: WorkboardPreparedLaunchExpectation,
 ): boolean {
+  const expected = admission.expectedLaunch;
+  // A worker response may arrive after the selected card has moved or been edited.
+  if (
+    (Object.hasOwn(admission, "expectedBoardId") ||
+      Object.hasOwn(admission, "expectedClaimRevision")) &&
+    (card.status !== "running" ||
+      card.metadata?.archivedAt ||
+      !admission.expectedBoardId ||
+      cardBoardId(card) !== admission.expectedBoardId ||
+      asPositiveSafeInteger(admission.expectedClaimRevision) === undefined ||
+      (expected.preparedRevision ?? card.updatedAt) !== admission.expectedClaimRevision ||
+      expected.claimGeneration === undefined ||
+      !isFutureDateTimestampMs(card.metadata?.claim?.expiresAt))
+  ) {
+    return false;
+  }
   const launch = card.metadata?.automation?.launch;
   return (
     launch?.phase === "prepared" &&
     launch.requestedSessionKey === expected.requestedSessionKey &&
     launch.provisionalRunId === expected.provisionalRunId &&
     launch.preparedAt === expected.preparedAt &&
+    launch.claimOwnerId === expected.claimOwnerId &&
+    launch.claimGeneration === expected.claimGeneration &&
+    launch.preparedBoardId === expected.preparedBoardId &&
+    launch.preparedRevision === expected.preparedRevision &&
+    pendingDispatchIsCurrent(card) &&
+    !claimConflictsWithLaunch(card.metadata?.claim, launch) &&
     card.sessionKey === expected.requestedSessionKey &&
     card.runId === expected.provisionalRunId &&
     card.execution?.sessionKey === expected.requestedSessionKey &&
     card.execution?.runId === expected.provisionalRunId
+  );
+}
+
+function associationMatchesAcceptedLaunch(
+  launch: Extract<WorkboardLaunchState, { phase: "accepted" }>,
+  association: WorkboardLifecycleAssociation,
+): boolean {
+  return (
+    launch.acceptedSessionKey === association.sessionKey &&
+    (!association.runId || launch.acceptedRunId === association.runId)
+  );
+}
+
+function associationMatchesCardLink(
+  card: WorkboardCard,
+  association: WorkboardLifecycleAssociation,
+): boolean {
+  return (
+    cardSessionKey(card) === association.expectedSessionKey &&
+    cardRunId(card) === association.expectedRunId
   );
 }
 
@@ -90,7 +147,7 @@ function acceptedLaunchForAssociation(
   const launch = card.metadata?.automation?.launch;
   if (launch?.phase === "prepared") {
     if (
-      !preparedLaunchMatchesCard(card, launch) ||
+      !preparedLaunchMatchesCard(card, { expectedLaunch: launch }) ||
       association.acceptedAt === undefined ||
       association.acceptedAt < launch.preparedAt
     ) {
@@ -104,11 +161,7 @@ function acceptedLaunchForAssociation(
       ...(association.runId ? { acceptedRunId: association.runId } : {}),
     };
   }
-  if (
-    launch?.phase !== "accepted" ||
-    (launch.acceptedSessionKey === association.sessionKey &&
-      (!association.runId || launch.acceptedRunId === association.runId))
-  ) {
+  if (launch?.phase !== "accepted" || associationMatchesAcceptedLaunch(launch, association)) {
     return undefined;
   }
   return {
@@ -122,10 +175,7 @@ function executionAssociationPatch(
   card: WorkboardCard,
   input: WorkboardExecutionAssociationPatchInput,
 ): WorkboardExecutionAssociationPatch | undefined {
-  if (
-    cardSessionKey(card) !== input.expectedSessionKey ||
-    cardRunId(card) !== input.expectedRunId
-  ) {
+  if (!associationMatchesCardLink(card, input)) {
     return undefined;
   }
   const attempts = [...(card.metadata?.attempts ?? [])];
@@ -156,6 +206,33 @@ function executionAssociationPatch(
   };
 }
 
+function hasExactTerminalClaimAssociation(
+  card: WorkboardCard,
+  claim: WorkboardClaim | undefined,
+  launch: WorkboardLaunchState | undefined,
+  input: {
+    targetStatus: WorkboardStatus | undefined;
+    executionStatus: WorkboardExecutionStatus | undefined;
+    association?: WorkboardLifecycleAssociation;
+  },
+): boolean {
+  const association = input.association;
+  const terminalStatusMatches =
+    (input.targetStatus === "review" && input.executionStatus === "review") ||
+    (input.targetStatus === "blocked" && input.executionStatus === "blocked");
+  return Boolean(
+    terminalStatusMatches &&
+    association?.runId &&
+    claim &&
+    launch?.phase === "accepted" &&
+    associationMatchesAcceptedLaunch(launch, association) &&
+    claimMatchesLaunch(claim, launch) &&
+    association.expectedSessionKey &&
+    association.expectedRunId &&
+    associationMatchesCardLink(card, association),
+  );
+}
+
 // Capability layers share persistence handles and the runtime's mutation ordering.
 export class WorkboardStore extends WorkboardNotificationStore {
   async prepareExecutionLaunch(
@@ -165,17 +242,44 @@ export class WorkboardStore extends WorkboardNotificationStore {
       now: number;
       scope: WorkboardMutationScope;
       assertOwnerCurrent?: () => void;
+      intentRunId?: string;
     },
   ): Promise<{ card: WorkboardCard; launch: WorkboardPreparedLaunch }> {
+    const intentKey =
+      input.intentRunId === undefined
+        ? undefined
+        : intentProvisionalRunId(id.trim(), input.intentRunId);
     return await this.enqueueMutation(async () => {
       const result = await this.updateLatestCard(id, (card) => {
         assertCanMutateClaimedCard(card, input.scope);
-        const provisionalRunId = `workboard:${card.id}:${card.updatedAt}`;
+        if (intentKey) {
+          const existing = card.metadata?.automation?.launch;
+          // Preserve same-claim store callers that ask for the same preparation twice.
+          // A dispatch always supplies a strict claim scope and cannot use this path.
+          if (
+            !Object.hasOwn(input.scope, "expectedClaimGeneration") &&
+            existing?.phase === "prepared" &&
+            existing.provisionalRunId === intentKey &&
+            existing.requestedSessionKey === input.requestedSessionKey &&
+            existing.claimGeneration !== undefined &&
+            preparedLaunchMatchesCard(card, { expectedLaunch: existing })
+          ) {
+            return undefined;
+          }
+          assertDispatchIntentAvailable(card, intentKey);
+        }
+        const provisionalRunId = intentKey ?? `workboard:${card.id}:${card.updatedAt}`;
+        const claim = card.metadata?.claim;
+        if (claim && asPositiveSafeInteger(claim.claimedAt) === undefined) {
+          throw new Error("Workboard launch requires a positive safe-integer claim generation.");
+        }
         const launch: WorkboardPreparedLaunch = {
           phase: "prepared",
           requestedSessionKey: input.requestedSessionKey,
           provisionalRunId,
           preparedAt: card.updatedAt,
+          ...(input.scope.expectedBoardId ? { preparedBoardId: input.scope.expectedBoardId } : {}),
+          ...(claim ? { claimOwnerId: claim.ownerId, claimGeneration: claim.claimedAt } : {}),
         };
         return {
           sessionKey: input.requestedSessionKey,
@@ -203,15 +307,15 @@ export class WorkboardStore extends WorkboardNotificationStore {
 
   async acceptExecutionLaunch(
     id: string,
-    input: WorkboardExecutionAssociationInput & {
-      expectedLaunch: WorkboardPreparedLaunch;
-      acceptedAt: number;
-    },
+    input: WorkboardExecutionAssociationInput &
+      WorkboardPreparedLaunchExpectation & {
+        acceptedAt: number;
+      },
   ): Promise<WorkboardCard | undefined> {
     return await this.enqueueMutation(async () => {
       const result = await this.updateLatestCard(id, (card) => {
         if (
-          !preparedLaunchMatchesCard(card, input.expectedLaunch) ||
+          !preparedLaunchMatchesCard(card, input) ||
           input.acceptedAt < input.expectedLaunch.preparedAt
         ) {
           return undefined;
@@ -231,14 +335,33 @@ export class WorkboardStore extends WorkboardNotificationStore {
 
   async failPreparedLaunch(
     id: string,
-    input: { expectedLaunch: WorkboardPreparedLaunch; reason: string; failedAt: number },
+    input: WorkboardPreparedLaunchExpectation & {
+      reason: string;
+      failedAt: number;
+      admissionUnknown?: boolean;
+      assertOwnerCurrent?: () => void;
+    },
   ): Promise<boolean> {
+    // A missing reply or an empty restart sweep cannot disprove admission. Keep
+    // the exact worker's lease and workspace until a bound end or normal expiry.
+    if (input.admissionUnknown && input.expectedLaunch.preparedBoardId) {
+      return false;
+    }
     const failedAt = Math.max(input.failedAt, input.expectedLaunch.preparedAt);
     const reason = capText(input.reason, 2000) ?? "Dispatcher could not start worker.";
     const launchReason = capText(reason, 800) ?? "Prepared launch failed.";
     return await this.enqueueMutation(async () => {
       const result = await this.updateLatestCard(id, (card) => {
-        if (!preparedLaunchMatchesCard(card, input.expectedLaunch)) {
+        if (!preparedLaunchMatchesCard(card, input)) {
+          return undefined;
+        }
+        if (card.metadata?.automation?.launch?.heartbeatRevision !== undefined) {
+          log.info(
+            "Worker heartbeat received before dispatch failure. Waiting for session reconciliation.",
+            {
+              cardId: card.id,
+            },
+          );
           return undefined;
         }
         const blocked = this.buildBlockedCardPatch(card, reason, failedAt, {
@@ -249,13 +372,17 @@ export class WorkboardStore extends WorkboardNotificationStore {
           ownedLaunch: {
             ...input.expectedLaunch,
             phase: "failed",
+            ...(!input.admissionUnknown &&
+            input.expectedLaunch.provisionalRunId.startsWith("workboard:intent:")
+              ? { intentDeclined: true as const }
+              : {}),
             failedAt,
             reason: launchReason,
           },
         };
       });
       return result.updated;
-    });
+    }, input.assertOwnerCurrent);
   }
 
   async syncLifecycle(
@@ -300,6 +427,24 @@ export class WorkboardStore extends WorkboardNotificationStore {
           });
           return undefined;
         }
+        // Recheck the current launch inside the mutation. A stale snapshot or a
+        // direct store call must not complete a newer run through the same session.
+        const requiresRun =
+          launch &&
+          isExactDispatchLaunch(launch) &&
+          (launch.phase === "prepared" ||
+            (input.targetStatus !== undefined && input.targetStatus !== "running") ||
+            (input.executionStatus !== undefined &&
+              input.executionStatus !== "running" &&
+              input.executionStatus !== "idle"));
+        if (
+          !pendingDispatchIsCurrent(card) ||
+          claimConflictsWithLaunch(card.metadata?.claim, launch) ||
+          ((requiresRun || (association?.runId && cardRunId(card))) &&
+            (!association || !workboardCardMatchesLifecycleLink(card, association)))
+        ) {
+          return undefined;
+        }
         const associationIsCurrent =
           !input.association ||
           ((input.sourceUpdatedAt === undefined ||
@@ -307,8 +452,7 @@ export class WorkboardStore extends WorkboardNotificationStore {
             (launch?.phase !== "prepared" ||
               (input.association.acceptedAt !== undefined &&
                 input.association.acceptedAt >= launch.preparedAt)) &&
-            cardSessionKey(card) === input.association.expectedSessionKey &&
-            cardRunId(card) === input.association.expectedRunId);
+            associationMatchesCardLink(card, input.association));
         if (!associationIsCurrent) {
           return undefined;
         }
@@ -392,6 +536,16 @@ export class WorkboardStore extends WorkboardNotificationStore {
         } else if (card.metadata?.stale) {
           metadata = { ...metadata, stale: null };
         }
+        if (
+          hasExactTerminalClaimAssociation(
+            card,
+            card.metadata?.claim,
+            acceptedLaunch ?? launch,
+            input,
+          )
+        ) {
+          metadata = { ...metadata, claim: undefined };
+        }
         if (metadata) {
           patch.metadata = metadata;
         }
@@ -431,24 +585,48 @@ export class WorkboardStore extends WorkboardNotificationStore {
   ): Promise<WorkboardDispatchResult> {
     const now = typeof input === "number" ? input : normalizeTimestamp(input.now, Date.now());
     const boardId = typeof input === "number" ? undefined : normalizeBoardId(input.boardId);
+    const rawCardId = typeof input === "number" ? undefined : input.cardId;
+    if (rawCardId !== undefined && (typeof rawCardId !== "string" || !rawCardId.trim())) {
+      throw new Error("cardId must be a non-empty string.");
+    }
+    const cardId = typeof rawCardId === "string" ? rawCardId.trim() : undefined;
+    if (cardId && typeof input !== "number" && input.boardId !== undefined && !boardId) {
+      throw new Error("boardId must be a non-empty string.");
+    }
     const assertOwnerCurrent = typeof input === "number" ? undefined : input.assertOwnerCurrent;
     return await this.enqueueMutation(async () => {
       if (boardId) {
         await this.assertCardsBoard(boardId);
+      }
+      const target = cardId ? await this.requireCard(cardId) : undefined;
+      if (target && target.id !== cardId) {
+        throw new Error("Workboard lookup returned a different card.");
+      }
+      if (typeof input !== "number" && input.intentRunId !== undefined) {
+        if (!target) {
+          throw new Error("intentRunId requires one exact card.");
+        }
+        assertDispatchIntentAvailable(target, intentProvisionalRunId(target.id, input.intentRunId));
       }
       const promoted: WorkboardCard[] = [];
       const reclaimed: WorkboardCard[] = [];
       const blocked: WorkboardCard[] = [];
       const orchestrated: WorkboardCard[] = [];
       const orchestratedByBoard = new Map<string, number>();
-      for (const card of await this.list({ boardId })) {
+      for (const card of target ? [target] : await this.list({ boardId })) {
+        if (boardId && cardBoardId(card) !== boardId) {
+          throw new Error(`card ${card.id} does not belong to board ${boardId}.`);
+        }
         // Archived cards remain readable and restorable, but must never re-enter automation.
         if (card.metadata?.archivedAt) {
           continue;
         }
         // Keep the batch FIFO, but accepted work on one card cannot admit the next.
         await this.withMutationAuthority(async () => {
-          let latest = await this.promoteDependencyReady(await this.requireCard(card.id), now);
+          let latest = await this.promoteDependencyReady(
+            target ?? (await this.requireCard(card.id)),
+            now,
+          );
           const wasPromoted = latest.status !== card.status;
           const claim = latest.metadata?.claim;
           const latestAttempt = latestRunningAttempt(latest);
@@ -504,7 +682,11 @@ export class WorkboardStore extends WorkboardNotificationStore {
             const cap = orchestrationBoard.orchestration?.autoDecomposePerDispatch ?? 3;
             const boardCount = orchestratedByBoard.get(latestBoardId) ?? 0;
             if (boardCount < cap) {
-              latest = await this.recordOrchestrationCandidate(latest, now);
+              latest = await this.recordOrchestrationCandidate(
+                latest,
+                now,
+                target ? latest.updatedAt : undefined,
+              );
               orchestrated.push(latest);
               orchestratedByBoard.set(latestBoardId, boardCount + 1);
             }

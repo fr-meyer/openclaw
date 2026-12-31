@@ -1,4 +1,5 @@
 import { sanitizeTerminalText } from "../../packages/terminal-core/src/safe-text.js";
+import { assertNoLegacyDoctorBackupReuse } from "../commands/doctor-backup-reuse-guard.js";
 import { resolveCliArgvInvocation } from "./argv-invocation.js";
 import { getCommandPositionalsWithRootOptions, getFlagValue, hasFlag } from "./argv.js";
 import { formatCliCommand } from "./command-format.js";
@@ -165,6 +166,9 @@ export async function prepareCliDatabaseEngine(argv: string[]): Promise<boolean>
     OWNED_DATABASE_SELECTION.has(`${invocation.primary} *`)
   ) {
     return false;
+  }
+  if (invocation.primary === "doctor") {
+    assertNoLegacyDoctorBackupReuse();
   }
   const { readConfigSnapshotBeforeEngineSelection } = await import("../config/io.factory.js");
   const readSnapshot = () =>

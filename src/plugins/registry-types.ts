@@ -453,6 +453,8 @@ export type PluginRegistryParams = {
   hostServices?: {
     /** May be a live accessor; plugin APIs must read it at call time. */
     cron?: import("../cron/service-contract.js").CronServiceContract;
+    managedTasks?: import("../tasks/managed-task-flow-service.js").ManagedTaskService;
+    managedContinuations?: import("../tasks/managed-task-continuations.js").ManagedContinuationService;
   };
   activateGlobalSideEffects?: boolean;
 };

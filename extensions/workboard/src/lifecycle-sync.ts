@@ -13,7 +13,10 @@ import {
   isWorkboardWorktreeCleanupCandidate,
   type WorkboardWorktreeCleanupRuntime,
 } from "./dispatcher-workspace.js";
+import { isWorkboardCardStarting } from "./dispatcher.js";
 import {
+  isExactDispatchLaunch,
+  pendingDispatchIsCurrent,
   workboardCardMatchesLifecycleLink,
   workboardCardSessionLookupKey,
 } from "./session-link.js";
@@ -53,6 +56,7 @@ type WorkboardLifecycleSession = {
   status?: "running" | "done" | "failed" | "killed" | "timeout";
   hasActiveRun?: boolean;
   abortedLastRun?: boolean;
+  lastRunId?: string;
 };
 
 type WorkboardLifecycleSessionSnapshot = {
@@ -314,6 +318,9 @@ function normalizeSession(value: unknown): WorkboardLifecycleSession | undefined
     ...(status ? { status } : {}),
     ...(typeof value.hasActiveRun === "boolean" ? { hasActiveRun: value.hasActiveRun } : {}),
     ...(value.abortedLastRun === true ? { abortedLastRun: true } : {}),
+    ...(typeof value.lastRunId === "string" && value.lastRunId.trim()
+      ? { lastRunId: value.lastRunId.trim() }
+      : {}),
   };
 }
 
@@ -533,6 +540,27 @@ export function createWorkboardLifecycleService(params: {
                     continue;
                   }
                   const launch = card.metadata?.automation?.launch;
+                  if (!pendingDispatchIsCurrent(card)) {
+                    ctx.logger.warn(
+                      `Workboard card ${card.id} changed or lost its claim during worker admission. Check the worker session before retrying.`,
+                    );
+                    continue;
+                  }
+                  // An active session can still expose the previous run's ID.
+                  // Leave an exact launch prepared until its reply or a bound terminal event.
+                  if (
+                    launch?.phase === "prepared" &&
+                    isExactDispatchLaunch(launch) &&
+                    session &&
+                    (session.hasActiveRun === true ||
+                      session.status === "running" ||
+                      !workboardCardMatchesLifecycleLink(card, {
+                        sessionKey: session.key,
+                        runId: session.lastRunId,
+                      }))
+                  ) {
+                    continue;
+                  }
                   const preparedAcceptanceAt =
                     launch?.phase === "prepared" &&
                     session &&
@@ -545,7 +573,12 @@ export function createWorkboardLifecycleService(params: {
                     launch?.phase === "prepared" &&
                     (preparedAcceptanceAt === undefined || preparedAcceptanceAt < launch.preparedAt)
                   ) {
+                    if (isWorkboardCardStarting(store, card.id)) {
+                      continue;
+                    }
                     await store.failPreparedLaunch(card.id, {
+                      // Absence after restart cannot exclude a lost acceptance.
+                      admissionUnknown: true,
                       expectedLaunch: launch,
                       reason:
                         "Gateway did not accept the prepared Workboard session before restart.",
@@ -557,6 +590,20 @@ export function createWorkboardLifecycleService(params: {
                     continue;
                   }
                   const observation = lifecycleFromSession(session, now);
+                  // An active session may still advertise the last completed run.
+                  const terminalRunId =
+                    observation.state === "succeeded" || observation.state === "failed"
+                      ? session.lastRunId
+                      : undefined;
+                  if (
+                    terminalRunId &&
+                    !workboardCardMatchesLifecycleLink(card, {
+                      sessionKey: session.key,
+                      runId: terminalRunId,
+                    })
+                  ) {
+                    continue;
+                  }
                   if (
                     await store.syncLifecycle(card.id, {
                       ...LIFECYCLE_TARGETS[observation.state],
@@ -569,6 +616,7 @@ export function createWorkboardLifecycleService(params: {
                           : {}),
                         ...(cardRunId(card) ? { expectedRunId: cardRunId(card) } : {}),
                         sessionKey: session.key,
+                        ...(terminalRunId ? { runId: terminalRunId } : {}),
                         ...(preparedAcceptanceAt === undefined
                           ? {}
                           : { acceptedAt: preparedAcceptanceAt }),

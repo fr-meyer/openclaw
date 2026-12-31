@@ -9,6 +9,7 @@ import { createSubsystemLogger } from "../../../logging/subsystem.js";
 import { recordSessionStateEventsInDatabase } from "../../../sessions/session-state-events.kernel.js";
 import type { OpenClawStateReadCommand } from "../../../state/openclaw-state-read.types.js";
 import type { WorkerWriteOperationContext } from "../../../state/worker-operation-registry.js";
+import { applyManagedFlowClaimInWorker } from "../../../tasks/managed-task-flow-kill-claim.worker.js";
 import { writeSubagentRunValuesInDatabase } from "./subagent-registry.store.kernel.js";
 import {
   loadSubagentMaintenanceRunsInDatabase,
@@ -84,6 +85,9 @@ export const subagentRegistryOperations = {
     try {
       context.write((writer) => {
         requestSqliteWorkerOperationAdmission({ stage: "transaction", facts: writeId });
+        if (input.managedFlow) {
+          applyManagedFlowClaimInWorker(writer, input);
+        }
         writeSubagentRunValuesInDatabase(writer, values, deleteRunIds, {
           reason: input.removalReason ?? "owner_released",
           terminalRows: input.terminalRows,

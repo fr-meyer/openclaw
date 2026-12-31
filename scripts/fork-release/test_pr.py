@@ -4,6 +4,7 @@ from pathlib import Path
 from historical_sources import historical_text, historical_pr_module
 import re
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -162,7 +163,7 @@ class PrTests(unittest.TestCase):
         self.assertEqual(checked["baseSha"], base)
         self.assertEqual(checked["nativeCI"], ".github/workflows/ci.yml")
         self.assertEqual(checked["securityReview"], "retained")
-        self.assertTrue(checked["pullfrogRequired"])
+        self.assertFalse(checked["pullfrogRequired"])
         self.assertFalse(checked["externalReviewInvoked"])
         self.assertEqual(checked["draftDispatchSuppression"],
                          "not_asserted_by_upstream_contract")
@@ -486,12 +487,307 @@ class PrTests(unittest.TestCase):
                                                                  "base": {"sha": "b" * 40}}],
                                               "repository": {"full_name": "fr-meyer/openclaw"}, "path": pr.WORKFLOW},
             f"{prefix}/pulls/1/reviews?per_page=100&page=1": [
-                {"id": 1, "user": {"login": "reviewer"}, "state": "APPROVED", "commit_id": "a" * 40}],
+                {"id": 1, "user": {"login": "reviewer", "type": "User"}, "state": "APPROVED", "commit_id": "a" * 40}],
             f"{prefix}/actions/runs/9/attempts/1/jobs?per_page=100&page=1": {"jobs": [
                 {"check_run_url": f"https://api.github.com/{prefix}/check-runs/10", "conclusion": "success"}]},
         }
         with self.assertRaisesRegex(pr.Refusal, "dependency cycle"):
             pr.assess_live(evidence, snapshots.__getitem__)
+
+
+class ForkMainReviewTests(unittest.TestCase):
+    def setUp(self):
+        repo = {"full_name": "fr-meyer/openclaw", "id": pr.REPOSITORY_ID}
+        head, base = "a" * 40, "b" * 40
+        self.current = {
+            "number": 7, "state": "open", "draft": False,
+            "body": pr.template("task", "fr-meyer", "main", "review contract", []),
+            "user": {"login": "fr-meyer"},
+            "head": {"sha": head, "ref": "task/review", "repo": dict(repo)},
+            "base": {"sha": base, "ref": "main", "repo": dict(repo)},
+        }
+        self.evidence = pr.intake(
+            {"repository": repo, "action": "opened", "pull_request": self.current},
+            {"runId": 9, "attempt": 1, "checkRunId": 11, "workflowSha": head},
+        )
+        self.reviews = [{"id": 21, "user": {"login": "reviewer", "type": "User"},
+                         "state": "APPROVED", "commit_id": head}]
+        self.run = {
+            "id": 9, "run_attempt": 1, "event": "pull_request", "conclusion": "success",
+            "status": "completed", "name": "CI", "workflow_id": 12, "path": pr.WORKFLOW,
+            "repository": repo, "head_repository": dict(repo),
+            "head_branch": "task/review", "head_sha": head,
+            "pull_requests": [{"number": 7, "head": copy.deepcopy(self.current["head"]),
+                               "base": copy.deepcopy(self.current["base"])}],
+        }
+        self.jobs = [
+            {"id": i, "name": name, "run_id": 9, "run_attempt": 1, "workflow_name": "CI",
+             "head_sha": head, "head_branch": "task/review", "status": "completed",
+             "check_run_url": f"https://api.github.com/repos/fr-meyer/openclaw/check-runs/{i}",
+             "conclusion": "success"}
+            for i, name in enumerate(("openclaw/ci-gate", "preflight", "security-fast"), 11)
+        ]
+        self.jobs[0]["steps"] = [
+            {"name": name, "conclusion": "success", "status": "completed"}
+            for name in ("Verify selected CI lanes", "Confirm validated workflow revision")
+        ]
+
+    def assess(self):
+        return pr.assess_current(self.evidence, self.current, self.reviews, self.run, self.jobs)
+
+    def owner_review(self, action="approve", review_id=33):
+        account = {"login": "fr-meyer", "id": 26621962, "type": "User"}
+        self.current["user"] = dict(account)
+        for side in ("head", "base"):
+            self.current[side]["repo"]["owner"] = dict(account)
+        return {"state": "COMMENTED", "id": review_id, "user": account,
+                "author_association": "OWNER", "commit_id": "a" * 40,
+                "submitted_at": "2026-01-01T00:00:00Z",
+                "pull_request_url": "https://api.github.com/repos/fr-meyer/openclaw/pulls/7",
+                "body": f"OpenClaw {action} #7 head={'a' * 40} base=main@{'b' * 40}"}
+
+    def test_explicit_owner_decision_accepts_exact_release_without_granting_merge(self):
+        self.reviews = [self.owner_review()]
+        self.current["body"] = pr.template("release", "fr-meyer", "main", "review contract", [])
+        self.current["head"]["ref"] = self.run["head_branch"] = "candidate/review"
+        self.run["pull_requests"][0]["head"]["ref"] = "candidate/review"
+        for job in self.jobs:
+            job["head_branch"] = "candidate/review"
+        self.evidence.update(kind="release", headRef="candidate/review")
+        with self.assertRaisesRegex(pr.Refusal, "inventory binding"):
+            self.assess()
+        self.evidence["inventorySha256"] = "c" * 64
+        result = self.assess()
+        self.assertEqual(result["approvalSource"], "sole_maintainer_review")
+        self.assertEqual(result["maintainerReviewId"], 33)
+        self.assertEqual(result["reviewState"], "approved_exact_head")
+        self.assertTrue(result["nativeCI"]["required"])
+        self.assertFalse(result["mergeAuthorized"])
+        self.assertFalse(result["finalMainIntegrationAccepted"])
+
+    def test_owner_signoff_on_dev_is_specific_to_target_and_fork(self):
+        self.reviews = [self.owner_review()]
+        self.evidence["target"] = self.current["base"]["ref"] = "dev"
+        self.current["body"] = pr.template("task", "fr-meyer", "dev", "review contract", [])
+        with self.assertRaisesRegex(pr.Refusal, "current-head approval"):
+            self.assess()
+        review = self.reviews[0]
+        review["body"] = review["body"].replace("main@", "dev@")
+        self.assertEqual(self.assess()["maintainerReviewId"], review["id"])
+        with patch.dict(self.current["base"]["repo"], id=1), self.assertRaises(pr.Refusal):
+            self.assess()
+
+    def test_owner_signoff_requires_submitted_review_and_exact_identity_and_revision(self):
+        review = self.owner_review()
+        body = review["body"]
+        for change in ({"body": "looks good"}, {"body": body + " later"},
+                       {"body": body.replace("#7", "#8")}, {"body": body.replace("main@", "next@")},
+                       {"body": body.replace("a" * 40, "c" * 40)},
+                       {"body": body.replace("b" * 40, "c" * 40)},
+                       {"state": "PENDING"}, {"state": "APPROVED"}, {"state": "DISMISSED"},
+                       {"id": 0}, {"submitted_at": None}, {"pull_request_url": "issues/7"},
+                       {"author_association": "MEMBER"}, {"commit_id": "c" * 40},
+                       {"user": dict(review["user"], type="Bot")},
+                       {"user": dict(review["user"], login="other")},
+                       {"user": dict(review["user"], id=1)}):
+            with self.subTest(change=change), self.assertRaises(pr.Refusal):
+                self.reviews = [dict(review, **change)]
+                self.assess()
+        self.reviews = [review]
+        for target, fields in ((self.current, {"draft": True}), (self.evidence, {"draft": True}),
+                               (self.current["user"], {"id": 1}),
+                               (self.current["base"]["repo"]["owner"], {"id": 1}),
+                               (self.current["head"]["repo"], {"id": 1})):
+            with patch.dict(target, fields), self.assertRaises(pr.Refusal):
+                self.assess()
+
+    def test_owner_decision_preserves_change_requests_ci_and_dependencies(self):
+        self.reviews = [self.owner_review()]
+        with patch.dict(self.jobs[0], conclusion="failure"), self.assertRaisesRegex(pr.Refusal, "native CI"):
+            self.assess()
+        with patch.dict(self.jobs[0]["steps"][1], conclusion="failure"), self.assertRaises(pr.Refusal):
+            self.assess()
+        self.reviews.append(dict(self.reviews[0], user={"login": "reviewer", "type": "User"},
+                                 id=34, state="CHANGES_REQUESTED"))
+        with self.assertRaisesRegex(pr.Refusal, "outstanding change request"):
+            self.assess()
+        self.reviews.pop()
+        deps = [{"number": 8, "headSha": "d" * 40}]
+        self.evidence["dependsOn"] = deps
+        self.current["body"] = pr.template("task", "fr-meyer", "main", "review contract", ["8:" + "d" * 40])
+        with self.assertRaisesRegex(pr.Refusal, "dependency"):
+            self.assess()
+
+    def test_owner_withdrawal_blocks_until_explicit_resubmission(self):
+        approval = self.owner_review()
+        self.reviews += [self.owner_review("withdraw", 34), approval, dict(approval, body="Thanks", id=35)]
+        with self.assertRaisesRegex(pr.Refusal, "withdrawn"):
+            self.assess()
+        self.reviews.append(self.owner_review("approve", 36))
+        self.assertEqual(self.assess()["maintainerReviewId"], 36)
+
+    def test_live_job_pages_keep_full_order_count_and_bound(self):
+        def inventory(count, changed=None, short=None):
+            def fetch(path):
+                self.assertTrue(path.startswith("jobs?per_page=25&page="))
+                page = int(path.rsplit("=", 1)[1])
+                start = (page - 1) * 25
+                rows = list(range(start, min(start + 25, count)))
+                return {"total_count": count + int(page == changed),
+                        "jobs": rows[:-1] if page == short else rows}
+            return pr.pages(fetch, "jobs", "jobs", per_page=25)
+        for count in (1, 25, 26, 259, 1000):
+            self.assertEqual(inventory(count), list(range(count)))
+        for count, changed, short in ((0, None, None), (1001, None, None), (259, 7, None),
+                                      (259, None, 7), (259, None, 11)):
+            with self.assertRaises(pr.Refusal):
+                inventory(count, changed, short)
+
+    def test_live_owner_review_rechecked_across_pages(self):
+        decision = self.owner_review()
+        withdrawal = self.owner_review("withdraw", 34)
+        pages = [[decision], [decision], [decision], [decision, withdrawal]]
+        def fetch(path):
+            if "/reviews?" in path:
+                if path.endswith("page=1"):
+                    return [{"state": "COMMENTED", "body": "Thanks"}] * 100
+                self.assertTrue(path.endswith("page=2"))
+                return pages.pop(0)
+            if "/jobs?" in path:
+                return {"jobs": self.jobs, "total_count": len(self.jobs)}
+            return self.run if "/actions/" in path else self.current
+        self.assertEqual(pr.assess_live(self.evidence, fetch)["maintainerReviewId"], 33)
+        with self.assertRaisesRegex(pr.Refusal, "reviews changed"):
+            pr.assess_live(self.evidence, fetch)
+
+    def test_main_requires_no_app_but_retains_exact_review_and_ci(self):
+        result = self.assess()
+        self.assertEqual(result["pullfrog"], {"required": False, "state": "not_applicable_fork",
+                                             "providerInvoked": False})
+        self.assertTrue(result["nativeCI"]["required"])
+        self.assertEqual(result["reviewState"], "approved_exact_head")
+        self.assertFalse(result["mergeAuthorized"])
+        self.assertFalse(result["finalMainIntegrationAccepted"])
+
+    def test_live_read_uses_only_pr_ci_and_formal_reviews(self):
+        prefix = "repos/fr-meyer/openclaw"
+        routes = {
+            f"{prefix}/pulls/7": self.current,
+            f"{prefix}/actions/runs/9": self.run,
+            f"{prefix}/actions/runs/9/attempts/1/jobs?per_page=25&page=1": {
+                "jobs": self.jobs, "total_count": len(self.jobs)},
+            f"{prefix}/pulls/7/reviews?per_page=100&page=1": self.reviews,
+        }
+        calls = []
+        def fetch(path):
+            calls.append(path)
+            return routes[path]
+        with patch.object(pr, "github_read_json", side_effect=AssertionError("extra reader")):
+            self.assertEqual(pr.assess_live(self.evidence, fetch), self.assess())
+        self.assertCountEqual(calls, [*routes, f"{prefix}/pulls/7"])
+
+    def test_offline_fork_assessment_requires_the_full_inventory_without_app_data(self):
+        with tempfile.TemporaryDirectory() as directory:
+            def evaluate(jobs):
+                command = [sys.executable, "-B", str(Path(pr.__file__).resolve()), "assess"]
+                for key, value in (("pr", self.current), ("evidence", self.evidence),
+                                   ("run", self.run), ("jobs", jobs), ("reviews", self.reviews)):
+                    path = Path(directory) / (key + ".json")
+                    path.write_text(json.dumps(value))
+                    command.extend(["--" + key, str(path)])
+                return subprocess.run(command, capture_output=True, text=True)
+            combined = {"total_count": len(self.jobs), "jobs": self.jobs}
+            result = evaluate(combined)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(json.loads(result.stdout), self.assess())
+            for bad in (self.jobs, dict(combined, total_count=4), dict(combined, jobs=self.jobs[1:])):
+                refusal = evaluate(bad)
+                self.assertEqual(refusal.returncode, 1)
+                self.assertIn("Fork PR refused", refusal.stderr)
+
+    def test_approval_cannot_be_absent_stale_or_from_an_app(self):
+        approved = self.reviews[0]
+        for wrong in ([], [dict(approved, commit_id="c" * 40)],
+                      [dict(approved, user={"login": "review[bot]", "type": "Bot"})],
+                      [dict(approved, user={"login": "fr-meyer", "type": "User"})]):
+            with self.subTest(reviews=wrong):
+                self.reviews = wrong
+                with self.assertRaisesRegex(pr.Refusal, "current-head approval"):
+                    self.assess()
+
+    def test_outstanding_change_request_still_blocks(self):
+        self.reviews.append({"id": 22, "user": {"login": "other", "type": "User"},
+                             "state": "CHANGES_REQUESTED", "commit_id": "a" * 40})
+        with self.assertRaisesRegex(pr.Refusal, "outstanding change request"):
+            self.assess()
+
+    def test_comments_do_not_replace_formal_decisions(self):
+        approval = self.reviews[0]
+        for state in ("COMMENTED", "PENDING"):
+            self.reviews = [approval, dict(approval, id=22, state=state)]
+            self.assertEqual(self.assess()["reviewState"], "approved_exact_head")
+            self.reviews.extend([
+                dict(approval, id=23, user={"login": "other", "type": "User"},
+                     state="CHANGES_REQUESTED"),
+                dict(approval, id=24, user={"login": "other", "type": "User"}, state=state),
+            ])
+            with self.assertRaisesRegex(pr.Refusal, "outstanding change request"):
+                self.assess()
+
+    def test_dismissal_clears_approval_regardless_of_login_capitalization(self):
+        self.reviews.append(dict(self.reviews[0], id=22, state="DISMISSED",
+                                 user={"login": "Reviewer", "type": "User"}))
+        with self.assertRaisesRegex(pr.Refusal, "current-head approval"):
+            self.assess()
+
+    def test_assigned_owner_does_not_establish_missing_author(self):
+        self.current["user"] = {}
+        self.current["assignees"] = [{"login": "fr-meyer"}]
+        with self.assertRaisesRegex(pr.Refusal, "PR author"):
+            self.assess()
+
+    def test_no_app_approval_on_other_fork_targets(self):
+        self.evidence["target"] = self.current["base"]["ref"] = "dev"
+        self.current["body"] = pr.template("task", "fr-meyer", "dev", "review contract", [])
+        result = self.assess()
+        self.assertFalse(result["pullfrog"]["required"])
+        self.assertFalse(result["nativeCI"]["required"])
+        for user in ({"login": "pullfrog[bot]", "type": "Bot"},
+                     {"login": "fr-meyer", "type": "User"},
+                     {"login": "reviewer"}):
+            with self.subTest(user=user), patch.dict(self.reviews[0], user=user):
+                with self.assertRaisesRegex(pr.Refusal, "current-head approval"):
+                    self.assess()
+
+    def test_app_author_can_have_assigned_owner_and_independent_reviewer(self):
+        self.current["user"] = {"login": "dependabot[bot]", "type": "Bot"}
+        self.current["assignees"] = [{"login": "fr-meyer"}]
+        self.assertEqual(self.assess()["reviewState"], "approved_exact_head")
+
+    def test_native_check_cannot_be_replaced_or_skipped(self):
+        for patch_run in ({"event": "workflow_dispatch"}, {"status": "in_progress"},
+                          {"head_sha": "f" * 40}, {"path": ".github/workflows/other.yml"},
+                          {"run_attempt": 2}, {"conclusion": "failure"}):
+            with self.subTest(run=patch_run), patch.dict(self.run, patch_run):
+                with self.assertRaises(pr.Refusal):
+                    self.assess()
+        for state in ("failure", "skipped", "cancelled"):
+            with self.subTest(state=state), patch.dict(self.jobs[0], conclusion=state):
+                with self.assertRaises(pr.Refusal):
+                    self.assess()
+
+    def test_wrong_fork_or_moved_revision_is_refused(self):
+        for ref in ("head", "base"):
+            for field in ({"full_name": "openclaw/openclaw"}, {"id": 1}):
+                with self.subTest(ref=ref, field=field), patch.dict(self.current[ref]["repo"], field):
+                    with self.assertRaisesRegex(pr.Refusal, "repository"):
+                        self.assess()
+            with patch.dict(self.current[ref], sha="f" * 40):
+                with self.assertRaisesRegex(pr.Refusal, "advanced"):
+                    self.assess()
+        with patch.dict(self.evidence, repositoryId=1):
+            with self.assertRaises(pr.Refusal):
+                self.assess()
 
 
 if __name__ == "__main__":

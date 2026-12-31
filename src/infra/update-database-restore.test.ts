@@ -474,6 +474,13 @@ it("restores aliased databases through timestamp drift without rewinding update 
     fixture.shared.db
       .prepare("DELETE FROM update_runs WHERE run_id = ?")
       .run(fixture.removedRun.runId);
+    fixture.shared.db
+      .prepare("UPDATE update_runs SET origin_json = CAST(? AS TEXT) WHERE run_id = ?")
+      .run(Buffer.from("7B2274223A22FE227D", "hex"), newerRun.runId);
+    const rawHistory = "SELECT hex(origin_json) AS bytes FROM update_runs WHERE run_id = ?";
+    expect(fixture.shared.db.prepare(rawHistory).get(newerRun.runId)).toEqual({
+      bytes: "7B2274223A22FE227D",
+    });
     const currentHistory = fixture.shared.db
       .prepare("SELECT rowid,* FROM update_runs ORDER BY run_id")
       .all();
@@ -520,6 +527,9 @@ it("restores aliased databases through timestamp drift without rewinding update 
     expect(
       restoredShared.db.prepare("SELECT rowid,* FROM update_runs ORDER BY run_id").all(),
     ).toEqual(currentHistory);
+    expect(restoredShared.db.prepare(rawHistory).get(newerRun.runId)).toEqual({
+      bytes: "7B2274223A22FE227D",
+    });
     expect(getUpdateRun(fixture.run.runId, options)).toMatchObject({
       phase: "staging",
       reason: "doctor-failed",

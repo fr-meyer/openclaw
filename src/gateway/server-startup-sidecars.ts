@@ -52,6 +52,8 @@ export async function startGatewaySidecars(params: {
   getCronService?: () => PluginServiceCronHost | null | undefined;
   onPluginServices?: (services: PluginServicesHandle | null) => void;
   shouldStartPluginServices?: () => boolean;
+  requirePluginServices?: boolean;
+  deferManagedPublisherService?: true;
   broadcastPluginEvent?: GatewayPluginEventBroadcastFn;
   startupTrace?: GatewayStartupTrace;
   log: { warn: (message: string) => void };
@@ -75,6 +77,10 @@ export async function startGatewaySidecars(params: {
   internalHookSelection?: InternalHookSelection;
   waitForPostReadyWork?: () => Promise<void>;
 }) {
+  const deferPublisher = params.deferManagedPublisherService === true;
+  if (deferPublisher && (!params.requirePluginServices || !params.onPluginServices)) {
+    throw new Error("Deferred publisher requires mandatory services and a shutdown owner");
+  }
   const restartSentinelContext =
     params.restartSentinelContext ?? captureDeliveryQueueStateContext();
   const postReadySidecars: GatewayPostReadySidecarHandle[] = [];
@@ -205,9 +211,48 @@ export async function startGatewaySidecars(params: {
     try {
       const { startPluginServices } = await import("../plugins/services.js");
       if (params.shouldStartPluginServices?.() === false) {
+        if (params.requirePluginServices) {
+          throw new Error("Required publisher services cannot start");
+        }
         return;
       }
-      await startPluginServices({
+      if (params.requirePluginServices && !params.onPluginServices) {
+        throw new Error("Required publisher services need a shutdown owner");
+      }
+      const publisherPlugin = "mergeguez-pr-lifecycle";
+      if (deferPublisher) {
+        const serviceId = "mergeguez-pr-lifecycle-recovery";
+        const matching = params.pluginRegistry.services.filter(
+          (entry) =>
+            entry.pluginId === publisherPlugin ||
+            entry.id === serviceId ||
+            entry.service.id === serviceId,
+        );
+        const entry = matching[0];
+        if (
+          matching.length !== 1 ||
+          !entry ||
+          entry.pluginId !== publisherPlugin ||
+          entry.origin !== "config" ||
+          entry.id !== serviceId ||
+          entry.service.id !== serviceId
+        ) {
+          throw new Error("Expected exactly one configured managed publisher service");
+        }
+      }
+      // The shutdown owner receives the handle before startup. Only the joined
+      // handle may expose the explicit, single-use activation method.
+      let published: PluginServicesHandle | undefined;
+      const onHandle = deferPublisher
+        ? (handle: PluginServicesHandle) => {
+            if (published) {
+              throw new Error("Deferred publisher service owner already published");
+            }
+            published = handle;
+            params.onPluginServices?.(handle);
+          }
+        : params.onPluginServices;
+      const services = await startPluginServices({
         registry: params.pluginRegistry,
         config: params.cfg,
         workspaceDir: params.defaultWorkspaceDir,
@@ -215,9 +260,21 @@ export async function startGatewaySidecars(params: {
         broadcastPluginEvent: params.broadcastPluginEvent,
         getCronService: params.getCronService,
         scheduler: params.scheduler,
-        onHandle: params.onPluginServices,
+        ...(deferPublisher ? { deferStartForPluginIds: new Set([publisherPlugin]) } : {}),
+        ...(params.requirePluginServices && onHandle
+          ? { throwOnStartError: true as const, onHandle }
+          : { onHandle }),
       });
+      if (
+        deferPublisher &&
+        (!published || services !== published || typeof services.activateDeferred !== "function")
+      ) {
+        throw new Error("Deferred publisher requires its published activation handle");
+      }
     } catch (err) {
+      if (params.requirePluginServices) {
+        throw err;
+      }
       params.log.warn(`plugin services failed to start: ${String(err)}`);
     }
   });

@@ -9,6 +9,7 @@ import {
 } from "../config/io.invalid-config.js";
 import { resolveGatewayPort } from "../config/paths.js";
 import type { OpenClawConfig } from "../config/types.openclaw.js";
+import type { ManagedTaskPublisherOwner } from "../gateway/managed-task-publisher-lifecycle.js";
 import { isLoopbackHost, isSecureWebSocketUrl } from "../gateway/net.js";
 import { normalizeWebSocketProtocol } from "../gateway/websocket-protocol.js";
 import { normalizeEnv } from "../infra/env.js";
@@ -114,22 +115,19 @@ const UNKNOWN_COMMAND_DISPLAY_LIMIT = 128;
 async function runGatewayRunFastPath(
   argv: string[],
   startupTrace: ReturnType<typeof createGatewayDispatchStartupTrace>,
+  deploymentOwner?: ManagedTaskPublisherOwner,
 ): Promise<void> {
-  const [
-    { Command },
-    { addGatewayRunCommand, bootstrapGatewayRun },
-    { VERSION },
-    { emitCliBanner },
-    { defaultRuntime },
-  ] = await startupTrace.measure("gateway-run-imports", () =>
-    Promise.all([
-      import("commander"),
-      import("./gateway-cli/run-command.js"),
-      import("../version.js"),
-      import("./banner.js"),
-      import("../runtime.js"),
-    ]),
-  );
+  const [{ Command }, gatewayCommands, { VERSION }, { emitCliBanner }, { defaultRuntime }] =
+    await startupTrace.measure("gateway-run-imports", () =>
+      Promise.all([
+        import("commander"),
+        import("./gateway-cli/run-command.js"),
+        import("../version.js"),
+        import("./banner.js"),
+        import("../runtime.js"),
+      ]),
+    );
+  const { addGatewayRunCommand, bootstrapGatewayRun } = gatewayCommands;
   const commandPath = resolveGatewayCommandPath(argv) ?? ["gateway"];
   const startupPolicy = resolveCliStartupPolicyForArgv({
     argv,
@@ -159,10 +157,12 @@ async function runGatewayRunFastPath(
     program.command("gateway").description("Run, inspect, and query the WebSocket Gateway"),
     { beforeRun },
   );
-  addGatewayRunCommand(
-    gateway.command("run").description("Run the WebSocket Gateway (foreground)"),
-    { beforeRun },
-  );
+  const run = gateway.command("run").description("Run the WebSocket Gateway (foreground)");
+  if (deploymentOwner === undefined) {
+    addGatewayRunCommand(run, { beforeRun });
+  } else {
+    gatewayCommands.addDeploymentGatewayRunCommand(run, beforeRun, deploymentOwner);
+  }
   const parseArgv = normalizeRootNoColorArgvForProgram(argv, program);
   try {
     await startupTrace.measure("gateway-run-parse", () => program.parseAsync(parseArgv), {
@@ -586,13 +586,32 @@ async function resolveExpectedPluginPolicyError(params: {
   return new ExpectedCliError({ message, humanOutput: message, machineOutput: message });
 }
 
-export async function runCli(
-  argv: string[] = process.argv,
-  options: {
-    additionalStartupTrace?: ReturnType<typeof createGatewayDispatchStartupTrace>;
-    retainConsoleRoutingUntilProcessExit?: boolean;
-    runtimeRecoveryEnv?: NodeJS.ProcessEnv;
-  } = {},
+type CliRunOptions = {
+  additionalStartupTrace?: ReturnType<typeof createGatewayDispatchStartupTrace>;
+  retainConsoleRoutingUntilProcessExit?: boolean;
+  runtimeRecoveryEnv?: NodeJS.ProcessEnv;
+};
+
+export async function runCli(argv: string[] = process.argv, options: CliRunOptions = {}) {
+  return await runCliWithHost(argv, options);
+}
+
+/** Internal in-process entry. The deployment host owns image verification and operator custody. */
+export async function runDeploymentGateway(owner: ManagedTaskPublisherOwner) {
+  if (
+    typeof owner !== "function" ||
+    normalizeOptionalString(process.env.OPENCLAW_CONTAINER) ||
+    normalizeOptionalString(process.env.OPENCLAW_PROFILE)?.toLowerCase() === "dev"
+  ) {
+    throw new Error("Deployment requires a local configured Gateway and a publisher owner");
+  }
+  return await runCliWithHost([process.execPath, "openclaw", "gateway", "run"], {}, owner);
+}
+
+async function runCliWithHost(
+  argv: string[],
+  options: CliRunOptions,
+  deploymentOwner?: ManagedTaskPublisherOwner,
 ) {
   // Bootstrap respawns need the loop guard; commands started by this invocation must forward anew.
   delete process.env.OPENCLAW_RELEASE_LAUNCHER_FORWARDED;
@@ -614,17 +633,21 @@ export async function runCli(
             const invokeCommand = () =>
               withGatewayServiceInstallation(serviceInstallation, () =>
                 withSnapshotReuseForMaintenance(originalInvocation.primary, () =>
-                  runCliWithPreparedOutputMode(originalArgv, {
-                    ...options,
-                    runtimeRecoveryEnv,
-                    builtInMachineOutput,
-                    harnessCleanup,
-                    resumeCapture,
-                    serviceInstallation,
-                    onGatewayResourcesSettled: (outcome) => {
-                      gatewayCleanup = outcome;
+                  runCliWithPreparedOutputMode(
+                    originalArgv,
+                    {
+                      ...options,
+                      runtimeRecoveryEnv,
+                      builtInMachineOutput,
+                      harnessCleanup,
+                      resumeCapture,
+                      serviceInstallation,
+                      onGatewayResourcesSettled: (outcome) => {
+                        gatewayCleanup = outcome;
+                      },
                     },
-                  }),
+                    deploymentOwner,
+                  ),
                 ),
               );
             const resources = harnessCleanup?.pluginResources;
@@ -692,6 +715,7 @@ async function runCliWithPreparedOutputMode(
     runtimeRecoveryEnv: NodeJS.ProcessEnv;
     serviceInstallation: GatewayServiceInstallationContext;
   },
+  deploymentOwner?: ManagedTaskPublisherOwner,
 ) {
   const startupTrace = createGatewayDispatchStartupTrace(originalArgv, "cli.main");
   const earlyProfile = parseCliProfileArgs(originalArgv);
@@ -751,7 +775,13 @@ async function runCliWithPreparedOutputMode(
 
   let containerTarget: ReturnType<typeof maybeRunCliInContainer>;
   try {
-    containerTarget = maybeRunCliInContainer(originalArgv);
+    if (deploymentOwner !== undefined && containerTargetName !== null) {
+      throw new Error("Deployment requires a local configured Gateway");
+    }
+    containerTarget =
+      deploymentOwner === undefined
+        ? maybeRunCliInContainer(originalArgv)
+        : { handled: false, argv: originalArgv };
   } catch (error) {
     await configureStartupTraces();
     throw error;
@@ -766,6 +796,9 @@ async function runCliWithPreparedOutputMode(
   const normalizedArgv = rewriteUpdateFlagArgv(
     normalizeRootHelpTargetArgv(normalizeRootNoColorArgv(parsedProfile.argv)),
   );
+  if (deploymentOwner !== undefined && !isGatewayRunFastPathArgv(normalizedArgv)) {
+    throw new Error("Deployment requires the Gateway startup path");
+  }
   const normalizedInvocation = resolveCliArgvInvocation(normalizedArgv);
   const isHelpOrVersionInvocation = normalizedInvocation.hasHelpOrVersion;
   const isGatewayRunInvocation = isGatewayRunInvocationArgv(normalizedArgv);
@@ -1164,7 +1197,7 @@ async function runCliWithPreparedOutputMode(
     }
 
     if (gatewayFastPath) {
-      return await runGatewayRunFastPath(normalizedArgv, startupTrace);
+      return await runGatewayRunFastPath(normalizedArgv, startupTrace, deploymentOwner);
     }
 
     if (!isHelpOrVersionInvocation) {

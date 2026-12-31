@@ -58,6 +58,7 @@ export type DispatchGatewayMethodInProcessOptions = {
   onSignalAbort?: () => Promise<void> | void;
   operatorRoleActor?: GatewayOperatorRoleActor;
   pluginRuntimeOwnerId?: string;
+  managedFlowDispatch?: import("../tasks/managed-task-flow-launch.js").ManagedDispatch;
   pluginSubagentRequester?: PluginSubagentRequesterContext;
   runtimePluginToolGrant?: RuntimePluginToolGrant;
   pluginSubagentToolsAllow?: string[];
