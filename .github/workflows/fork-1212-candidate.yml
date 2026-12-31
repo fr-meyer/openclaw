@@ -802,8 +802,16 @@ jobs:
           df -B1 "$PWD" /var/lib
           awk '/^(MemTotal|MemAvailable):/ {print}' /proc/meminfo
           if docker image inspect "$tag" >/dev/null 2>&1; then exit 1; fi
-          trap 'docker image rm "$tag" >/dev/null 2>&1 || true' EXIT
-          docker buildx build --builder default --platform linux/amd64 --target openclaw-runtime \
+          worker=oc1212-packaging
+          image=moby/buildkit@sha256:cec9f139f45e93c5c69c60f8b07cfad9f43f4ef6b6a6cd917527fea5ff2e3dea
+          if docker buildx inspect "$worker" >/dev/null 2>&1; then exit 1; fi
+          trap 'docker image rm "$tag" >/dev/null 2>&1 || true; docker buildx rm "$worker" >/dev/null 2>&1 || true' EXIT
+          docker pull --platform linux/amd64 "$image"
+          builder_id="$(docker image inspect --format '{{.Id}}' "$image")"
+          docker buildx create --name "$worker" --node oc1212-packaging0 --driver docker-container --driver-opt "image=$image" --driver-opt network=bridge --buildkitd-flags= --bootstrap unix:///var/run/docker.sock
+          test "$(docker inspect --format '{{.Image}}' buildx_buildkit_oc1212-packaging0)" = "$builder_id"
+          test "$(docker inspect --format '{{.HostConfig.NetworkMode}}' buildx_buildkit_oc1212-packaging0)" = bridge
+          docker buildx build --builder "$worker" --output "type=docker,dest=$tmp/public.tar" --platform linux/amd64 --target openclaw-runtime \
             --progress plain --no-cache --network default --metadata-file "$tmp/build.json" --tag "$tag" \
             --build-arg GITHUB_ACTIONS=true --build-arg "GIT_COMMIT=$revision" \
             --build-arg OPENCLAW_RUNTIME_ASSETS=runtime-assets --build-arg OPENCLAW_EXTENSIONS=codex,workboard,mistral \
@@ -812,6 +820,8 @@ jobs:
             --label "org.opencontainers.image.revision=$revision" --label org.opencontainers.image.version=2026.12.12 \
             --label "org.opencontainers.image.created=$created" --label "io.openclaw.diagnostic.tree=$tree" \
             --label io.openclaw.diagnostic.purpose=packaging-only .
+          test -s "$tmp/public.tar"
+          docker image load --input "$tmp/public.tar"
           python3 -IB - "$tmp" <<'ACORN_SETUP'
           """Prepare the same Acorn parser as the public product, using only locked bytes."""
           import base64, hashlib, io, os, tarfile, sys, subprocess, http.client
@@ -1101,6 +1111,9 @@ jobs:
                       if leaf.startswith('.wh.'):
                           prefix=parent+'/' if parent else ''
                           if leaf=='.wh..wh..opq':
+                              affected=[i for p,i in positions.items() if p.startswith(prefix)]
+                              if affected:
+                                  print('PUBLIC-MASK',self.counts['layers'],sha(parent.encode()),len(parent.split('/')),*sorted(affected),flush=True)
                               need(not any(p.startswith(prefix) for p in positions),'opaque parent')
                           else:
                               need(prefix+leaf[4:] not in positions and prefix+leaf[4:] not in parents,'removed parent')
@@ -1146,15 +1159,9 @@ jobs:
                   meta = json.loads(read(prefix+'/package.json'))
                   need((meta['name'],meta['version'])==(package,version),'runtime dependency retained')
               inspector=inputs_for_layers(rows,names,work,revision)
-              with subprocess.Popen(['docker','image','save',tag],stdout=subprocess.PIPE,stderr=subprocess.DEVNULL) as proc:
-                  try:
-                      n=inspect_save(proc.stdout,image,work,inspector)
-                      while proc.stdout.read(1<<20):
-                          pass
-                      need(proc.wait(timeout=90)==0,'image save')
-                  finally:
-                      if proc.poll() is None:
-                          proc.kill()
+              with (Path(work)/'public.tar').open('rb') as stream:
+                  n=inspect_save(stream,image,work,inspector)
+                  need(not any(block.strip(b'\0') for block in iter(lambda:stream.read(1<<20),b'')),'archive tail')
               layer_results(inspector,rows,n)
 
           def public_inventory(stream, directory, names):
@@ -1288,6 +1295,7 @@ jobs:
               main()
           PY_INSPECT
           docker image rm "$tag" >/dev/null
+          docker buildx rm "$worker"
           trap - EXIT
           ISOLATED
 
