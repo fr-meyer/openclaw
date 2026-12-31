@@ -5,6 +5,7 @@ import { createAgentTurnService } from "../agent-turn/agent-turn-service.js";
 import { createAgentTurnIo } from "../agent-turn/io.js";
 import { captureAgentTurnPrincipal, resolveAgentTurnRunObserver } from "../agent-turn/principal.js";
 import { MODEL_RUN_OUTPUT } from "../events.js";
+import { capturePromptPublisherTurn } from "../managed-task-publisher-invocation.js";
 import { SessionMutationAuthorizationChangedError } from "../session-mutation-authorization-error.js";
 import { captureGatewayClientUploadCommitGuard } from "../upload-policy.js";
 import type { AgentRunRequest } from "./agent-request-types.js";
@@ -51,6 +52,7 @@ export const agentRunHandler: GatewayRequestHandlers["agent"] = async ({
   if (!preflight) {
     return;
   }
+  capturePromptPublisherTurn({ context, principal, client, request, hasCurrentClientAuthority });
   const onRunObserved = resolveAgentTurnRunObserver({
     principal,
     registerToolEventRecipient: context.registerToolEventRecipient,

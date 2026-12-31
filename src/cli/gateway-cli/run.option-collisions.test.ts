@@ -516,6 +516,103 @@ describe("gateway run option collisions", () => {
 
   registerGatewayRunCleanupReceiptTests({ runGatewayCli, runGatewayLoop });
 
+  describe("deployment Gateway command", () => {
+    function ownerSentinel() {
+      return vi.fn(() => {
+        throw new Error("The CLI must never invoke the deployment owner");
+      });
+    }
+
+    async function command() {
+      const { addDeploymentGatewayRunCommand } = await import("./run-command.js");
+      const owner = ownerSentinel();
+      const cmd = addDeploymentGatewayRunCommand(
+        new Command("gateway").exitOverride().configureOutput({ writeErr: () => {} }),
+        beforeRun,
+        owner,
+      );
+      return {
+        owner,
+        run: (...args: string[]) => cmd.parseAsync(args, { from: "user" }),
+      };
+    }
+
+    it("keeps each deployment owner on its own command and leaves the public command empty", async () => {
+      const config = localConfig();
+      configState.cfg = config;
+      configState.snapshot = configSnapshot(config);
+      const first = await command();
+      const second = await command();
+      await first.run("--bind", "loopback");
+      expect(callOrder(beforeRun)).toBeLessThan(callOrder(startGatewayServer));
+      expect(gatewayStartOptions().managedTaskPublisher).toBe(first.owner);
+      await second.run();
+      expect(gatewayStartOptions(1).managedTaskPublisher).toBe(second.owner);
+      await runGatewayCli(["gateway", "run"]);
+      expect(gatewayStartOptions(2).managedTaskPublisher).toBeUndefined();
+      await first.run();
+      expect(gatewayStartOptions(3).managedTaskPublisher).toBe(first.owner);
+      expect(beforeRun).toHaveBeenCalledTimes(4);
+      expect(startGatewayServer).toHaveBeenCalledTimes(4);
+      expect(first.owner).not.toHaveBeenCalled();
+      expect(second.owner).not.toHaveBeenCalled();
+    });
+
+    it("stops at a failed deployment bootstrap before any startup", async () => {
+      const { run, owner } = await command();
+      beforeRun.mockRejectedValueOnce(new Error("deployment bootstrap held"));
+      await expect(run()).rejects.toThrow("deployment bootstrap held");
+      expect(beforeRun).toHaveBeenCalledTimes(1);
+      expect(runGatewayLoop).not.toHaveBeenCalled();
+      expect(startGatewayServer).not.toHaveBeenCalled();
+      expect(owner).not.toHaveBeenCalled();
+    });
+
+    it("does not accept a publisher through command arguments", async () => {
+      const { run, owner } = await command();
+      await expect(run("--managed-task-publisher", "invalid")).rejects.toThrow(/unknown option/);
+      expect(beforeRun).not.toHaveBeenCalled();
+      expect(startGatewayServer).not.toHaveBeenCalled();
+      expect(owner).not.toHaveBeenCalled();
+    });
+
+    it.each(["--dev", "--reset", "--allow-unconfigured", "--update-canary"])(
+      "refuses a deployment command with %s",
+      async (flag) => {
+        const { run, owner } = await command();
+        await expect(run(flag)).rejects.toThrow(/configured, non-canary/);
+        expect(beforeRun).not.toHaveBeenCalled();
+        expect(runGatewayLoop).not.toHaveBeenCalled();
+        expect(startGatewayServer).not.toHaveBeenCalled();
+        expect(owner).not.toHaveBeenCalled();
+      },
+    );
+
+    it("rechecks a development profile selected during bootstrap", async () => {
+      const { run, owner } = await command();
+      await withEnvAsync({ OPENCLAW_PROFILE: undefined }, async () => {
+        beforeRun.mockImplementationOnce(async () => {
+          process.env.OPENCLAW_PROFILE = "Dev";
+        });
+        await expect(run()).rejects.toThrow(/configured, non-canary/);
+      });
+      expect(beforeRun).toHaveBeenCalledTimes(1);
+      expect(startGatewayServer).not.toHaveBeenCalled();
+      expect(owner).not.toHaveBeenCalled();
+    });
+
+    it("refuses an inherited development profile before starting", async () => {
+      const { run, owner } = await command();
+      await withEnvAsync({ OPENCLAW_PROFILE: "Dev" }, async () => {
+        await expect(run()).rejects.toThrow(/configured, non-canary/);
+      });
+      expect(beforeRun).not.toHaveBeenCalled();
+      expect(runGatewayLoop).not.toHaveBeenCalled();
+      expect(startGatewayServer).not.toHaveBeenCalled();
+      expect(owner).not.toHaveBeenCalled();
+    });
+  });
+
   it("forwards only the in-process publisher owner through the configured boot loop", async () => {
     const { runGatewayCommand } = await import("./run.js");
     const owner = vi.fn(() => {

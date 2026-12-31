@@ -1,19 +1,37 @@
+import { addAbortListener } from "node:events";
 import type { OpenClawConfig } from "../config/types.openclaw.js";
 import {
   capturePluginRegistryLifecycleEpoch,
   capturePluginRegistryLifecycleSignal,
 } from "../plugins/registry-lifecycle.js";
 import type { PluginRegistry, PluginRegistryParams } from "../plugins/registry-types.js";
+import {
+  bindPublisherAuthorization,
+  type PublisherAuthorization,
+} from "./managed-task-publisher-admission.js";
 import { createVerifiedManagedTaskPublisher } from "./managed-task-publisher-selection.js";
+import type { OperatorAdmissionContext } from "./operator-admission.js";
 import type { GatewayPostReadySidecarHandle } from "./server-startup-sidecar-scheduler.js";
 
 type Selection = Parameters<typeof createVerifiedManagedTaskPublisher>[0];
-export type ManagedTaskPublisherOwner = (
-  config: OpenClawConfig,
-) => Pick<Selection, "imageRoot" | "sourceCommit" | "sourceDigest" | "authorize" | "reportFailure">;
+export type ManagedTaskPublisherOwner = (config: OpenClawConfig) => Pick<
+  Selection,
+  "imageRoot" | "sourceCommit" | "sourceDigest" | "reportFailure"
+> &
+  PublisherAuthorization & {
+    /** Optional private host lifetime. Never replaces the grant or its own liveness checks. */
+    readonly deployment?: {
+      readonly signal: AbortSignal;
+      attach(): void;
+      assertCurrent(): void;
+      beforeRelease(): void;
+      retire(closing: Promise<void>): void;
+    };
+  };
 
 type Options = Pick<Selection, "scheduler" | "currentRegistry"> & {
   owner: ManagedTaskPublisherOwner;
+  operatorContext?: OperatorAdmissionContext;
   config: OpenClawConfig;
   hostServices: NonNullable<PluginRegistryParams["hostServices"]>;
   inactive: boolean;
@@ -61,13 +79,12 @@ export function prepareGatewayManagedTaskPublisher(params: Options) {
     throw new Error("Managed publisher requires one active cold Gateway owner");
   }
   const owner = params.owner(config);
-  if (
-    !owner ||
-    typeof owner.authorize !== "function" ||
-    typeof owner.reportFailure !== "function"
-  ) {
+  if (!owner || typeof owner.reportFailure !== "function") {
     throw new Error("Managed publisher requires an authenticated deployment owner");
   }
+  const deployment = owner.deployment;
+  let listener: ReturnType<typeof addAbortListener> | undefined;
+  let openingWebhook = false;
   let registry: PluginRegistry | undefined;
   let closing: Promise<void> | undefined;
   let signal: AbortSignal | undefined;
@@ -80,17 +97,25 @@ export function prepareGatewayManagedTaskPublisher(params: Options) {
     sourceDigest: owner.sourceDigest,
     scheduler: dispatch.scheduler,
     reportFailure: (error) => owner.reportFailure(error),
-    currentRegistry: () => (closing ? undefined : params.currentRegistry()),
-    authorize(record) {
-      const grant = owner.authorize(record);
-      return grant?.config === config ? grant : undefined;
+    currentRegistry() {
+      if (closing) {
+        return undefined;
+      }
+      deployment?.assertCurrent();
+      return closing || deployment?.signal.aborted ? undefined : params.currentRegistry();
     },
+    authorize: bindPublisherAuthorization(owner, config, params.operatorContext),
   });
   const stop = () => {
     if (!closing) {
       signal?.removeEventListener("abort", retire);
       dispatch.cancel();
-      closing = selection.stop();
+      listener?.[Symbol.dispose]();
+      // The transport can retire synchronously inside subscribe, before the
+      // selection holds its detach callback. Fence access now and join that
+      // callback once the current synchronous attachment has returned.
+      closing = openingWebhook ? Promise.resolve().then(() => selection.stop()) : selection.stop();
+      deployment?.retire(closing);
     }
     return closing;
   };
@@ -111,7 +136,17 @@ export function prepareGatewayManagedTaskPublisher(params: Options) {
     selection.revalidate();
   }
   try {
+    if (deployment) {
+      listener = addAbortListener(deployment.signal, retire);
+      deployment.attach();
+      if (deployment.signal.aborted || closing) {
+        throw new Error("Managed publisher deployment has retired");
+      }
+    }
     params.register({ name: "managed-task-publisher", stop });
+    if (deployment?.signal.aborted || closing) {
+      throw new Error("Managed publisher retired during registration");
+    }
     Object.assign(hostServices, selection.hostServices);
   } catch (error) {
     retire();
@@ -143,7 +178,16 @@ export function prepareGatewayManagedTaskPublisher(params: Options) {
         throw new Error("Managed publisher services have not joined");
       }
       assertStarted();
-      selection.releaseWebhook();
+      openingWebhook = true;
+      try {
+        selection.releaseWebhook();
+      } finally {
+        openingWebhook = false;
+      }
+      if (closing) {
+        throw new Error("Managed publisher retired during webhook subscription");
+      }
+      deployment?.beforeRelease();
       dispatch.release();
     },
     assertServiceReloadAllowed(serviceIds: ReadonlySet<string>) {

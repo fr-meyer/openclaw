@@ -28,6 +28,7 @@ import {
   sqliteIntegrityCheckSteps,
   type SqliteIntegrityCheckOptions,
 } from "../infra/sqlite-integrity.js";
+import { configureSqliteMaintenanceCache } from "../infra/sqlite-maintenance-cache.js";
 import {
   createScopedMigrationSnapshot,
   createScopedMigrationSnapshotSync,
@@ -637,6 +638,9 @@ export async function backupDoctorSqliteDatabases(params: {
           });
           try {
             snapshot.exec("PRAGMA trusted_schema = OFF;");
+            if (backupIntegrity?.check !== "quick") {
+              configureSqliteMaintenanceCache(snapshot);
+            }
             assertCapture();
             assertSqliteIntegrity(snapshot, targetPath, backupIntegrity);
             params.repair?.validate?.(snapshot);
@@ -680,6 +684,7 @@ export async function backupDoctorSqliteDatabases(params: {
           sourcePath,
           targetPath,
           preserveRowIds: true,
+          maintenanceReadCache: backupIntegrity?.check !== "quick",
           integrity: backupIntegrity,
           transform: sanitizeOpenClawStateLeaseRows,
           beforePublish: assertCapture,

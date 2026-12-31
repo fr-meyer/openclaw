@@ -17,6 +17,7 @@ import { openNodeSqliteDatabase, resolveSqliteFilesystemPath } from "./node-sqli
 import { copySqliteFile } from "./sqlite-file-copy.js";
 import { assertSqliteIntegrity } from "./sqlite-integrity.js";
 import { createSqliteLifecycleAggregateError } from "./sqlite-lifecycle-errors.js";
+import { configureSqliteMaintenanceCache } from "./sqlite-maintenance-cache.js";
 import { captureSqliteMaintenanceIntegrity } from "./sqlite-maintenance-integrity.js";
 import { createPrivateSqliteTempDirectory } from "./sqlite-private-directory.js";
 import { captureSqlitePrivateSnapshotFamily } from "./sqlite-private-snapshot-fork.js";
@@ -633,6 +634,9 @@ async function verifyAndPublishSqliteSnapshot(
             // Only a no-rewrite, no-callback image can defer to publication's check.
             // Compaction and transforms must always verify the raw acquired pages.
             if (autoVacuum !== 0 && autoVacuum !== 2) {
+              if (options.maintenanceReadCache && options.integrity?.check !== "quick") {
+                configureSqliteMaintenanceCache(source);
+              }
               options.onStage?.("source-integrity", "start", sourceBytes);
               const { staleFts } = assertSqliteIntegrity(
                 source,
@@ -707,6 +711,9 @@ async function verifyAndPublishSqliteSnapshot(
             });
             try {
               published.exec("PRAGMA busy_timeout = 30000; PRAGMA trusted_schema = OFF;");
+              if (options.maintenanceReadCache && options.integrity?.check !== "quick") {
+                configureSqliteMaintenanceCache(published);
+              }
               options.onStage?.("published-integrity", "start", publishedBytes);
               assertSqliteIntegrity(published, options.targetPath, options.integrity);
               options.onStage?.("published-integrity", "done", publishedBytes);

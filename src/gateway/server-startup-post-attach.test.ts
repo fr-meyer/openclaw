@@ -927,6 +927,152 @@ describe("startGatewayPostAttachRuntime", () => {
     }
   });
 
+  describe("managed publisher startup", () => {
+    const pluginId = "mergeguez-pr-lifecycle";
+    const id = "mergeguez-pr-lifecycle-recovery";
+    function setup() {
+      const registry = createEmptyPluginRegistry();
+      const service = { id, start: vi.fn<() => void>(), stop: vi.fn<() => void>() };
+      const registration = createServiceRegistration(service, { pluginId, origin: "config" });
+      const sibling = { id: "sibling", start: vi.fn<() => void>(), stop: vi.fn<() => void>() };
+      registry.services.push(registration, createServiceRegistration(sibling));
+      const onPluginServices = vi.fn<(handle: PluginServicesHandle | null) => void>();
+      const options = {
+        pluginRegistry: registry,
+        requirePluginServices: true,
+        deferManagedPublisherService: true,
+        onPluginServices,
+      } as const;
+      return { registry, registration, service, sibling, options, onPluginServices };
+    }
+
+    it.each(["ordinary", "paused", "activate"] as const)(
+      "joins %s startup under one cleanup owner",
+      async (mode) => {
+        const actual =
+          await vi.importActual<typeof import("../plugins/services.js")>("../plugins/services.js");
+        hoisted.startPluginServices.mockImplementationOnce(actual.startPluginServices);
+        const { registry, registration, service, sibling, onPluginServices } = setup();
+        onPluginServices.mockImplementation((initial) => {
+          expect(initial?.activateDeferred).toBeUndefined();
+          expect(sibling.start).not.toHaveBeenCalled();
+        });
+        await startGatewayPostAttachRuntime(
+          createPostAttachParams({
+            pluginRegistry: registry,
+            getCurrentPluginRegistry: () => registry,
+            requirePluginServices: true,
+            ...(mode !== "ordinary" ? { deferManagedPublisherService: true as const } : {}),
+            onPluginServices,
+          }),
+          createPostAttachRuntimeDeps(),
+        );
+        expect(onPluginServices).toHaveBeenCalledOnce();
+        const owner = onPluginServices.mock.calls[0]![0]!;
+        try {
+          expect(hoisted.startPluginServices).toHaveBeenCalledOnce();
+          expect(hoisted.startPluginServices.mock.calls[0]![0].deferStartForPluginIds).toEqual(
+            mode === "ordinary" ? undefined : new Set([pluginId]),
+          );
+          expect(sibling.start).toHaveBeenCalledOnce();
+          if (mode === "ordinary") {
+            expect(service.start).toHaveBeenCalledOnce();
+            expect(owner.activateDeferred).toBeUndefined();
+          } else {
+            expect(service.start).not.toHaveBeenCalled();
+            expect(owner.activateDeferred).toBeTypeOf("function");
+            if (mode === "activate") {
+              const assertCurrent = vi.fn<() => void>();
+              await owner.activateDeferred!(registration, assertCurrent);
+              expect(assertCurrent).toHaveBeenCalled();
+              expect(service.start).toHaveBeenCalledOnce();
+            }
+          }
+        } finally {
+          await owner.stop();
+        }
+        expect(sibling.stop).toHaveBeenCalledOnce();
+        expect(service.start).toHaveBeenCalledTimes(mode === "paused" ? 0 : 1);
+        expect(service.stop).toHaveBeenCalledTimes(mode === "paused" ? 0 : 1);
+      },
+    );
+
+    it.each(["absent", "duplicate", "alias", "origin", "id", "owner"])(
+      "rejects %s registration",
+      async (mode) => {
+        const { registry, registration, options, onPluginServices } = setup();
+        if (mode === "absent") {
+          registry.services.shift();
+        } else if (mode === "duplicate") {
+          registry.services.push({ ...registration });
+        } else if (mode === "alias") {
+          registry.services.push({ ...registration, id: "other", pluginId: "other" });
+        } else if (mode === "origin") {
+          registration.origin = "workspace";
+        } else if (mode === "id") {
+          registration.service.id = "other";
+        } else {
+          registration.pluginId = "other";
+        }
+        await expect(startGatewaySidecars(options)).rejects.toThrow("exactly one configured");
+        expect(hoisted.startPluginServices).not.toHaveBeenCalled();
+        expect(onPluginServices).not.toHaveBeenCalled();
+      },
+    );
+
+    it("rejects an unjoined or stale startup", async () => {
+      const { options } = setup();
+      await expect(
+        startGatewayPostAttachRuntime(
+          createPostAttachParams({ ...options, sidecarStartup: "defer" }),
+        ),
+      ).rejects.toThrow("joined startup");
+      await expect(
+        startGatewayPostAttachRuntime(
+          createPostAttachParams({
+            ...options,
+            getCurrentPluginRegistry: () => createEmptyPluginRegistry(),
+          }),
+          createPostAttachRuntimeDeps(),
+        ),
+      ).rejects.toThrow("cannot start");
+      expect(hoisted.startPluginServices).not.toHaveBeenCalled();
+    });
+
+    it("requires mandatory startup and a shutdown owner", async () => {
+      const { options } = setup();
+      await expect(
+        startGatewaySidecars({ ...options, requirePluginServices: false }),
+      ).rejects.toThrow("mandatory");
+      await expect(
+        startGatewaySidecars({ ...options, onPluginServices: undefined }),
+      ).rejects.toThrow("shutdown owner");
+      expect(hoisted.startPluginServices).not.toHaveBeenCalled();
+    });
+
+    it.each(["missing", "swapped", "incapable", "duplicate"])(
+      "rejects a %s handle",
+      async (mode) => {
+        const { options } = setup();
+        hoisted.startPluginServices.mockImplementationOnce(async (args) => {
+          const handle: PluginServicesHandle = {
+            reload: async () => {},
+            stop: async () => {},
+            ...(mode !== "incapable" ? { activateDeferred: async () => {} } : {}),
+          };
+          if (mode !== "missing") {
+            args.onHandle?.(handle);
+          }
+          if (mode === "duplicate") {
+            args.onHandle?.(handle);
+          }
+          return mode === "swapped" ? { ...handle } : handle;
+        });
+        await expect(startGatewaySidecars(options)).rejects.toThrow("Deferred publisher");
+      },
+    );
+  });
+
   it("keeps published service lifetime with its owner during Gateway close", async () => {
     const actualServices =
       await vi.importActual<typeof import("../plugins/services.js")>("../plugins/services.js");

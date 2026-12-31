@@ -1816,6 +1816,7 @@
       "types": "./dist/runtime-artifacts.d.ts",
       "default": "./dist/runtime-artifacts.js"
     },
+    "./deployment/publisher-1212": "./dist/deployment/publisher-1212.js",
     "./cli-entry": "./openclaw.mjs"
   },
   "scripts": {

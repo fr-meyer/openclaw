@@ -402,6 +402,8 @@ export async function createUpdateDatabaseBackupInProcess(
                   preparedSource,
                 },
                 preserveRowIds: true,
+                maintenanceReadCache:
+                  input.originalState === true && input.integrityCheck === "full",
                 requireNonEmptySource: true,
                 // Owned FTS indexes are derived; whichever runtime admits this copy rebuilds them.
                 integrity:

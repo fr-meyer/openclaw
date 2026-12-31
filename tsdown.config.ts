@@ -614,6 +614,7 @@ function buildCoreDistEntries(pluginIds: readonly string[]): Record<string, stri
     entry: "src/entry.ts",
     "runtime-artifacts": "src/runtime-artifacts.ts",
     "gateway-prewarm": "src/gateway/server-start.ts",
+    "deployment/publisher-1212": "src/cli/deployment-publisher.ts",
     "infra/package-lifecycle": "src/infra/package-lifecycle.ts",
     "commands/doctor-update-schema-guard": "src/commands/doctor-update-schema-guard.ts",
     // Preserve the cleanup binding imported after replacement by the 2026.11.11 updater.

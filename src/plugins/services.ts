@@ -88,12 +88,58 @@ export function getPluginServiceCleanupSettlement(
 
 const serviceOwners = new WeakMap<PluginServicesHandle, PluginServicesOwner>();
 
+const publisherPlugin = "mergeguez-pr-lifecycle";
+const publisherService = "mergeguez-pr-lifecycle-recovery";
+// A cold owner alone can acquire this registration. Never transfer its pending
+// start to a reload handle or let another handle start it independently.
+const seenPublishers = new WeakSet<object>();
+const deferredPublishers = new WeakSet<object>();
+const isPublisherEntry = (entry: PluginServiceRegistration) =>
+  entry.pluginId === publisherPlugin || entry.id === publisherService;
+
 // Long-lived callbacks must not capture the startup-only predecessor and publication callback.
 export function startPluginServices({
   previous,
   onHandle,
   ...params
 }: StartPluginServicesParams): Promise<PluginServicesHandle> {
+  const registrations = params.registry.services.filter(isPublisherEntry);
+  if (
+    (registrations.length > 0 && deferredPublishers.has(params.registry)) ||
+    params.registry.services.some(
+      (entry) => deferredPublishers.has(entry) || deferredPublishers.has(entry.service),
+    )
+  ) {
+    return Promise.reject(
+      new Error("Managed publisher replacement requires a cold Gateway restart"),
+    );
+  }
+  const deferred =
+    !previous &&
+    params.deferStartForPluginIds?.size === 1 &&
+    params.deferStartForPluginIds.has(publisherPlugin)
+      ? registrations[0]
+      : undefined;
+  if (deferred) {
+    if (
+      registrations.length !== 1 ||
+      deferred.pluginId !== publisherPlugin ||
+      deferred.id !== publisherService ||
+      deferred.service.id !== publisherService ||
+      deferred.origin !== "config" ||
+      seenPublishers.has(deferred) ||
+      seenPublishers.has(deferred.service)
+    ) {
+      return Promise.reject(new Error("Expected one unclaimed managed publisher registration"));
+    }
+    deferredPublishers.add(params.registry);
+    deferredPublishers.add(deferred);
+    deferredPublishers.add(deferred.service);
+  }
+  for (const entry of registrations) {
+    seenPublishers.add(entry);
+    seenPublishers.add(entry.service);
+  }
   return startPreparedPluginServices({
     ...params,
     owner: preparePluginServicesOwner(
@@ -101,6 +147,7 @@ export function startPluginServices({
       previous ? serviceOwners.get(previous) : undefined,
     ),
     publication: { callback: onHandle },
+    reservedPublisher: deferred,
   });
 }
 
@@ -117,7 +164,19 @@ async function startPreparedPluginServices({
   throwOnStartError,
   owner,
   publication,
-}: PreparedPluginServicesParams): Promise<PluginServicesHandle> {
+  reservedPublisher,
+}: PreparedPluginServicesParams & {
+  reservedPublisher?: PluginServiceRegistration;
+}): Promise<PluginServicesHandle> {
+  const publisher = reservedPublisher && {
+    entry: reservedPublisher,
+    service: reservedPublisher.service,
+    source: reservedPublisher.source,
+    rootDir: reservedPublisher.rootDir,
+    start: reservedPublisher.service.start,
+    stop: reservedPublisher.service.stop,
+    cleanup: reservedPublisher.service.stop?.bind(reservedPublisher.service),
+  };
   const { services: ownedServices } = owner;
   for (const entry of ownedServices) {
     if (entry.pendingReload) {
@@ -377,6 +436,11 @@ async function startPreparedPluginServices({
   };
   const handle: PluginServicesHandle = {
     reload: (config, serviceIds) => {
+      if (publisher && serviceIds.has(publisherService)) {
+        return Promise.reject(
+          new Error("Managed publisher reload requires a cold Gateway restart"),
+        );
+      }
       const reloading = reloadTail.then(async () => {
         await startupSettled;
         if (owner.closed) {
@@ -458,6 +522,7 @@ async function startPreparedPluginServices({
     config: OpenClawConfig,
     failures?: unknown[],
     candidate = false,
+    guard?: () => void,
   ): Promise<boolean> => {
     const { service, id } = entry;
     const record = registry.plugins.find((plugin) => plugin.id === entry.pluginId);
@@ -602,7 +667,9 @@ async function startPreparedPluginServices({
             runServiceCleanup(() => {
               try {
                 const result = withPluginServiceScheduler(scheduling.scheduler, () =>
-                  service.stop?.(serviceContext),
+                  publisher?.entry === entry
+                    ? publisher.cleanup?.(serviceContext)
+                    : service.stop?.(serviceContext),
                 );
                 const completion = resolvePluginReturnPromise(result);
                 if (!completion) {
@@ -645,7 +712,10 @@ async function startPreparedPluginServices({
           });
           const start = () =>
             withPluginRetentionOwner({ serviceId: id }, () =>
-              withPluginServiceScheduler(scheduling.scheduler, () => service.start(serviceContext)),
+              withPluginServiceScheduler(scheduling.scheduler, () => {
+                guard?.();
+                return service.start(serviceContext);
+              }),
             );
           // Reload may originate in an RPC or tool; background work captures
           // service-owned Gateway/worker context, never that caller's authority or generation.
@@ -716,7 +786,10 @@ async function startPreparedPluginServices({
       if (owner.closed) {
         break;
       }
-      if (deferStartForPluginIds?.has(entry.pluginId)) {
+      if (
+        (publisher && (entry === publisher.entry || isPublisherEntry(entry))) ||
+        deferStartForPluginIds?.has(entry.pluginId)
+      ) {
         continue;
       }
       if (!canStart(entry)) {
@@ -754,5 +827,48 @@ async function startPreparedPluginServices({
     ["startedCount", ownedServices.length - failedCount],
     ["failedCount", failedCount],
   ]);
+  if (publisher) {
+    let issued = false;
+    handle.activateDeferred = async (entry, assertCurrent) => {
+      if (issued || entry !== publisher.entry || owner.attempts.has(entry)) {
+        throw new Error("Managed publisher activation unavailable");
+      }
+      issued = true;
+      const guard = () => {
+        const result: unknown = assertCurrent();
+        const matches = registry.services.filter(isPublisherEntry);
+        if (
+          result !== undefined ||
+          !canStart(entry) ||
+          matches.length !== 1 ||
+          matches[0] !== entry ||
+          entry.pluginId !== publisherPlugin ||
+          entry.id !== publisherService ||
+          entry.origin !== "config" ||
+          entry.source !== publisher.source ||
+          entry.rootDir !== publisher.rootDir ||
+          entry.service !== publisher.service ||
+          entry.service.id !== publisherService ||
+          entry.service.start !== publisher.start ||
+          entry.service.stop !== publisher.stop ||
+          deferStartForPluginIds?.size !== 1 ||
+          !deferStartForPluginIds.has(publisherPlugin)
+        ) {
+          throw new Error("Managed publisher registration is no longer current");
+        }
+      };
+      try {
+        guard();
+        const failures: unknown[] = [];
+        if (!(await startService(entry, initialConfig, failures, false, guard))) {
+          throw new AggregateError(failures, "Managed publisher failed to start");
+        }
+        guard();
+      } catch (error) {
+        await handle.stop({ strict: true, pluginIds: new Set([publisherPlugin]) });
+        throw error;
+      }
+    };
+  }
   return handle;
 }

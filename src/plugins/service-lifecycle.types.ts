@@ -9,6 +9,11 @@ import type { PluginServiceCronHost } from "./service-cron.js";
 import type { PluginServiceSchedulerOwner } from "./service-scheduler.js";
 
 export type PluginServicesHandle = {
+  /** Offered after cold startup only for the explicitly deferred managed publisher. */
+  activateDeferred?: (
+    registration: PluginServiceRegistration,
+    assertCurrent: () => void,
+  ) => Promise<void>;
   reload: (config: OpenClawConfig, serviceIds: ReadonlySet<string>) => Promise<void>;
   stop: (options?: {
     strict: true;

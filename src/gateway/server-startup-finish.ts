@@ -131,8 +131,12 @@ export async function finishGatewayStartup(params: {
   const publisher =
     opts.managedTaskPublisher === undefined
       ? undefined
-      : (await import("./managed-task-publisher-lifecycle.js")).prepareGatewayManagedTaskPublisher({
+      : await (
+          await import("./managed-task-publisher-prompt.js")
+        ).prepareLaunchedPublisher({
           owner: opts.managedTaskPublisher,
+          currentServices: () => kernel.pluginRuntimeGeneration.currentServices(),
+          operatorContext: gatewayRequestContext,
           config: gatewayPluginConfigAtStart,
           scheduler: runtime.scheduler,
           hostServices: runtime.pluginHostServices,
@@ -295,6 +299,9 @@ export async function finishGatewayStartup(params: {
           ...(pluginMetadataSnapshot ? { pluginMetadataSnapshot } : {}),
           getCurrentPluginRegistry: () => pluginRuntime.registry,
           ...(publisher ? { requirePluginServices: true } : {}),
+          ...(publisher?.deferManagedPublisherService === true
+            ? { deferManagedPublisherService: true as const }
+            : {}),
           shouldStartPluginServices: () =>
             kernel.pluginRuntimeGeneration.currentServices() === null &&
             kernel.pluginRuntimeGeneration.getReloadStatus() === undefined,
@@ -359,8 +366,12 @@ export async function finishGatewayStartup(params: {
           },
           getCronService: kernel.getCronService,
           onChannelsStarted: releaseStartupAccountStarts,
-          onPluginServices: (pluginServices) =>
-            kernel.pluginRuntimeGeneration.setServices(pluginServices),
+          onPluginServices: (pluginServices) => {
+            kernel.pluginRuntimeGeneration.setServices(pluginServices);
+            if (publisher?.deferManagedPublisherService === true) {
+              publisher.acceptServiceHandle(pluginServices);
+            }
+          },
           onPostReadySidecars: registerPostReadySidecars,
           onGatewayLifetimeSidecars: registerGatewayLifetimeSidecars,
           trackStartupWork,

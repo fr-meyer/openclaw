@@ -64,6 +64,181 @@ async function withGatewayHome(
 describe("runCli exit behavior", () => {
   installRunMainTestHooks();
 
+  describe("deployment Gateway launcher", () => {
+    function releaseFixture() {
+      const approvedRelease = Object.freeze({
+        sourceCommit: "a".repeat(40),
+        imageDigest: "sha256:" + "b".repeat(64),
+      });
+      const measured = Object.freeze({ ...approvedRelease, imageRoot: process.cwd() });
+      return { approvedRelease, readVerifiedRelease: () => measured };
+    }
+
+    it("rejects a different live release before the deployment command", async () => {
+      const { runPublisherGateway1212 } = await import("./deployment-publisher.js");
+      const release = releaseFixture();
+      const other = Object.freeze({
+        ...release.readVerifiedRelease(),
+        sourceCommit: "c".repeat(40),
+      });
+      const host = {
+        imageRoot: process.cwd(),
+        signal: new AbortController().signal,
+        assertCurrent() {},
+        owner: ownerSentinel(),
+        approvedRelease: release.approvedRelease,
+        readVerifiedRelease: () => other,
+      };
+      await expect(runPublisherGateway1212(host)).rejects.toThrow(/retired/);
+      await expect(
+        runPublisherGateway1212({ ...host, ...release, signal: new AbortController().signal }),
+      ).rejects.toThrow(/retired/);
+      expect(host.owner).not.toHaveBeenCalled();
+      expect(commanderParseAsyncMock).not.toHaveBeenCalled();
+    });
+
+    it("refuses revocation during release measurement before the deployment command", async () => {
+      const { runPublisherGateway1212 } = await import("./deployment-publisher.js");
+      const release = releaseFixture();
+      const controller = new AbortController();
+      const host = {
+        imageRoot: process.cwd(),
+        signal: controller.signal,
+        assertCurrent() {},
+        owner: ownerSentinel(),
+        approvedRelease: release.approvedRelease,
+        readVerifiedRelease() {
+          controller.abort();
+          return release.readVerifiedRelease();
+        },
+      };
+      await expect(runPublisherGateway1212(host)).rejects.toThrow(/retired/);
+      expect(host.owner).not.toHaveBeenCalled();
+      expect(commanderParseAsyncMock).not.toHaveBeenCalled();
+    });
+
+    it("keeps the supplied caller in the actual fixed command and refuses an unjoined exit", async () => {
+      const commands = await import("./gateway-cli/run-command.js");
+      const { runPublisherGateway1212 } = await import("./deployment-publisher.js");
+      using registration = vi
+        .spyOn(commands, "addDeploymentGatewayRunCommand")
+        .mockImplementation((cmd) => cmd);
+      const controller = new AbortController();
+      const host = {
+        ...releaseFixture(),
+        imageRoot: process.cwd(),
+        signal: controller.signal,
+        assertCurrent: vi.fn(() => undefined),
+        owner: ownerSentinel(),
+      };
+      commanderParseAsyncMock.mockImplementationOnce(async () => {
+        const seen = registration.mock.calls[0]!;
+        await seen[1]({});
+        expect(typeof seen[2]).toBe("function");
+        // A malformed deployment never reaches the supplied owner.
+        expect(() => seen[2]({})).toThrow(/deployment unavailable/);
+      });
+      await expect(runPublisherGateway1212(host)).rejects.toThrow(/unavailable or retired/);
+      expect(registration).toHaveBeenCalledOnce();
+      expect(commanderParseAsyncMock).toHaveBeenCalledWith([
+        process.execPath,
+        "openclaw",
+        "gateway",
+        "run",
+      ]);
+      expect(ensureCliExecutionBootstrapMock).toHaveBeenCalledOnce();
+      expect(host.assertCurrent).toHaveBeenCalled();
+      expect(host.owner).not.toHaveBeenCalled();
+      expect(() => registration.mock.calls[0]![2]({})).toThrow(/retired/);
+      await expect(runPublisherGateway1212(host)).rejects.toThrow(/retired/);
+      expect(registration).toHaveBeenCalledOnce();
+    });
+    it("keeps the real Gateway environment failure and retires the supplied signal", async () => {
+      const { runPublisherGateway1212 } = await import("./deployment-publisher.js");
+      const held = new Error("isolated selection refusal");
+      const supplied = {
+        ...releaseFixture(),
+        imageRoot: process.cwd(),
+        signal: new AbortController().signal,
+        assertCurrent() {},
+        owner: ownerSentinel(),
+      };
+      readConfigFileSnapshotMock.mockRejectedValueOnce(held);
+      await expect(runPublisherGateway1212(supplied)).rejects.toBe(held);
+      await expect(runPublisherGateway1212(supplied)).rejects.toThrow(/retired/);
+      expect(supplied.owner).not.toHaveBeenCalled();
+      expect(commanderParseAsyncMock).not.toHaveBeenCalled();
+    });
+
+    function ownerSentinel() {
+      return vi.fn(() => {
+        throw new Error("A startup launcher cannot issue authority");
+      });
+    }
+
+    it("uses the fixed command, existing startup bootstrap and the original host identity", async () => {
+      const commands = await import("./gateway-cli/run-command.js");
+      const { runDeploymentGateway } = await import("./run-main.js");
+      using registration = vi
+        .spyOn(commands, "addDeploymentGatewayRunCommand")
+        .mockImplementation((cmd) => cmd);
+      const owner = ownerSentinel();
+      commanderParseAsyncMock.mockImplementationOnce(async () => {
+        const registered = registration.mock.calls[0];
+        if (!registered) {
+          throw new Error("Missing deployment command");
+        }
+        await registered[1]({});
+      });
+      await runDeploymentGateway(owner);
+      expect(registration).toHaveBeenCalledOnce();
+      expect(registration.mock.calls[0]?.[2]).toBe(owner);
+      expect(commanderParseAsyncMock).toHaveBeenCalledWith([
+        process.execPath,
+        "openclaw",
+        "gateway",
+        "run",
+      ]);
+      expect(ensureCliExecutionBootstrapMock).toHaveBeenCalledOnce();
+      expect(buildProgramMock).not.toHaveBeenCalled();
+      expect(tryRouteCliMock).not.toHaveBeenCalled();
+      expect(owner).not.toHaveBeenCalled();
+      await runCli(cliArgs("gateway", "run"));
+      expect(registration).toHaveBeenCalledOnce();
+      expect(addGatewayRunCommandMock).toHaveBeenCalledTimes(3);
+    });
+
+    it("does not register a deployment command if Gateway selection fails", async () => {
+      const commands = await import("./gateway-cli/run-command.js");
+      const { runDeploymentGateway } = await import("./run-main.js");
+      using registration = vi
+        .spyOn(commands, "addDeploymentGatewayRunCommand")
+        .mockImplementation((cmd) => cmd);
+      const owner = ownerSentinel();
+      const held = new Error("fixture environment refused");
+      readConfigFileSnapshotMock.mockRejectedValueOnce(held);
+      await expect(runDeploymentGateway(owner)).rejects.toBe(held);
+      expect(registration).not.toHaveBeenCalled();
+      expect(ensureCliExecutionBootstrapMock).not.toHaveBeenCalled();
+      expect(commanderParseAsyncMock).not.toHaveBeenCalled();
+      expect(owner).not.toHaveBeenCalled();
+    });
+
+    it.each([{ OPENCLAW_CONTAINER: "other" }, { OPENCLAW_PROFILE: " Dev " }])(
+      "refuses an incompatible deployment process %j",
+      async (environment) => {
+        const { runDeploymentGateway } = await import("./run-main.js");
+        const owner = ownerSentinel();
+        await withEnvAsync(environment, async () => {
+          await expect(runDeploymentGateway(owner)).rejects.toThrow(/local configured Gateway/);
+        });
+        expect(commanderParseAsyncMock).not.toHaveBeenCalled();
+        expect(ensureCliExecutionBootstrapMock).not.toHaveBeenCalled();
+        expect(owner).not.toHaveBeenCalled();
+      },
+    );
+  });
+
   it.each(["environment selection", "full Commander preaction"])(
     "parks the managed Gateway when a newer schema blocks %s",
     async (phase) => {
