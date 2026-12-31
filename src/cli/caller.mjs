@@ -112,7 +112,7 @@ function promptDeployment(host) {
   return deployment;
 }
 
-export async function runPublisherGateway1212(host) {
+export async function runPublisherDeploymentHost1212(host) {
   requireLive(host !== null && typeof host === "object" && !types.isProxy(host));
   const prompt = "mode" in host;
   const deploymentHost = prompt ? promptDeployment(host) : host;

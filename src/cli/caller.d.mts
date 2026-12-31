@@ -46,6 +46,6 @@ export type PromptHost = Readonly<{
   owner?: never;
 }>;
 
-export declare function runPublisherGateway1212(
+export declare function runPublisherDeploymentHost1212(
   host: PublisherHost1212 | PromptHost,
 ): Promise<void>;

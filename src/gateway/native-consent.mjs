@@ -3,6 +3,7 @@ import { validateQuestionRequestParams } from "../../packages/gateway-protocol/s
 // All dependencies here are native source modules. No endpoint, plugin API,
 // global singleton, session write, persistent enrollment or automatic opt-in.
 import {
+  assertAdmittedRunOperatorAuthority,
   getAdmittedRunDelegatedAuthority,
   readAdmittedRunOperatorAuthority,
   resolveAdmittedRunActiveAssertion,
@@ -22,7 +23,11 @@ import {
   sessionChangeScopeAffectsStoredRows,
 } from "../sessions/session-row-changes.js";
 import { operatorScopeSatisfied } from "../shared/operator-scope-compat.js";
-import { captureResidentUserProfileAccess } from "../state/user-profile-list.js";
+import {
+  onUserProfilesChanged,
+  readUserProfileAliasRevision,
+  readUserProfileVersion,
+} from "../state/user-profile-events.js";
 import {
   continuationController,
   continuationPluginId,
@@ -30,7 +35,6 @@ import {
 import { captureAgentTurnPrincipal } from "./agent-turn/principal.js";
 import { readGatewayAccessRevision } from "./gateway-access-revision.js";
 import { isPromptPublisherOperator } from "./managed-task-publisher-invocation.js";
-import { authorizeCurrentOperatorRoleScopes } from "./operator-role-policy.js";
 import { prepareGatewayOperatorRunAuthority } from "./operator-run-authority.js";
 import { restoreScheduledAutomationOperator } from "./operator-run-recovery.js";
 import { questionShapeError } from "./question-validation.js";
@@ -154,22 +158,31 @@ export function createNativePublisherConsent({ context, deployment, policy }) {
       const connectionId = client.connId;
       const profile = client.authenticatedUserProfile?.profileId;
       need(assertRun && delegated && authority && expected && profile && connectionId && runId);
-      const profileAccess = captureResidentUserProfileAccess(profile);
+      // Keep the admitted permission ceiling. Changes invalidate this question
+      // or enrollment without deciding new permissions for the running turn.
+      const profileVersion = readUserProfileVersion();
+      const aliasRevision = readUserProfileAliasRevision();
       const accessRevision = readGatewayAccessRevision();
-      const guardPolicy = () => {
+      const guardPolicy = (grant) => {
         verifyDeployment();
-        profileAccess.assertCurrent();
-        need(readGatewayAccessRevision() === accessRevision);
+        assertAdmittedRunOperatorAuthority(grant);
+        const agents = grant.rolePolicy?.agents;
+        need(
+          !grant.signal?.aborted &&
+            grant.profileId === profile &&
+            grant.scopes.includes(write) &&
+            (agents === undefined || agents === "*" || agents.includes(agentId)) &&
+            readUserProfileVersion() === profileVersion &&
+            readUserProfileAliasRevision() === aliasRevision &&
+            readGatewayAccessRevision() === accessRevision,
+        );
       };
       const assertCurrent = () => {
-        guardPolicy();
+        guardPolicy(authority);
         need(!stopped && pending === request && !request.signal.aborted);
         assertRun();
         need(
           readAdmittedRunOperatorAuthority(active) === authority &&
-            !authority.signal?.aborted &&
-            authority.profileId === profile &&
-            authority.scopes.includes(write) &&
             getAgentRunContext(runId) === expected &&
             expected.agentId === agentId &&
             expected.sessionKey === sessionKey &&
@@ -181,7 +194,7 @@ export function createNativePublisherConsent({ context, deployment, policy }) {
             isPromptPublisherOperator(client, principal) &&
             (client.connect.role ?? "operator") === "operator" &&
             operatorScopeSatisfied(write, client.connect.scopes ?? []) &&
-            !authorizeCurrentOperatorRoleScopes(client, config),
+            client.authenticatedUserProfile === principal.authenticatedUserProfile,
         );
       };
       assertCurrent();
@@ -229,6 +242,7 @@ export function createNativePublisherConsent({ context, deployment, policy }) {
       };
       subscriptions.push(
         shared.onInvalidated(authority.sharedGeneration, changed, authority.authPolicy),
+        onUserProfilesChanged(changed),
         sessionChanges.subscribeFacts((change) => {
           if ("all" in change) {
             if (sessionChangeScopeAffectsStoredRows(change)) {
@@ -414,7 +428,7 @@ export function createNativePublisherConsent({ context, deployment, policy }) {
               !control.signal.aborted &&
               !retained.authority.signal?.aborted,
           );
-          guardPolicy();
+          guardPolicy(retained.authority);
           if (source.snapshot.sharedGeneration !== undefined) {
             need(shared.requiredGeneration === source.snapshot.sharedGeneration);
           }
