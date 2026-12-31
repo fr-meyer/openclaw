@@ -9,7 +9,7 @@ permissions:
 jobs:
   tests:
     if: github.repository == 'fr-meyer/openclaw' && github.event.repository.id == 1309456040 && github.event.repository.private == false
-    name: Recheck the live steering layout in Chromium
+    name: Verify Gateway replay request counts with the local mock
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
@@ -45,46 +45,66 @@ jobs:
           export PATH="$tools:$PATH"
           test "$(pnpm --version)" = "12.15.0"
           pnpm install --frozen-lockfile --ignore-scripts --reporter=append-only
-      - name: Reproduce the original assertions in ten new browser contexts
+      - name: Prepare validators and test launcher
+        id: prepare
         shell: bash
-        env:
-          OPENCLAW_UI_E2E_SKIP_REAL_GATEWAY: "1"
-          OPENCLAW_VITEST_MAX_WORKERS: "1"
-          NO_COLOR: "1"
         run: |
           set -euo pipefail
-          node --import tsx scripts/ensure-playwright-chromium.mts --require-playwright-chromium
           node scripts/prepare-protocol-validators.mjs
-          git diff --exit-code -- pnpm-lock.yaml ui/src/e2e/chat-flow.active-run-follow-ups.e2e.test.ts
+          git diff --exit-code -- pnpm-lock.yaml
+          cat > "$RUNNER_TEMP/launch.sh" <<'SCRIPT'
+          set -euo pipefail
+          config="$1"; shift
+          root="$(mktemp -d)"
+          mkdir "$root/home" "$root/state"
+          echo '{}' > "$root/package.json"
+          env -i PATH="$PATH" HOME="$root/home" TMPDIR="$root" TEMP="$root" TMP="$root" \
+            OPENCLAW_HOME="$root/home" OPENCLAW_STATE_DIR="$root/state" CI=true NO_COLOR=1 \
+            NODE_COMPILE_CACHE="$root/compile" RAYON_NUM_THREADS=1 GOMAXPROCS=1 \
+            node scripts/run-vitest.mjs run --config "test/vitest/vitest.$config.config.ts" \
+              --pool=forks --maxWorkers=1 --no-file-parallelism --no-cache --reporter=verbose "$@" 2>&1 | tee "$root/results"
+          passed="$#"; expected=""; if [[ "$#" = 34 && "$config" = extension-database-workers ]]; then passed=32; expected=".*2 skipped"; fi
+          grep -E "Test Files +$passed passed$expected .*[(]$#[)]" "$root/results"
+          SCRIPT
+      - name: Compare the original run with fresh instrumented copies
+        shell: bash
+        run: |
+          set -euo pipefail
+          dest="$(mktemp -d "$RUNNER_TEMP/bun.XXXXXXXX")"
+          /bin/bash scripts/stage-openclaw-bun.sh "$dest" linux x64
+          "$dest/bin/bun" --revision
+          export PATH="$dest/bin:$PATH" OPENCLAW_BUN_PATH="$dest/bin/bun"
+          sed 's|env -i PATH=|env -i OPENCLAW_VITEST_RUNTIME=bun OPENCLAW_BUN_PATH="$OPENCLAW_BUN_PATH" PATH=|' "$RUNNER_TEMP/launch.sh" > "$RUNNER_TEMP/pinned-bun.sh"
+          grep -q 'OPENCLAW_VITEST_RUNTIME=bun' "$RUNNER_TEMP/pinned-bun.sh"
+          NODE_OPTIONS=--max-old-space-size=8192 OPENCLAW_BUILD_PRIVATE_QA=0 VITEST=1 pnpm build qaRuntime
+          testfile=src/gateway/server.message-buffer-caption.test.ts
+          check_replay() {
+            bash "$RUNNER_TEMP/pinned-bun.sh" gateway-server-isolated "$testfile"
+          }
+          failures=0
+          check_replay || failures=$((failures+1))
           python3 -I -B - <<'PY'
           from pathlib import Path
-          p=Path("ui/src/e2e/chat-flow.active-run-follow-ups.e2e.test.ts")
+          import hashlib
+          p=Path('src/gateway/server.message-buffer-caption.test.ts')
+          assert hashlib.sha256(p.read_bytes()).hexdigest()=='233fb0e2f665983cde1a5217d2ce57e1c8f116b4e8be780355023017745e2baf'
           s=p.read_text()
-          key='keeps the active run across a live steer operation'
-          old='  it("'+key+'", async () => {'
-          assert s.count(old)==1
-          a=s.index(old)
-          b=s.index('    } finally {',a)
-          extra="""
-              } catch (failure) {
-                const summary = await page.evaluate(() => {
-                  const rows = Array.from(document.querySelectorAll(".chat-group.user"));
-                  const steer = rows.filter((row)=>row.textContent?.includes("steer while the process runs"));
-                  const stream = Array.from(document.querySelectorAll(".chat-bubble.streaming"));
-                  return [window.innerWidth, window.innerHeight, rows.length, steer.length,
-                    stream.length,document.querySelectorAll(".chat-virtual-row").length,
-                    ...[steer.at(-1),stream.at(-1)].map((el)=>el?.getClientRects().length ?? -1)];
-                }).catch(()=>[]);
-                console.log("LAYOUT-AFTER-FAILURE", JSON.stringify(summary),
-                  (await gateway.getRequests("chat.history")).length, (await gateway.getRequests("chat.startup")).length);
-                throw failure;
-          """
-          assert "expect(steerBounds).not.toBeNull()" in s[a:b]
-          original=s[a:b]
-          tests="".join(original.replace(old,'  it("'+key+' repeat '+str(i)+'", async () => {')+extra+s[b:s.index('\n  });',b)+6]+'\n' for i in range(1,11))
-          t=s[:a]+tests+s[s.index('\n  });',b)+6:]
-          assert t.count(key+' repeat ')==10 and t.count("expect(steerBounds).not.toBeNull()")==10
-          p.write_text(t)
+          def insert(k,v):
+              global s
+              assert s.count(k)==1
+              s=s.replace(k,v+k)
+          insert("    let modelRequests = 0;", "    let replayInFlight = false;\n    const seen: number[][] = [];\n")
+          insert("          modelRequests += 1;", """          seen.push([cases.indexOf(selected), Number(replayInFlight), Number(offersResponsesTool(body, "message")), Number(text.includes("Write an Activity recap for someone scanning their tasks"))]);
+          """)
+          insert("        const requestsBeforeReplay = modelRequests;", "        const primaryBeforeReplay = primaryRequests;\n        replayInFlight = true;\n")
+          insert("        expect(modelRequests).toBe(requestsBeforeReplay);", """        replayInFlight = false;
+                  console.log("REPLAY-MEASURE", cases.indexOf(selected), requestsBeforeReplay, modelRequests, primaryBeforeReplay, primaryRequests, JSON.stringify(seen.splice(0)));
+                  expect(primaryRequests).toBe(primaryBeforeReplay);
+          """)
+          p.write_text(s)
           PY
-          node scripts/run-vitest.mjs run --config test/vitest/vitest.ui-e2e.config.ts --configLoader runner --maxWorkers=1 --no-file-parallelism ui/src/e2e/chat-flow.active-run-follow-ups.e2e.test.ts -t 'keeps the active run across a live steer operation repeat ' --reporter=verbose | tee "$RUNNER_TEMP/replay.log"
-          grep -Eq '10 passed' "$RUNNER_TEMP/replay.log"
+          for replica in 1 2 3 4; do
+            echo "REPLAY-RUN $replica"
+            check_replay || failures=$((failures+1))
+          done
+          test "$failures" = 0
