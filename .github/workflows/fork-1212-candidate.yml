@@ -17,8 +17,8 @@ jobs:
       matrix:
         suite: [gateway, workboard, coverage, integrations, types, ratchets, authority, receipts, followup, planners, runtime, node, bun]
     env:
-      SOURCE: "c45fde457831140c09a0535223228efdd58545fa"
-      TREE: "ac0cec9d701be788a1ba11d4283092b263ac81f3"
+      SOURCE: "b26afbf0bcebfa0b414f17c21335fa9f0ad09466"
+      TREE: "bec967db2365cf546f8998d31b5c43dfd3753a7b"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -225,6 +225,7 @@ jobs:
           bash "$RUNNER_TEMP/launch.sh" gateway \
             src/gateway/managed-task-continuations.test.ts \
             src/gateway/managed-task-publisher-selection.test.ts \
+            src/gateway/managed-task-publisher-admission.test.ts \
             src/gateway/server-managed-task-flow-runtime.owners.test.ts \
             src/gateway/server-methods/board.test.ts \
             src/gateway/update-recovery-cleanup.destinations.integration.test.ts
@@ -411,8 +412,8 @@ jobs:
       matrix:
         suite: [1, 2, 3, 4, 5, 6]
     env:
-      SOURCE: "c45fde457831140c09a0535223228efdd58545fa"
-      TREE: "ac0cec9d701be788a1ba11d4283092b263ac81f3"
+      SOURCE: "b26afbf0bcebfa0b414f17c21335fa9f0ad09466"
+      TREE: "bec967db2365cf546f8998d31b5c43dfd3753a7b"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -451,7 +452,7 @@ jobs:
           node scripts/prepare-protocol-validators.mjs
           git diff --exit-code -- pnpm-lock.yaml
           test "$(git rev-parse HEAD~15)" = b9f0b1c85aa3cb8198005f0806ec0a9cc8f08bef
-          test "$(git diff --no-renames --name-only HEAD~15 HEAD | wc -l)" = 234
+          test "$(git diff --no-renames --name-only HEAD~15 HEAD | wc -l)" = 236
           git diff --check HEAD~15 HEAD
       - name: Core lint using the five repository partitions
         if: matrix.suite != 6
@@ -516,8 +517,8 @@ jobs:
       matrix:
         suite: [format]
     env:
-      SOURCE: "c45fde457831140c09a0535223228efdd58545fa"
-      TREE: "ac0cec9d701be788a1ba11d4283092b263ac81f3"
+      SOURCE: "b26afbf0bcebfa0b414f17c21335fa9f0ad09466"
+      TREE: "bec967db2365cf546f8998d31b5c43dfd3753a7b"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -556,7 +557,7 @@ jobs:
           node scripts/prepare-protocol-validators.mjs
           git diff --exit-code -- pnpm-lock.yaml
           test "$(git rev-parse HEAD~15)" = b9f0b1c85aa3cb8198005f0806ec0a9cc8f08bef
-          test "$(git diff --no-renames --name-only HEAD~15 HEAD | wc -l)" = 234
+          test "$(git diff --no-renames --name-only HEAD~15 HEAD | wc -l)" = 236
           git diff --check HEAD~15 HEAD
       - name: Repository formatting and formatter parity
         if: matrix.suite == 'format'
@@ -576,7 +577,7 @@ jobs:
     permissions:
       contents: read
     env:
-      DIAGNOSTIC_SOURCE: "c45fde457831140c09a0535223228efdd58545fa"
+      DIAGNOSTIC_SOURCE: "b26afbf0bcebfa0b414f17c21335fa9f0ad09466"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -597,7 +598,7 @@ jobs:
           [[ "$source_sha" =~ ^[0-9a-f]{40}$ ]]
           test "$(git rev-parse HEAD)" = "$source_sha"
           tree="$(git rev-parse 'HEAD^{tree}')"
-          test "$tree" = ac0cec9d701be788a1ba11d4283092b263ac81f3
+          test "$tree" = bec967db2365cf546f8998d31b5c43dfd3753a7b
           test -z "$(git status --porcelain=v1 --untracked-files=all --ignored)"
           echo '811e9a4f053dd6d9cc8828039d49d3b2ae76fc7099c79500c103ab513f95b6f2  Dockerfile' | sha256sum -c -
           echo '011eae277f98de740a9601ccc5da1230e70ab48a474763487410d815d231b25d  vendor/npm/npm-12.2.3-local-ghsa-g3hv-75wg-m249.tgz' | sha256sum -c -
@@ -761,7 +762,7 @@ jobs:
     permissions:
       contents: read
     env:
-      DIAGNOSTIC_SOURCE: "c45fde457831140c09a0535223228efdd58545fa"
+      DIAGNOSTIC_SOURCE: "b26afbf0bcebfa0b414f17c21335fa9f0ad09466"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -782,7 +783,7 @@ jobs:
           [[ "$source_sha" =~ ^[0-9a-f]{40}$ ]]
           test "$(git rev-parse HEAD)" = "$source_sha"
           tree="$(git rev-parse 'HEAD^{tree}')"
-          test "$tree" = ac0cec9d701be788a1ba11d4283092b263ac81f3
+          test "$tree" = bec967db2365cf546f8998d31b5c43dfd3753a7b
           test -z "$(git status --porcelain=v1 --untracked-files=all --ignored)"
           echo '811e9a4f053dd6d9cc8828039d49d3b2ae76fc7099c79500c103ab513f95b6f2  Dockerfile' | sha256sum -c -
           echo '011eae277f98de740a9601ccc5da1230e70ab48a474763487410d815d231b25d  vendor/npm/npm-12.2.3-local-ghsa-g3hv-75wg-m249.tgz' | sha256sum -c -
@@ -924,6 +925,7 @@ jobs:
                   files=archive.getmembers()
                   need(len(files)==1 and files[0].isreg() and files[0].name.split('/')[-1]==path.split('/')[-1], 'regular image file '+path)
                   return archive.extractfile(files[0]).read()
+          classified={}
           def lexical_result(content, reader):
               """Classify URL syntax in generated public JavaScript. No code from an inspected file runs."""
               need(0 < len(content) <= 32 << 20, 'script size')
@@ -1030,7 +1032,7 @@ jobs:
                       (scanner.directory/'blobs'/'sha256'/digest[7:]).unlink()
               return len(order)
 
-          # Compare original image member evidence. No qualifications, scanned excerpts, overlays or release operations.
+          # A fresh build must repeat the entire index before release review. No image qualification or export.
           def inputs_for_layers(rows, names, work, revision):
               import hosted_privacy as reader
               need(Path(reader.__file__).resolve()==Path.cwd().resolve()/'scripts/fork-release/hosted_privacy.py','local scanner')
@@ -1038,17 +1040,38 @@ jobs:
               (directory/'blobs/sha256').mkdir(parents=True)
               need(len(rows)==len(names)==50 and sum(len(r[3]) for r in rows)==51,'baseline length')
               index = sha(json.dumps(rows,separators=(',',':')).encode())
-              need(index=='b883b9f36c99d095df9187651a2d79b8dca0ecb94da00b7504cc8206e614f418','public baseline drift')
+              fixed=[]
+              generated={}
+              sizes={4076077:r'app/dist/worker/worker-chunk-[A-Za-z0-9_-]{8}\.mjs',
+                     8228:r'app/dist/worker/worker-chunk-[A-Za-z0-9_-]{8}\.mjs',
+                     10908:r'app/dist/config-[A-Za-z0-9_-]{8}\.mjs',
+                     29628:r'app/dist/secrets/egress-proxy/proxy\.worker\.js'}
+              for loc,dig,size,rules in rows:
+                  filename=names[loc]
+                  if filename.startswith('app/dist/'):
+                      need(size in sizes and size not in generated and rules==['credential_url']
+                           and re.fullmatch(sizes[size],filename) and sha(filename.encode())==loc,
+                           'unexpected generated location')
+                      generated[size]=loc
+                      if size!=29628:
+                          continue
+                  fixed.append([loc,dig,size,rules])
+              need(set(generated)==set(sizes) and len(fixed)==47 and
+                   sha(json.dumps(fixed,separators=(',',':')).encode())=='61fc5e740a18fdfea88fc82d9f7f304ef58cae9acbed09b7ea6ccd8549fd013d','unchanged 47-file index')
+              need(set(classified)==set(generated.values()),'generated lexical coverage')
+              for n,loc in generated.items():
+                  need(classified[loc]==([0,0,0,2,0,0] if n==4076077 else [1,0,0,0,0,0]), 'public syntax drift')
+              print('PUBLIC-OBSERVATION-ONLY',index,flush=True)
               entries=[]
               for i,(loc,dig,size,rules) in enumerate(rows,1):
                   filename=names[loc]
                   need(sha(filename.encode())==loc,'path binding')
-                  if i in (20,34,35,49):
+                  if loc in generated.values():
                       need(re.fullmatch(r'app/dist/(?:[a-zA-Z0-9_+.-]{1,100}/){0,8}[a-zA-Z0-9_+.-]{1,185}\.[cm]?js',filename)
                            and '..' not in filename and rules==['credential_url'],'expected generated bundle')
                       print('PUBLIC-BUNDLE',i,filename,flush=True)
                   entries.append(dict(id='report-'+str(i),path=filename,memberSha256=dig,memberBytes=size,rules=rules,
-                      evidence=dict(reference='https://github.com/fr-meyer/openclaw/actions/runs/52746750436/job/163253281514',sha256=index)))
+                      evidence=dict(reference='https://github.com/fr-meyer/openclaw/commit/'+revision,sha256=index)))
               plan=directory/'reference.json'
               plan.write_text(json.dumps(dict(schema='openclaw.public-member-comparisons.v1',sourceSha=revision,entries=entries)))
               positions={names[k]:i for i,(k,d,z,r) in enumerate(rows,1)}
@@ -1183,6 +1206,7 @@ jobs:
                               rows.append([sha(name.encode('utf-8')), digest.hexdigest(), count, sorted(scan.unit_rules)])
                               if chunk_source is not None and 'credential_url' in scan.unit_rules:
                                   result = lexical_result(bytes(chunk_source), reader)
+                                  classified[sha(name.encode())]=result
                                   print('PUBLIC-SYNTAX', sha(name.encode()), digest.hexdigest(), count, *result)
               need(regular > 0 and len(rows) > 0 and sum(len(r[3]) for r in rows) == scan.finding_total, 'reference count')
               return sorted(rows)
@@ -1273,8 +1297,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     env:
-      SOURCE: "c45fde457831140c09a0535223228efdd58545fa"
-      TREE: "ac0cec9d701be788a1ba11d4283092b263ac81f3"
+      SOURCE: "b26afbf0bcebfa0b414f17c21335fa9f0ad09466"
+      TREE: "bec967db2365cf546f8998d31b5c43dfd3753a7b"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -1306,8 +1330,8 @@ jobs:
       matrix:
         suite: [planner, services, extension, startup, agents, layout, transcripts, workspace, packages]
     env:
-      SOURCE: "c45fde457831140c09a0535223228efdd58545fa"
-      TREE: "ac0cec9d701be788a1ba11d4283092b263ac81f3"
+      SOURCE: "b26afbf0bcebfa0b414f17c21335fa9f0ad09466"
+      TREE: "bec967db2365cf546f8998d31b5c43dfd3753a7b"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
